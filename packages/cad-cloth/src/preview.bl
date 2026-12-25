@@ -11,8 +11,8 @@ use blaze_cad_mesh::geom::P3;
 use blaze_cad_mesh::{Columns, MaterialRole, MeshView, PartId, ShapeError};
 use blaze_cad_out::{Limits, Material, PngError, PngOpts, Transform};
 use blaze_cad_picture::{
-    MeshNormalSource, MeshPictureOpts, MeshScenePart, PictureError, Projection, RenderMode, Shading, StudioOpts, View, Wireframe,
-    render_mesh_scene,
+    MeshNormalSource, MeshPictureOpts, MeshScenePart, PictureError, Projection, RenderMode, Shading, StudioOpts, View,
+    Wireframe, render_mesh_scene,
 };
 use blaze_deflate::Level;
 use blaze_math::Vec3;
@@ -74,15 +74,20 @@ pub fn render_studio_preview_png<'a>(
     }
     let geometry = garment.get();
     if fabrics.len() > usize::from(u16::MAX) + 1
-        || [body_pos.len(), boots_pos.len(), geometry.positions.len(),
-            body_tris.len(), boots_tris.len(), geometry.triangles.len()]
-            .iter().any(|&len| len > crate::MAX_ELEMENTS)
+        || [
+            body_pos.len(),
+            boots_pos.len(),
+            geometry.positions.len(),
+            body_tris.len(),
+            boots_tris.len(),
+            geometry.triangles.len(),
+        ]
+        .iter()
+        .any(|&len| len > crate::MAX_ELEMENTS)
     {
         return Err(PreviewError::Invalid("preview mesh or material count"));
     }
-    if geometry.normals.len() != geometry.positions.len()
-        || geometry.tri_fabric.len() != geometry.triangles.len()
-    {
+    if geometry.normals.len() != geometry.positions.len() || geometry.tri_fabric.len() != geometry.triangles.len() {
         return Err(PreviewError::Invalid("garment normal or fabric column length"));
     }
     if geometry.tri_fabric.iter().any(|&fi| usize::from(fi) >= fabrics.len()) {
@@ -169,7 +174,10 @@ pub fn render_studio_preview_png<'a>(
             creases: &[],
         })
         .map_err(PreviewError::MeshShape)?;
-        push(&mut scene_parts, MeshScenePart { mesh: mv, parent: None, transform: Transform::IDENTITY, tint_override: None })?;
+        push(
+            &mut scene_parts,
+            MeshScenePart { mesh: mv, parent: None, transform: Transform::IDENTITY, tint_override: None },
+        )?;
     }
 
     if scene_parts.as_slice().is_empty() {
@@ -223,8 +231,7 @@ pub fn render_studio_preview_png<'a>(
     )
     .map_err(PreviewError::Picture)?;
 
-    pic.png(PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc, scratch })
-        .map_err(PreviewError::Png)
+    pic.png(PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc, scratch }).map_err(PreviewError::Png)
 }
 
 fn preview_point(p: Vec3) -> Result<P3, PreviewError> {
@@ -242,13 +249,7 @@ fn to_mesh_columns<'a>(
     part: PartId,
     alloc: Alloc<'a>,
 ) -> Result<
-    (
-        Scratch<'a, P3>,
-        Scratch<'a, P3>,
-        Scratch<'a, [u32; 3]>,
-        Scratch<'a, PartId>,
-        Scratch<'a, MaterialRole>,
-    ),
+    (Scratch<'a, P3>, Scratch<'a, P3>, Scratch<'a, [u32; 3]>, Scratch<'a, PartId>, Scratch<'a, MaterialRole>),
     PreviewError,
 > {
     let mut p_out = Scratch::new(alloc);

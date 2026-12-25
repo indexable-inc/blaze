@@ -50,13 +50,7 @@ fn resident(region: &Region, at: usize, len: usize) -> usize {
     assert!(at <= region.reserved() - len);
     let mut pages = vec![0u8; len / page]; // alloc: a test's residency vector
     // SAFETY: the range is page-aligned inside the live region; `pages` holds one byte a page.
-    ok(unsafe {
-        blaze_sys::posix::io::mincore(
-            region.at(at),
-            len,
-            &mut pages,
-        )
-    });
+    ok(unsafe { blaze_sys::posix::io::mincore(region.at(at), len, &mut pages) });
     pages.iter().filter(|&&it| it & 1 != 0).count()
 }
 
@@ -298,9 +292,9 @@ fn phys_footprint() -> u64 {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
-    use blaze_meter::{Call, measure};
     #[cfg(target_os = "macos")]
     use crate::syscalls::{Kind, snapshot};
+    use blaze_meter::{Call, measure};
 
     let page = crate::page_size();
     let mut region = ok(Region::reserve(96 << 20, Tag::Other));
@@ -428,10 +422,7 @@ fn purge_batch_coalesces_adjacent_ranges() {
         assert_eq!(resident(&region, 10 * page, 3 * page), 0, "run 2 dropped");
         assert_eq!(resident(&region, 4 * page, 6 * page), 6, "untouched middle pages stay resident");
     }
-    assert!(
-        region.purged_hwm.load(Ordering::Acquire) >= 13 * page,
-        "purge_batch must raise purged_hwm"
-    );
+    assert!(region.purged_hwm.load(Ordering::Acquire) >= 13 * page, "purge_batch must raise purged_hwm");
 
     // Untouched middle pages `[4*page, 10*page)` retain their bytes.
     for p in 4..10 {
@@ -465,8 +456,7 @@ fn purge_batch_counts_each_page_once_across_flushes() {
     let bytes = 2 * runs * page;
     let region = ok(Region::reserve(bytes, Tag::Other));
     ok(region.ensure(bytes));
-    let mut ranges: Vec<Range<usize>> =
-        (0..runs).map(|i| 2 * i * page..(2 * i + 1) * page).collect();
+    let mut ranges: Vec<Range<usize>> = (0..runs).map(|i| 2 * i * page..(2 * i + 1) * page).collect();
     ranges.push(0..page);
     ranges.push(2 * page..5 * page);
     // SAFETY: the mapping is unreferenced throughout and is never touched again.

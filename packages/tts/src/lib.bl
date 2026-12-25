@@ -35,20 +35,18 @@ pub mod wav;
 #[cfg(test)]
 mod tests;
 
-use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_audio::Pcm;
 use blaze_gpu_device::GpuError;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 pub use frontend::{
-    BoundaryTone, FRAME_HOP_MS, FRAME_HOP_SAMPLES, PauseKind, Phoneme, PlannedPhoneme,
-    ProsodyFrame, ProsodyOpts, SAMPLE_RATE_HZ, Stress, UtterancePlan, normalize_text,
-    plan_utterance, word_to_phonemes,
+    BoundaryTone, FRAME_HOP_MS, FRAME_HOP_SAMPLES, PauseKind, Phoneme, PlannedPhoneme, ProsodyFrame, ProsodyOpts,
+    SAMPLE_RATE_HZ, Stress, UtterancePlan, normalize_text, plan_utterance, word_to_phonemes,
 };
 pub use gpu_vocoder::{
-    Conv1DUniform, EmittedStageShaders, GeluUniform, HarmonicOscUniform, IstftUniform,
-    LayerNormUniform, QuantFormat, QuantizedWeightTable, TensorDesc, VOCODER_IN_CHANNELS,
-    VerifiedStageKernel, VocoderComputeBackend, VocoderConfig, VocoderGpuResult,
-    VocoderKernelBundle, VocoderStage, emit_verified_stage_shaders, extract_acoustic_features,
+    Conv1DUniform, EmittedStageShaders, GeluUniform, HarmonicOscUniform, IstftUniform, LayerNormUniform, QuantFormat,
+    QuantizedWeightTable, TensorDesc, VOCODER_IN_CHANNELS, VerifiedStageKernel, VocoderComputeBackend, VocoderConfig,
+    VocoderGpuResult, VocoderKernelBundle, VocoderStage, emit_verified_stage_shaders, extract_acoustic_features,
     run_vocoder_cpu_reference, run_vocoder_gpu, stage_uniform_schema_hash,
 };
 pub use synth::{
@@ -123,14 +121,5 @@ pub fn synthesize_text_to_wav(
     let plan = LinearGuard::new(plan_utterance(text, prosody)?, |v| v.drop_with(alloc));
     let track = LinearGuard::new(synthesize_klatt(&plan, synth)?, |v| v.drop_with(alloc));
     drop(plan);
-    encode_wav(
-        track.samples(),
-        WavEncodeOpts {
-            pcm: Pcm {
-                rate: track.sample_rate_hz,
-                channels: 1,
-            },
-            format,
-        },
-    )
+    encode_wav(track.samples(), WavEncodeOpts { pcm: Pcm { rate: track.sample_rate_hz, channels: 1 }, format })
 }

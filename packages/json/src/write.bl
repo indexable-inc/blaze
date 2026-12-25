@@ -177,9 +177,8 @@ pub fn to_string<'a, T: Tell + ?Sized>(value: &T) -> Result<cap::String, WriteEr
 }
 
 /// Sorted keys and a two-space indent. Release the result with the same capability.
-pub fn to_string_pretty<'a, T: Tell + ?Sized>(
-    value: &T,
-) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
+pub fn to_string_pretty<'a, T: Tell + ?Sized>(value: &T) -> Result<cap::String, WriteError<Alloc<'a>>>
+using alloc: Alloc<'a> {
     to_string_planted(value, WriteOptions::PRETTY, NoPlant)
 }
 
@@ -260,7 +259,12 @@ fn write_value<T: Tell + ?Sized, O: Buffer, B: Allocator + Clone>(
 
 /// The error with the path to where `value` was when it said what `error` refused.
 #[cold]
-fn fail<T: Tell + ?Sized, B: Allocator + Clone>(value: &T, keys: KeyOrder, error: StreamError, scratch: B) -> WriteError<B> {
+fn fail<T: Tell + ?Sized, B: Allocator + Clone>(
+    value: &T,
+    keys: KeyOrder,
+    error: StreamError,
+    scratch: B,
+) -> WriteError<B> {
     let mut place = Place::new_in(error.event, keys == KeyOrder::Sorted, scratch.clone());
     let mut error = WriteError { path: cap::String::new(), storage: scratch, what: error.what };
     // It says the same again and stops at that event. If all of it is said, the end was missing.
@@ -663,7 +667,9 @@ impl Iterator for Unescaped<'_> {
         let mut chars = self.0.chars();
         let first = chars.next()?;
         // The writer or the reader made each escape, so it is one.
-        if first == '\\' && let Ok((ch, end)) = crate::read::escape(self.0, 0) {
+        if first == '\\'
+            && let Ok((ch, end)) = crate::read::escape(self.0, 0)
+        {
             self.0 = self.0.get(end..)?;
             return Some(ch);
         }

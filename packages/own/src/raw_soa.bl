@@ -11,16 +11,17 @@ use core::{
 };
 
 use crate::{
+    Alloc, Erased, LinearGuard,
     blaze_int::idx,
     brand::{BrandedAlloc, DropWith},
+    cap::CompactVec,
     error::{AllocFailure, fail_in},
     soa::{
-        BIT_PACK_WORD_BITS, CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Field, FieldKind,
-        Iter, bit_words_for, checked_row_size, col_offset_wrapping, dangling_slab,
-        growth_capacity_fields, scratch_layout, shift, shift_columns, slab_layout, starts_in,
+        BIT_PACK_WORD_BITS, CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Field, FieldKind, Iter, bit_words_for,
+        checked_row_size, col_offset_wrapping, dangling_slab, growth_capacity_fields, scratch_layout, shift,
+        shift_columns, slab_layout, starts_in,
     },
     vec::out_of_bounds,
-    Alloc, Erased, LinearGuard, cap::CompactVec,
 };
 
 /// Panic-safe compaction guard for [`RawSoa::retain_with_flags`].
@@ -141,10 +142,7 @@ impl SoaSlab {
     #[inline]
     pub unsafe fn col_slice<T>(&self, fields: &[Field], field: usize) -> &[T] {
         let info = Self::field_info(fields, field, "SoaSlab::col_slice");
-        assert!(
-            !info.is_bit_packed(),
-            "SoaSlab::col_slice called on bit-packed column; use col_bit_words"
-        );
+        assert!(!info.is_bit_packed(), "SoaSlab::col_slice called on bit-packed column; use col_bit_words");
         // SAFETY: the caller establishes type, initialized prefix and shared access.
         unsafe { slice::from_raw_parts(self.col_ptr(fields, field).cast::<T>(), self.len()) }
     }
@@ -156,10 +154,7 @@ impl SoaSlab {
     #[inline]
     pub unsafe fn col_slice_mut<T>(&mut self, fields: &[Field], field: usize) -> &mut [T] {
         let info = Self::field_info(fields, field, "SoaSlab::col_slice_mut");
-        assert!(
-            !info.is_bit_packed(),
-            "SoaSlab::col_slice_mut called on bit-packed column; use col_bit_words_mut"
-        );
+        assert!(!info.is_bit_packed(), "SoaSlab::col_slice_mut called on bit-packed column; use col_bit_words_mut");
         // SAFETY: the caller establishes type, initialized prefix and exclusive access.
         unsafe { slice::from_raw_parts_mut(self.col_ptr(fields, field).cast::<T>(), self.len()) }
     }
@@ -171,10 +166,7 @@ impl SoaSlab {
     #[inline]
     pub unsafe fn col_bit_words(&self, fields: &[Field], field: usize) -> &[u64] {
         let info = Self::field_info(fields, field, "SoaSlab::col_bit_words");
-        assert!(
-            info.is_bit_packed() && info.is_valid(),
-            "SoaSlab::col_bit_words requires a valid bit-packed column"
-        );
+        assert!(info.is_bit_packed() && info.is_valid(), "SoaSlab::col_bit_words requires a valid bit-packed column");
         if self.is_empty() {
             return &[];
         }
@@ -239,11 +231,7 @@ impl SoaSlab {
                     // fits them and the remaining words lie within its checked layout.
                     unsafe {
                         if live_words != 0 {
-                            ptr::copy_nonoverlapping(
-                                self.col_ptr(fields, field).cast::<u64>(),
-                                dst_words,
-                                live_words,
-                            );
+                            ptr::copy_nonoverlapping(self.col_ptr(fields, field).cast::<u64>(), dst_words, live_words);
                             let tail = self.len() % BIT_PACK_WORD_BITS;
                             if tail != 0 {
                                 let mask = (1u64 << tail) - 1;
@@ -252,11 +240,7 @@ impl SoaSlab {
                             }
                         }
                         if dst_cap_words > live_words {
-                            ptr::write_bytes(
-                                dst_words.add(live_words),
-                                0,
-                                dst_cap_words - live_words,
-                            );
+                            ptr::write_bytes(dst_words.add(live_words), 0, dst_cap_words - live_words);
                         }
                     }
                 }
@@ -316,9 +300,7 @@ impl SoaSlab {
         let target = if exact {
             needed
         } else {
-            growth_capacity_fields(fields, self.capacity(), needed)
-                .ok_or(overflow)?
-                .min(idx(u32::MAX))
+            growth_capacity_fields(fields, self.capacity(), needed).ok_or(overflow)?.min(idx(u32::MAX))
         };
         // SAFETY: target exceeds capacity and the caller supplies the slab's allocator and fields.
         unsafe { self.resize_in(alloc, fields, target, what, overflow) }
@@ -342,12 +324,8 @@ impl SoaSlab {
 
     /// # Safety
     /// As for `try_grow_in`, with the original allocator supplied by the capability.
-    pub unsafe fn try_grow(
-        &mut self,
-        fields: &[Field],
-        additional: usize,
-        exact: bool,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    pub unsafe fn try_grow(&mut self, fields: &[Field], additional: usize, exact: bool) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
         // SAFETY: the caller guarantees that this capability owns the slab.
         unsafe { self.try_grow_in(&alloc, fields, additional, exact) }
     }
@@ -388,11 +366,8 @@ impl SoaSlab {
 
     /// # Safety
     /// As for `try_shrink_to_in`, with the original allocator supplied by the capability.
-    pub unsafe fn try_shrink_to(
-        &mut self,
-        fields: &[Field],
-        min_cap: usize,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    pub unsafe fn try_shrink_to(&mut self, fields: &[Field], min_cap: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
         // SAFETY: the caller guarantees that this capability owns the slab.
         unsafe { self.try_shrink_to_in(&alloc, fields, min_cap) }
     }
@@ -664,14 +639,7 @@ impl<C: Columns> RawSoa<C> {
         let cols = self.cols();
         let total = self.slab.len;
         self.slab.len = 0;
-        let compact = CompactRaw::<C> {
-            len: &mut self.slab.len,
-            cols,
-            read: 0,
-            write: 0,
-            total,
-            _rows: PhantomData,
-        };
+        let compact = CompactRaw::<C> { len: &mut self.slab.len, cols, read: 0, write: 0, total, _rows: PhantomData };
         let mut at = DropGuard::new(compact, CompactRaw::finish);
         for (read, &keep_row) in kept.iter().take(len).enumerate() {
             at.read += 1;
@@ -786,10 +754,7 @@ impl<C: Columns> crate::cap::Soa<C> {
     ///
     /// Evaluates `keep` for every row before mutating (a panic in `keep` leaves `self` unchanged).
     /// Scratch flags are allocated from `alloc` and freed before returning.
-    pub fn retain(
-        #[blaze::consumes] &mut self,
-        mut keep: impl FnMut(&Self, usize) -> bool,
-    ) using alloc: Alloc<'_> {
+    pub fn retain(#[blaze::consumes] &mut self, mut keep: impl FnMut(&Self, usize) -> bool) using alloc: Alloc<'_> {
         let len = self.raw.len();
         if len == 0 {
             return;
@@ -803,10 +768,8 @@ impl<C: Columns> crate::cap::Soa<C> {
 
     /// Sorts the rows by `key(self, row)`, stable, permuting every column once through a temporary
     /// scratch buffer allocated from `alloc` and freed before returning.
-    pub fn sort_by_key<K: Ord>(
-        #[blaze::consumes] &mut self,
-        mut key: impl FnMut(&Self, usize) -> K,
-    ) using alloc: Alloc<'_> {
+    pub fn sort_by_key<K: Ord>(#[blaze::consumes] &mut self, mut key: impl FnMut(&Self, usize) -> K)
+    using alloc: Alloc<'_> {
         let len = self.raw.len();
         if len < 2 || C::ROW_SIZE == 0 {
             return;
@@ -840,10 +803,7 @@ impl<C: Columns> crate::cap::Soa<C> {
     /// slab allocated for reuse (for rows containing nested linear/unmanaged fields).
     ///
     /// Panic-safe: if `f` unwinds on one row, all earlier unconsumed rows are still passed to `f`.
-    pub fn clear_with(
-        #[blaze::consumes] &mut self,
-        f: impl FnMut(C),
-    ) {
+    pub fn clear_with(#[blaze::consumes] &mut self, f: impl FnMut(C)) {
         let cols = self.raw.cols();
         let len = self.raw.len();
         self.raw.slab.len = 0;
@@ -882,17 +842,8 @@ impl<C: DebugColumns> fmt::Debug for crate::cap::Soa<C> {
 #[doc(hidden)]
 pub trait CapCopyRows<'id, C: Columns>: Sized {
     fn from_elem_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, row: C, len: usize) -> Self;
-    fn try_from_elem_in<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-        row: C,
-        len: usize,
-    ) -> Result<Self, AllocFailure>;
-    fn resize<A: Allocator>(
-        #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        new_len: usize,
-        row: C,
-    );
+    fn try_from_elem_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, row: C, len: usize) -> Result<Self, AllocFailure>;
+    fn resize<A: Allocator>(#[blaze::consumes] &mut self, alloc: &BrandedAlloc<'id, A>, new_len: usize, row: C);
     fn try_resize<A: Allocator>(
         #[blaze::consumes] &mut self,
         alloc: &BrandedAlloc<'id, A>,
@@ -910,25 +861,18 @@ impl<'id, C: Columns + Copy> CapCopyRows<'id, C> for crate::cap::Soa<C> {
     }
 
     #[inline]
-    fn try_from_elem_in<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-        row: C,
-        len: usize,
-    ) -> Result<Self, AllocFailure> {
+    fn try_from_elem_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, row: C, len: usize) -> Result<Self, AllocFailure> {
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() { Self::try_from_elem(row, len) }
     }
 
     #[track_caller]
     #[inline]
-    fn resize<A: Allocator>(
-        #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        new_len: usize,
-        row: C,
-    ) {
+    fn resize<A: Allocator>(#[blaze::consumes] &mut self, alloc: &BrandedAlloc<'id, A>, new_len: usize, row: C) {
         let erased = Erased::new(alloc.alloc());
-        with alloc = erased.handle() { self.resize(new_len, row); }
+        with alloc = erased.handle() {
+            self.resize(new_len, row);
+        }
     }
 
     #[inline]

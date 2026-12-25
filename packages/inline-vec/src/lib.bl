@@ -52,9 +52,9 @@ use core::{
 
 use blaze_own::{AllocFailure, Refused};
 
-use blaze_own::error::{fail, overflow, refused};
 #[cfg(test)]
 use blaze_collection_check::plant::{self, Plant};
+use blaze_own::error::{fail, overflow, refused};
 
 /// The storage: `N` inline slots, or a heap block's pointer and the count of values in it.
 ///
@@ -107,11 +107,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
     /// An empty inline vector. Zero-sized values never allocate, even beyond `N`.
     #[inline]
     pub const fn new_in(alloc: A) -> InlineVec<T, N, A> {
-        InlineVec {
-            capacity: 0,
-            data: Data { inline: ManuallyDrop::new([const { MaybeUninit::uninit() }; N]) },
-            alloc,
-        }
+        InlineVec { capacity: 0, data: Data { inline: ManuallyDrop::new([const { MaybeUninit::uninit() }; N]) }, alloc }
     }
 
     /// An empty vector with room for `capacity` values. Allocates only if `capacity > N`

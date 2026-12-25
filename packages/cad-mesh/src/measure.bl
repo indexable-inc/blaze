@@ -22,9 +22,9 @@ use crate::check::Verified;
 use crate::geom::{Aabb, D3, M3, add, cross, distance, dot, length, length_up, scale, sub, tri_normal, unit, wide};
 use crate::ids::VertexId;
 use crate::mesh::MeshView;
-use crate::{item, slot};
 use crate::vecs::{Dsu, Half, V, at, edge_runs, filled, halves, len32, rows3, spots};
 use crate::weld::least_first;
+use crate::{item, slot};
 
 /// The box of every vertex (used or not).
 pub fn bounds(view: &MeshView<'_>) -> Aabb {
@@ -78,7 +78,11 @@ pub fn components<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Component
     components_from(halves?.as_slice(), view.triangle_count(), alloc)
 }
 
-pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
+pub(crate) fn components_from<'a>(
+    halves: &[Half],
+    triangles: u32,
+    alloc: Alloc<'a>,
+) -> Result<Components, AllocFailure> {
     let mut dsu = Dsu::new(triangles, alloc)?;
     for (start, end) in edge_runs(halves) {
         let run = halves.get(start..end).ok_or_else(|| crate::column_overflow(halves.len(), end))?;
@@ -237,7 +241,9 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
             // E <= 3F, C <= F, so g <= 2F and MeshView bounds F by u32::MAX / 3.
             let Ok(genus) = u32::try_from(two_g / 2) else {
                 return Err(AllocFailure::CapacityOverflow {
-                    what: "mesh genus", len: at(triangles), additional: at(triangles),
+                    what: "mesh genus",
+                    len: at(triangles),
+                    additional: at(triangles),
                 });
             };
             Some(genus)
@@ -247,16 +253,7 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
     } else {
         None
     };
-    Ok(Topology {
-        vertices,
-        edges,
-        triangles,
-        components,
-        open_edges,
-        non_manifold_edges,
-        euler,
-        genus,
-    })
+    Ok(Topology { vertices, edges, triangles, components, open_edges, non_manifold_edges, euler, genus })
 }
 
 /// Options for [`crease_profile`]: dihedral cosine thresholds separating smooth, bevel/chamfer,
@@ -307,10 +304,10 @@ pub fn crease_profile(view: &MeshView<'_>, o: CreaseProfileOpts<'_>) -> Result<C
     let hs = halves(view.triangles(), &sp.of_vertex, s)?;
     let mut normals: V<'_, Option<D3>> = filled(at(tris), None, s)?;
     let mut areas: V<'_, f64> = filled(at(tris), 0.0, s)?;
-    let position = |i| -> Result<D3, AllocFailure> {
-        Ok(wide(item(view.positions(), at(item(&sp.first, at(i))?))?))
-    };
-    for ((&raw, area), normal) in view.triangles().iter().zip(areas.as_mut_slice().iter_mut()).zip(normals.as_mut_slice().iter_mut()) {
+    let position = |i| -> Result<D3, AllocFailure> { Ok(wide(item(view.positions(), at(item(&sp.first, at(i))?))?)) };
+    for ((&raw, area), normal) in
+        view.triangles().iter().zip(areas.as_mut_slice().iter_mut()).zip(normals.as_mut_slice().iter_mut())
+    {
         let [a, b, c] = least_first(rows3(&sp.of_vertex, raw)?);
         let n = tri_normal(position(a)?, position(b)?, position(c)?);
         *area = length(n) * 0.5;

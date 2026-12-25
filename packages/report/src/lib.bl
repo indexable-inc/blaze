@@ -71,10 +71,10 @@ pub mod rules;
 pub mod say;
 pub mod script;
 pub mod terminal;
-pub mod ui;
-pub mod witness;
 #[cfg(test)]
 mod tests;
+pub mod ui;
+pub mod witness;
 
 /// Maximal runs of adjacent items joined by the view's grouping rule.
 fn adjacent_runs<'a, T>(mut items: &'a [T], joined: impl Fn(&T, &T) -> bool) -> impl Iterator<Item = &'a [T]> {
@@ -151,10 +151,7 @@ enum Visit {
 }
 
 impl Report {
-    fn walk<'a>(
-        &'a self,
-        alloc: blaze_own::Alloc<'a>,
-    ) -> impl Iterator<Item = (Visit, &'a Report, usize)> + 'a {
+    fn walk<'a>(&'a self, alloc: blaze_own::Alloc<'a>) -> impl Iterator<Item = (Visit, &'a Report, usize)> + 'a {
         use blaze_own::{DropWith, LinearGuard, cap};
         let mut parents = LinearGuard::new(cap::Vec::new(), move |stack| stack.drop_with(alloc));
         let mut current = Some((self, self.causes.iter()));
@@ -276,8 +273,16 @@ impl Report {
     pub fn subject(&self) -> Option<&str> {
         self.at.as_ref()?.0.iter().find_map(|span| match span {
             Span::Package { name, .. } => Some(name.as_str()),
-            Span::Plain(_) | Span::Code(_) | Span::Path(_) | Span::Version(_) | Span::Hash(_)
-            | Span::Var(_) | Span::Count(_) | Span::Took(_) | Span::Command(_) | Span::Strong(_) => None,
+            Span::Plain(_)
+            | Span::Code(_)
+            | Span::Path(_)
+            | Span::Version(_)
+            | Span::Hash(_)
+            | Span::Var(_)
+            | Span::Count(_)
+            | Span::Took(_)
+            | Span::Command(_)
+            | Span::Strong(_) => None,
         })
     }
 
@@ -477,10 +482,7 @@ pub enum Span {
     /// where the terminal has them.
     Path(String),
     /// A package: its name, bold, and its version, dim; `None` for a workspace member's.
-    Package {
-        name: String,
-        version: Option<String>,
-    },
+    Package { name: String, version: Option<String> },
     Version(String),
     /// A content hash or commit, whole: shown as its first 8 characters.
     Hash(String),

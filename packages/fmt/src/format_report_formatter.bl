@@ -22,9 +22,7 @@ pub struct FormatReportFormatter<'a> {
 impl<'a> Display for FormatReportFormatter<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let errors_by_file = &self.report.internal.borrow().0;
-        let styled = Styled {
-            colors: self.enable_colors,
-        };
+        let styled = Styled { colors: self.enable_colors };
 
         for (file, errors) in errors_by_file {
             for error in errors {
@@ -50,10 +48,7 @@ impl<'a> Display for FormatReportFormatter<'a> {
                 f,
                 Level::Warning,
                 None,
-                format_args!(
-                    "rustfmt has failed to format. See previous {} errors.",
-                    self.report.warning_count()
-                ),
+                format_args!("rustfmt has failed to format. See previous {} errors.", self.report.warning_count()),
             )?;
             writeln!(f, "\n")?;
         }
@@ -158,12 +153,7 @@ impl Styled {
         self.write_styled(f, ANSI_LINE_NO, "|")
     }
 
-    fn write_line_no(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-        gutter_width: usize,
-        line_no: usize,
-    ) -> fmt::Result {
+    fn write_line_no(&self, f: &mut fmt::Formatter<'_>, gutter_width: usize, line_no: usize) -> fmt::Result {
         if self.colors {
             write!(f, "{ANSI_LINE_NO}{line_no:>gutter_width$} |{ANSI_RESET}")
         } else {
@@ -171,12 +161,7 @@ impl Styled {
         }
     }
 
-    fn write_note(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-        gutter_width: usize,
-        note: &str,
-    ) -> fmt::Result {
+    fn write_note(&self, f: &mut fmt::Formatter<'_>, gutter_width: usize, note: &str) -> fmt::Result {
         write_padding(f, SPACES, gutter_width + 1)?;
         self.write_styled(f, ANSI_LINE_NO, "=")?;
         f.write_str(" ")?;
@@ -318,8 +303,8 @@ fn display_width(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{Diagnostic, FormatReport, Level, Styled, render_diagnostic};
-    use core::fmt::{self, Display};
     use crate::{Config, EmitMode, Input, Session, Verbosity};
+    use core::fmt::{self, Display};
 
     fn render_diag<'a>(diag: Diagnostic<'a, &'a str, &'a str>, colors: bool) -> String {
         struct Wrap<'a> {
@@ -331,9 +316,7 @@ mod tests {
                 let d = &self.diag;
                 render_diagnostic(
                     f,
-                    &Styled {
-                        colors: self.colors,
-                    },
+                    &Styled { colors: self.colors },
                     Diagnostic {
                         level: d.level,
                         is_internal: d.is_internal,
@@ -509,9 +492,7 @@ mod tests {
         let report = {
             let alloc = blaze_own::testing::heap().alloc();
             let mut session = Session::new(config, Some(&mut out), alloc);
-            let Ok(report) = session
-                .format(Input::Text("#[rustfmt_skip]\nfn f() {}\n".to_owned()), alloc)
-            else {
+            let Ok(report) = session.format(Input::Text("#[rustfmt_skip]\nfn f() {}\n".to_owned()), alloc) else {
                 panic!("formatting runs");
             };
             report

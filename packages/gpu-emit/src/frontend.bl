@@ -5,12 +5,10 @@
 use core::fmt;
 
 use crate::gpu::{
-    BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp,
-    MonoidOp, NumericPolicy, ScalarTy, Shape,
+    BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, MonoidOp,
+    NumericPolicy, ScalarTy, Shape,
 };
-use blaze_hw_probe::{
-    HardwareProfile, ProblemSpec, SynthError, SynthGoal, SynthesizedSchedule, synthesize_schedule,
-};
+use blaze_hw_probe::{HardwareProfile, ProblemSpec, SynthError, SynthGoal, SynthesizedSchedule, synthesize_schedule};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -89,10 +87,7 @@ impl fmt::Display for FrontendError {
                 write!(f, "compute frontend error on line {line}: unknown identifier")
             }
             Self::UnknownNumericOption { line } => {
-                write!(
-                    f,
-                    "compute frontend error on line {line}: unknown `with numeric(...)` option"
-                )
+                write!(f, "compute frontend error on line {line}: unknown `with numeric(...)` option")
             }
             Self::InvalidNumber { line } => {
                 write!(f, "compute frontend error on line {line}: invalid numeric literal")
@@ -101,10 +96,7 @@ impl fmt::Display for FrontendError {
                 write!(f, "compute frontend error on line {line}: unknown scalar type")
             }
             Self::UnsupportedShape { line } => {
-                write!(
-                    f,
-                    "compute frontend error on line {line}: unsupported shape or index pattern"
-                )
+                write!(f, "compute frontend error on line {line}: unsupported shape or index pattern")
             }
             Self::TooManyBindings { max } => {
                 write!(f, "compute frontend error: exceeded max {max} tensor bindings")
@@ -136,8 +128,7 @@ impl core::error::Error for FrontendError {}
 ///   `for [i: M, j: N] { x[i, j] * scale }`, `for [i: M] { sum[j: N](y[i, j]) }`)
 /// - Structured tensor builtins (`causal_mask(s)`, `softmax(s)`, `exp(x)`, `scale(x, c)`)
 /// - Explicit `output <name>` or implicit last `let` binding as graph output.
-pub fn parse_and_lower_compute(src: &str) -> Result<ComputeGraph, FrontendError>
-    using alloc: Alloc<'_> {
+pub fn parse_and_lower_compute(src: &str) -> Result<ComputeGraph, FrontendError> using alloc: Alloc<'_> {
     let mut graph = LinearGuard::new(ComputeGraph::new(), |g: ComputeGraph| g.drop_with(alloc));
     let mut ctx = LowerCtx::new(&mut graph);
     let mut parser = Parser::new(src);
@@ -195,13 +186,7 @@ fn problem_spec_for_node(graph: &ComputeGraph, id: ComputeNodeId) -> Option<Prob
     match node.op {
         ComputeOp::FusedFlashAttention { seq_len, head_dim, .. } => {
             let goal = if seq_len <= 64 { SynthGoal::MinLatency } else { SynthGoal::MaxThroughput };
-            Some(ProblemSpec {
-                m: seq_len.max(1),
-                n: seq_len.max(1),
-                k: head_dim.max(1),
-                elem_bytes,
-                goal,
-            })
+            Some(ProblemSpec { m: seq_len.max(1), n: seq_len.max(1), k: head_dim.max(1), elem_bytes, goal })
         }
         ComputeOp::MatMul { m, n, k, .. } => {
             let goal = if m <= 64 { SynthGoal::MinLatency } else { SynthGoal::MaxThroughput };
@@ -276,11 +261,7 @@ pub fn compile_end_to_end(
     let rewrite_stats = optimize_graph(&mut graph);
     graph.verify().map_err(FrontendError::InvalidGraph)?;
 
-    let policy = graph
-        .outputs()
-        .first()
-        .and_then(|&id| graph.node(id))
-        .map_or(NumericPolicy::STRICT, |n| n.policy);
+    let policy = graph.outputs().first().and_then(|&id| graph.node(id)).map_or(NumericPolicy::STRICT, |n| n.policy);
 
     let cpu_cost = cost_model_from_profile("probed-cpu", cpu_profile);
     let gpu_cost = cost_model_from_profile("probed-gpu", gpu_profile);
@@ -294,20 +275,16 @@ pub fn compile_end_to_end(
     // constraint that prevented a verified schedule on this profile.
     let schedule = match synthesize_graph_schedule(&graph, target_profile) {
         Ok(schedule) => Some(schedule),
-        Err(SynthError::InvalidProblem
+        Err(
+            SynthError::InvalidProblem
             | SynthError::MissingFastSram
             | SynthError::MissingMainMemory
             | SynthError::InvalidProfile
-            | SynthError::NoFeasibleSchedule) => None,
+            | SynthError::NoFeasibleSchedule,
+        ) => None,
     };
 
-    Ok(CompiledCompute {
-        graph: LinearGuard::dismiss(graph),
-        policy,
-        rewrite_stats,
-        schedule,
-        placement,
-    })
+    Ok(CompiledCompute { graph: LinearGuard::dismiss(graph), policy, rewrite_stats, schedule, placement })
 }
 
 // ============================================================================
@@ -347,9 +324,7 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
 
     fn take_slot(&mut self) -> Result<u16, FrontendError> {
         let slot = self.next_slot;
-        self.next_slot = slot.checked_add(1).ok_or(FrontendError::TooManyBindings {
-            max: usize::from(u16::MAX),
-        })?;
+        self.next_slot = slot.checked_add(1).ok_or(FrontendError::TooManyBindings { max: usize::from(u16::MAX) })?;
         Ok(slot)
     }
 
@@ -360,17 +335,14 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
                 return Ok(());
             }
         }
-        let slot = self.bindings.get_mut(self.binding_len)
-            .ok_or(FrontendError::TooManyBindings { max: MAX_BINDINGS })?;
+        let slot = self.bindings.get_mut(self.binding_len).ok_or(FrontendError::TooManyBindings { max: MAX_BINDINGS })?;
         *slot = (name, id);
         self.binding_len += 1;
         Ok(())
     }
 
     fn lookup_node(&self, name: &str) -> Option<ComputeNodeId> {
-        self.bindings.iter().take(self.binding_len).rev()
-            .find(|(k, _)| *k == name)
-            .map(|(_, id)| *id)
+        self.bindings.iter().take(self.binding_len).rev().find(|(k, _)| *k == name).map(|(_, id)| *id)
     }
 
     fn bind_const(&mut self, name: &'src str, val: ConstVal) -> Result<(), FrontendError> {
@@ -380,8 +352,7 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
                 return Ok(());
             }
         }
-        let slot = self.consts.get_mut(self.const_len)
-            .ok_or(FrontendError::TooManyConstants { max: MAX_CONSTANTS })?;
+        let slot = self.consts.get_mut(self.const_len).ok_or(FrontendError::TooManyConstants { max: MAX_CONSTANTS })?;
         *slot = (name, val);
         self.const_len += 1;
         Ok(())
@@ -485,11 +456,7 @@ impl<'src> Parser<'src> {
     }
 
     fn expect_byte(&mut self, byte: u8, expected: &'static str) -> Result<(), FrontendError> {
-        if self.eat_byte(byte) {
-            Ok(())
-        } else {
-            Err(FrontendError::UnexpectedToken { line: self.line, expected })
-        }
+        if self.eat_byte(byte) { Ok(()) } else { Err(FrontendError::UnexpectedToken { line: self.line, expected }) }
     }
 
     fn starts_with_kw(&mut self, kw: &str) -> bool {
@@ -514,11 +481,7 @@ impl<'src> Parser<'src> {
     }
 
     fn expect_kw(&mut self, kw: &'static str) -> Result<(), FrontendError> {
-        if self.eat_kw(kw) {
-            Ok(())
-        } else {
-            Err(FrontendError::UnexpectedToken { line: self.line, expected: kw })
-        }
+        if self.eat_kw(kw) { Ok(()) } else { Err(FrontendError::UnexpectedToken { line: self.line, expected: kw }) }
     }
 
     fn parse_ident(&mut self) -> Result<&'src str, FrontendError> {
@@ -535,10 +498,7 @@ impl<'src> Parser<'src> {
         while self.peek().is_some_and(is_ident_continue) {
             self.pos += 1;
         }
-        self.src.get(start..self.pos).ok_or(FrontendError::UnexpectedToken {
-            line: self.line,
-            expected: "identifier",
-        })
+        self.src.get(start..self.pos).ok_or(FrontendError::UnexpectedToken { line: self.line, expected: "identifier" })
     }
 
     fn peek_number_start(&mut self) -> bool {
@@ -589,8 +549,7 @@ impl<'src> Parser<'src> {
                 return Err(FrontendError::InvalidNumber { line: self.line });
             }
         }
-        let token = self.src.get(start..self.pos)
-            .ok_or(FrontendError::InvalidNumber { line: self.line })?;
+        let token = self.src.get(start..self.pos).ok_or(FrontendError::InvalidNumber { line: self.line })?;
         Ok((token, is_float))
     }
 
@@ -693,10 +652,7 @@ fn parse_block_items<'src>(
             return Ok(());
         }
         if p.eat_byte(b'}') {
-            policy = scopes.pop().ok_or(FrontendError::UnexpectedToken {
-                line: p.line,
-                expected: "statement",
-            })?;
+            policy = scopes.pop().ok_or(FrontendError::UnexpectedToken { line: p.line, expected: "statement" })?;
         } else if p.eat_kw("with") {
             let new_policy = parse_with_numeric(p)?;
             if p.eat_byte(b'{') {
@@ -786,10 +742,7 @@ fn parse_with_numeric(p: &mut Parser<'_>) -> Result<NumericPolicy, FrontendError
     Ok(NumericPolicy { reassociate, contract_fma, fast_exp_ulp, deterministic, accum })
 }
 
-fn parse_const_decls<'src>(
-    p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, 'src>,
-) -> Result<(), FrontendError> {
+fn parse_const_decls<'src>(p: &mut Parser<'src>, ctx: &mut LowerCtx<'_, 'src>) -> Result<(), FrontendError> {
     loop {
         let name = p.parse_ident()?;
         p.expect_byte(b'=', "`=`")?;
@@ -952,8 +905,7 @@ fn parse_builtin_call<'src>(
             Ok(ctx.graph.matmul(lhs, rhs, name == "matmul_t", policy))
         }
         "sum" | "max" | "min" | "mul" | "prod" => {
-            let monoid =
-                parse_monoid_name(name).ok_or(FrontendError::UnknownIdentifier { line })?;
+            let monoid = parse_monoid_name(name).ok_or(FrontendError::UnknownIdentifier { line })?;
             let arg = parse_arg_node(p, ctx)?;
             let default_axis = ctx.graph.node(arg).map_or(0, |n| n.shape.rank.saturating_sub(1));
             let axis = if p.eat_byte(b',') {
@@ -1015,9 +967,7 @@ fn parse_boundary_mode(p: &mut Parser<'_>) -> Result<BoundaryMode, FrontendError
         "clamp" => Ok(BoundaryMode::Clamp),
         "wrap" => Ok(BoundaryMode::Wrap),
         "neumann" => Ok(BoundaryMode::Neumann),
-        _ => {
-            Err(FrontendError::UnexpectedToken { line, expected: "`clamp`, `wrap`, or `neumann`" })
-        }
+        _ => Err(FrontendError::UnexpectedToken { line, expected: "`clamp`, `wrap`, or `neumann`" }),
     }
 }
 
@@ -1025,38 +975,26 @@ fn remap_compute_op(op: ComputeOp, remap: &[Option<ComputeNodeId>]) -> Option<Co
     let r = |id: ComputeNodeId| remap.get(id.index()).copied().flatten();
     Some(match op {
         ComputeOp::Input { .. } => op,
-        ComputeOp::Map { inputs: [a, b], arity, kind, space } => ComputeOp::Map {
-            inputs: [r(a)?, if arity == 2 { r(b)? } else { r(a)? }],
-            arity,
-            kind,
-            space,
-        },
+        ComputeOp::Map { inputs: [a, b], arity, kind, space } => {
+            ComputeOp::Map { inputs: [r(a)?, if arity == 2 { r(b)? } else { r(a)? }], arity, kind, space }
+        }
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
             ComputeOp::MatMul { lhs: r(lhs)?, rhs: r(rhs)?, m, n, k, transpose_rhs }
         }
-        ComputeOp::Softmax { input, axis, rows, cols } => {
-            ComputeOp::Softmax { input: r(input)?, axis, rows, cols }
-        }
+        ComputeOp::Softmax { input, axis, rows, cols } => ComputeOp::Softmax { input: r(input)?, axis, rows, cols },
         ComputeOp::Reduce { input, op, axis } => ComputeOp::Reduce { input: r(input)?, op, axis },
-        ComputeOp::FusedFlashAttention {
-            q,
-            k,
-            v,
-            seq_len,
-            head_dim,
-            causal,
-            tile_k,
-            scale_bits,
-        } => ComputeOp::FusedFlashAttention {
-            q: r(q)?,
-            k: r(k)?,
-            v: r(v)?,
-            seq_len,
-            head_dim,
-            causal,
-            tile_k,
-            scale_bits,
-        },
+        ComputeOp::FusedFlashAttention { q, k, v, seq_len, head_dim, causal, tile_k, scale_bits } => {
+            ComputeOp::FusedFlashAttention {
+                q: r(q)?,
+                k: r(k)?,
+                v: r(v)?,
+                seq_len,
+                head_dim,
+                causal,
+                tile_k,
+                scale_bits,
+            }
+        }
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
             ComputeOp::FusedMapReduce { input: r(input)?, map_op, reduce_op, axis }
         }
@@ -1085,9 +1023,7 @@ fn lower_grad_builtin(
     let rev = differentiate_reverse(ctx.graph, out_id, CotangentSeed::Unit)
         .map_err(|error| FrontendError::DiffFailed { line, error })?;
     let rev = LinearGuard::new(rev, |r: ReverseDiffResult| r.drop_with(alloc));
-    let grad_in_rev = rev
-        .grad_of(inp_id)
-        .ok_or(FrontendError::DiffFailed { line, error: DiffError::InvalidNode })?;
+    let grad_in_rev = rev.grad_of(inp_id).ok_or(FrontendError::DiffFailed { line, error: DiffError::InvalidNode })?;
 
     let invalid = FrontendError::DiffFailed { line, error: DiffError::InvalidNode };
     let mut slot_to_existing = LinearGuard::new(
@@ -1115,11 +1051,9 @@ fn lower_grad_builtin(
     for (idx, node) in rev_nodes.iter().enumerate().rev() {
         if remap.get(idx).ok_or(invalid)?.is_some() {
             let mut marked = Ok(());
-            node.op.for_each_input(|input| {
-                match remap.as_mut_slice().get_mut(input.index()) {
-                    Some(entry) => *entry = Some(input),
-                    None => marked = Err(invalid),
-                }
+            node.op.for_each_input(|input| match remap.as_mut_slice().get_mut(input.index()) {
+                Some(entry) => *entry = Some(input),
+                None => marked = Err(invalid),
             });
             marked?;
         }
@@ -1166,10 +1100,7 @@ fn lower_grad_builtin(
     remap.get(grad_in_rev.index()).copied().flatten().ok_or(invalid)
 }
 
-fn parse_arg_node<'src>(
-    p: &mut Parser<'src>,
-    ctx: &LowerCtx<'_, 'src>,
-) -> Result<ComputeNodeId, FrontendError> {
+fn parse_arg_node<'src>(p: &mut Parser<'src>, ctx: &LowerCtx<'_, 'src>) -> Result<ComputeNodeId, FrontendError> {
     let line = p.line;
     let name = p.parse_ident()?;
     ctx.lookup_node(name).ok_or(FrontendError::UnknownIdentifier { line })
@@ -1188,10 +1119,7 @@ struct IndexedRef<'src> {
     rank: usize,
 }
 
-fn parse_indexed_ref<'src>(
-    p: &mut Parser<'src>,
-    ctx: &LowerCtx<'_, 'src>,
-) -> Result<IndexedRef<'src>, FrontendError> {
+fn parse_indexed_ref<'src>(p: &mut Parser<'src>, ctx: &LowerCtx<'_, 'src>) -> Result<IndexedRef<'src>, FrontendError> {
     let line = p.line;
     let name = p.parse_ident()?;
     let node = ctx.lookup_node(name).ok_or(FrontendError::UnknownIdentifier { line })?;
@@ -1291,15 +1219,7 @@ fn parse_for_body<'src>(
         p.expect_byte(b']', "`]`")?;
         p.expect_byte(b'(', "`(`")?;
 
-        let mut node = lower_reduction_body(
-            p,
-            ctx,
-            policy,
-            outer,
-            LoopDim { var: rvar, extent: rext },
-            monoid,
-            line,
-        )?;
+        let mut node = lower_reduction_body(p, ctx, policy, outer, LoopDim { var: rvar, extent: rext }, monoid, line)?;
         p.expect_byte(b')', "`)`")?;
 
         if let Some(factor) = leading_scale {
@@ -1359,11 +1279,8 @@ fn lower_reduction_body<'src>(
             return Err(FrontendError::UnknownIdentifier { line });
         };
         let expected_lhs = Shape::d2(row.extent, red.extent);
-        let expected_rhs = if transpose_rhs {
-            Shape::d2(col.extent, red.extent)
-        } else {
-            Shape::d2(red.extent, col.extent)
-        };
+        let expected_rhs =
+            if transpose_rhs { Shape::d2(col.extent, red.extent) } else { Shape::d2(red.extent, col.extent) };
         if lhs_node.shape != expected_lhs || rhs_node.shape != expected_rhs {
             return Err(FrontendError::UnsupportedShape { line });
         }
@@ -1484,9 +1401,7 @@ fn verify_indexed_ref(
         return Err(FrontendError::UnsupportedShape { line });
     }
     for (axis, dim) in expected_dims.iter().enumerate() {
-        if iref.indices.get(axis) != Some(&dim.var)
-            || node.shape.dims.get(axis) != Some(&dim.extent)
-        {
+        if iref.indices.get(axis) != Some(&dim.var) || node.shape.dims.get(axis) != Some(&dim.extent) {
             return Err(FrontendError::UnsupportedShape { line });
         }
     }

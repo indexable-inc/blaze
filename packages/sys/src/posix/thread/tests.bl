@@ -5,29 +5,27 @@
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::mem::offset_of;
 
-use super::{
-    Dl_info, PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, RLIMIT_NOFILE, RLIM_INFINITY,
-    RTLD_DEFAULT, RUSAGE_SELF, _SC_GETPW_R_SIZE_MAX, _SC_NPROCESSORS_ONLN, _SC_PAGESIZE, dlclose,
-    dlerror, dlopen, geteuid, getpid, getppid, getsid, getuid, passwd, pthread_attr_t,
-    pthread_cond_t, pthread_getspecific, pthread_key_delete, pthread_key_t, pthread_mutex_t,
-    pthread_setspecific, pthread_t, resource_limit, rlim_t, rlimit, rusage, sysconf, system_name,
-    this_thread_stack, thread_id, utsname,
-};
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use super::pthread_self;
-#[cfg(target_os = "linux")]
-use super::{
-    CPU_SETSIZE, RTLD_GLOBAL, RTLD_LAZY, RTLD_LOCAL, RTLD_NOLOAD, RTLD_NOW, affinity, cpu_set_t,
-    dl_phdr_info, dlsym, set_affinity, set_process_group,
-};
 #[cfg(target_os = "macos")]
 use super::{
-    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, KERN_SUCCESS, RUSAGE_INFO_V4,
-    RtldFlags, _CS_DARWIN_USER_TEMP_DIR, _SC_CLK_TCK, address_info, key_create, key_delete,
-    mach_msg_type_number_t, mach_port_t, mach_task_basic_info, mach_task_self,
-    proc_fd_list_capacity, proc_fd_socket_info, proc_fd_vnode_path, proc_fdinfo, proc_list_fds,
-    proc_task_info, proc_taskinfo, rusage_info_v4, set_specific, setsid, symbol, sysctl_bytes,
+    _CS_DARWIN_USER_TEMP_DIR, _SC_CLK_TCK, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW,
+    KERN_SUCCESS, RUSAGE_INFO_V4, RtldFlags, address_info, key_create, key_delete, mach_msg_type_number_t, mach_port_t,
+    mach_task_basic_info, mach_task_self, proc_fd_list_capacity, proc_fd_socket_info, proc_fd_vnode_path, proc_fdinfo,
+    proc_list_fds, proc_task_info, proc_taskinfo, rusage_info_v4, set_specific, setsid, symbol, sysctl_bytes,
     thread_basic_info, thread_flavor_t, vinfo_stat, vnode_info, vnode_info_path,
+};
+use super::{
+    _SC_GETPW_R_SIZE_MAX, _SC_NPROCESSORS_ONLN, _SC_PAGESIZE, Dl_info, PTHREAD_COND_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, RLIM_INFINITY, RLIMIT_NOFILE, RTLD_DEFAULT, RUSAGE_SELF, dlclose, dlerror, dlopen,
+    geteuid, getpid, getppid, getsid, getuid, passwd, pthread_attr_t, pthread_cond_t, pthread_getspecific,
+    pthread_key_delete, pthread_key_t, pthread_mutex_t, pthread_setspecific, pthread_t, resource_limit, rlim_t, rlimit,
+    rusage, sysconf, system_name, this_thread_stack, thread_id, utsname,
+};
+#[cfg(target_os = "linux")]
+use super::{
+    CPU_SETSIZE, RTLD_GLOBAL, RTLD_LAZY, RTLD_LOCAL, RTLD_NOLOAD, RTLD_NOW, affinity, cpu_set_t, dl_phdr_info, dlsym,
+    set_affinity, set_process_group,
 };
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use super::{pthread_mach_thread_np, task_basic_info_self, thread_basic_info_of};
@@ -36,7 +34,6 @@ use crate::test_support::ok;
 use crate::test_support::some;
 
 use crate::posix::layout;
-
 
 const fn platform(linux: usize, darwin: usize) -> usize {
     if cfg!(target_os = "linux") { linux } else { darwin }
@@ -170,7 +167,9 @@ fn the_macos_layouts_match_the_headers() {
 #[test]
 fn this_process_lists_its_own_socket_and_file() {
     use crate::posix::io::{CWD, OpenFlags, OwnedFd, openat};
-    use crate::posix::net::{AF_INET, SOCK_STREAM, bind, getsockname, in_addr, listen, sockaddr_in, sockaddr_storage, socket};
+    use crate::posix::net::{
+        AF_INET, SOCK_STREAM, bind, getsockname, in_addr, listen, sockaddr_in, sockaddr_storage, socket,
+    };
     use crate::posix::proc::{PROX_FDTYPE_SOCKET, PROX_FDTYPE_VNODE, VREG};
     use crate::{Errno, Path};
 
@@ -421,10 +420,12 @@ fn a_key_holds_this_threads_value() {
     let set = unsafe { set_specific(key, value) };
     // SAFETY: the key remains allocated and the local still lives.
     let current = unsafe { pthread_getspecific(key) }.cast_const();
-    let other = std::thread::Builder::new().spawn(move || {
-        // SAFETY: the key remains allocated until after join. This thread has no value.
-        unsafe { pthread_getspecific(key) }.is_null()
-    }).map(|thread| thread.join());
+    let other = std::thread::Builder::new()
+        .spawn(move || {
+            // SAFETY: the key remains allocated until after join. This thread has no value.
+            unsafe { pthread_getspecific(key) }.is_null()
+        })
+        .map(|thread| thread.join());
     ok(key_delete(key));
     ok(set);
     assert_eq!(current, value);

@@ -200,18 +200,14 @@ pub fn parse_github_remote(url: &str) -> Option<GitHubRepo> using alloc: Alloc<'
     if !is_valid_github_slug(owner) || !is_valid_github_slug(repo) {
         return None;
     }
-    Some(GitHubRepo {
-        owner: String::from_str(owner),
-        repo: String::from_str(repo),
-    })
+    Some(GitHubRepo { owner: String::from_str(owner), repo: String::from_str(repo) })
 }
 
 fn is_valid_github_slug(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
         && !s.eq_ignore_ascii_case(".git")
         && s.len() <= 100
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Classify a git author email into a direct GitHub avatar source when possible.
@@ -225,10 +221,7 @@ pub fn resolve_avatar_source(author_email: &str) -> AvatarSource using alloc: Al
     }
     if let Some((id_str, login)) = local.split_once('+') {
         if let (Ok(id), true) = (id_str.parse::<u64>(), is_valid_github_slug(login)) {
-            return AvatarSource::GitHubUserId {
-                id,
-                login: String::from_str(login),
-            };
+            return AvatarSource::GitHubUserId { id, login: String::from_str(login) };
         }
     }
     if is_valid_github_slug(local) {
@@ -261,9 +254,7 @@ pub fn avatar_cache_key_in(email: &str) -> String using alloc: Alloc<'_> {
 pub fn author_initials(name: &str) -> ([u8; 2], usize) {
     let mut out = [b'?'; 2];
     let mut n;
-    let mut words = name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty());
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
     if let Some(first) = words.next() {
         out[0] = first.as_bytes()[0].to_ascii_uppercase();
         n = 1;
@@ -304,11 +295,7 @@ pub fn author_badge_rgb(email_or_name: &str) -> [u8; 3] {
 /// e.g. `""` at repo root or `"packages/shell/"`).
 ///
 /// Returns at most one [`DirCommit`] (the most recent commit) per immediate child entry name.
-pub fn parse_dir_commits_in(
-    raw: &str,
-    rel_dir: &str,
-    max_entries: usize,
-) -> Vec<DirCommit> using alloc: Alloc<'_> {
+pub fn parse_dir_commits_in(raw: &str, rel_dir: &str, max_entries: usize) -> Vec<DirCommit> using alloc: Alloc<'_> {
     let prefix = rel_dir.strip_suffix('/').unwrap_or(rel_dir);
     let mut out = Vec::new();
     if rel_dir.starts_with('/') || (!prefix.is_empty() && !repo_relative(prefix)) {
@@ -402,11 +389,7 @@ fn repo_relative(path: &str) -> bool {
 }
 
 fn unquote_git_path(s: &str) -> &str {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') { &s[1..s.len() - 1] } else { s }
 }
 
 fn immediate_child<'p>(repo_path: &'p str, prefix: &str) -> Option<&'p str> {
@@ -431,10 +414,7 @@ struct BlameCommitCache<'a> {
 
 /// Parse `git blame --porcelain <file>` output into typed [`BlameLine`] records (bounded to
 /// `max_lines` rows so giant generated files never exhaust memory).
-pub fn parse_blame_porcelain_in(
-    raw: &str,
-    max_lines: usize,
-) -> Vec<BlameLine> using alloc: Alloc<'_> {
+pub fn parse_blame_porcelain_in(raw: &str, max_lines: usize) -> Vec<BlameLine> using alloc: Alloc<'_> {
     let mut out = Vec::new();
     parse_blame(raw, max_lines, |line_no, full_sha, meta, code| {
         out.push(BlameLine {
@@ -451,11 +431,8 @@ pub fn parse_blame_porcelain_in(
     out
 }
 
-fn parse_blame(
-    raw: &str,
-    max_lines: usize,
-    mut emit: impl FnMut(u32, &str, &BlameCommitCache<'_>, &str),
-) using alloc: Alloc<'_> {
+fn parse_blame(raw: &str, max_lines: usize, mut emit: impl FnMut(u32, &str, &BlameCommitCache<'_>, &str))
+using alloc: Alloc<'_> {
     let cap = alloc;
     let mut commits = LinearGuard::new(Map::<&str, BlameCommitCache<'_>>::new(), |map| {
         map.drop_with(cap);
@@ -615,10 +592,7 @@ pub fn parse_git_shortstat(line: &str) -> ShortStat {
 
 /// Parse `git log --shortstat --format=%x1e%h%x1f%ct%x1f%s` output into at most `limit`
 /// [`BranchCommit`] entries (unbounded when `limit == 0`).
-pub fn parse_git_log_commits_in(
-    stdout: &str,
-    limit: usize,
-) -> Vec<BranchCommit> using alloc: Alloc<'_> {
+pub fn parse_git_log_commits_in(stdout: &str, limit: usize) -> Vec<BranchCommit> using alloc: Alloc<'_> {
     let mut commits = Vec::with_capacity(limit.min(64));
     for rec in stdout.split('\x1e') {
         if limit > 0 && commits.len() >= limit {
@@ -649,10 +623,7 @@ pub fn parse_git_log_commits_in(
         let mut stat = ShortStat::default();
         for stat_line in lines {
             let trimmed = stat_line.trim();
-            if trimmed.contains("file")
-                || trimmed.contains("insertion")
-                || trimmed.contains("deletion")
-            {
+            if trimmed.contains("file") || trimmed.contains("insertion") || trimmed.contains("deletion") {
                 stat = parse_git_shortstat(trimmed);
                 break;
             }
@@ -671,10 +642,8 @@ pub fn parse_git_log_commits_in(
 /// `(branch, summary)` with zero allocations.
 pub fn parse_stash_header(raw: &str) -> (&str, &str) {
     let trimmed = raw.trim();
-    if let Some((br, msg)) = trimmed
-        .strip_prefix("WIP on ")
-        .or_else(|| trimmed.strip_prefix("On "))
-        .and_then(|rest| rest.split_once(':'))
+    if let Some((br, msg)) =
+        trimmed.strip_prefix("WIP on ").or_else(|| trimmed.strip_prefix("On ")).and_then(|rest| rest.split_once(':'))
     {
         return (br.trim(), msg.trim());
     }
@@ -687,8 +656,7 @@ pub fn parse_git_diff_numstat_in(stdout: &str) -> Vec<(String, u32, u32)> using 
     let mut out = Vec::new();
     for line in stdout.lines().take(256) {
         let mut parts = line.splitn(3, '\t');
-        let (Some(a_s), Some(d_s), Some(raw_path)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(a_s), Some(d_s), Some(raw_path)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
         let path = unquote_git_path(raw_path);
@@ -740,7 +708,8 @@ mod tests {
             let lines = parse_blame_porcelain_in("abc1234 1 4294967296\n\tbad\nabc1234 1 1\nsummary incomplete", 3);
             assert!(lines.is_empty());
             lines.drop_with_alloc_elems(alloc);
-            let rows = parse_avatar_index_in("../a\t123\tbob\tok\n0123456789abcdef\t1\tbob\n0123456789abcdef\t1\t\tmiss\n");
+            let rows =
+                parse_avatar_index_in("../a\t123\tbob\tok\n0123456789abcdef\t1\tbob\n0123456789abcdef\t1\t\tmiss\n");
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].status, AvatarCacheStatus::Miss);
             rows.drop_with_alloc_elems(alloc);
@@ -917,15 +886,9 @@ filename src/main.rs
             assert_eq!(all[0].short_sha.as_str(), "a1b2c3d");
             assert_eq!(all[0].time_secs, 1_700_000_100);
             assert_eq!(all[0].subject.as_str(), "feat commit two");
-            assert_eq!(
-                all[0].stat,
-                ShortStat { files_changed: 1, added_lines: 2, deleted_lines: 1 }
-            );
+            assert_eq!(all[0].stat, ShortStat { files_changed: 1, added_lines: 2, deleted_lines: 1 });
             assert_eq!(all[1].short_sha.as_str(), "e4f5a6b");
-            assert_eq!(
-                all[1].stat,
-                ShortStat { files_changed: 2, added_lines: 10, deleted_lines: 0 }
-            );
+            assert_eq!(all[1].stat, ShortStat { files_changed: 2, added_lines: 10, deleted_lines: 0 });
             assert_eq!(all[2].short_sha.as_str(), "9999999");
             assert_eq!(all[2].stat, ShortStat::default());
 
@@ -939,18 +902,9 @@ filename src/main.rs
 
     #[test]
     fn parses_stash_headers_zero_alloc() {
-        assert_eq!(
-            parse_stash_header("WIP on main: c54fc93e6 Merge PR #12"),
-            ("main", "c54fc93e6 Merge PR #12")
-        );
-        assert_eq!(
-            parse_stash_header("  On feat/tiling: pre-pull-backup  "),
-            ("feat/tiling", "pre-pull-backup")
-        );
-        assert_eq!(
-            parse_stash_header("custom raw message"),
-            ("", "custom raw message")
-        );
+        assert_eq!(parse_stash_header("WIP on main: c54fc93e6 Merge PR #12"), ("main", "c54fc93e6 Merge PR #12"));
+        assert_eq!(parse_stash_header("  On feat/tiling: pre-pull-backup  "), ("feat/tiling", "pre-pull-backup"));
+        assert_eq!(parse_stash_header("custom raw message"), ("", "custom raw message"));
     }
 
     #[test]

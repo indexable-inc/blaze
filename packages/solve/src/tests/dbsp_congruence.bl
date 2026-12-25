@@ -1,13 +1,13 @@
 //! Revision simulation over the production incremental evaluator and an independent cold world.
 
-use blaze_own::Int as _;
-use core::fmt::{self, Debug, Write};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use blaze_own::Int as _;
+use core::fmt::{self, Debug, Write};
 
-use blaze_own::{Alloc, DropWith, Vec as OwnVec, cap};
 use blaze_own::testing::{TestArena, TestArenaOpts};
+use blaze_own::{Alloc, DropWith, Vec as OwnVec, cap};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::canon::Canon;
@@ -150,11 +150,28 @@ impl Revision {
                     Shape::Uint(_) => ("", String::from("u8")),
                     Shape::Float(_) => ("", String::from("f32")),
                     Shape::Adt(_) => ("", format!("A{index}")),
-                    Shape::Pat | Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Str | Shape::Never
-                    | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_) | Shape::Ref(_) | Shape::OutRef
-                    | Shape::Ptr(_) | Shape::Array | Shape::Slice | Shape::Foreign(_) | Shape::FnDef(_)
-                    | Shape::FnPtr(_) | Shape::Closure(_) | Shape::Coroutine(_) | Shape::Dynamic(_)
-                    | Shape::AnyInt | Shape::AnyFloat => {
+                    Shape::Pat
+                    | Shape::Bool
+                    | Shape::Char
+                    | Shape::Int(_)
+                    | Shape::Str
+                    | Shape::Never
+                    | Shape::Tuple(_)
+                    | Shape::Record(..)
+                    | Shape::Union(_)
+                    | Shape::Ref(_)
+                    | Shape::OutRef
+                    | Shape::Ptr(_)
+                    | Shape::Array
+                    | Shape::Slice
+                    | Shape::Foreign(_)
+                    | Shape::FnDef(_)
+                    | Shape::FnPtr(_)
+                    | Shape::Closure(_)
+                    | Shape::Coroutine(_)
+                    | Shape::Dynamic(_)
+                    | Shape::AnyInt
+                    | Shape::AnyFloat => {
                         return Err(Broke::Harness(format!("unexpected fixture shape for index {index}")));
                     }
                 };
@@ -241,12 +258,7 @@ impl<'a> Body<'a> {
         self.evaluate(state, world, goal).map_err(harness)
     }
 
-    fn evaluate<'s: 'a>(
-        &mut self,
-        state: &mut DbspSolverState<'s>,
-        world: &World,
-        goal: Goal,
-    ) -> Result<Answer, Stop> {
+    fn evaluate<'s: 'a>(&mut self, state: &mut DbspSolverState<'s>, world: &World, goal: Goal) -> Result<Answer, Stop> {
         self.reads.clear();
         state.evaluate(&mut self.solver, &mut self.tys, world, MODE, goal, &mut self.reads)
     }
@@ -266,11 +278,29 @@ fn self_ty(tys: &mut TestTys, index: usize) -> Result<Ty, Broke> {
         Shape::Adt(def) => TyKind::Adt(def, List::EMPTY),
         Shape::Uint(ty) => TyKind::Uint(ty),
         Shape::Float(ty) => TyKind::Float(ty),
-        Shape::Pat | Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Str | Shape::Never
-        | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_) | Shape::Ref(_) | Shape::OutRef
-        | Shape::Ptr(_) | Shape::Array | Shape::Slice | Shape::Foreign(_) | Shape::FnDef(_)
-        | Shape::FnPtr(_) | Shape::Closure(_) | Shape::Coroutine(_) | Shape::Dynamic(_)
-        | Shape::AnyInt | Shape::AnyFloat | Shape::Blanket => {
+        Shape::Pat
+        | Shape::Bool
+        | Shape::Char
+        | Shape::Int(_)
+        | Shape::Str
+        | Shape::Never
+        | Shape::Tuple(_)
+        | Shape::Record(..)
+        | Shape::Union(_)
+        | Shape::Ref(_)
+        | Shape::OutRef
+        | Shape::Ptr(_)
+        | Shape::Array
+        | Shape::Slice
+        | Shape::Foreign(_)
+        | Shape::FnDef(_)
+        | Shape::FnPtr(_)
+        | Shape::Closure(_)
+        | Shape::Coroutine(_)
+        | Shape::Dynamic(_)
+        | Shape::AnyInt
+        | Shape::AnyFloat
+        | Shape::Blanket => {
             return Err(Broke::Harness(format!("no ground self type for index {index}")));
         }
     };
@@ -370,7 +400,7 @@ fn weighted_join_delta_equals_difference_of_cold_joins() {
                 shape,
                 polarity: ImplPolarity::Positive,
                 header_digest: 0,
-                    fingerprint: [0; WIDTH],
+                fingerprint: [0; WIDTH],
             },
         });
         let bk = core::array::from_fn::<_, 4, _>(|i| GoalDepKey {
@@ -479,7 +509,9 @@ fn parity(tape: &Tape, plant: DbspPlant) -> Result<(), Broke> {
             let weight = state.index().impl_weight(edit.trait_id, edit.head, &edit.row);
             let want = i32::from(edit.weight > 0);
             oracle(weight == want, || {
-                format!("incremental impl weight differs from cold after edit {step}: {edit:?} has {weight}, want {want}")
+                format!(
+                    "incremental impl weight differs from cold after edit {step}: {edit:?} has {weight}, want {want}"
+                )
             })?;
         }
     }
@@ -519,7 +551,8 @@ fn concrete_edit_only_invalidates_its_shape_and_trait() -> Result<(), Broke> {
     affected.drop_with(alloc);
     let new = state.stats();
     oracle(
-        count == 1 && new.invalidated_goals == old.invalidated_goals + 1
+        count == 1
+            && new.invalidated_goals == old.invalidated_goals + 1
             && new.delta_impls_applied == old.delta_impls_applied + crate::len64(edits.len()),
         || format!("a concrete header edit invalidated {count} goals, counters {old:?} -> {new:?}"),
     )?;
@@ -577,18 +610,20 @@ fn stale_non_impl_read_is_replaced_in_the_shared_cache() -> Result<(), Broke> {
 fn impl_delta_reports_first_conflict_in_input_order() -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut state = DbspSolverState::new_in(blaze_own::testing::heap().shared());
-    let mut edits: Vec<_> = (0..32u128).map(|id| ImplChange {
-        trait_id: Def(100),
-        head: SelfHeadKey(Shape::Bool),
-        row: ImplRow {
-            impl_def: Def(id),
-            shape: Shape::Bool,
-            polarity: ImplPolarity::Positive,
-            header_digest: 0,
-            fingerprint: [0; WIDTH],
-        },
-        weight: 1,
-    }).collect();
+    let mut edits: Vec<_> = (0..32u128)
+        .map(|id| ImplChange {
+            trait_id: Def(100),
+            head: SelfHeadKey(Shape::Bool),
+            row: ImplRow {
+                impl_def: Def(id),
+                shape: Shape::Bool,
+                polarity: ImplPolarity::Positive,
+                header_digest: 0,
+                fingerprint: [0; WIDTH],
+            },
+            weight: 1,
+        })
+        .collect();
     state.apply_impl_delta(&edits).map_err(harness)?.drop_with(alloc);
     let before = state.stats();
     for edit in &mut edits {
@@ -675,21 +710,17 @@ fn congruence_rollback_restores_existing_parent_classes() -> Result<(), Broke> {
         let mark = table.0.checkpoint();
         table.0.merge(alias, value).map_err(harness)?;
         let merged = table.0.class_id(left);
-        oracle(merged == table.0.class_id(right), || {
-            "merge did not propagate through both enclosing types".into()
-        })?;
+        oracle(merged == table.0.class_id(right), || "merge did not propagate through both enclosing types".into())?;
         table.0.rollback(mark);
         let left_hit = table.0.intern_canon_term(&left_words.0).map_err(harness)?;
         let right_hit = table.0.intern_canon_term(&right_words.0).map_err(harness)?;
-        oracle(
-            !table.0.equiv(alias, value) && left_hit == (left, true) && right_hit == (right, true),
-            || format!("rollback changed prior classes or hash-cons entries: {left_hit:?}, {right_hit:?}"),
-        )?;
+        oracle(!table.0.equiv(alias, value) && left_hit == (left, true) && right_hit == (right, true), || {
+            format!("rollback changed prior classes or hash-cons entries: {left_hit:?}, {right_hit:?}")
+        })?;
         table.0.merge(alias, value).map_err(harness)?;
-        oracle(
-            table.0.class_id(left) == merged && table.0.class_id(right) == merged,
-            || "rollback changed the representative or removed parent links needed by remerge".into(),
-        )?;
+        oracle(table.0.class_id(left) == merged && table.0.class_id(right) == merged, || {
+            "rollback changed the representative or removed parent links needed by remerge".into()
+        })?;
         let before_parse = table.0.checkpoint();
         let result = table.0.intern_canon_term(&broken.0);
         oracle(
@@ -725,10 +756,9 @@ fn projection(tape: &Tape, plant: CongruencePlant) -> Result<(), Broke> {
     let unrelated_alias = alias(&mut body.tys, unrelated)?;
     let unrelated_value = body.tys.mk(TyKind::Uint(UintTy::U16)).map_err(harness)?;
     let unrelated_proof = goal(Pred::Projection { alias: unrelated_alias, term: unrelated_value });
-    oracle(
-        body.incremental(&mut state, &world, unrelated_proof)? == Answer::Yes,
-        || "the unrelated Project impl did not prove its output".into(),
-    )?;
+    oracle(body.incremental(&mut state, &world, unrelated_proof)? == Answer::Yes, || {
+        "the unrelated Project impl did not prove its output".into()
+    })?;
     let alias = alias(&mut body.tys, index)?;
     let value = body.tys.mk(TyKind::Uint(UintTy::U8)).map_err(harness)?;
     let via_alias = wrapper(&mut body.tys, alias)?;
@@ -758,7 +788,9 @@ fn projection(tape: &Tape, plant: CongruencePlant) -> Result<(), Broke> {
     let used = Question::Impls(project, Shape::Adt(adt_id(index)));
     let unused = Question::Impls(project, Shape::Adt(adt_id(unrelated)));
     oracle(
-        answer == Answer::Yes && after.frames == before.frames && after.shared_hits == before.shared_hits + 1
+        answer == Answer::Yes
+            && after.frames == before.frames
+            && after.shared_hits == before.shared_hits + 1
             && body.solver.dbsp_stats().congruence_hits > hits
             && body.reads.iter().any(|r| r.question == used)
             && !body.reads.iter().any(|r| r.question == unused),
@@ -788,9 +820,7 @@ fn projection(tape: &Tape, plant: CongruencePlant) -> Result<(), Broke> {
             && have == Answer::No
             && updated == Answer::Yes
             && body.solver.stats().frames > frames,
-        || {
-            format!("stale projection after replacement: alias {got:?} (cold {want:?}), proofs {have:?} -> {updated:?}")
-        },
+        || format!("stale projection after replacement: alias {got:?} (cold {want:?}), proofs {have:?} -> {updated:?}"),
     )
 }
 

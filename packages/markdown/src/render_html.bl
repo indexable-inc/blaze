@@ -7,11 +7,7 @@ use crate::{Block, Document, Inline};
 use blaze_terminal::table::Align;
 
 /// Write `text` to `out` escaping `&`, `<`, `>`, and `"` for safe HTML text and attribute values.
-fn write_html_escaped<W: fmt::Write>(
-    text: &str,
-    out: &mut W,
-    plant_skip_lt_escape: bool,
-) -> fmt::Result {
+fn write_html_escaped<W: fmt::Write>(text: &str, out: &mut W, plant_skip_lt_escape: bool) -> fmt::Result {
     let bytes = text.as_bytes();
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
@@ -34,11 +30,7 @@ fn write_html_escaped<W: fmt::Write>(
     Ok(())
 }
 
-fn render_inlines_html<W: fmt::Write>(
-    inlines: &[Inline<'_>],
-    out: &mut W,
-    plant_skip_lt_escape: bool,
-) -> fmt::Result {
+fn render_inlines_html<W: fmt::Write>(inlines: &[Inline<'_>], out: &mut W, plant_skip_lt_escape: bool) -> fmt::Result {
     for &inline in inlines {
         match inline {
             Inline::Text(s) => write_html_escaped(s, out, plant_skip_lt_escape)?,
@@ -107,20 +99,12 @@ impl<A: Allocator> Document<'_, A> {
                 Block::Heading { level, inlines } => {
                     let lvl = (*level).clamp(1, 6);
                     write!(out, "<h{lvl}>")?;
-                    render_inlines_html(
-                        self.inlines_for(inlines.start..inlines.end),
-                        out,
-                        plant_skip_lt_escape,
-                    )?;
+                    render_inlines_html(self.inlines_for(inlines.start..inlines.end), out, plant_skip_lt_escape)?;
                     writeln!(out, "</h{lvl}>")?;
                 }
                 Block::Paragraph { inlines } => {
                     out.write_str("<p>")?;
-                    render_inlines_html(
-                        self.inlines_for(inlines.start..inlines.end),
-                        out,
-                        plant_skip_lt_escape,
-                    )?;
+                    render_inlines_html(self.inlines_for(inlines.start..inlines.end), out, plant_skip_lt_escape)?;
                     out.write_str("</p>\n")?;
                 }
                 Block::CodeBlock { lang, code } => {
@@ -156,11 +140,7 @@ impl<A: Allocator> Document<'_, A> {
                     }
                     for item in items.as_slice() {
                         out.write_str("<li>")?;
-                        render_inlines_html(
-                            self.inlines_for(item.start..item.end),
-                            out,
-                            plant_skip_lt_escape,
-                        )?;
+                        render_inlines_html(self.inlines_for(item.start..item.end), out, plant_skip_lt_escape)?;
                         out.write_str("</li>\n")?;
                     }
                     if *ordered {
@@ -179,11 +159,7 @@ impl<A: Allocator> Document<'_, A> {
                         out.write_str("<th")?;
                         write_align_attr(align, out)?;
                         out.write_char('>')?;
-                        render_inlines_html(
-                            self.inlines_for(h_range.start..h_range.end),
-                            out,
-                            plant_skip_lt_escape,
-                        )?;
+                        render_inlines_html(self.inlines_for(h_range.start..h_range.end), out, plant_skip_lt_escape)?;
                         out.write_str("</th>\n")?;
                     }
                     out.write_str("</tr>\n</thead>\n")?;
@@ -192,8 +168,7 @@ impl<A: Allocator> Document<'_, A> {
                         for row in rows.as_slice() {
                             out.write_str("<tr>\n")?;
                             for (col, cell_range) in row.as_slice().iter().enumerate() {
-                                let align =
-                                    aligns.as_slice().get(col).copied().unwrap_or(Align::Left);
+                                let align = aligns.as_slice().get(col).copied().unwrap_or(Align::Left);
                                 out.write_str("<td")?;
                                 write_align_attr(align, out)?;
                                 out.write_char('>')?;

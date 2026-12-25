@@ -151,8 +151,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         Ok(ord)
     }
 
-    fn spawn_unique<'a>(&mut self, world: &mut World<'a>, name: &str) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    fn spawn_unique<'a>(&mut self, world: &mut World<'a>, name: &str) -> Result<Entity, UiError> using alloc: Alloc<'a>
+    {
         let ord = self.take_order()?;
         crate::ui::spawn_ordered(world, name, ord)
     }
@@ -174,8 +174,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         name: &str,
         pane_id: u32,
         content: Entity,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         self.next_order.checked_add(2).ok_or(UiError::CapacityExceeded)?;
         let tab = self.spawn_unique(world, name)?;
         let ord = self.take_order()?;
@@ -197,8 +196,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         ratio: f32,
         first: Entity,
         second: Entity,
-    ) -> Result<Entity, UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<Entity, UiError> using alloc: Alloc<'a> {
         if first == second {
             return Err(UiError::InvalidEntity(first));
         }
@@ -211,8 +209,11 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Return deterministically ordered tabs currently docked in `leaf`.
-    pub fn tabs_of<'a>(&self, world: &World<'a>, leaf: Entity) -> Result<blaze_ecs::guarded::Guarded<'a, Vec<Entity>>, UiError>
-    using alloc: Alloc<'a> {
+    pub fn tabs_of<'a>(
+        &self,
+        world: &World<'a>,
+        leaf: Entity,
+    ) -> Result<blaze_ecs::guarded::Guarded<'a, Vec<Entity>>, UiError> using alloc: Alloc<'a> {
         let children = blaze_ecs::guarded::guard(world.children_of(leaf)?, alloc);
         let children = &children.0;
         let storage = Erased::new(self.alloc);
@@ -220,8 +221,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         for &e in children.as_slice() {
             if world.get::<DockTab>(e)?.is_some() {
                 let ord = world.get::<ChildOrder>(e)?.map_or(u32::MAX, |o| o.0);
-                with alloc = storage.handle() { pairs.0.try_push((ord, e)) }
-                    .map_err(|r| UiError::Alloc(r.why))?;
+                with alloc = storage.handle() { pairs.0.try_push((ord, e)) }.map_err(|r| UiError::Alloc(r.why))?;
             }
         }
         // children_of returns entity order, so this preserves ties on ChildOrder.
@@ -241,20 +241,12 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         if tabs.is_empty() {
             return Ok(None);
         }
-        let active = world
-            .get::<DockLeaf>(leaf)?
-            .map_or(0, |l| l.active_tab)
-            .min(tabs.len() - 1);
+        let active = world.get::<DockLeaf>(leaf)?.map_or(0, |l| l.active_tab).min(tabs.len() - 1);
         Ok(tabs.get(active).copied())
     }
 
     /// Select tab index `tab_idx` in `leaf`.
-    pub fn select_tab<'a>(
-        &mut self,
-        world: &mut World<'a>,
-        leaf: Entity,
-        tab_idx: usize,
-    ) -> Result<(), UiError>
+    pub fn select_tab<'a>(&mut self, world: &mut World<'a>, leaf: Entity, tab_idx: usize) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         let tabs = self.tabs_of(world, leaf)?;
         let tabs = &tabs.0;
@@ -276,8 +268,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Recompute all leaf & splitter rects iteratively inside `bounds` (ZERO recursion).
-    pub fn compute_layout<'a>(&mut self, world: &World<'a>, bounds: Rect) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn compute_layout<'a>(&mut self, world: &World<'a>, bounds: Rect) -> Result<(), UiError> using alloc: Alloc<'a>
+    {
         let storage = Erased::new(self.alloc);
         self.leaves.clear();
         self.splitters.clear();
@@ -289,22 +281,17 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
             if world.is_alive(max_tab) {
                 if let Some(leaf) = world.parent_of(max_tab)? {
                     let header = Rect::new(bounds.x, bounds.y, bounds.w, DOCK_HEADER_H.min(bounds.h));
-                    let body = Rect::new(
-                        bounds.x,
-                        bounds.y + header.h,
-                        bounds.w,
-                        (bounds.h - header.h).max(0.0),
-                    );
+                    let body = Rect::new(bounds.x, bounds.y + header.h, bounds.w, (bounds.h - header.h).max(0.0));
                     let tabs = self.tabs_of(world, leaf)?;
                     let tabs = &tabs.0;
-                    let active = tabs.iter().position(|&t| t == max_tab)
-                        .ok_or(UiError::InvalidEntity(max_tab))?;
+                    let active = tabs.iter().position(|&t| t == max_tab).ok_or(UiError::InvalidEntity(max_tab))?;
                     if !header.is_valid() || !body.is_valid() {
                         return Err(UiError::InvalidEntity(leaf));
                     }
                     with alloc = storage.handle() {
                         self.leaves.try_push(DockLeafRect { leaf, rect: bounds, header, body, active_tab: active })
-                    }.map_err(|r| UiError::Alloc(r.why))?;
+                    }
+                    .map_err(|r| UiError::Alloc(r.why))?;
                     return Ok(());
                 }
             }
@@ -319,8 +306,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         }
 
         let mut stack = blaze_ecs::guarded::guard(Vec::<(Entity, Rect)>::new(), storage.handle());
-        with alloc = storage.handle() { stack.0.try_push((root, bounds)) }
-            .map_err(|r| UiError::Alloc(r.why))?;
+        with alloc = storage.handle() { stack.0.try_push((root, bounds)) }.map_err(|r| UiError::Alloc(r.why))?;
 
         while let Some((node, r)) = stack.0.pop() {
             if let Some(split) = world.get::<DockSplit>(node)?.copied() {
@@ -363,8 +349,14 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
                     return Err(UiError::InvalidEntity(node));
                 }
                 with alloc = storage.handle() {
-                    self.splitters.try_push(DockSplitterRect { split: node, dir: split.dir, rect: srect, parent_rect: r })
-                }.map_err(|r| UiError::Alloc(r.why))?;
+                    self.splitters.try_push(DockSplitterRect {
+                        split: node,
+                        dir: split.dir,
+                        rect: srect,
+                        parent_rect: r,
+                    })
+                }
+                .map_err(|r| UiError::Alloc(r.why))?;
                 // Push second first so first pops first (left-to-right / top-to-bottom).
                 with alloc = storage.handle() { stack.0.try_push((split.second, rb)) }
                     .map_err(|r| UiError::Alloc(r.why))?;
@@ -384,7 +376,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
                         body,
                         active_tab: leaf_comp.active_tab,
                     })
-                }.map_err(|r| UiError::Alloc(r.why))?;
+                }
+                .map_err(|r| UiError::Alloc(r.why))?;
             } else {
                 return Err(UiError::InvalidEntity(node));
             }
@@ -425,9 +418,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         }
         .clamp(0.14, 0.86);
 
-        if new_ratio.is_finite()
-            && (!split.ratio.is_finite() || (new_ratio - split.ratio).abs() > 0.001)
-        {
+        if new_ratio.is_finite() && (!split.ratio.is_finite() || (new_ratio - split.ratio).abs() > 0.001) {
             split.ratio = new_ratio;
             world.set_copy(split_ent, split)?;
             return Ok(true);
@@ -485,9 +476,10 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         source_leaf: Entity,
         target_leaf: Entity,
         zone: DropZone,
-    ) -> Result<bool, UiError>
-    using alloc: Alloc<'a> {
-        if !world.is_alive(tab) || !world.is_alive(source_leaf) || !world.is_alive(target_leaf)
+    ) -> Result<bool, UiError> using alloc: Alloc<'a> {
+        if !world.is_alive(tab)
+            || !world.is_alive(source_leaf)
+            || !world.is_alive(target_leaf)
             || world.get::<DockLeaf>(source_leaf)?.is_none()
             || world.get::<DockLeaf>(target_leaf)?.is_none()
             || world.get::<DockTab>(tab)?.is_none()

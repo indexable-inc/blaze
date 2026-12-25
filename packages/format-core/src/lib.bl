@@ -88,11 +88,11 @@ mod planted;
 mod raw;
 pub mod rows;
 mod schema;
-mod verified;
-mod writer;
 pub mod test_writer;
+mod verified;
 #[cfg(test)]
 mod verified_tests;
+mod writer;
 #[cfg(test)]
 mod writer_tests;
 
@@ -108,14 +108,12 @@ use blaze_own::AllocFailure;
 
 pub use crate::offset::{Offset, Unfit};
 pub use crate::placed::Placed;
-pub use crate::verified::{Items, Text, Verified};
 pub use crate::schema::{
-    FIELD_ID_DOMAIN, FN_SIG_DOMAIN, Part, SCHEMA_DOMAIN, schema, schema_hash_of, schema_of,
-    schema_tag_of,
+    FIELD_ID_DOMAIN, FN_SIG_DOMAIN, Part, SCHEMA_DOMAIN, schema, schema_hash_of, schema_of, schema_tag_of,
 };
+pub use crate::verified::{Items, Text, Verified};
 pub use crate::writer::{
-    AlignedIn, Own, Persist, WRITER_CAPACITY, WriteBuffer, Writer, WriterIn, WriterOpts,
-    read_verified, to_bytes,
+    AlignedIn, Own, Persist, WRITER_CAPACITY, WriteBuffer, Writer, WriterIn, WriterOpts, read_verified, to_bytes,
 };
 // Deprecated, on the global heap: for the callers not yet ported (writer.bl says which).
 pub use crate::writer::Aligned;
@@ -178,9 +176,7 @@ pub unsafe trait Record: Copy + 'static {
     /// Pushes each [`WordTable`] reachable from the value at `bytes`, which [`Record::check`]
     /// accepted. What blaze-format's `tiers::BufferColumns` packs, codec by column.
     /// Repeated references emit repeated tables. Discard partial output on error.
-    fn columns<O: WordTables + ?Sized>(
-        _bytes: &[u8], _buffer: &[u8], _out: &mut O,
-    ) -> Result<(), ColumnError> {
+    fn columns<O: WordTables + ?Sized>(_bytes: &[u8], _buffer: &[u8], _out: &mut O) -> Result<(), ColumnError> {
         Ok(())
     }
 }
@@ -261,21 +257,13 @@ pub fn field_columns<F: Record, O: WordTables + ?Sized>(
 
 /// Checks the field of type `F` at `offset` in `record`, the bytes of a record in `buffer`:
 /// what a [`Record::check`] calls for each of its fields.
-pub fn check_field<F: Record>(
-    record: &[u8],
-    offset: usize,
-    buffer: &[u8],
-) -> Result<(), FormatError> {
+pub fn check_field<F: Record>(record: &[u8], offset: usize, buffer: &[u8]) -> Result<(), FormatError> {
     F::check(field_bytes::<F>(record, offset, buffer)?, buffer)
 }
 
 /// [`check_field`] by [`Record::check_shallow`]: what a [`Record::check_shallow`] calls for
 /// each field that is not [`Record::SHALLOW_PLAIN`].
-pub fn check_field_shallow<F: Record>(
-    record: &[u8],
-    offset: usize,
-    buffer: &[u8],
-) -> Result<(), FormatError> {
+pub fn check_field_shallow<F: Record>(record: &[u8], offset: usize, buffer: &[u8]) -> Result<(), FormatError> {
     let bytes = field_bytes::<F>(record, offset, buffer)?;
     match F::SHALLOW_PLAIN {
         true => Ok(()),
@@ -284,11 +272,7 @@ pub fn check_field_shallow<F: Record>(
 }
 
 /// The bytes of the field of type `F` at `offset` in `record`, inside it and aligned for `F`.
-fn field_bytes<'a, F: Record>(
-    record: &'a [u8],
-    offset: usize,
-    buffer: &[u8],
-) -> Result<&'a [u8], FormatError> {
+fn field_bytes<'a, F: Record>(record: &'a [u8], offset: usize, buffer: &[u8]) -> Result<&'a [u8], FormatError> {
     let at = crate::raw::offset_in(record, buffer);
     let at = at.saturating_add(wire_size(offset));
     let bytes = record
@@ -396,8 +380,7 @@ unsafe impl Record for bool {
 
 // SAFETY: an array has no padding between its elements, each checked as a `T`.
 unsafe impl<T: Record, const N: usize> Record for [T; N] {
-    const SCHEMA: SchemaHash =
-        schema_of(&[Part::Str("array"), Part::U64(wire_size(N)), Part::Schema(T::SCHEMA)]);
+    const SCHEMA: SchemaHash = schema_of(&[Part::Str("array"), Part::U64(wire_size(N)), Part::Schema(T::SCHEMA)]);
     const PLAIN: bool = N == 0 || T::PLAIN;
     const SHALLOW_PLAIN: bool = N == 0 || T::SHALLOW_PLAIN;
     const COLUMNS: bool = N != 0 && T::COLUMNS;
@@ -409,9 +392,7 @@ unsafe impl<T: Record, const N: usize> Record for [T; N] {
     fn check_shallow(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         raw::check_slice::<T, false>(&raw::fits(bytes, N, buffer)?, buffer)
     }
-    fn columns<O: WordTables + ?Sized>(
-        bytes: &[u8], buffer: &[u8], out: &mut O,
-    ) -> Result<(), ColumnError> {
+    fn columns<O: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut O) -> Result<(), ColumnError> {
         if !Self::COLUMNS || size_of::<T>() == 0 {
             return Ok(());
         }
@@ -465,9 +446,7 @@ struct Destination<'a, T> {
 /// Where `count` `T`s that a field at `field_at` points `offset` bytes away from start, from
 /// the buffer's start: after the header, before the field, aligned for `T`. What [`open`]'s
 /// walk checks of every reference it reaches, so a [`Verified`] reads them with no check.
-fn target<T>(
-    field_at: u64, offset: i64, count: u64, buffer: &[u8],
-) -> Result<Destination<'_, T>, FormatError> {
+fn target<T>(field_at: u64, offset: i64, count: u64, buffer: &[u8]) -> Result<Destination<'_, T>, FormatError> {
     let bad = FormatError::OutOfBounds { at: field_at };
     let Some(target) = field_at.checked_add_signed(offset) else {
         return Err(bad);
@@ -479,9 +458,8 @@ fn target<T>(
         false => field_at,
         true => wire_size(buffer.len()),
     };
-    let (Ok(start), Ok(bound), Ok(count)) = (
-        usize::try_from(target), usize::try_from(bound), usize::try_from(count),
-    ) else {
+    let (Ok(start), Ok(bound), Ok(count)) = (usize::try_from(target), usize::try_from(bound), usize::try_from(count))
+    else {
         return Err(bad);
     };
     let Some(layout) = buffer.get(start..bound).and_then(|tail| raw::prefix::<T>(tail, count)) else {
@@ -572,8 +550,7 @@ impl<T> Slice<T> {
     /// [`Slice::between_as`] for the default `i32` offset: an unrepresentable edge
     /// gets a nonempty forward reference that verification rejects.
     pub fn between(field_at: u64, target_at: u64, len: usize) -> Slice<T> {
-        Slice::between_as(field_at, target_at, len)
-            .unwrap_or(Slice { offset: 1, len: 1, of: PhantomData })
+        Slice::between_as(field_at, target_at, len).unwrap_or(Slice { offset: 1, len: 1, of: PhantomData })
     }
 }
 
@@ -656,9 +633,7 @@ unsafe impl<T: Record, O: Offset> Record for Rel<T, O> {
         raw::in_place::<Rel<T, O>>(bytes, buffer).map(|_| ())
     }
     const COLUMNS: bool = !T::PLAIN;
-    fn columns<W: WordTables + ?Sized>(
-        bytes: &[u8], buffer: &[u8], out: &mut W,
-    ) -> Result<(), ColumnError> {
+    fn columns<W: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut W) -> Result<(), ColumnError> {
         let rel = raw::in_place::<Self>(bytes, buffer)?;
         let Some(dest) = rel.destination(buffer)? else { return Ok(()) };
         if !T::COLUMNS || size_of::<T>() == 0 {
@@ -694,9 +669,7 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
     // `!T::PLAIN`, not `T::COLUMNS`: a record may hold slices of itself, and `PLAIN` never
     // refers back to the type.
     const COLUMNS: bool = row_words::<T>() > 0 || !T::PLAIN;
-    fn columns<W: WordTables + ?Sized>(
-        bytes: &[u8], buffer: &[u8], out: &mut W,
-    ) -> Result<(), ColumnError> {
+    fn columns<W: WordTables + ?Sized>(bytes: &[u8], buffer: &[u8], out: &mut W) -> Result<(), ColumnError> {
         let slice = raw::in_place::<Self>(bytes, buffer)?;
         let Some(dest) = slice.destination(buffer)? else { return Ok(()) };
         if row_words::<T>() > 0 {
@@ -707,9 +680,7 @@ unsafe impl<T: Record, O: Offset> Record for Slice<T, O> {
         }
         let scope = check_ctx::enter(buffer, dest.at)?;
         scope.charge(dest.at, dest.layout.count())?;
-        dest.layout.bytes()
-            .chunks_exact(size_of::<T>())
-            .try_for_each(|item| T::columns(item, buffer, out))
+        dest.layout.bytes().chunks_exact(size_of::<T>()).try_for_each(|item| T::columns(item, buffer, out))
     }
 }
 
@@ -873,9 +844,7 @@ pub struct SpanRef {
     pub index: u32,
 }
 
-const _: () = assert!(
-    size_of::<SpanRef>() == 36 && size_of::<SpanRef>() == size_of::<ContentId>() + size_of::<u32>()
-);
+const _: () = assert!(size_of::<SpanRef>() == 36 && size_of::<SpanRef>() == size_of::<ContentId>() + size_of::<u32>());
 
 impl crate::declared::Declared for SpanRef {
     const SCHEMA: SchemaHash = schema_of(&[
@@ -902,9 +871,7 @@ pub struct RelSpan {
     pub len: u32,
 }
 
-const _: () = assert!(
-    size_of::<RelSpan>() == 8 && size_of::<RelSpan>() == size_of::<u32>() + size_of::<u32>()
-);
+const _: () = assert!(size_of::<RelSpan>() == 8 && size_of::<RelSpan>() == size_of::<u32>() + size_of::<u32>());
 
 impl crate::declared::Declared for RelSpan {
     const SCHEMA: SchemaHash = schema_of(&[
@@ -957,10 +924,7 @@ impl fmt::Display for FormatError {
             FormatError::Header(what) => write!(f, "not a blaze buffer: {what}"),
             FormatError::Invalid { at, what } => write!(f, "invalid record at byte {at}: {what}"),
             FormatError::Bound { at, what, found, bound } => {
-                write!(
-                    f,
-                    "invalid record at byte {at}: {what}: found {found}, past its bound {bound}"
-                )
+                write!(f, "invalid record at byte {at}: {what}: found {found}, past its bound {bound}")
             }
             FormatError::Zero { at, what } => {
                 write!(f, "invalid record at byte {at}: {what} is 0, which names nothing")
@@ -1086,8 +1050,9 @@ mod check_ctx {
                 after += 1;
             }
             if first == after && self.utf8_count == UTF8_RANGES {
-                let Some((smallest, &(a, b))) = active.iter().enumerate()
-                    .min_by_key(|&(_, &(a, b))| b - a) else { return };
+                let Some((smallest, &(a, b))) = active.iter().enumerate().min_by_key(|&(_, &(a, b))| b - a) else {
+                    return
+                };
                 if end - start <= b - a {
                     return;
                 }
@@ -1138,9 +1103,8 @@ mod check_ctx {
         }
     }
 
-    static POOL: [CheckSlot; SLOTS] = [const {
-        CheckSlot { inner: UnsafeCell::new(SlotInner::EMPTY), busy: AtomicBool::new(false) }
-    }; SLOTS];
+    static POOL: [CheckSlot; SLOTS] =
+        [const { CheckSlot { inner: UnsafeCell::new(SlotInner::EMPTY), busy: AtomicBool::new(false) } }; SLOTS];
     static ASSIGNING: AtomicBool = AtomicBool::new(false);
     // Separate simultaneous walks of the same bytes so other threads cannot
     // exhaust a walk's depth or visit budget. Only the address is observed.
@@ -1164,7 +1128,9 @@ mod check_ctx {
     // An inline container owns the walk at the root. Nested containers share
     // the same visits without adding an indirection to the validation depth.
     pub(super) fn inline_columns<'a>(
-        bytes: &[u8], buffer: &'a [u8], count: usize,
+        bytes: &[u8],
+        buffer: &'a [u8],
+        count: usize,
     ) -> Result<ScopeGuard<'a>, FormatError> {
         let at = crate::raw::offset_in(bytes, buffer);
         let scope = enter_scope(buffer, at, true)?;
@@ -1193,10 +1159,7 @@ mod check_ctx {
                     return Ok(false);
                 }
                 if !inline && inner.depth >= MAX_ACTIVE {
-                    return Err(FormatError::Invalid {
-                        at,
-                        what: "too many active record checks on one buffer",
-                    });
+                    return Err(FormatError::Invalid { at, what: "too many active record checks on one buffer" });
                 }
                 inner.retain(depth_cost);
                 Ok(true)
@@ -1222,10 +1185,7 @@ mod check_ctx {
             }
         }
         // Nested opens on distinct buffers can hold the entire pool themselves.
-        let slot = free.ok_or(FormatError::Invalid {
-            at,
-            what: "too many buffers undergoing record checks",
-        })?;
+        let slot = free.ok_or(FormatError::Invalid { at, what: "too many buffers undergoing record checks" })?;
         guard.depth_cost = 1;
         slot.with(|inner| {
             inner.worker = worker;
@@ -1262,10 +1222,10 @@ mod check_ctx {
         pub(super) fn charge(&self, at: u64, count: usize) -> Result<(), FormatError> {
             let Some(slot) = self.slot else { return Ok(()) };
             slot.with(|inner| {
-                inner.visits_left = inner.visits_left.checked_sub(count).ok_or(FormatError::Invalid {
-                    at,
-                    what: "record reference graph exceeds column budget",
-                })?;
+                inner.visits_left = inner
+                    .visits_left
+                    .checked_sub(count)
+                    .ok_or(FormatError::Invalid { at, what: "record reference graph exceeds column budget" })?;
                 Ok(())
             })
         }
@@ -1293,20 +1253,16 @@ mod check_ctx {
                 // A wide inline array can cost a full scan even behind a single Rel.
                 // Charge at least one visit per item and one per eight bytes.
                 let units = core::mem::size_of::<T>().div_ceil(8).max(1);
-                inner.visits_left = count.checked_mul(units)
+                inner.visits_left = count
+                    .checked_mul(units)
                     .and_then(|cost| inner.visits_left.checked_sub(cost))
-                    .ok_or(FormatError::Invalid {
-                        at,
-                        what: "record reference graph exceeds check budget",
-                    })?;
+                    .ok_or(FormatError::Invalid { at, what: "record reference graph exceeds check budget" })?;
                 Ok(false)
             })?;
             if !hit {
                 validate()?;
                 slot.with(|inner| {
-                    if let (Some(entry), Some(tag)) =
-                        (inner.memo.get_mut(index), inner.kinds.get_mut(index))
-                    {
+                    if let (Some(entry), Some(tag)) = (inner.memo.get_mut(index), inner.kinds.get_mut(index)) {
                         entry.write(key);
                         *tag = Some(kind);
                     }
@@ -1343,13 +1299,10 @@ mod check_ctx {
         Ok(())
     }
 
-    pub(super) fn check_utf8_range(
-        dest: super::Destination<'_, u8>, buffer: &[u8],
-    ) -> Result<(), FormatError> {
+    pub(super) fn check_utf8_range(dest: super::Destination<'_, u8>, buffer: &[u8]) -> Result<(), FormatError> {
         let start = dest.start;
         let guard = enter(buffer, crate::wire_size(start))?;
-        let end = start.checked_add(dest.layout.bytes().len())
-            .ok_or(FormatError::OutOfBounds { at: dest.at })?;
+        let end = start.checked_add(dest.layout.bytes().len()).ok_or(FormatError::OutOfBounds { at: dest.at })?;
         let invalid = || FormatError::Invalid { at: crate::wire_size(start), what: "text that is not UTF-8" };
         let Some(slot) = guard.slot else {
             return super::utf8(dest.layout.bytes(), buffer).map(|_| ());
@@ -1363,11 +1316,10 @@ mod check_ctx {
                 let next = ranges.partition_point(|&(_, b)| b <= cursor);
                 let (a, b) = ranges.get(next).copied().unwrap_or((end, end));
                 let gap = a.min(end).saturating_sub(cursor);
-                inner.utf8_bytes_left =
-                    inner.utf8_bytes_left.checked_sub(gap).ok_or(FormatError::Invalid {
-                        at: crate::wire_size(start),
-                        what: "text validation exceeds check budget",
-                    })?;
+                inner.utf8_bytes_left = inner.utf8_bytes_left.checked_sub(gap).ok_or(FormatError::Invalid {
+                    at: crate::wire_size(start),
+                    what: "text validation exceeds check budget",
+                })?;
                 Ok((a, b))
             })?;
             if cursor < a {

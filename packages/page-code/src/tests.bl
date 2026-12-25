@@ -39,8 +39,12 @@ fn all_the_controls_draw_from_the_same_source_they_run() {
             assert_eq!(html.matches("<svg ").count(), 1);
             assert!(html.contains("</svg>"));
             assert!(html.contains(["fn seats", "fn watch", "fn height", "fn hex"][lesson as usize]));
-            if lesson == 1 { assert!(html.contains("result &lt;= crew")); }
-            if lesson == 3 { assert!(html.contains("x &amp; 15")); }
+            if lesson == 1 {
+                assert!(html.contains("result &lt;= crew"));
+            }
+            if lesson == 3 {
+                assert!(html.contains("x &amp; 15"));
+            }
         }
     }
 }

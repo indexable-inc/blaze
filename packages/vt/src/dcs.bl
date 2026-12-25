@@ -136,10 +136,7 @@ enum State {
     /// Hooked, but unknown or dropped: the rest is ignored.
     Ignore,
     XtGetTcap,
-    Decrqss {
-        data: [u8; 2],
-        len: u8,
-    },
+    Decrqss { data: [u8; 2], len: u8 },
     Tmux,
 }
 
@@ -244,15 +241,13 @@ impl<'a> DcsHandler<'a> {
                 self.buf.make_ascii_uppercase();
                 Some(DcsCommand::XtGetTcap(XtGetTcap { data: &self.buf }))
             }
-            State::Decrqss { data, len } => {
-                Some(DcsCommand::Decrqss(match data.get(..usize::from(len))? {
-                    b"m" => Decrqss::Sgr,
-                    b"r" => Decrqss::Decstbm,
-                    b"s" => Decrqss::Decslrm,
-                    b" q" => Decrqss::Decscusr,
-                    _ => Decrqss::None,
-                }))
-            }
+            State::Decrqss { data, len } => Some(DcsCommand::Decrqss(match data.get(..usize::from(len))? {
+                b"m" => Decrqss::Sgr,
+                b"r" => Decrqss::Decstbm,
+                b"s" => Decrqss::Decslrm,
+                b" q" => Decrqss::Decscusr,
+                _ => Decrqss::None,
+            })),
         }
     }
 

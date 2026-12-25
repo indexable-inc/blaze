@@ -18,15 +18,14 @@ use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::{
-    tests::must_ok_msg,
     View,
     builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic},
     eval::{self, EvalError, Outcome, Trap, Val},
     flags::{Flags, IntCond},
     func::{BlockKind, Conv, Func, SlotKind, Value},
     op::Op,
-    parse, persist, print,
-    random,
+    parse, persist, print, random,
+    tests::must_ok_msg,
     ty::Ty,
 };
 
@@ -132,8 +131,8 @@ fn a_value_made_by_a_terminator_stays_in_its_block() {
 
 /// Every tier runs a random program as the evaluator runs the built function.
 fn tiers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let generated = program(tape)
-        .map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
+    let generated =
+        program(tape).map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
     let view = generated.func().view();
     let args = generated.args();
     let reference = eval::run_in(view, args, FUEL, TestHeap)

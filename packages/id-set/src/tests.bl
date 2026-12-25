@@ -6,10 +6,10 @@ use std::{collections::BTreeSet, format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
 
+use crate::{ChunkedBitSet, IntervalSet, SparseSet};
 use blaze_collection_check::plant::Plant;
 use blaze_collection_check::{Failing, counted, ensure, no_leaks, planted, small, step, under_every_failure};
 use blaze_typed_table::{Id, TypedId};
-use crate::{ChunkedBitSet, IntervalSet, SparseSet};
 
 struct PointTag;
 type Point = TypedId<PointTag>;
@@ -39,7 +39,9 @@ fn sparse_case(tape: &Tape) -> Result<(), Broke> {
                     // A stale position may point past `dense` and panic: that, too, is the set
                     // differing from the model.
                     let removed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| set.remove(pt(raw))));
-                    ensure(matches!(removed, Ok(r) if r == at.is_some()), || format!("remove of {raw} differs from the model"))?;
+                    ensure(matches!(removed, Ok(r) if r == at.is_some()), || {
+                        format!("remove of {raw} differs from the model")
+                    })?;
                     if let Some(at) = at {
                         model.remove(at);
                     }
@@ -49,7 +51,9 @@ fn sparse_case(tape: &Tape) -> Result<(), Broke> {
                     ensure(set.pop_front().map(Id::to_u32) == want, || format!("pop_front differs from the model"))?;
                 }
                 6 => {
-                    ensure(set.pop_back().map(Id::to_u32) == model.pop(), || format!("pop_back differs from the model"))?;
+                    ensure(set.pop_back().map(Id::to_u32) == model.pop(), || {
+                        format!("pop_back differs from the model")
+                    })?;
                 }
                 _ => {
                     if tape.one_in(6, "clear") {
@@ -73,15 +77,21 @@ fn sparse_case(tape: &Tape) -> Result<(), Broke> {
                 }
             }
             ensure(set.len() == model.len(), || format!("len differs from the model"))?;
-            ensure(set.iter().map(Id::to_u32).eq(model.iter().copied()), || format!("the order differs from the model"))?;
+            ensure(set.iter().map(Id::to_u32).eq(model.iter().copied()), || {
+                format!("the order differs from the model")
+            })?;
             let probe = small(tape, domain, "probe");
-            ensure(set.contains(pt(probe)) == model.contains(&probe), || format!("contains {probe} differs from the model"))?;
+            ensure(set.contains(pt(probe)) == model.contains(&probe), || {
+                format!("contains {probe} differs from the model")
+            })?;
         }
         // Remove every member one at a time, newest first, so every position is read.
         while let Some(raw) = model.pop() {
             let removed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| set.remove(pt(raw))));
             ensure(matches!(removed, Ok(true)), || format!("remove of {raw} at the end differs from the model"))?;
-            ensure(set.iter().map(Id::to_u32).eq(model.iter().copied()), || format!("the order at the end differs from the model"))?;
+            ensure(set.iter().map(Id::to_u32).eq(model.iter().copied()), || {
+                format!("the order at the end differs from the model")
+            })?;
         }
     }
     no_leaks(&alloc)
@@ -95,9 +105,13 @@ fn sparse_set_matches_an_ordered_vec() {
 
 #[test]
 fn the_oracle_catches_a_stale_position_after_compaction() {
-    blaze_sim::control(Config::cases(600), Plant::Clean, Plant::CompactKeepsStalePosition, "differs from the model", |tape, p| {
-        planted(p, tape, sparse_case)
-    });
+    blaze_sim::control(
+        Config::cases(600),
+        Plant::Clean,
+        Plant::CompactKeepsStalePosition,
+        "differs from the model",
+        |tape, p| planted(p, tape, sparse_case),
+    );
 }
 
 /// The ids of an interval set and whether its ranges are sorted, non-empty and apart.
@@ -121,12 +135,16 @@ fn interval_case(tape: &Tape) -> Result<(), Broke> {
             match tape.below(6, "op") {
                 0..=1 => {
                     let new = (start..end).any(|x| !model.contains(&x));
-                    ensure(set.insert_range(pt(start)..pt(end)) == new, || format!("insert_range {start}..{end} said wrong"))?;
+                    ensure(set.insert_range(pt(start)..pt(end)) == new, || {
+                        format!("insert_range {start}..{end} said wrong")
+                    })?;
                     model.extend(start..end);
                 }
                 2 => {
                     let was = (start..end).any(|x| model.contains(&x));
-                    ensure(set.try_remove_range(pt(start)..pt(end)) == Ok(was), || format!("remove_range {start}..{end} said wrong"))?;
+                    ensure(set.try_remove_range(pt(start)..pt(end)) == Ok(was), || {
+                        format!("remove_range {start}..{end} said wrong")
+                    })?;
                     (start..end).for_each(|x| {
                         model.remove(&x);
                     });
@@ -141,9 +159,13 @@ fn interval_case(tape: &Tape) -> Result<(), Broke> {
                 }
                 _ => {
                     let all = (start..end).all(|x| model.contains(&x));
-                    ensure(set.contains_range(pt(start)..pt(end)) == all, || format!("contains_range {start}..{end} said wrong"))?;
+                    ensure(set.contains_range(pt(start)..pt(end)) == all, || {
+                        format!("contains_range {start}..{end} said wrong")
+                    })?;
                     let next = model.range(start..).next().copied();
-                    ensure(set.next_from(pt(start)).map(Id::to_u32) == next, || format!("next_from {start} said wrong"))?;
+                    ensure(set.next_from(pt(start)).map(Id::to_u32) == next, || {
+                        format!("next_from {start} said wrong")
+                    })?;
                 }
             }
             interval_ok(&set)?;
@@ -203,7 +225,9 @@ fn chunked_case(tape: &Tape) -> Result<(), Broke> {
                     }
                 }
                 3..=4 => {
-                    ensure(sets[s].try_remove(pt(raw)) == Ok(models[s].remove(&raw)), || format!("remove of {raw} said wrong"))?;
+                    ensure(sets[s].try_remove(pt(raw)) == Ok(models[s].remove(&raw)), || {
+                        format!("remove of {raw} said wrong")
+                    })?;
                 }
                 5 => {
                     let copy = sets[s].clone();
@@ -242,10 +266,14 @@ fn chunked_case(tape: &Tape) -> Result<(), Broke> {
                 }
             }
             for (k, (set, model)) in sets.iter().zip(&models).enumerate() {
-                ensure(set.iter().map(Id::to_u32).eq(model.iter().copied()), || format!("set {k} differs from the model"))?;
+                ensure(set.iter().map(Id::to_u32).eq(model.iter().copied()), || {
+                    format!("set {k} differs from the model")
+                })?;
                 ensure(set.count() == model.len(), || format!("the count of set {k} differs from the model"))?;
                 let probe = small(tape, domain, "probe");
-                ensure(set.contains(pt(probe)) == model.contains(&probe), || format!("contains {probe} in set {k} said wrong"))?;
+                ensure(set.contains(pt(probe)) == model.contains(&probe), || {
+                    format!("contains {probe} in set {k} said wrong")
+                })?;
             }
         }
     }
@@ -259,9 +287,13 @@ fn chunked_bit_set_matches_a_btree_set() {
 
 #[test]
 fn the_oracle_catches_a_write_into_a_shared_chunk() {
-    blaze_sim::control(Config::cases(400), Plant::Clean, Plant::ChunkWritesShared, "differs from the model", |tape, p| {
-        planted(p, tape, chunked_case)
-    });
+    blaze_sim::control(
+        Config::cases(400),
+        Plant::Clean,
+        Plant::ChunkWritesShared,
+        "differs from the model",
+        |tape, p| planted(p, tape, chunked_case),
+    );
 }
 
 #[test]
@@ -276,7 +308,9 @@ fn set_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> {
     })?;
     under_every_failure("IntervalSet", |alloc| {
         let mut set: IntervalSet<Point, _> = IntervalSet::new_in(alloc);
-        let look = |s: &IntervalSet<Point, &Failing>| s.ranges().map(|r| (r.start.to_u32(), r.end.to_u32())).collect::<StdVec<_>>();
+        let look = |s: &IntervalSet<Point, &Failing>| {
+            s.ranges().map(|r| (r.start.to_u32(), r.end.to_u32())).collect::<StdVec<_>>()
+        };
         for start in [10u32, 30, 50, 70, 90] {
             step(&mut set, look, |s| s.try_insert_range(pt(start)..pt(start + 5)))?;
         }

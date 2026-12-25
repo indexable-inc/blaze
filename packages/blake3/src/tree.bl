@@ -137,7 +137,14 @@ fn batch<'a, T, const W: usize>(input: &'a [T], slots: &mut [&'a [T; W]]) -> &'a
 /// The chaining values of `input`'s chunks (one to `N`, the last maybe partial), numbered from
 /// `counter`, into `out`: the whole ones side by side, a partial last one alone. Never the
 /// root: the caller has more than one chunk in all.
-fn chunks<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], counter: u64, out: &mut [[u32; 8]]) -> usize {
+fn chunks<const N: usize>(
+    e: Engine,
+    key: &[u32; 8],
+    flags: u32,
+    input: &[u8],
+    counter: u64,
+    out: &mut [[u32; 8]],
+) -> usize {
     let mut refs = [&[0u8; CHUNK_LEN]; N];
     let (whole, _) = refs.split_at_mut((input.len() / CHUNK_LEN).min(N));
     let rest = batch(input, whole);
@@ -214,7 +221,13 @@ pub(crate) fn chunk_cv(e: Engine, key: &[u32; 8], flags: u32, chunk: &[u8; CHUNK
 
 /// The parents of `children` taken in pairs, side by side, into `out`; an odd last child is
 /// carried up as it is. Gives how many were written.
-fn parents<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, children: &[[u32; 8]], out: &mut [[u32; 8]]) -> usize {
+fn parents<const N: usize>(
+    e: Engine,
+    key: &[u32; 8],
+    flags: u32,
+    children: &[[u32; 8]],
+    out: &mut [[u32; 8]],
+) -> usize {
     let count = children.len() / 2;
     // At one lane a frame holds two children a side (the leaves give two), so two pairs.
     let mut refs = [&[[0u32; 8]; 2]; MOST_LANES];
@@ -244,7 +257,14 @@ fn parents<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, children: &[[u
 }
 
 /// [`chunks_of`] at `L` lanes on the instructions `isa` proves.
-fn chunks_lanes<const L: usize>(isa: Isa, key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
+fn chunks_lanes<const L: usize>(
+    isa: Isa,
+    key: &[u32; 8],
+    flags: u32,
+    whole: &[&[u8; CHUNK_LEN]],
+    counter: u64,
+    out: &mut [[u32; 8]],
+) {
     #[cfg(target_arch = "x86_64")]
     {
         crate::x86::chunks::<L>(isa, key, flags, whole, counter, out)
@@ -273,8 +293,14 @@ fn parents_lanes<const L: usize>(isa: Isa, key: &[u32; 8], flags: u32, pairs: &[
 fn splat_key<const L: usize>(key: &[u32; 8]) -> [Simd<u32, L>; 8] {
     let [k0, k1, k2, k3, k4, k5, k6, k7] = *key;
     [
-        Simd::splat(k0), Simd::splat(k1), Simd::splat(k2), Simd::splat(k3),
-        Simd::splat(k4), Simd::splat(k5), Simd::splat(k6), Simd::splat(k7),
+        Simd::splat(k0),
+        Simd::splat(k1),
+        Simd::splat(k2),
+        Simd::splat(k3),
+        Simd::splat(k4),
+        Simd::splat(k5),
+        Simd::splat(k6),
+        Simd::splat(k7),
     ]
 }
 
@@ -282,7 +308,13 @@ fn splat_key<const L: usize>(key: &[u32; 8]) -> [Simd<u32, L>; 8] {
 /// the chunks hashes zeros and nothing reads its result. Always inlined, so it is
 /// vectorized for the features of the function it is inlined into.
 #[inline(always)]
-pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
+pub(crate) fn chunks_of<const L: usize>(
+    key: &[u32; 8],
+    flags: u32,
+    whole: &[&[u8; CHUNK_LEN]],
+    counter: u64,
+    out: &mut [[u32; 8]],
+) {
     let real = whole.len();
     let full = Simd::<u32, L>::splat(const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) });
     // The chaining value, counters and block length as vectors for the whole chunk: nothing

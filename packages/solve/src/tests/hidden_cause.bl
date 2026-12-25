@@ -71,12 +71,18 @@ fn a_stall_is_named_by_the_opaque_whose_hidden_type_was_asked() {
     let unknown = def_of("opaque", "Unknown");
     let (answer, reads, named) = solve("(opaque#Bounded, opaque#Unknown): Send => maybe");
     assert!(matches!(answer, Answer::Maybe(_)), "`Unknown`'s hidden type is not known: {answer:?}");
-    assert!(reads.iter().any(|r| r.question == Question::OpaqueHidden(unknown)), "`Unknown` read for its hidden type: {reads:?}");
+    assert!(
+        reads.iter().any(|r| r.question == Question::OpaqueHidden(unknown)),
+        "`Unknown` read for its hidden type: {reads:?}"
+    );
     assert_eq!(named, Some(unknown), "the stall is `Unknown`'s, never `Bounded`'s: {reads:?}");
 
     let (answer, reads, named) = solve("opaque#Bounded: Send => yes");
     assert!(matches!(answer, Answer::Yes), "TWIN: `+ Send` written on it holds: {answer:?}");
     assert!(reads.iter().any(|r| r.question == Question::Opaque(bounded)), "TWIN: read for its bounds: {reads:?}");
-    assert!(!reads.iter().any(|r| r.question == Question::OpaqueHidden(bounded)), "TWIN: its hidden type not asked: {reads:?}");
+    assert!(
+        !reads.iter().any(|r| r.question == Question::OpaqueHidden(bounded)),
+        "TWIN: its hidden type not asked: {reads:?}"
+    );
     assert_eq!(named, None, "TWIN: an opaque read for its bounds alone names no stall: {reads:?}");
 }

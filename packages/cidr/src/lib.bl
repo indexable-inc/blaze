@@ -44,9 +44,7 @@ pub enum CidrError {
 impl fmt::Display for CidrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            CidrError::MissingSlash => {
-                f.write_str("cidr: CIDR notation requires `<address>/<prefix>`")
-            }
+            CidrError::MissingSlash => f.write_str("cidr: CIDR notation requires `<address>/<prefix>`"),
             CidrError::InvalidAddress => f.write_str("cidr: invalid IP address"),
             CidrError::InvalidPrefixLen => {
                 f.write_str("cidr: invalid prefix length (expected canonical decimal digits)")
@@ -54,9 +52,7 @@ impl fmt::Display for CidrError {
             CidrError::PrefixTooLong { prefix, max } => {
                 write!(f, "cidr: prefix length /{prefix} exceeds maximum /{max}")
             }
-            CidrError::NonZeroHostBits => {
-                f.write_str("cidr: address has non-zero host bits for prefix length")
-            }
+            CidrError::NonZeroHostBits => f.write_str("cidr: address has non-zero host bits for prefix length"),
         }
     }
 }
@@ -65,20 +61,12 @@ impl core::error::Error for CidrError {}
 
 #[inline]
 const fn v4_mask(prefix: u8) -> u32 {
-    if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (IPV4_BITS - prefix)
-    }
+    if prefix == 0 { 0 } else { u32::MAX << (IPV4_BITS - prefix) }
 }
 
 #[inline]
 const fn v6_mask(prefix: u8) -> u128 {
-    if prefix == 0 {
-        0
-    } else {
-        u128::MAX << (IPV6_BITS - prefix)
-    }
+    if prefix == 0 { 0 } else { u128::MAX << (IPV6_BITS - prefix) }
 }
 
 #[inline]
@@ -89,8 +77,7 @@ const fn u32_to_ipv4(bits: u32) -> Ipv4Addr {
 
 #[inline]
 const fn u128_to_ipv6(bits: u128) -> Ipv6Addr {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] =
-        bits.to_be_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = bits.to_be_bytes();
     Ipv6Addr::new(
         u16::from_be_bytes([b0, b1]),
         u16::from_be_bytes([b2, b3]),
@@ -195,17 +182,23 @@ impl Ipv4Net {
     /// Canonical network address (first address in the block).
     #[inline]
     #[must_use]
-    pub const fn network(self) -> Ipv4Addr { u32_to_ipv4(self.addr) }
+    pub const fn network(self) -> Ipv4Addr {
+        u32_to_ipv4(self.addr)
+    }
 
     /// Subnet mask corresponding to `prefix_len`.
     #[inline]
     #[must_use]
-    pub const fn netmask(self) -> Ipv4Addr { u32_to_ipv4(v4_mask(self.prefix)) }
+    pub const fn netmask(self) -> Ipv4Addr {
+        u32_to_ipv4(v4_mask(self.prefix))
+    }
 
     /// Prefix length in bits.
     #[inline]
     #[must_use]
-    pub const fn prefix_len(self) -> u8 { self.prefix }
+    pub const fn prefix_len(self) -> u8 {
+        self.prefix
+    }
 
     /// Return `true` if `ip` belongs to this prefix.
     #[inline]
@@ -248,10 +241,7 @@ impl Ipv4Net {
         }
         let next_prefix = self.prefix + 1;
         let bit: u32 = 1 << (IPV4_BITS - next_prefix);
-        Some((
-            Self { addr: self.addr, prefix: next_prefix },
-            Self { addr: self.addr | bit, prefix: next_prefix },
-        ))
+        Some((Self { addr: self.addr, prefix: next_prefix }, Self { addr: self.addr | bit, prefix: next_prefix }))
     }
 
     /// Broadcast address (last address in the block).
@@ -326,17 +316,23 @@ impl Ipv6Net {
     /// Canonical network address (first address in the block).
     #[inline]
     #[must_use]
-    pub const fn network(self) -> Ipv6Addr { u128_to_ipv6(self.addr) }
+    pub const fn network(self) -> Ipv6Addr {
+        u128_to_ipv6(self.addr)
+    }
 
     /// Subnet mask corresponding to `prefix_len`.
     #[inline]
     #[must_use]
-    pub const fn netmask(self) -> Ipv6Addr { u128_to_ipv6(v6_mask(self.prefix)) }
+    pub const fn netmask(self) -> Ipv6Addr {
+        u128_to_ipv6(v6_mask(self.prefix))
+    }
 
     /// Prefix length in bits.
     #[inline]
     #[must_use]
-    pub const fn prefix_len(self) -> u8 { self.prefix }
+    pub const fn prefix_len(self) -> u8 {
+        self.prefix
+    }
 
     /// Return `true` if `ip` belongs to this prefix.
     #[inline]
@@ -379,21 +375,14 @@ impl Ipv6Net {
         }
         let next_prefix = self.prefix + 1;
         let bit: u128 = 1 << (IPV6_BITS - next_prefix);
-        Some((
-            Self { addr: self.addr, prefix: next_prefix },
-            Self { addr: self.addr | bit, prefix: next_prefix },
-        ))
+        Some((Self { addr: self.addr, prefix: next_prefix }, Self { addr: self.addr | bit, prefix: next_prefix }))
     }
 
     /// Total number of IPv6 addresses in this prefix (saturating at `u128::MAX` for `::/0`).
     #[inline]
     #[must_use]
     pub const fn host_count(self) -> u128 {
-        if self.prefix == 0 {
-            u128::MAX
-        } else {
-            1u128 << (IPV6_BITS - self.prefix)
-        }
+        if self.prefix == 0 { u128::MAX } else { 1u128 << (IPV6_BITS - self.prefix) }
     }
 }
 
@@ -442,11 +431,7 @@ impl IpNet {
         let Some((addr_part, _)) = s.split_once('/') else {
             return Err(CidrError::MissingSlash);
         };
-        if addr_part.contains(':') {
-            Ok(IpNet::V6(Ipv6Net::parse(s)?))
-        } else {
-            Ok(IpNet::V4(Ipv4Net::parse(s)?))
-        }
+        if addr_part.contains(':') { Ok(IpNet::V6(Ipv6Net::parse(s)?)) } else { Ok(IpNet::V4(Ipv4Net::parse(s)?)) }
     }
 
     /// Strictly parse either an IPv4 or IPv6 CIDR prefix, refusing non-zero host bits.
@@ -749,11 +734,7 @@ impl<V, A: Allocator + Copy> PrefixMap<V, A> {
     #[inline]
     #[must_use]
     pub const fn new_in(alloc: A) -> Self {
-        Self {
-            v4: Vec::new_in(alloc),
-            v6: Vec::new_in(alloc),
-            len: 0,
-        }
+        Self { v4: Vec::new_in(alloc), v6: Vec::new_in(alloc), len: 0 }
     }
 }
 
@@ -792,11 +773,7 @@ impl<V, A: Allocator> PrefixMap<V, A> {
         self.longest_match_planted(ip, false)
     }
 
-    fn longest_match_planted(
-        &self,
-        ip: IpAddr,
-        plant_short_override: bool,
-    ) -> Option<(IpNet, &V)> {
+    fn longest_match_planted(&self, ip: IpAddr, plant_short_override: bool) -> Option<(IpNet, &V)> {
         match ip {
             IpAddr::V4(addr) => {
                 let bits = u32::from_be_bytes(addr.octets());
@@ -884,8 +861,8 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
-        CidrError, IpNet, Ipv4Net, Ipv6Net, PrefixMap, is_globally_routable,
-        is_globally_routable_v4, is_globally_routable_v6,
+        CidrError, IpNet, Ipv4Net, Ipv6Net, PrefixMap, is_globally_routable, is_globally_routable_v4,
+        is_globally_routable_v6,
     };
 
     #[test]
@@ -946,10 +923,7 @@ mod tests {
 
         // Strict parsing refusals.
         assert_eq!(Ipv4Net::parse("10.0.0.0"), Err(CidrError::MissingSlash));
-        assert_eq!(
-            Ipv4Net::parse("10.0.0.0/33"),
-            Err(CidrError::PrefixTooLong { prefix: 33, max: 32 })
-        );
+        assert_eq!(Ipv4Net::parse("10.0.0.0/33"), Err(CidrError::PrefixTooLong { prefix: 33, max: 32 }));
         assert_eq!(Ipv4Net::parse("10.0.0.0/08"), Err(CidrError::InvalidPrefixLen));
         assert_eq!(Ipv4Net::parse("10.0.0.0/00"), Err(CidrError::InvalidPrefixLen));
         assert_eq!(Ipv4Net::parse("10.0.0.0/+8"), Err(CidrError::InvalidPrefixLen));
@@ -997,10 +971,7 @@ mod tests {
         assert_eq!(lo.supernet(), Some(net));
         assert_eq!(hi.supernet(), Some(net));
 
-        assert_eq!(
-            Ipv6Net::parse("2001:db8::/129"),
-            Err(CidrError::PrefixTooLong { prefix: 129, max: 128 })
-        );
+        assert_eq!(Ipv6Net::parse("2001:db8::/129"), Err(CidrError::PrefixTooLong { prefix: 129, max: 128 }));
         assert_eq!(Ipv6Net::parse("2001:db8::/032"), Err(CidrError::InvalidPrefixLen));
 
         // IpNet cross-family checks.
@@ -1066,12 +1037,8 @@ mod tests {
         // Unified IpAddr dispatcher.
         assert!(is_globally_routable(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(!is_globally_routable(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
-        assert!(is_globally_routable(IpAddr::V6(Ipv6Addr::new(
-            0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111
-        ))));
-        assert!(!is_globally_routable(IpAddr::V6(Ipv6Addr::new(
-            0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001
-        ))));
+        assert!(is_globally_routable(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111))));
+        assert!(!is_globally_routable(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001))));
     }
 
     fn draw_v4(tape: &Tape) -> Ipv4Addr {
@@ -1087,11 +1054,7 @@ mod tests {
         Ipv6Addr::from(oct)
     }
 
-    fn oracle_insert<A: Allocator>(
-        entries: &mut OwnVec<(IpNet, u32), A>,
-        net: IpNet,
-        val: u32,
-    ) -> Option<u32> {
+    fn oracle_insert<A: Allocator>(entries: &mut OwnVec<(IpNet, u32), A>, net: IpNet, val: u32) -> Option<u32> {
         for (existing_net, existing_val) in entries.as_mut_slice() {
             if *existing_net == net {
                 let old = *existing_val;
@@ -1106,9 +1069,7 @@ mod tests {
     fn oracle_longest_match(entries: &[(IpNet, u32)], ip: IpAddr) -> Option<(IpNet, u32)> {
         let mut best: Option<(IpNet, u32)> = None;
         for &(net, val) in entries {
-            if net.contains_ip(ip)
-                && best.map_or(true, |(cur, _)| net.prefix_len() > cur.prefix_len())
-            {
+            if net.contains_ip(ip) && best.map_or(true, |(cur, _)| net.prefix_len() > cur.prefix_len()) {
                 best = Some((net, val));
             }
         }
@@ -1136,9 +1097,7 @@ mod tests {
                 match Ipv6Net::new(ip, prefix) {
                     Ok(n) => IpNet::V6(n),
                     Err(e) => {
-                        return Err(Broke::Oracle(
-                            format_in!(alloc, "Ipv6Net::new failed: {e}").as_str().into(),
-                        ));
+                        return Err(Broke::Oracle(format_in!(alloc, "Ipv6Net::new failed: {e}").as_str().into()));
                     }
                 }
             } else {
@@ -1147,16 +1106,14 @@ mod tests {
                 match Ipv4Net::new(ip, prefix) {
                     Ok(n) => IpNet::V4(n),
                     Err(e) => {
-                        return Err(Broke::Oracle(
-                            format_in!(alloc, "Ipv4Net::new failed: {e}").as_str().into(),
-                        ));
+                        return Err(Broke::Oracle(format_in!(alloc, "Ipv4Net::new failed: {e}").as_str().into()));
                     }
                 }
             };
 
-            let got_prev = map.insert(net, val).map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "PrefixMap::insert failed: {e}").as_str().into())
-            })?;
+            let got_prev = map
+                .insert(net, val)
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "PrefixMap::insert failed: {e}").as_str().into()))?;
             let exp_prev = oracle_insert(&mut linear, net, val);
             if got_prev != exp_prev {
                 return Err(Broke::Oracle("insert previous value mismatch".into()));
@@ -1180,18 +1137,13 @@ mod tests {
         }
 
         for &ip in queries.as_slice() {
-            let got = map
-                .longest_match_planted(ip, plant_short_override)
-                .map(|(n, &v)| (n, v));
+            let got = map.longest_match_planted(ip, plant_short_override).map(|(n, &v)| (n, v));
             let expected = oracle_longest_match(linear.as_slice(), ip);
             if got != expected {
                 return Err(Broke::Oracle(
-                    format_in!(
-                        alloc,
-                        "longest_match mismatch for {ip}: got {got:?}, expected {expected:?}"
-                    )
-                    .as_str()
-                    .into(),
+                    format_in!(alloc, "longest_match mismatch for {ip}: got {got:?}, expected {expected:?}")
+                        .as_str()
+                        .into(),
                 ));
             }
         }
@@ -1211,12 +1163,8 @@ mod tests {
     fn the_oracle_catches_short_prefix_override() {
         let h = heap();
         let alloc = h.alloc();
-        control(
-            Config::cases(64),
-            false,
-            true,
-            "longest_match mismatch",
-            |tape, plant| run_prefix_map_oracle(tape, plant, alloc),
-        );
+        control(Config::cases(64), false, true, "longest_match mismatch", |tape, plant| {
+            run_prefix_map_oracle(tape, plant, alloc)
+        });
     }
 }

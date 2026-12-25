@@ -30,16 +30,17 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_int::Int;
 use blaze_own::{
-    AllocFailure, Erased, Vec, cap, replace_linear,
+    AllocFailure, Erased, Vec, cap,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
 
 use crate::{
     plan::{BYTE, Counts, DIST_SLOT_CODE, KEY, PART, Planner, Step, distance_slot, length, less_one},
     plant::DeflatePlant,
     tables::{
-        DIST_BASE, DIST_EXTRA, DIST_SYMBOLS, FIXED_DIST_LENS, FIXED_LIT_LENS, LEN_BASE, LEN_CODE,
-        LEN_EXTRA, LIT_SYMBOLS, MIN_MATCH, PRECODE_ORDER, WINDOW, reverse,
+        DIST_BASE, DIST_EXTRA, DIST_SYMBOLS, FIXED_DIST_LENS, FIXED_LIT_LENS, LEN_BASE, LEN_CODE, LEN_EXTRA,
+        LIT_SYMBOLS, MIN_MATCH, PRECODE_ORDER, WINDOW, reverse,
     },
 };
 
@@ -261,7 +262,12 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
         self.process(&[], out, true)
     }
 
-    pub(crate) fn process<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), DeflateError> {
+    pub(crate) fn process<B: Allocator>(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8, B>,
+        last: bool,
+    ) -> Result<(), DeflateError> {
         match self.stream {
             Stream::Open => {}
             Stream::Finished => return Err(DeflateError::Finished),
@@ -279,7 +285,9 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
     fn append<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), AllocFailure> {
         // Bound the tail moved by slide even on a single multi-gigabyte write.
         for chunk in input.chunks(CHUNK) {
-            with alloc = self.storage.handle() { self.data.try_extend_from_slice(chunk)?; }
+            with alloc = self.storage.handle() {
+                self.data.try_extend_from_slice(chunk)?;
+            }
             while self.data.len() - self.pos >= CHUNK + KEY {
                 let limit = self.pos + CHUNK;
                 self.encode(limit, None, out)?;
@@ -297,23 +305,33 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
     }
 
     /// Positions up to `limit` encoded, which are `whole` bytes if the stream has no more and this is its first call.
-    fn encode<B: Allocator>(&mut self, limit: usize, whole: Option<usize>, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
+    fn encode<B: Allocator>(
+        &mut self,
+        limit: usize,
+        whole: Option<usize>,
+        out: &mut Vec<u8, B>,
+    ) -> Result<(), AllocFailure> {
         while self.pos < limit {
             let to = (self.pos + PART).min(limit);
-            let counts = if self.level == Level::Store { None } else { with alloc = self.storage.handle() {
-                if !self.planner.is_ready() {
-                    self.planner.prepare(&self.data, whole)?;
+            let counts = if self.level == Level::Store {
+                None
+            } else {
+                with alloc = self.storage.handle() {
+                    if !self.planner.is_ready() {
+                        self.planner.prepare(&self.data, whole)?;
+                    }
+                    // Two steps for three bytes are the most: a literal, then a match.
+                    self.steps.try_reserve(PART)?;
+                    let (steps, plant) = (&mut self.steps, &self.plant);
+                    let greedy = self.level == Level::Fast;
+                    self.planner.part(&self.data, self.pos, to, self.base, greedy, |step| {
+                        let off =
+                            step >= BYTE && less_one(step) + 1 < WINDOW && plant.has(DeflatePlant::DistanceOffByOne);
+                        steps.push(step - u32::from(off));
+                        Ok(())
+                    })?
                 }
-                // Two steps for three bytes are the most: a literal, then a match.
-                self.steps.try_reserve(PART)?;
-                let (steps, plant) = (&mut self.steps, &self.plant);
-                let greedy = self.level == Level::Fast;
-                self.planner.part(&self.data, self.pos, to, self.base, greedy, |step| {
-                    let off = step >= BYTE && less_one(step) + 1 < WINDOW && plant.has(DeflatePlant::DistanceOffByOne);
-                    steps.push(step - u32::from(off));
-                    Ok(())
-                })?
-            } };
+            };
             let Some(counts) = counts else {
                 self.add_plain(to, out)?;
                 continue;

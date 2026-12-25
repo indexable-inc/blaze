@@ -61,14 +61,12 @@ impl fmt::Display for NoRecord {
                 "the user database could not be asked for uid {uid} (getpwuid_r: {})",
                 std::io::Error::from_raw_os_error(*errno)
             ),
-            NoRecord::TooLong { uid, bytes } => write!(
-                f,
-                "the user database's entry for uid {uid} does not fit in {bytes} bytes (getpwuid_r: ERANGE)"
-            ),
-            NoRecord::Profile { call, code } => write!(
-                f,
-                "Windows named no profile directory for the user this process runs as ({call}: error {code})"
-            ),
+            NoRecord::TooLong { uid, bytes } => {
+                write!(f, "the user database's entry for uid {uid} does not fit in {bytes} bytes (getpwuid_r: ERANGE)")
+            }
+            NoRecord::Profile { call, code } => {
+                write!(f, "Windows named no profile directory for the user this process runs as ({call}: error {code})")
+            }
             NoRecord::Unbuilt { target } => {
                 write!(f, "blaze has no way to ask {target} for its user's home directory")
             }
@@ -87,7 +85,7 @@ pub struct NoHome {
 impl fmt::Display for NoHome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let vars = match VARS {
-            [one] => format!("{one} is"), // alloc: error path
+            [one] => format!("{one} is"),                  // alloc: error path
             many => format!("{} are", many.join(" and ")), // alloc: error path
         };
         write!(f, "no home directory was found: {vars} unset or empty, and {}", self.record)
@@ -179,9 +177,8 @@ mod os {
             // exclusively borrowed for the call; `getpwuid_r` writes the entry into `entry`,
             // its strings into `buffer`, and `&mut entry` or null into `found`, and keeps none
             // of them. `buffer` stays live while we read `entry.pw_dir` below.
-            let said = unsafe {
-                thread::getpwuid_r(uid, &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut found)
-            };
+            let said =
+                unsafe { thread::getpwuid_r(uid, &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut found) };
             match said {
                 0 if found.is_null() => return Err(NoRecord::NoEntry { uid }),
                 0 => {
@@ -248,16 +245,13 @@ mod os {
         let units = len.to_usize();
         // alloc: once per ask, only when no variable names the home
         let mut buffer = Vec::new();
-        buffer.try_reserve_exact(units).map_err(|_| NoRecord::Profile {
-            call: "GetUserProfileDirectoryW",
-            code: ERROR_OUTOFMEMORY,
-        })?;
+        buffer
+            .try_reserve_exact(units)
+            .map_err(|_| NoRecord::Profile { call: "GetUserProfileDirectoryW", code: ERROR_OUTOFMEMORY })?;
         buffer.resize(units, 0u16);
         // SAFETY: `buffer` has `len` units, which the call is told; it writes at most that
         // many, NUL-terminated.
-        if !unsafe { GetUserProfileDirectoryW(token.handle(), buffer.as_mut_ptr(), &raw mut len) }
-            .is_true()
-        {
+        if !unsafe { GetUserProfileDirectoryW(token.handle(), buffer.as_mut_ptr(), &raw mut len) }.is_true() {
             return Err(failed("GetUserProfileDirectoryW"));
         }
         let mut parts = buffer.split(|&it| it == 0);
@@ -283,9 +277,9 @@ mod os {
 mod tests {
     use core::cell::Cell;
 
-    use super::{NoHome, NoRecord, OsString, PathBuf, decide};
     #[cfg(any(unix, windows))]
     use super::record;
+    use super::{NoHome, NoRecord, OsString, PathBuf, decide};
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
         move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(*value))

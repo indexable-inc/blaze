@@ -33,11 +33,7 @@ impl Reference {
 }
 
 fn writer() -> Out {
-    Writer::new(WriterOpts {
-        schema: SchemaHash(blaze_ids::ContentId([0; 32])),
-        alloc: TestHeap,
-        capacity: None,
-    })
+    Writer::new(WriterOpts { schema: SchemaHash(blaze_ids::ContentId([0; 32])), alloc: TestHeap, capacity: None })
 }
 
 #[test]

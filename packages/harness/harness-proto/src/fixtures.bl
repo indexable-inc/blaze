@@ -6,10 +6,10 @@
 //! The files are compiled in (`include_bytes!`), so the test reads no file system and no environment. After a
 //! deliberate schema change the failing test prints each stale fixture's new JSON; write the new files from the
 //! encoder's output by hand (there is no bless switch: rewriting the repository is not the test's to do).
+use crate::OwnedVec;
 use blaze_data::{Map, Value};
 use blaze_own::testing::TestHeap;
 use blaze_own::{BTreeMap, DefaultIn, String};
-use crate::OwnedVec;
 use blaze_text::{PutDisplay, Writes, text_in};
 
 use crate::event::{Body, ContextCall, ContextPart, ContextUse, Detail, Effect, Event, Kind, ModelChoice, PlanWindow};
@@ -69,11 +69,27 @@ const FILES: &[(&str, &[u8], &str)] = &[
     ("event-choice", include_bytes!("../fixtures/event-choice.cbor"), include_str!("../fixtures/event-choice.json")),
     ("event-plan", include_bytes!("../fixtures/event-plan.cbor"), include_str!("../fixtures/event-plan.json")),
     ("event-context", include_bytes!("../fixtures/event-context.cbor"), include_str!("../fixtures/event-context.json")),
-    ("event-context-parts", include_bytes!("../fixtures/event-context-parts.cbor"), include_str!("../fixtures/event-context-parts.json")),
+    (
+        "event-context-parts",
+        include_bytes!("../fixtures/event-context-parts.cbor"),
+        include_str!("../fixtures/event-context-parts.json"),
+    ),
     ("event-block", include_bytes!("../fixtures/event-block.cbor"), include_str!("../fixtures/event-block.json")),
-    ("event-tool-call", include_bytes!("../fixtures/event-tool-call.cbor"), include_str!("../fixtures/event-tool-call.json")),
-    ("event-tool-detail", include_bytes!("../fixtures/event-tool-detail.cbor"), include_str!("../fixtures/event-tool-detail.json")),
-    ("event-turn-end", include_bytes!("../fixtures/event-turn-end.cbor"), include_str!("../fixtures/event-turn-end.json")),
+    (
+        "event-tool-call",
+        include_bytes!("../fixtures/event-tool-call.cbor"),
+        include_str!("../fixtures/event-tool-call.json"),
+    ),
+    (
+        "event-tool-detail",
+        include_bytes!("../fixtures/event-tool-detail.cbor"),
+        include_str!("../fixtures/event-tool-detail.json"),
+    ),
+    (
+        "event-turn-end",
+        include_bytes!("../fixtures/event-turn-end.cbor"),
+        include_str!("../fixtures/event-turn-end.json"),
+    ),
 ];
 
 fn info() -> SessionInfo<TestHeap> {
@@ -135,9 +151,11 @@ fn all() -> Result<[Fixture; FILES.len()], String<TestHeap>> {
         one(
             "up-repl-task",
             &Up::Req(Request::ReplTask {
-                task: map(blaze_data::value!(in H; {"id": "t3", "repl": "r", "status": "done", "started_ms": 1_762_300_000_000u64,
+                task: map(
+                    blaze_data::value!(in H; {"id": "t3", "repl": "r", "status": "done", "started_ms": 1_762_300_000_000u64,
                     "ended_ms": 1_762_300_000_125u64, "value": {"t": "scalar", "type": "number", "v": 0.5},
-                    "effects": [], "neg": -40000i64, "big": 4_294_967_296u64}))?,
+                    "effects": [], "neg": -40000i64, "big": 4_294_967_296u64}),
+                )?,
             }),
         ),
         one("up-resize", &Up::<TestHeap>::Resize { cols: 300, rows: 70 }),
@@ -149,10 +167,15 @@ fn all() -> Result<[Fixture; FILES.len()], String<TestHeap>> {
         one("down-sessions", &Down::Reply(Reply::Sessions { sessions: list([info()]), models })),
         one("down-attached", &Down::Reply(Reply::Attached { info: info() })),
         one("down-ok", &Down::<TestHeap>::Reply(Reply::Ok)),
-        one("down-aside", &Down::Reply(Reply::Aside { text: s("A token named like its entity **does not resolve**.") })),
+        one(
+            "down-aside",
+            &Down::Reply(Reply::Aside { text: s("A token named like its entity **does not resolve**.") }),
+        ),
         one(
             "down-record",
-            &Down::Reply(Reply::Record(map(blaze_data::value!(in H; {"id": "r12", "exit_code": 0u64, "signal": null}))?)),
+            &Down::Reply(Reply::Record(map(
+                blaze_data::value!(in H; {"id": "r12", "exit_code": 0u64, "signal": null}),
+            )?)),
         ),
         one("down-error", &Down::Error { error: s("no session 99") }),
         one("down-changed", &Down::<TestHeap>::Changed { generation: 70_000 }),
@@ -195,8 +218,20 @@ fn all() -> Result<[Fixture; FILES.len()], String<TestHeap>> {
                 ts: 5,
                 body: Body::Plan {
                     windows: list([
-                        PlanWindow { name: s("5h"), used: 0.08, resets_at: Some(1_794_253_800), warn: false, limited: false },
-                        PlanWindow { name: s("week"), used: 0.79, resets_at: Some(1_794_470_400), warn: true, limited: false },
+                        PlanWindow {
+                            name: s("5h"),
+                            used: 0.08,
+                            resets_at: Some(1_794_253_800),
+                            warn: false,
+                            limited: false,
+                        },
+                        PlanWindow {
+                            name: s("week"),
+                            used: 0.79,
+                            resets_at: Some(1_794_470_400),
+                            warn: true,
+                            limited: false,
+                        },
                     ]),
                 },
             },
@@ -209,9 +244,21 @@ fn all() -> Result<[Fixture; FILES.len()], String<TestHeap>> {
                 body: Body::Context(ContextUse {
                     used: 31_289,
                     window: 1_000_000,
-                    last: Some(ContextCall { input: 2, cache_read: 30_000, cache_write: 1_277, output: 10, thinking: Some(0) }),
+                    last: Some(ContextCall {
+                        input: 2,
+                        cache_read: 30_000,
+                        cache_write: 1_277,
+                        output: 10,
+                        thinking: Some(0),
+                    }),
                     parts: list([
-                        ContextPart { id: s("system_prompt"), name: s("System prompt"), tokens: 3_796, of: s(""), estimate: s("") },
+                        ContextPart {
+                            id: s("system_prompt"),
+                            name: s("System prompt"),
+                            tokens: 3_796,
+                            of: s(""),
+                            estimate: s(""),
+                        },
                         ContextPart {
                             id: s("note.tools"),
                             name: s("tools"),
@@ -225,7 +272,10 @@ fn all() -> Result<[Fixture; FILES.len()], String<TestHeap>> {
         ),
         one(
             "event-block",
-            &Event { ts: 5, body: Body::Block { block: s("m:0"), kind: Kind::Thinking, text: s("list them\n\u{2026}") } },
+            &Event {
+                ts: 5,
+                body: Body::Block { block: s("m:0"), kind: Kind::Thinking, text: s("list them\n\u{2026}") },
+            },
         ),
         one(
             "event-tool-call",
@@ -326,7 +376,10 @@ fn session_context_summary_is_optional_and_round_trips() -> Result<(), crate::cb
     let encoded = crate::cbor::encode(&row, H);
     assert!(crate::cbor::decode::<SessionInfo<_>, _>(encoded.as_slice(), H)? == row);
     let value: Value<TestHeap> = Value::from_in(&row, H);
-    assert!(value.get("context") == Some(&blaze_data::value!(in H; {"used": 12000u64, "window": 200000u64, "updated_ms": 42u64})));
+    assert!(
+        value.get("context")
+            == Some(&blaze_data::value!(in H; {"used": 12000u64, "window": 200000u64, "updated_ms": 42u64}))
+    );
     Ok(())
 }
 

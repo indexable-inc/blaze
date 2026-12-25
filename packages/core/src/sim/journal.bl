@@ -299,14 +299,7 @@ impl Disk {
     /// change moves, on the one simulated device, [`SIM_DEV`].
     pub(super) fn meta(&mut self, name: &FileName, len: u64, dir: bool) -> crate::Meta {
         let inode = self.inode_for(name);
-        crate::Meta {
-            len,
-            dir,
-            modified_ns: inode.mtime,
-            changed_ns: inode.ctime,
-            ino: inode.ino,
-            dev: SIM_DEV,
-        }
+        crate::Meta { len, dir, modified_ns: inode.mtime, changed_ns: inode.ctime, ino: inode.ino, dev: SIM_DEV }
     }
 
     /// What `name` is now.
@@ -347,7 +340,8 @@ impl Disk {
         let mut firsts: Vec<&str, Global> = Vec::new_in(Global);
         let under = tree.files.keys().chain(tree.dirs.iter());
         for it in under.filter(|it| Some(*it) != dir.name() && dir.holds(it)) {
-            let rest = it.as_str().get(dir.start()..).ok_or_else(|| crate::IoError(format!("{dir}: invalid path {it}")))?;
+            let rest =
+                it.as_str().get(dir.start()..).ok_or_else(|| crate::IoError(format!("{dir}: invalid path {it}")))?;
             firsts.push(rest.split_once('/').map_or(rest, |(part, _)| part));
         }
         firsts.sort_unstable();
@@ -473,7 +467,8 @@ impl Disk {
         let entry = self.log.last()?;
         let (cursor, caught_up) = (self.cursor(), true);
         // alloc: none, empty vectors, the batch's payload once pushed to.
-        let mut batch = Journaled { files: Vec::new(), lost: Vec::new(), whole: None, itself: false, cursor, caught_up };
+        let mut batch =
+            Journaled { files: Vec::new(), lost: Vec::new(), whole: None, itself: false, cursor, caught_up };
         self.add(dir, entry, &mut batch);
         if dropped {
             batch.files.clear();
@@ -556,8 +551,7 @@ mod tests {
         let mut sim = Sim::new(1, Faults::default());
         sim.change(&name("src/a/one.rs"), b"1");
         sim.change(&name("src/b.rs"), b"2");
-        let (file, dir, top) =
-            (stamp(&mut sim, "src/a/one.rs"), stamp(&mut sim, "src/a"), stamp(&mut sim, "src"));
+        let (file, dir, top) = (stamp(&mut sim, "src/a/one.rs"), stamp(&mut sim, "src/a"), stamp(&mut sim, "src"));
         assert!(file.is_file() && dir.is_dir() && top.is_dir());
         assert_eq!(stamp(&mut sim, "src/none"), Stamp::GONE);
         // A write moves the file's times, not its directory's.
@@ -621,8 +615,7 @@ mod tests {
                 sim.crash();
                 let told = journal(&mut sim, cursor);
                 assert!(told.iter().rev().skip(1).all(|it| !it.caught_up), "{told:?}");
-                let files: Vec<&str> =
-                    told.iter().flat_map(|it| &it.files).map(FileName::as_str).collect();
+                let files: Vec<&str> = told.iter().flat_map(|it| &it.files).map(FileName::as_str).collect();
                 for want in ["src/new", "src/new/a.rs", "src/kept.rs", "src/moved.rs"] {
                     assert!(files.contains(&want), "{want} in {files:?}");
                 }
@@ -735,7 +728,19 @@ mod tests {
     /// told only at its source.
     #[test]
     fn the_oracle_catches_a_root_journal_that_misses_the_roots_own_level() {
-        blaze_sim::control(blaze_sim::Config::cases(4000), RootPlant::None, RootPlant::RootNamesDropped, "not told", drawn_root_history);
-        blaze_sim::control(blaze_sim::Config::cases(4000), RootPlant::None, RootPlant::RenameIntoRootAtSourceOnly, "not told", drawn_root_history);
+        blaze_sim::control(
+            blaze_sim::Config::cases(4000),
+            RootPlant::None,
+            RootPlant::RootNamesDropped,
+            "not told",
+            drawn_root_history,
+        );
+        blaze_sim::control(
+            blaze_sim::Config::cases(4000),
+            RootPlant::None,
+            RootPlant::RenameIntoRootAtSourceOnly,
+            "not told",
+            drawn_root_history,
+        );
     }
 }

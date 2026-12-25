@@ -34,6 +34,7 @@
 //! link the page follows out of itself (`AppDown::Link`) opens in the pane. A lost host's UI views are opened again on
 //! the next link, under new numbers; the pane never picks a UI view as its page.
 use super::*;
+use crate::proto::{self, AppDown, AppUp, H, Reply, Request, owned};
 use harness_mach::iosurface::Surface as IoSurface;
 use harness_mach::{Msg, RecvPort, SendRight, Source};
 use harness_native_render::media::{BrowserSpec, Media, Spec as MediaSpec, browser as mb};
@@ -41,7 +42,6 @@ use harness_native_ui_browser_api::{BrowserFocus, BrowserView};
 use harness_native_ui_input_api::Cursor;
 use harness_native_ui_text_api::Surface;
 use harness_proto::browser::{self as hb, KeyKind, PointerKind, mods};
-use crate::proto::{self, AppDown, AppUp, H, Reply, Request, owned};
 
 /// The host's protocol in the app's protocol allocator ([`crate::proto::H`]).
 type Extension = hb::Extension<H>;
@@ -347,7 +347,9 @@ impl Browser {
         });
         self.conn = match spawned {
             Ok(_) => Conn::Asking(rx),
-            Err(e) => Conn::Failed(format!("Not connected to the harness browser: no thread to ask the daemon on: {e}")),
+            Err(e) => {
+                Conn::Failed(format!("Not connected to the harness browser: no thread to ask the daemon on: {e}"))
+            }
         };
     }
 
@@ -384,7 +386,7 @@ impl Browser {
             alloc,
         );
         let source = Source::on_main_queue(port, handler, alloc)
-        .map_err(|e| format!("draining the app's port on the main queue: {e}"))?;
+            .map_err(|e| format!("draining the app's port on the main queue: {e}"))?;
         // What was asked on an earlier link is answered on that link's port, which is gone: an open still waiting
         // would hold the pane (it opens nothing while one is) forever.
         self.opening.clear();
@@ -529,7 +531,13 @@ impl App {
             let b = &self.browser;
             if s.view == 0 || b.closed.contains_key(&s.view) || (b.listed && !b.views.contains_key(&s.view)) {
                 // Never a UI view: those are the app's own pages, drawn where the app puts them.
-                s.view = b.views.values().filter(|i| !i.ui && !b.closed.contains_key(&i.view)).map(|i| i.view).max().unwrap_or(0);
+                s.view = b
+                    .views
+                    .values()
+                    .filter(|i| !i.ui && !b.closed.contains_key(&i.view))
+                    .map(|i| i.view)
+                    .max()
+                    .unwrap_or(0);
             }
             self.set_web(s);
             self.web_focus_page();
@@ -585,7 +593,9 @@ impl App {
             return crate::open::open(target, false);
         }
         let (line, path) = match target.split_once(':') {
-            Some((n, rest)) if rest.starts_with('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (n.parse::<u32>().ok(), rest),
+            Some((n, rest)) if rest.starts_with('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                (n.parse::<u32>().ok(), rest)
+            }
             Some(_) | None => (None, target),
         };
         if target.starts_with("https://") || target.starts_with("http://") || target.starts_with("file://") {
@@ -806,11 +816,15 @@ impl App {
     /// says `ready` again on the view a new link opens, and gets the state then).
     pub(super) fn ui_post(&mut self, view: u64, msg: &str) {
         if !self.browser.is_ui(view) {
-            eprintln!("harness-native: browser: a post to view {view}, which is not an open UI view, is not sent: {msg}");
+            eprintln!(
+                "harness-native: browser: a post to view {view}, which is not an open UI view, is not sent: {msg}"
+            );
             return;
         }
         if !self.browser.live() {
-            eprintln!("harness-native: browser: a post to UI view {view} is not sent: the harness browser is not linked");
+            eprintln!(
+                "harness-native: browser: a post to UI view {view} is not sent: the harness browser is not linked"
+            );
             return;
         }
         let msg = self.browser.text(msg);
@@ -901,8 +915,10 @@ impl App {
             if inbox.borrow().broke.is_some() {
                 return;
             }
-            if let Err(e) = h.send(proto::encode(&AppUp::Latched { view, generation, slot }, a).as_slice(), &[], alloc) {
-                inbox.borrow_mut().broke = Some(format!("the harness browser's link broke sending latched for view {view}: {e}"));
+            if let Err(e) = h.send(proto::encode(&AppUp::Latched { view, generation, slot }, a).as_slice(), &[], alloc)
+            {
+                inbox.borrow_mut().broke =
+                    Some(format!("the harness browser's link broke sending latched for view {view}: {e}"));
                 wake();
             }
         }));
@@ -961,7 +977,13 @@ impl App {
             return;
         }
         let b = &self.browser;
-        match b.views.values().filter(|i| !i.ui && i.view != view && !b.closed.contains_key(&i.view)).map(|i| i.view).max() {
+        match b
+            .views
+            .values()
+            .filter(|i| !i.ui && i.view != view && !b.closed.contains_key(&i.view))
+            .map(|i| i.view)
+            .max()
+        {
             Some(next) => self.set_web(WebState { view: next, ..s }),
             None => self.web_shut(WebState { view: 0, ..s }),
         }
@@ -1003,7 +1025,14 @@ impl App {
                 b.listed = true;
                 // Whatever the app held that the host no longer lists is gone with it. The host lists a view before it
                 // answers its open (host.rs `open`), so a view just opened is never mistaken for a gone one.
-                let gone: BTreeSet<u64> = b.opened.values().chain(b.popup.iter()).chain(b.watched.iter()).copied().filter(|v| !b.views.contains_key(v)).collect(); // alloc: rarely any
+                let gone: BTreeSet<u64> = b
+                    .opened
+                    .values()
+                    .chain(b.popup.iter())
+                    .chain(b.watched.iter())
+                    .copied()
+                    .filter(|v| !b.views.contains_key(v))
+                    .collect(); // alloc: rarely any
                 b.opened.retain(|_, v| b.views.contains_key(v));
                 if b.popup.is_some_and(|p| !b.views.contains_key(&p)) {
                     b.popup = None;
@@ -1053,7 +1082,9 @@ impl App {
                 Some(p) => {
                     b.cursors.insert(view, p);
                 }
-                None => eprintln!("harness-native: browser: view {view}'s pointer shape {name:?} is not one the app knows"),
+                None => {
+                    eprintln!("harness-native: browser: view {view}'s pointer shape {name:?} is not one the app knows")
+                }
             },
             AppDown::ImeRect { view, x, y, w, h } => {
                 b.ime_rect.insert(view, [x, y, w, h]);
@@ -1187,7 +1218,11 @@ impl App {
         if b.listed && !b.views.contains_key(&view) {
             return format!("The harness browser has no view {view}");
         }
-        if b.media.as_ref().is_some_and(|m| m.borrow().browser_showing(view)) { String::new() } else { "Loading".into() }
+        if b.media.as_ref().is_some_and(|m| m.borrow().browser_showing(view)) {
+            String::new()
+        } else {
+            "Loading".into()
+        }
     }
 
     /// Fill one ui.Browser node, and the card around it when it is one.
@@ -1216,7 +1251,10 @@ impl App {
         if let Some(pic) = v.part("pic") {
             set_if(pic.entity(), Surface { key: view.map_or(0, mb::key), cover: i32::from(!own) });
             let shape = view.and_then(|v| self.browser.cursors.get(&v).copied()).unwrap_or(Pointer::Arrow);
-            set_if(pic.entity(), Cursor { shape: if own || e.has(BrowserFocus::id()) { shape } else { Pointer::Arrow } });
+            set_if(
+                pic.entity(),
+                Cursor { shape: if own || e.has(BrowserFocus::id()) { shape } else { Pointer::Arrow } },
+            );
         }
         let words = self.plate_words(view, src);
         if let Some(t) = v.part("plate").and_then(|p| p.part("text")) {
@@ -1237,9 +1275,10 @@ impl App {
         if let Some(v) = view {
             card.action(&format!("web:show:{v}"));
         }
-        let (title, url, loading) = info.map_or((String::new(), src.to_owned(), view.is_none() && !src.is_empty()), |i| {
-            (if i.title.is_empty() { short(&i.url).to_owned() } else { owned(&i.title) }, owned(&i.url), i.loading)
-        });
+        let (title, url, loading) = info
+            .map_or((String::new(), src.to_owned(), view.is_none() && !src.is_empty()), |i| {
+                (if i.title.is_empty() { short(&i.url).to_owned() } else { owned(&i.title) }, owned(&i.url), i.loading)
+            });
         if let Some(m) = card.part("meta") {
             if let Some(t) = m.part("title") {
                 t.text(&title);
@@ -1273,7 +1312,9 @@ impl App {
                 l.w > 0.0 && px >= l.x && px < l.x + l.w && py >= l.y && py < l.y + reach
             });
             let want = if self.browser.url.is_some() || self.browser.menu || near {
-                view::prefab(self.world.world_ref(), "hn.WebPane").and_then(|p| View::of(p).part("bar")).and_then(|b| b.entity().try_cloned::<&Size>())
+                view::prefab(self.world.world_ref(), "hn.WebPane")
+                    .and_then(|p| View::of(p).part("bar"))
+                    .and_then(|b| b.entity().try_cloned::<&Size>())
             } else {
                 bar.entity().try_cloned::<&Size>().map(|s| Size { h: Sizing::fixed(0.0), ..s })
             };
@@ -1282,9 +1323,13 @@ impl App {
                     bar.set(want);
                 }
             }
-            for (part, glyph) in
-                [("back", BACK_ICON), ("forward", FORWARD_ICON), ("reload", RELOAD_ICON), ("ext", EXT_ICON), ("close", CLOSE_ICON)]
-            {
+            for (part, glyph) in [
+                ("back", BACK_ICON),
+                ("forward", FORWARD_ICON),
+                ("reload", RELOAD_ICON),
+                ("ext", EXT_ICON),
+                ("close", CLOSE_ICON),
+            ] {
                 if let Some(i) = bar.part(part).and_then(|b| b.part("icon")) {
                     i.icon(glyph);
                 }
@@ -1303,7 +1348,8 @@ impl App {
         let Some(holder) = pane.part("menu") else { return };
         let menu = self.browser.menu && s.open;
         let popup = self.browser.popup.filter(|_| s.open);
-        let floats = menu.then_some(("plate", "hn.WebMenu", 0u64)).into_iter().chain(popup.map(|p| ("popup", "hn.WebPopup", p)));
+        let floats =
+            menu.then_some(("plate", "hn.WebMenu", 0u64)).into_iter().chain(popup.map(|p| ("popup", "hn.WebPopup", p)));
         let ext = pane.part("bar").and_then(|b| b.part("ext")).map(|b| b.id());
         let bar = pane.part("bar").map(|b| b.id());
         let rows = self.web_menu_rows();
@@ -1355,7 +1401,12 @@ impl App {
                         Some(_) => (owned(&x.version), format!("web:ext:{}", x.id)),
                         None => ("No popup".to_owned(), String::new()),
                     };
-                    rows.push((if action.is_empty() { "ui.MenuNote" } else { "ui.MenuItem" }, owned(&x.name), about, action));
+                    rows.push((
+                        if action.is_empty() { "ui.MenuNote" } else { "ui.MenuItem" },
+                        owned(&x.name),
+                        about,
+                        action,
+                    ));
                 }
             }
         }
@@ -1527,7 +1578,16 @@ impl App {
         // AppKit's deltas are positive when the content moves down (toward the top of the page); lines are 40 points.
         let k = if ev.precise { 1.0 / z } else { 40.0 };
         let (x, y) = (self.pointer.x - l.x, self.pointer.y - l.y);
-        let ev = hb::Pointer { kind: PointerKind::Wheel, x, y, button: 0, clicks: 0, dx: -ev.dx * k, dy: -ev.dy * k, mods: bits(m, false) };
+        let ev = hb::Pointer {
+            kind: PointerKind::Wheel,
+            x,
+            y,
+            button: 0,
+            clicks: 0,
+            dx: -ev.dx * k,
+            dy: -ev.dy * k,
+            mods: bits(m, false),
+        };
         self.browser.up(&AppUp::Pointer { view, ev });
         true
     }
@@ -1582,10 +1642,14 @@ impl App {
         let release = matches!(k.action, KeyAction::Release);
         let kind = if release { KeyKind::Up } else { KeyKind::Down };
         let chars = self.browser.text(k.text);
-        self.browser.up(&AppUp::Key { view, ev: hb::Key { kind, code: k.code, chars: chars.clone(), unmod: unmod.clone(), mods } });
+        self.browser.up(&AppUp::Key {
+            view,
+            ev: hb::Key { kind, code: k.code, chars: chars.clone(), unmod: unmod.clone(), mods },
+        });
         // What the key typed, as CEF's CHAR events (not for Command or Control chords: those are commands).
         if !release && !k.text.is_empty() && !k.mods.cmd && !k.mods.ctrl {
-            self.browser.up(&AppUp::Key { view, ev: hb::Key { kind: KeyKind::Char, code: k.code, chars, unmod, mods } });
+            self.browser
+                .up(&AppUp::Key { view, ev: hb::Key { kind: KeyKind::Char, code: k.code, chars, unmod, mods } });
         }
         true
     }

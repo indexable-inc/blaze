@@ -101,35 +101,15 @@ impl<'a> Observer<'a> {
         max_events: usize,
         callback: Option<ObserverCallback<'a>>,
     ) -> Self {
-        Self {
-            kind,
-            filter,
-            max_events,
-            dropped_events: 0,
-            records: cap::Vec::new(),
-            callback,
-        }
+        Self { kind, filter, max_events, dropped_events: 0, records: cap::Vec::new(), callback }
     }
 
-    pub(crate) fn dispatch(
-        &mut self,
-        event: Event,
-        wildcard: Entity,
-        any: Entity,
-    ) -> Result<(), EcsError>
+    pub(crate) fn dispatch(&mut self, event: Event, wildcard: Entity, any: Entity) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        if self.kind != event.kind
-            || !event.id.matches_pattern_with_any(self.filter, wildcard, any)
-        {
+        if self.kind != event.kind || !event.id.matches_pattern_with_any(self.filter, wildcard, any) {
             return Ok(());
         }
-        deliver(
-            &mut self.records,
-            self.max_events,
-            &mut self.dropped_events,
-            &mut self.callback,
-            event,
-        )
+        deliver(&mut self.records, self.max_events, &mut self.dropped_events, &mut self.callback, event)
     }
 }
 
@@ -175,11 +155,7 @@ impl<'a> Monitor<'a> {
         }
     }
 
-    pub(crate) fn record_transition(
-        &mut self,
-        entity: Entity,
-        now_matches: bool,
-    ) -> Result<(), EcsError>
+    pub(crate) fn record_transition(&mut self, entity: Entity, now_matches: bool) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
         if self.matched.contains(&entity) == now_matches {
             return Ok(());

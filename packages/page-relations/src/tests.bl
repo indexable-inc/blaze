@@ -37,7 +37,10 @@ fn a_drag_patch_has_the_same_threads_and_transforms_as_a_fresh_drawing() {
     full.clear();
     moving.draw(&mut patch, 1.032, 24, 2, 1175.0, 435.0).unwrap();
     fresh.draw(&mut full, 1.032, 24, 2, 1175.0, 435.0).unwrap();
-    for (attr, prefix, between) in [("d", "watch-line", ""), ("transform", "watch-tag", " style=\"will-change:transform\"")] {
+    for (attr, prefix, between) in [
+        ("d", "watch-line", ""),
+        ("transform", "watch-tag", " style=\"will-change:transform\""),
+    ] {
         let head = std::format!("<template data-attrs=\"{attr}\">");
         let rows = patch.split_once(head.as_str()).unwrap().1.split_once("</template>").unwrap().0;
         let id = std::format!("id=\"{prefix}");
@@ -86,7 +89,7 @@ fn changing_watch_adds_jobs_at_the_top_and_sailors_at_the_bottom() {
         }
     }
     assert!(arriving > 0);
-    for tag in &scene.tags[FIRST+4..FIRST+24] {
+    for tag in &scene.tags[FIRST + 4..FIRST + 24] {
         assert_eq!(tag.y, 435.0 - scene.font * 1.75 - 17.0);
     }
 }
@@ -94,7 +97,7 @@ fn changing_watch_adds_jobs_at_the_top_and_sailors_at_the_bottom() {
 #[test]
 fn each_query_answers_even_without_a_drawing_frame() {
     let scene = Mobile::new();
-    for (query, count) in [(0,24), (1,4), (2,21), (3,18)] {
+    for (query, count) in [(0, 24), (1, 4), (2, 21), (3, 18)] {
         let mut patch = std::string::String::new();
         scene.ask(&mut patch, 24, query).unwrap();
         let answer = std::format!(r##"<template data-target="#relations .says">{count} of 24 sailors"##);
@@ -124,7 +127,7 @@ fn opening_watch() {
     let mut svg = std::string::String::new();
     scene.draw(&mut svg, 0.0, 24, 0, 900.0, 390.0).unwrap();
     assert!(svg.contains("Wren keeps a lookout."));
-    for (query, count) in [(0,24),(1,4),(2,21),(3,18)] {
+    for (query, count) in [(0, 24), (1, 4), (2, 21), (3, 18)] {
         let mut answer = std::string::String::new();
         scene.answer(&mut answer, 24, query).unwrap();
         assert!(answer.starts_with(&std::format!("{count} of 24")));
@@ -137,7 +140,9 @@ fn a_quick_tap_survives_until_the_next_paint() {
     let mut svg = std::string::String::new();
     scene.draw(&mut svg, 0.0, 24, 0, 342.0, 803.0).unwrap();
     let tag = scene.tags[FIRST + 3];
-    for event in [1,2,3] { scene.pointer(event, tag.x, tag.y + 10.0); }
+    for event in [1, 2, 3] {
+        scene.pointer(event, tag.x, tag.y + 10.0);
+    }
     svg.clear();
     scene.draw(&mut svg, 0.0, 24, 0, 342.0, 803.0).unwrap();
     assert!(svg.contains("Kofi checks"));
@@ -204,12 +209,12 @@ fn drag_and_hover_follow_the_same_tag_on_a_phone() {
     let mut svg = std::string::String::new();
     scene.draw(&mut svg, 0.0, 24, 1, 375.0, 773.0).unwrap();
     let ida = scene.tags[FIRST];
-    scene.pointer(1,-20.0,-20.0);
-    assert_eq!(scene.next_effect(),None);
+    scene.pointer(1, -20.0, -20.0);
+    assert_eq!(scene.next_effect(), None);
     scene.pointer(1, ida.x, ida.y + 11.0);
-    assert_eq!(scene.next_effect(),Some((3,0.16,1.3,0.0,0.0)));
+    assert_eq!(scene.next_effect(), Some((3, 0.16, 1.3, 0.0, 0.0)));
     scene.pointer(0, 120.0, 150.0);
-    assert_eq!(scene.next_effect(),None);
+    assert_eq!(scene.next_effect(), None);
     svg.clear();
     scene.draw(&mut svg, 0.02, 24, 1, 375.0, 773.0).unwrap();
     assert!(svg.contains("Ida goes to lead"));

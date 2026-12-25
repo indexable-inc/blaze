@@ -3,29 +3,40 @@
 use super::{Band, Noise, TAU};
 
 #[derive(Clone, Copy)]
-type Bed(
-    level: f64, target: f64, parameter: f64, desired: f64, pan: f64,
-    f: Band, g: Band,
-)
+type Bed(level: f64, target: f64, parameter: f64, desired: f64, pan: f64, f: Band, g: Band)
 
 impl Bed {
-    const ZERO: Self = Self {
-        level: 0.0, target: 0.0, parameter: 0.0, desired: 0.0, pan: 0.0,
-        f: Band::ZERO, g: Band::ZERO,
-    };
+    const ZERO: Self =
+        Self { level: 0.0, target: 0.0, parameter: 0.0, desired: 0.0, pan: 0.0, f: Band::ZERO, g: Band::ZERO };
 }
 
 pub(super) type Beds(
-    channels: [Bed; 8], active: bool, pink: [f64; 3],
-    slow: f64, turn: f64, lap: f64, gust: f64, wash: f64,
-    flutter: f64, cloth_gain: f64, spin_gain: f64,
+    channels: [Bed; 8],
+    active: bool,
+    pink: [f64; 3],
+    slow: f64,
+    turn: f64,
+    lap: f64,
+    gust: f64,
+    wash: f64,
+    flutter: f64,
+    cloth_gain: f64,
+    spin_gain: f64,
 )
 
 impl Beds {
     pub(super) const ZERO: Self = Self {
-        channels: [Bed::ZERO; 8], active: false, pink: [0.0; 3],
-        slow: 0.0, turn: 0.0, lap: 0.0, gust: 0.0, wash: 0.0,
-        flutter: 0.0, cloth_gain: 0.0, spin_gain: 0.0,
+        channels: [Bed::ZERO; 8],
+        active: false,
+        pink: [0.0; 3],
+        slow: 0.0,
+        turn: 0.0,
+        lap: 0.0,
+        gust: 0.0,
+        wash: 0.0,
+        flutter: 0.0,
+        cloth_gain: 0.0,
+        spin_gain: 0.0,
     };
 
     pub(super) fn set(mut self, index: usize, level: f64, parameter: f64, pan: f64) {
@@ -36,7 +47,9 @@ impl Beds {
     }
 
     pub(super) fn hush(mut self) {
-        for bed in &mut self.channels { bed.target = 0.0; }
+        for bed in &mut self.channels {
+            bed.target = 0.0;
+        }
     }
 
     pub(super) fn advance(mut self, sr: f64, ease: f64, lap: f64, mut noise: Noise) -> [Option<(f64, f64, f64)>; 2] {
@@ -48,11 +61,17 @@ impl Beds {
             let speed = if index == 5 { ease * 3.0 } else { ease };
             bed.level += (bed.target - bed.level) * speed;
             bed.parameter += (bed.desired - bed.parameter) * ease;
-            if bed.target == 0.0 && bed.level < 1e-5 { bed.level = 0.0; }
-            if bed.level != 0.0 { self.active = true; }
+            if bed.target == 0.0 && bed.level < 1e-5 {
+                bed.level = 0.0;
+            }
+            if bed.level != 0.0 {
+                self.active = true;
+            }
         }
         let mut bubbles = [None; 2];
-        if !self.active { return bubbles; }
+        if !self.active {
+            return bubbles;
+        }
         let [water, stir, cloth, roll, spin, tear, gale, surf] = &mut self.channels;
         let t = self.slow;
         if gale.level != 0.0 {
@@ -107,7 +126,9 @@ impl Beds {
     }
 
     pub(super) fn sample(mut self, sr: f64, mut noise: Noise) -> f64 {
-        if !self.active { return 0.0; }
+        if !self.active {
+            return 0.0;
+        }
         let w = noise.next();
         let k = &mut self.pink;
         k[0] = 0.99765 * k[0] + w * 0.0990460;
@@ -179,7 +200,9 @@ mod tests {
         beds.hush();
         beds.advance(48000.0, 0.125, 0.5, mut noise);
         assert_eq!(beds.channels[5].level, 0.375 * 0.625);
-        for _ in 0..90 { beds.advance(48000.0, 0.125, 0.5, mut noise); }
+        for _ in 0..90 {
+            beds.advance(48000.0, 0.125, 0.5, mut noise);
+        }
         assert!(!beds.active);
         assert_eq!(beds.sample(48000.0, mut noise), 0.0);
     }

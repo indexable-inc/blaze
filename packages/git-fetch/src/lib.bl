@@ -36,11 +36,11 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
-pub use oid::{Kind, Oid};
 pub use oid::oid_of;
+pub use oid::{Kind, Oid};
 pub use pack::{CacheStats, DeltaWhy, Found, Index, Limits as PackLimits, PackError, PackWhy, PlantedIndex};
-pub use plant::GitFetchPlant;
 pub use pkt::{Lines, Pkt, PktWhy};
+pub use plant::GitFetchPlant;
 pub use protocol::{check_advertisement, fetch as fetch_request, fetched_pack, find_ref, ls_refs};
 pub use tree::{File, Limits as TreeLimits, Mode, TreeError, TreeWhy, files, walk_with};
 

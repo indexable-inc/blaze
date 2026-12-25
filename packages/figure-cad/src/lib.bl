@@ -21,12 +21,12 @@ pub fn gear(g: &mut cad_field::Graph<'_>, body: figure::Body) -> Result<Gear, ca
     let dome = g.difference(shell, bottom)?;
     let cap = cad::Part::new(mut g, cad::PartOpts { name: "Cap", solid: dome })?;
 
-    let handle = g.cylinder(cad_field::CylinderOpts {
-        radius: units::Length::mm(14.0), height: units::Length::mm(280.0), ..
-    })?;
+    let handle =
+        g.cylinder(cad_field::CylinderOpts { radius: units::Length::mm(14.0), height: units::Length::mm(280.0), .. })?;
     let head = g.cuboid(cad_field::BoxOpts {
         size: [units::Length::mm(130.0), units::Length::mm(52.0), units::Length::mm(60.0)],
-        round: units::Length::mm(5.0), ..
+        round: units::Length::mm(5.0),
+        ..
     })?;
     let joint = cad_field::Placement::shift(units::Length::ZERO, units::Length::ZERO, units::Length::mm(150.0));
     let top = g.place(head, joint)?;

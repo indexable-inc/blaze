@@ -716,22 +716,45 @@ fn warranted(stats: &Stats, why: ReadBack) -> Result<CapPoint, CapBroken> {
     match why {
         ReadBack::Pack(e) | ReadBack::Read(e) => match e.why {
             PackWhy::ObjectsOver { count, most } if count == stats.objects && count > most => Ok(CapPoint::ObjectsOver),
-            PackWhy::ObjectOver { size, most } if size > most && stats.sizes.contains(&size) => Ok(CapPoint::ObjectOver),
+            PackWhy::ObjectOver { size, most } if size > most && stats.sizes.contains(&size) => {
+                Ok(CapPoint::ObjectOver)
+            }
             PackWhy::TotalOver { most } if stats.total > most => Ok(CapPoint::TotalOver),
             PackWhy::DepthOver { most } if stats.depth > most => Ok(CapPoint::DeltaDepthOver),
-            PackWhy::Short | PackWhy::Magic | PackWhy::Version { .. } | PackWhy::Checksum
-            | PackWhy::ObjectsOver { .. } | PackWhy::Header | PackWhy::Type { .. } | PackWhy::ObjectOver { .. }
-            | PackWhy::TotalOver { .. } | PackWhy::Inflate(_) | PackWhy::Size { .. } | PackWhy::BaseOffset { .. }
-            | PackWhy::Delta(_) | PackWhy::MissingBase { .. } | PackWhy::DepthOver { .. }
-            | PackWhy::Trailing { .. } | PackWhy::Id { .. } | PackWhy::Alloc(_) => unwarranted,
+            PackWhy::Short
+            | PackWhy::Magic
+            | PackWhy::Version { .. }
+            | PackWhy::Checksum
+            | PackWhy::ObjectsOver { .. }
+            | PackWhy::Header
+            | PackWhy::Type { .. }
+            | PackWhy::ObjectOver { .. }
+            | PackWhy::TotalOver { .. }
+            | PackWhy::Inflate(_)
+            | PackWhy::Size { .. }
+            | PackWhy::BaseOffset { .. }
+            | PackWhy::Delta(_)
+            | PackWhy::MissingBase { .. }
+            | PackWhy::DepthOver { .. }
+            | PackWhy::Trailing { .. }
+            | PackWhy::Id { .. }
+            | PackWhy::Alloc(_) => unwarranted,
         },
         ReadBack::Tree(e) => match e.why {
             TreeWhy::FilesOver { most } if stats.files > most => Ok(CapPoint::FilesOver),
             TreeWhy::PathOver { most } if stats.longest_path > u64::from(most) => Ok(CapPoint::PathOver),
             TreeWhy::DepthOver { most } if stats.dir_depth > most => Ok(CapPoint::TreeDepthOver),
-            TreeWhy::Missing { .. } | TreeWhy::NotKind { .. } | TreeWhy::Commit | TreeWhy::Entry
-            | TreeWhy::Name | TreeWhy::Mode { .. } | TreeWhy::PathOver { .. } | TreeWhy::FilesOver { .. }
-            | TreeWhy::DepthOver { .. } | TreeWhy::Read(_) | TreeWhy::Alloc(_) => unwarranted,
+            TreeWhy::Missing { .. }
+            | TreeWhy::NotKind { .. }
+            | TreeWhy::Commit
+            | TreeWhy::Entry
+            | TreeWhy::Name
+            | TreeWhy::Mode { .. }
+            | TreeWhy::PathOver { .. }
+            | TreeWhy::FilesOver { .. }
+            | TreeWhy::DepthOver { .. }
+            | TreeWhy::Read(_)
+            | TreeWhy::Alloc(_) => unwarranted,
         },
     }
 }
@@ -844,11 +867,8 @@ fn gitlink_submodule_is_reported_with_pinned_oid_and_no_blob() {
     root.extend_from_slice(&oid_of(Kind::Tree, &tree).0);
     let commit = format!("tree {}\n\nm\n", oid_of(Kind::Tree, &root)).into_bytes();
     let commit_oid = oid_of(Kind::Commit, &commit);
-    let objects = vec![
-        (Kind::Tree, tree, How::Whole),
-        (Kind::Tree, root, How::Whole),
-        (Kind::Commit, commit, How::Whole),
-    ];
+    let objects =
+        vec![(Kind::Tree, tree, How::Whole), (Kind::Tree, root, How::Whole), (Kind::Commit, commit, How::Whole)];
     let pack = write_pack(&objects, &[StdVec::new(), StdVec::new(), StdVec::new()], &[false; 3]);
     let mut index = PlantedIndex::new_planted(&pack, PACK, heap(), NoPlant).expect("read");
     let mut seen = StdVec::new();
@@ -1191,10 +1211,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
     // Flipping a bit in a v1 .idx OID table is caught by ObjectDb::new via trailer SHA-1 verification.
     let mut flipped_v1 = idx.clone();
     flipped_v1[1024 + 4] ^= 0x01;
-    assert!(matches!(
-        ObjectDb::new(&[(&flipped_v1, pack_len)], PACK, heap()),
-        Err((_, StoreWhy::Id { .. }))
-    ));
+    assert!(matches!(ObjectDb::new(&[(&flipped_v1, pack_len)], PACK, heap()), Err((_, StoreWhy::Id { .. }))));
 
     // Unsorted OID table with a recomputed valid SHA-1 trailer is rejected by verify_ordering.
     {
@@ -1209,10 +1226,7 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
         let body_len = unsorted.len() - 20;
         let sha = blaze_sha1::digest(&unsorted[..body_len]);
         unsorted[body_len..].copy_from_slice(&sha);
-        assert!(matches!(
-            ObjectDb::new(&[(&unsorted, pack_len)], PACK, heap()),
-            Err((_, StoreWhy::IdxFanout { .. }))
-        ));
+        assert!(matches!(ObjectDb::new(&[(&unsorted, pack_len)], PACK, heap()), Err((_, StoreWhy::IdxFanout { .. }))));
     }
 
     // Valid v2 .idx with unsorted OIDs in the same bucket (and recomputed valid SHA-1 trailer)
@@ -1294,10 +1308,7 @@ fn impossible_count_points_to_the_header() {
     bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
     let trailer = blaze_sha1::digest(&bytes[..12]);
     bytes[12..].copy_from_slice(&trailer);
-    assert!(matches!(
-        Index::new_in(&bytes, PACK, heap()),
-        Err(PackError { at: 8, entry: None, why: PackWhy::Header })
-    ));
+    assert!(matches!(Index::new_in(&bytes, PACK, heap()), Err(PackError { at: 8, entry: None, why: PackWhy::Header })));
 }
 
 #[test]

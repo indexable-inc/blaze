@@ -104,6 +104,9 @@ mod tests {
             package_name("1x").map_err(|error| error.to_string()),
             Err("invalid character `1` in package name: `1x`, the name cannot start with a digit".to_string())
         );
-        assert_eq!(package_name("").map_err(|error| error.to_string()), Err("package name cannot be empty".to_string()));
+        assert_eq!(
+            package_name("").map_err(|error| error.to_string()),
+            Err("package name cannot be empty".to_string())
+        );
     }
 }

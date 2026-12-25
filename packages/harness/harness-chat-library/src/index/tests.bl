@@ -32,7 +32,13 @@ fn refused_search_page_needs_no_allocation_to_report() {
 
 fn document(n: u64, title: &str, text: &str, updated: u64) -> (Source<TestHeap>, Parsed<TestHeap>) {
     let path = || text_in(H, |o| o.str("/sim/claude-").int(n).str(".jsonl"));
-    let source = Source { path: path(), provider: Provider::Claude, modified_ms: updated, len: expect_ok(u64::try_from(text.len())), harness_id: None };
+    let source = Source {
+        path: path(),
+        provider: Provider::Claude,
+        modified_ms: updated,
+        len: expect_ok(u64::try_from(text.len())),
+        harness_id: None,
+    };
     let session = Session {
         key: text_in(H, |o| o.str("claude:chat-").int(n)),
         agent: s("claude"),
@@ -80,19 +86,26 @@ fn exact_identity_and_titles_beat_title_tokens_and_body_bm25() -> Result<(), Ind
     put(&mut index, 2, "cache cleanup", "A short description", 2);
     put(&mut index, 3, "Investigate the cache", "A short description", 3);
     put(&mut index, 4, "Ordinary conversation", "cache cache cache cache cache", 4);
-    assert!(are(keys(&index, "cache").as_slice(), &["claude:chat-1", "claude:chat-2", "claude:chat-3", "claude:chat-4"]));
+    assert!(are(
+        keys(&index, "cache").as_slice(),
+        &["claude:chat-1", "claude:chat-2", "claude:chat-3", "claude:chat-4"]
+    ));
     put(&mut index, 5, "Mentions an identity", "chat-1 chat-1 chat-1", 5);
     assert!(keys(&index, "chat-1").as_slice().first().is_some_and(|key| key.as_str() == "claude:chat-1"));
     assert!(are(keys(&index, "cache cleanup").as_slice(), &["claude:chat-2"]));
     assert!(keys(&index, "nevermentioned").as_slice().is_empty());
     assert!(keys(&index, "").as_slice().first().is_some_and(|key| key.as_str() == "claude:chat-5"));
     assert!(index.search("cache", 0)?.is_empty());
-    let markdown = "## Rendered excerpt\n\nKeep **cache** entries and `code` intact.\n\n- Preserve paragraphs\n- Preserve lists";
+    let markdown =
+        "## Rendered excerpt\n\nKeep **cache** entries and `code` intact.\n\n- Preserve paragraphs\n- Preserve lists";
     put(&mut index, 6, "Preview formatting", markdown, 6);
     for query in ["", "chat-6", "rendered"] {
         let hits = index.search(query, 100)?;
         let hit = hits.iter().find(|h| h.session.chat_id.as_str() == "chat-6");
-        assert!(hit.is_some_and(|h| h.snippet.as_str() == markdown), "all query stages preserve the excerpt's Markdown structure");
+        assert!(
+            hit.is_some_and(|h| h.snippet.as_str() == markdown),
+            "all query stages preserve the excerpt's Markdown structure"
+        );
     }
     Ok(())
 }
@@ -131,10 +144,14 @@ fn provider_renames_patch_search_without_reparsing_unchanged_transcripts() -> Re
     assert!(result.first().is_some_and(|hit| hit.session.effort.as_str() == "max" && hit.session.updated_ms == 3));
     let original = || document(1, "Original title", "conversation body", 1);
     let mut reread = false;
-    let changed = index.refresh_sources(&mut [original().0], |_| {
-        reread = true;
-        Ok(original().1)
-    }, |_, _, _| {})?;
+    let changed = index.refresh_sources(
+        &mut [original().0],
+        |_| {
+            reread = true;
+            Ok(original().1)
+        },
+        |_, _, _| {},
+    )?;
     assert!(!reread && changed == 0, "metadata changes must not reread unchanged transcript bytes");
     assert!(are(keys(&index, "Renamed").as_slice(), &["claude:chat-1"]));
     Ok(())
@@ -230,13 +247,20 @@ fn harness_owns_a_conversation_when_an_external_copy_is_also_indexed() -> Result
     assert!(index.search("", 20)?.first().is_some_and(|hit| hit.session.harness_id == Some(7)));
     let external = || document(1, "External title", "same topic", 90);
     let mut reread = false;
-    let changed = index.refresh_sources(&mut [external().0], |source| {
-        assert!(source.provider == Provider::Claude);
-        reread = true;
-        Ok(external().1)
-    }, |_, _, _| {})?;
+    let changed = index.refresh_sources(
+        &mut [external().0],
+        |source| {
+            assert!(source.provider == Provider::Claude);
+            reread = true;
+            Ok(external().1)
+        },
+        |_, _, _| {},
+    )?;
     assert!(!reread && changed == 0, "the unchanged external source must not be reparsed");
-    assert!(are(keys(&index, "chat-1").as_slice(), &["claude:chat-1"]), "removing the Harness source reveals the external copy");
+    assert!(
+        are(keys(&index, "chat-1").as_slice(), &["claude:chat-1"]),
+        "removing the Harness source reveals the external copy"
+    );
     Ok(())
 }
 
@@ -318,9 +342,13 @@ fn simulate(tape: &Tape, keep_removed_source: bool) -> Result<(), Broken> {
         for query in ["", "topic", "needle0", "needle1", "chat-1"] {
             let actual = expect_ok(index.search(query, 100));
             let reference = expect_ok(fresh.search(query, 100));
-            let same = actual.len() == reference.len() && actual.iter().zip(reference.iter()).all(|(a, r)| a.session == r.session);
+            let same = actual.len() == reference.len()
+                && actual.iter().zip(reference.iter()).all(|(a, r)| a.session == r.session);
             if !same {
-                return Err(Broken { source: revision, what: "the index disagrees with a fresh index of the source snapshot" });
+                return Err(Broken {
+                    source: revision,
+                    what: "the index disagrees with a fresh index of the source snapshot",
+                });
             }
         }
     }

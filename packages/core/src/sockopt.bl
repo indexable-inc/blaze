@@ -485,10 +485,7 @@ pub const SIMULATED_BUFFER: Bytes = Bytes(1 << 18);
 impl Buffers {
     /// The simulation's: the sizes asked, else [`SIMULATED_BUFFER`].
     pub fn simulated(recv: Ask<Bytes>, send: Ask<Bytes>) -> Buffers {
-        Buffers {
-            recv: recv.value().unwrap_or(SIMULATED_BUFFER),
-            send: send.value().unwrap_or(SIMULATED_BUFFER),
-        }
+        Buffers { recv: recv.value().unwrap_or(SIMULATED_BUFFER), send: send.value().unwrap_or(SIMULATED_BUFFER) }
     }
 }
 
@@ -682,7 +679,9 @@ pub fn check_tcp(options: &TcpOptions, side: Side, platform: Platform) -> Result
         Some(KeepAlive::On { idle, interval, probes }) if idle.0 == 0 || interval.0 == 0 || probes == 0 => {
             Some(Why::Form("a keep-alive's idle, interval and probes are each at least 1"))
         }
-        Some(KeepAlive::On { idle, interval, probes }) if idle.0 > INT_MOST || interval.0 > INT_MOST || probes > INT_MOST => {
+        Some(KeepAlive::On { idle, interval, probes })
+            if idle.0 > INT_MOST || interval.0 > INT_MOST || probes > INT_MOST =>
+        {
             Some(Why::Form("a keep-alive's times and probes are each at most 2^31 - 1"))
         }
         Some(KeepAlive::On { .. } | KeepAlive::Off) | None => None,
@@ -692,7 +691,8 @@ pub fn check_tcp(options: &TcpOptions, side: Side, platform: Platform) -> Result
         (Some(FastOpen::Queue(_)), Platform::Macos) => Some(Why::Form("macOS takes no queue length: FastOpen::On")),
         (Some(FastOpen::Queue(0)), _) => Some(Why::Form("a queue of 0 is fast open off: leave the option")),
         (Some(FastOpen::Queue(n)), _) if n > INT_MOST => Some(Why::Form("a queue is at most 2^31 - 1")),
-        (None, _) | (Some(FastOpen::On), Platform::Macos | Platform::Simulated | Platform::Other)
+        (None, _)
+        | (Some(FastOpen::On), Platform::Macos | Platform::Simulated | Platform::Other)
         | (Some(FastOpen::Queue(_)), Platform::Linux | Platform::Simulated | Platform::Other) => None,
     };
     let s = &mut skipped;
@@ -726,10 +726,9 @@ pub fn check_udp(options: &crate::dgram::Options, platform: Platform) -> Result<
             Opt::PathMtu,
             "dgram::Options::dont_fragment sets the path-MTU mode too (IP_PMTUDISC_PROBE on Linux): ask one",
         )),
-        (Some(Pmtu::Do | Pmtu::Dont), Platform::Macos) | (Some(_), Platform::Linux | Platform::Simulated | Platform::Other) => None,
-        (Some(_), Platform::Macos) => {
-            Some(Why::Form("macOS sets only the don't-fragment bit: Pmtu::Do or Pmtu::Dont"))
-        }
+        (Some(Pmtu::Do | Pmtu::Dont), Platform::Macos)
+        | (Some(_), Platform::Linux | Platform::Simulated | Platform::Other) => None,
+        (Some(_), Platform::Macos) => Some(Why::Form("macOS sets only the don't-fragment bit: Pmtu::Do or Pmtu::Dont")),
         (None, _) => None,
     };
     let dscp_conflict = match options.ecn {
@@ -936,10 +935,7 @@ pub(crate) mod native {
             assert!(size_of::<net::ip_mreq>() == size_of::<[u32; 2]>());
             assert!(align_of::<net::ip_mreq>() == align_of::<[u32; 2]>());
         }
-        let pair = [
-            u32::from_ne_bytes(value.group.octets()),
-            u32::from_ne_bytes(value.interface.octets()),
-        ];
+        let pair = [u32::from_ne_bytes(value.group.octets()), u32::from_ne_bytes(value.interface.octets())];
         set_bytes(fd, knob, crate::pod::bytes_of(&pair))
     }
 
@@ -1099,7 +1095,13 @@ pub(crate) mod native {
     /// A listen's fast open (`TCP_FASTOPEN`) set on `fd`, which is listening already, through
     /// `table`, unless `skipped` holds it. XNU's `tcp_ctloutput` refuses it with EINVAL on a
     /// socket not in `TCPS_LISTEN`; Linux takes it either side of listen(2): so it is set after.
-    pub(crate) fn fast_open_in(table: Table, fd: RawFd, v6: bool, options: &TcpOptions, skipped: Skipped) -> io::Result<()> {
+    pub(crate) fn fast_open_in(
+        table: Table,
+        fd: RawFd,
+        v6: bool,
+        options: &TcpOptions,
+        skipped: Skipped,
+    ) -> io::Result<()> {
         if let (Some(fast), false) = (options.fast_open_listen.value(), skipped.contains(Opt::FastOpenListen)) {
             let value = match fast {
                 FastOpen::On => 1,
@@ -1228,14 +1230,24 @@ pub(crate) mod native {
             match knob(Call::MulticastTtl, v6) {
                 Some(k) => set_multicast_u8(raw, k, ttl).map_err(named)?,
                 None if t.multicast_ttl.may_skip() => {}
-                None => return Err(named(io::Error::new(io::ErrorKind::Unsupported, "IP_MULTICAST_TTL: IPv4-only socket option"))),
+                None => {
+                    return Err(named(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "IP_MULTICAST_TTL: IPv4-only socket option",
+                    )))
+                }
             }
         }
         if let (Some(on), true) = (t.multicast_loop.value(), wanted(Opt::MulticastLoop)) {
             match knob(Call::MulticastLoop, v6) {
                 Some(k) => set_multicast_u8(raw, k, u8::from(on)).map_err(named)?,
                 None if t.multicast_loop.may_skip() => {}
-                None => return Err(named(io::Error::new(io::ErrorKind::Unsupported, "IP_MULTICAST_LOOP: IPv4-only socket option"))),
+                None => {
+                    return Err(named(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "IP_MULTICAST_LOOP: IPv4-only socket option",
+                    )))
+                }
             }
         }
         net::bind(Fd::new(raw), &address.storage, address.len)
@@ -1244,7 +1256,12 @@ pub(crate) mod native {
             match knob(Call::MulticastJoin, v6) {
                 Some(k) => set_mreq(raw, k, mreq).map_err(named)?,
                 None if t.multicast_join.may_skip() => {}
-                None => return Err(named(io::Error::new(io::ErrorKind::Unsupported, "IP_ADD_MEMBERSHIP: IPv4-only socket option"))),
+                None => {
+                    return Err(named(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "IP_ADD_MEMBERSHIP: IPv4-only socket option",
+                    )))
+                }
             }
         }
         Ok(UdpSocket::from(fd))
@@ -1274,9 +1291,9 @@ pub(crate) mod native {
         let recv = get_int(fd, knob_in(knob, Call::RecvBuffer, v6)?)?;
         let send = get_int(fd, knob_in(knob, Call::SendBuffer, v6)?)?;
         let bytes = |n: c_int| {
-            u32::try_from(n).map(Bytes).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "negative socket buffer size")
-            })
+            u32::try_from(n)
+                .map(Bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative socket buffer size"))
         };
         Ok(Buffers { recv: bytes(recv)?, send: bytes(send)? })
     }

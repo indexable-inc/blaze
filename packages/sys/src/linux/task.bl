@@ -35,14 +35,10 @@
 //! library state: this crate's system calls, `_exit`. The tree's callers of `libc::fork` and
 //! whether each fits that are in lane N5's report.
 
-use core::mem::{align_of, size_of};
 use core::ffi::CStr;
+use core::mem::{align_of, size_of};
 
-use super::{
-    AtFlags, CWD, Cloned, IoSliceMut, OpenFlags, Statfs, WaitOptions,
-    fs::arg,
-    nr, raw,
-};
+use super::{AtFlags, CWD, Cloned, IoSliceMut, OpenFlags, Statfs, WaitOptions, fs::arg, nr, raw};
 use crate::{Errno, Fd, Path};
 
 /// `SIGCHLD` (asm-generic/signal.h and x86's: 17 on both architectures): the signal a forked
@@ -132,7 +128,14 @@ pub unsafe fn execve_raw(
     // SAFETY: the caller's contract for `path`, `argv`, and `envp`; on success this process's
     // memory is replaced by the new program.
     let result = unsafe {
-        raw::syscall5(nr::EXECVEAT, arg(CWD), path.expose_provenance(), argv.expose_provenance(), envp.expose_provenance(), 0)
+        raw::syscall5(
+            nr::EXECVEAT,
+            arg(CWD),
+            path.expose_provenance(),
+            argv.expose_provenance(),
+            envp.expose_provenance(),
+            0,
+        )
     };
     match raw::check(result) {
         Err(errno) => errno,
@@ -618,8 +621,10 @@ pub fn setxattr(path: Path<'_>, name: &CStr, value: &[u8], flags: XattrFlags) ->
 pub fn removexattr(path: Path<'_>, name: &CStr) -> Result<(), Errno> {
     // SAFETY: `path` and `name` are live NUL-terminated strings the kernel reads and does not
     // keep.
-    raw::check(unsafe { raw::syscall2(nr::REMOVEXATTR, path.as_ptr().expose_provenance(), name.as_ptr().expose_provenance()) })
-        .map(|_| ())
+    raw::check(unsafe {
+        raw::syscall2(nr::REMOVEXATTR, path.as_ptr().expose_provenance(), name.as_ptr().expose_provenance())
+    })
+    .map(|_| ())
 }
 
 /// `fgetxattr(fd, name, into)`: the extended attribute `name` of the open file `fd`, its
@@ -632,7 +637,13 @@ pub fn fgetxattr(fd: Fd, name: &CStr, into: &mut [u8]) -> Result<usize, Errno> {
     // its length it writes at most that many bytes of (none for an empty one); it keeps
     // neither.
     raw::check(unsafe {
-        raw::syscall4(nr::FGETXATTR, arg(fd), name.as_ptr().expose_provenance(), into.as_mut_ptr().expose_provenance(), into.len())
+        raw::syscall4(
+            nr::FGETXATTR,
+            arg(fd),
+            name.as_ptr().expose_provenance(),
+            into.as_mut_ptr().expose_provenance(),
+            into.len(),
+        )
     })
 }
 
@@ -677,7 +688,13 @@ impl FileAdvice {
 pub fn fadvise64(fd: Fd, offset: i64, len: i64, advice: FileAdvice) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
     raw::check(unsafe {
-        raw::syscall4(nr::FADVISE64, arg(fd), usize::from_ne_bytes(offset.to_ne_bytes()), usize::from_ne_bytes(len.to_ne_bytes()), raw::unsigned(advice.raw()))
+        raw::syscall4(
+            nr::FADVISE64,
+            arg(fd),
+            usize::from_ne_bytes(offset.to_ne_bytes()),
+            usize::from_ne_bytes(len.to_ne_bytes()),
+            raw::unsigned(advice.raw()),
+        )
     })
     .map(|_| ())
 }
@@ -779,14 +796,18 @@ impl UnmountFlags {
 /// replaces libc::umount2
 pub fn umount2(target: Path<'_>, flags: UnmountFlags) -> Result<(), Errno> {
     // SAFETY: `target` is a live NUL-terminated string the kernel reads and does not keep.
-    raw::check(unsafe { raw::syscall2(nr::UMOUNT2, target.as_ptr().expose_provenance(), raw::unsigned(flags.bits())) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::UMOUNT2, target.as_ptr().expose_provenance(), raw::unsigned(flags.bits())) })
+        .map(|_| ())
 }
 
 /// `pivot_root(new_root, put_old)`: changes the root mount in the current mount namespace.
 /// replaces libc::SYS_pivot_root
 pub fn pivot_root(new_root: Path<'_>, put_old: Path<'_>) -> Result<(), Errno> {
     // SAFETY: both paths are live NUL-terminated strings read by the kernel and not kept.
-    raw::check(unsafe { raw::syscall2(nr::PIVOT_ROOT, new_root.as_ptr().expose_provenance(), put_old.as_ptr().expose_provenance()) }).map(|_| ())
+    raw::check(unsafe {
+        raw::syscall2(nr::PIVOT_ROOT, new_root.as_ptr().expose_provenance(), put_old.as_ptr().expose_provenance())
+    })
+    .map(|_| ())
 }
 
 // ---- priorities and load ------------------------------------------------------------------
@@ -925,8 +946,8 @@ pub fn ioprio_set(priority: IoPriority) -> Result<(), Errno> {
 
 #[cfg(test)]
 mod ioprio_tests {
-    use crate::test_support::ok;
     use super::{IoClass, IoPriority, ioprio_get, ioprio_set};
+    use crate::test_support::ok;
 
     /// Every word round-trips, the idle class is 3 << 13, and the thread's priority set to
     /// idle reads back idle and is put back exactly.
@@ -1059,9 +1080,7 @@ pub fn sysinfo() -> Result<Sysinfo, Errno> {
 #[blaze::may(panic, alloc)]
 pub fn getcwd(buf: &mut [u8]) -> Result<usize, Errno> {
     // SAFETY: the kernel writes at most buf.len() bytes and retains no pointer.
-    let written = raw::check(unsafe {
-        raw::syscall2(nr::GETCWD, buf.as_mut_ptr().expose_provenance(), buf.len())
-    })?;
+    let written = raw::check(unsafe { raw::syscall2(nr::GETCWD, buf.as_mut_ptr().expose_provenance(), buf.len()) })?;
     // A directory outside the process root can produce "(unreachable)..." on Linux.
     if buf.first() != Some(&b'/') {
         return Err(Errno::NoEnt);

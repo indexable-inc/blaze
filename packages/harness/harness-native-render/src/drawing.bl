@@ -159,7 +159,13 @@ impl<'a> Drawings<'a> {
         } else {
             own
         };
-        self.arts.as_slice().get(index).ok_or("missing drawing for known name")?.as_ref().map(Some).map_err(String::as_str)
+        self.arts
+            .as_slice()
+            .get(index)
+            .ok_or("missing drawing for known name")?
+            .as_ref()
+            .map(Some)
+            .map_err(String::as_str)
     }
 }
 
@@ -188,9 +194,10 @@ impl Art<'_> {
                 return Err(format!("a drawing flattens to more than {MAX_POINTS} points"));
             }
             budget -= rings.iter().map(|r| r.pts.len()).sum::<usize>();
-            if let Some(inst) = layer.fill.and_then(|ink| {
-                PathInst::fill(rings.as_slice(), layer.even_odd, (ink, ink), alpha, &mut d.edges)
-            }) {
+            if let Some(inst) = layer
+                .fill
+                .and_then(|ink| PathInst::fill(rings.as_slice(), layer.even_odd, (ink, ink), alpha, &mut d.edges))
+            {
                 d.path(inst);
             }
             if let Some((ink, w)) = layer.stroke {
@@ -216,7 +223,9 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
     while let Some(at) = rest.find('<') {
         rest = rest.get(at..).ok_or("invalid tag offset")?;
         // A comment, a declaration or a closing tag: past it.
-        if let Some((open, close)) = [("<!--", "-->"), ("<?", "?>"), ("</", ">")].into_iter().find(|(o, _)| rest.starts_with(o)) {
+        if let Some((open, close)) =
+            [("<!--", "-->"), ("<?", "?>"), ("</", ">")].into_iter().find(|(o, _)| rest.starts_with(o))
+        {
             rest = rest.split_once(close).ok_or_else(|| format!("unclosed {open}"))?.1;
             continue;
         }
@@ -229,7 +238,9 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
         let attrs = attrs.get(..n_attrs).ok_or("invalid attribute count")?;
         let attr = |k: &str| attrs.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
         let num = |k: &str| -> Result<f64, String> {
-            attr(k).map_or(Ok(0.0), |v| v.trim().parse::<f64>().map_err(|error| format!("<{name}> {k}=\"{v}\" is not a number: {error}")))
+            attr(k).map_or(Ok(0.0), |v| {
+                v.trim().parse::<f64>().map_err(|error| format!("<{name}> {k}=\"{v}\" is not a number: {error}"))
+            })
         };
         if name == "title" {
             // A title's words are not drawn: past them to its close.
@@ -244,7 +255,11 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
         if name == "svg" {
             let mut v = [0.0f64; 4];
             let mut n = 0usize;
-            for t in attr("viewBox").ok_or("<svg> has no viewBox")?.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|t| !t.is_empty()) {
+            for t in attr("viewBox")
+                .ok_or("<svg> has no viewBox")?
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|t| !t.is_empty())
+            {
                 let x = t.parse::<f64>().map_err(|error| format!("<svg> viewBox has {t:?}, not a number: {error}"))?;
                 if let Some(slot) = v.get_mut(n) {
                     *slot = x;
@@ -282,12 +297,19 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
                 let (rx, ry) = if name == "circle" { (num("r")?, num("r")?) } else { (num("rx")?, num("ry")?) };
                 segs.extend_from_slice(&ellipse(num("cx")?, num("cy")?, rx, ry));
             }
-            "line" => segs.extend_from_slice(&[Seg::Move([num("x1")?, num("y1")?]), Seg::Line([num("x2")?, num("y2")?])]),
+            "line" => {
+                segs.extend_from_slice(&[Seg::Move([num("x1")?, num("y1")?]), Seg::Line([num("x2")?, num("y2")?])])
+            }
             "polyline" | "polygon" => {
                 // The points two at a time; a lone last number is read past, as before.
                 let mut pending = None;
-                for t in attr("points").unwrap_or("").split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|t| !t.is_empty()) {
-                    let v = t.parse::<f64>().map_err(|error| format!("<{name}> points has {t:?}, not a number: {error}"))?;
+                for t in attr("points")
+                    .unwrap_or("")
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .filter(|t| !t.is_empty())
+                {
+                    let v =
+                        t.parse::<f64>().map_err(|error| format!("<{name}> points has {t:?}, not a number: {error}"))?;
                     match pending.take() {
                         None => pending = Some(v),
                         Some(x) => segs.push(if segs.is_empty() { Seg::Move([x, v]) } else { Seg::Line([x, v]) }),
@@ -297,7 +319,11 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
                     segs.push(Seg::Close);
                 }
             }
-            other => return Err(format!("<{other}>: the drawing reader draws path, rect, circle, ellipse, line, polyline and polygon only")),
+            other => {
+                return Err(format!(
+                    "<{other}>: the drawing reader draws path, rect, circle, ellipse, line, polyline and polygon only"
+                ))
+            }
         };
         let opacity = attr("opacity").map(|_| num("opacity")).transpose()?.unwrap_or(1.0);
         let faded = |ink: Option<[f32; 4]>, k: &str| -> Result<Option<[f32; 4]>, String> {
@@ -353,8 +379,13 @@ fn attributes<'s>(mut s: &'s str, out: &mut [(&'s str, &'s str); MAX_ATTRS]) -> 
         let (name, v) = s.split_once('=').ok_or_else(|| format!("attribute {s:?} has no value"))?;
         let name = name.trim();
         let v = v.trim_start();
-        let q = v.chars().next().filter(|c| matches!(c, '"' | '\'')).ok_or_else(|| format!("attribute {name} is not quoted"))?;
-        let (value, rest) = v.strip_prefix(q).and_then(|v| v.split_once(q)).ok_or_else(|| format!("attribute {name} is not closed"))?;
+        let q = v
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\''))
+            .ok_or_else(|| format!("attribute {name} is not quoted"))?;
+        let (value, rest) =
+            v.strip_prefix(q).and_then(|v| v.split_once(q)).ok_or_else(|| format!("attribute {name} is not closed"))?;
         let slot = out.get_mut(n).ok_or_else(|| format!("a tag has more than {MAX_ATTRS} attributes"))?;
         *slot = (name, value);
         n += 1;
@@ -383,7 +414,9 @@ fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
                 let [r, g, b] = h.as_bytes() else { return Err(format!("invalid short colour {v:?}")) };
                 [digit(*r)?, digit(*g)?, digit(*b)?, 1.0]
             }
-            Some(_) | None => return Err(format!("colour {v:?}: the drawing reader reads #rgb, #rrggbb, none, white and black")),
+            Some(_) | None => {
+                return Err(format!("colour {v:?}: the drawing reader reads #rgb, #rrggbb, none, white and black"))
+            }
         },
     }))
 }
@@ -395,7 +428,13 @@ fn rect(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64, out: &mut Scratch<'_, 
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let (r, b) = (x + w, y + h);
     if rx == 0.0 || ry == 0.0 {
-        out.extend_from_slice(&[Seg::Move([x, y]), Seg::Line([r, y]), Seg::Line([r, b]), Seg::Line([x, b]), Seg::Close]);
+        out.extend_from_slice(&[
+            Seg::Move([x, y]),
+            Seg::Line([r, y]),
+            Seg::Line([r, b]),
+            Seg::Line([x, b]),
+            Seg::Close,
+        ]);
         return;
     }
     out.extend_from_slice(&[
@@ -504,11 +543,16 @@ mod tests {
     #[test]
     fn what_it_cannot_draw_is_refused_by_name() {
         let refused = |body: &str| {
-            let svg = blaze_text::text_in(alloc(), |out| out.str(r#"<svg viewBox="0 0 16 16">"#).str(body).str("</svg>"));
+            let svg =
+                blaze_text::text_in(alloc(), |out| out.str(r#"<svg viewBox="0 0 16 16">"#).str(body).str("</svg>"));
             parse(&svg, alloc()).err()
         };
-        assert!(refused(r#"<g clip-path="url(#c)"><path d="M0 0H1V1Z"/></g>"#).is_some_and(|e| e.contains("clip-path")));
-        assert!(refused(r#"<rect width="1" height="1" transform="rotate(90)"/>"#).is_some_and(|e| e.contains("transform")));
+        assert!(
+            refused(r#"<g clip-path="url(#c)"><path d="M0 0H1V1Z"/></g>"#).is_some_and(|e| e.contains("clip-path"))
+        );
+        assert!(
+            refused(r#"<rect width="1" height="1" transform="rotate(90)"/>"#).is_some_and(|e| e.contains("transform"))
+        );
         assert!(refused(r#"<g><path d="M0 0H1V1Z"/></g>"#).is_some_and(|e| e.contains("<g>")));
         assert!(refused(r#"<path d="M0 0H1V1Z" fill="url(#grad)"/>"#).is_some_and(|e| e.contains("url(#grad)")));
         assert!(parse(r#"<path d="M0 0H1V1Z"/>"#, alloc()).is_err_and(|e| e.contains("no <svg>")));
@@ -522,7 +566,10 @@ mod tests {
             let (rings, _) = crate::vector::flatten(segs, |p| p.map(to_f32), 0.001, 100_000, alloc());
             let ring = |pts: &[[f32; 2]]| {
                 let n = pts.len();
-                (0..n).map(|i| f64::from(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1])).sum::<f64>() * 0.5
+                (0..n)
+                    .map(|i| f64::from(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1]))
+                    .sum::<f64>()
+                    * 0.5
             };
             rings.iter().map(|r| ring(r.pts.as_slice())).sum::<f64>().abs()
         };

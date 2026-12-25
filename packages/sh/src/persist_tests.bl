@@ -6,9 +6,9 @@
 //! across a pool of live snapshots, verifying that every snapshot matches its `BTreeMap` / `Vec`
 //! reference model after every operation and that mutating one fork never mutates another.
 
-use core::fmt;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec as StdVec;
+use core::fmt;
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
@@ -141,11 +141,7 @@ fn check_pmap_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
                 count
             };
             if got != models[bi].len() {
-                return Err(Broken::Oracle(PersistBroken::MapLen {
-                    branch: bi,
-                    want: models[bi].len(),
-                    got,
-                }));
+                return Err(Broken::Oracle(PersistBroken::MapLen { branch: bi, want: models[bi].len(), got }));
             }
         }
     }
@@ -179,12 +175,7 @@ fn check_pvec_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
                 let got = vecs[b].pop();
                 let want = models[b].pop();
                 if got != want {
-                    return Err(Broken::Oracle(PersistBroken::VecElem {
-                        branch: b,
-                        idx: models[b].len(),
-                        want,
-                        got,
-                    }));
+                    return Err(Broken::Oracle(PersistBroken::VecElem { branch: b, idx: models[b].len(), want, got }));
                 }
             }
             3 if !models[b].is_empty() => {
@@ -193,12 +184,7 @@ fn check_pvec_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
                 let old_got = vecs[b].set(idx, v);
                 let old_want = Some(core::mem::replace(&mut models[b][idx], v));
                 if old_got != old_want {
-                    return Err(Broken::Oracle(PersistBroken::VecElem {
-                        branch: b,
-                        idx,
-                        want: old_want,
-                        got: old_got,
-                    }));
+                    return Err(Broken::Oracle(PersistBroken::VecElem { branch: b, idx, want: old_want, got: old_got }));
                 }
             }
             _ if vecs.len() < 8 => {
@@ -222,12 +208,7 @@ fn check_pvec_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
             for (idx, &want) in models[bi].iter().enumerate() {
                 let got = vecs[bi].get(idx).copied();
                 if got != Some(want) {
-                    return Err(Broken::Oracle(PersistBroken::VecElem {
-                        branch: bi,
-                        idx,
-                        want: Some(want),
-                        got,
-                    }));
+                    return Err(Broken::Oracle(PersistBroken::VecElem { branch: bi, idx, want: Some(want), got }));
                 }
             }
         }
@@ -239,33 +220,25 @@ fn check_pvec_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
 /// The refinement: persistent `PMap` with O(1) CoW forks matches `BTreeMap` across every branch.
 #[test]
 fn pmap_refines_btreemap_across_forks() {
-    check(Config::cases(256).must_reach(&["forked"]), |tape| {
-        check_pmap_model(tape, PersistPlant::None)
-    });
+    check(Config::cases(256).must_reach(&["forked"]), |tape| check_pmap_model(tape, PersistPlant::None));
 }
 
 /// The control: oracle catches broken CoW isolation on `PMap`.
 #[test]
 fn the_oracle_catches_pmap_fork_leak() {
-    controls(Config::cases(256), |tape, plant: PersistPlant| {
-        check_pmap_model(tape, plant)
-    });
+    controls(Config::cases(256), |tape, plant: PersistPlant| check_pmap_model(tape, plant));
 }
 
 /// The refinement: persistent `PVec` with O(1) CoW forks matches `Vec` across every branch.
 #[test]
 fn pvec_refines_vec_across_forks() {
-    check(Config::cases(256).must_reach(&["forked"]), |tape| {
-        check_pvec_model(tape, PersistPlant::None)
-    });
+    check(Config::cases(256).must_reach(&["forked"]), |tape| check_pvec_model(tape, PersistPlant::None));
 }
 
 /// The control: oracle catches broken CoW isolation on `PVec`.
 #[test]
 fn the_oracle_catches_pvec_fork_leak() {
-    controls(Config::cases(256), |tape, plant: PersistPlant| {
-        check_pvec_model(tape, plant)
-    });
+    controls(Config::cases(256), |tape, plant: PersistPlant| check_pvec_model(tape, plant));
 }
 
 /// Crosses 32 and 1024 trie level boundaries cleanly.

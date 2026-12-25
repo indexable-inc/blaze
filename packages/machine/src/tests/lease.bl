@@ -1,8 +1,8 @@
 //! Kernel provided-buffer ring and linear lease return.
 
 use crate::{
-    BufferRing, DriveError, DriveOpts, LeaseError, LeasePlant, LeasedBuf, Machine, ReturnBuf,
-    RingBufId, RingGroupId, Turn, drive, must_err, must_ok, with_brand,
+    BufferRing, DriveError, DriveOpts, LeaseError, LeasePlant, LeasedBuf, Machine, ReturnBuf, RingBufId, RingGroupId,
+    Turn, drive, must_err, must_ok, with_brand,
 };
 
 #[test]
@@ -37,24 +37,18 @@ impl<'io> Machine for ReturnLeaseMachine<'io> {
 
     fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         match self {
-            ReturnLeaseMachine::Start(lease) => Turn::Ask {
-                request: lease.into_return(),
-                next: ReturnLeaseMachine::Waiting,
-            },
+            ReturnLeaseMachine::Start(lease) => {
+                Turn::Ask { request: lease.into_return(), next: ReturnLeaseMachine::Waiting }
+            }
             ReturnLeaseMachine::Waiting => unreachable!("start called on Waiting state"),
         }
     }
 
-    fn resume(
-        self,
-        answer: Result<(), LeaseError>,
-        _cx: &mut (),
-    ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+    fn resume(self, answer: Result<(), LeaseError>, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         match self {
-            ReturnLeaseMachine::Start(lease) => Turn::Ask {
-                request: lease.into_return(),
-                next: ReturnLeaseMachine::Waiting,
-            },
+            ReturnLeaseMachine::Start(lease) => {
+                Turn::Ask { request: lease.into_return(), next: ReturnLeaseMachine::Waiting }
+            }
             ReturnLeaseMachine::Waiting => match answer {
                 Ok(()) => Turn::Done(()),
                 Err(err) => Turn::Fail(err),
@@ -115,45 +109,25 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
         // Double-return is caught by `release`, and missed by `SkipDoubleReturnCheck` control.
         let ring_id = ring.ring_id();
         let dup1 = LeasedBuf::new_for_ring(ring_id, group, id0, 128, brand);
-        assert_eq!(
-            ring.release(ReturnBuf::new(dup1)),
-            Err(LeaseError::AlreadyReturned { buf_id: id0 })
-        );
+        assert_eq!(ring.release(ReturnBuf::new(dup1)), Err(LeaseError::AlreadyReturned { buf_id: id0 }));
         let dup2 = LeasedBuf::new_for_ring(ring_id, group, id0, 128, brand);
-        assert_eq!(
-            ring.release_with(ReturnBuf::new(dup2), LeasePlant::SkipDoubleReturnCheck),
-            Ok(())
-        );
+        assert_eq!(ring.release_with(ReturnBuf::new(dup2), LeasePlant::SkipDoubleReturnCheck), Ok(()));
 
         // Out-of-range buffer id, mismatched ring group, and foreign ring id are refused.
         let oob = LeasedBuf::new_for_ring(ring_id, group, RingBufId(2), 64, brand);
-        assert_eq!(
-            ring.release(ReturnBuf::new(oob)),
-            Err(LeaseError::InvalidBufId { buf_id: RingBufId(2) })
-        );
+        assert_eq!(ring.release(ReturnBuf::new(oob)), Err(LeaseError::InvalidBufId { buf_id: RingBufId(2) }));
         let wrong_group = LeasedBuf::new_for_ring(ring_id, RingGroupId(9), id0, 64, brand);
-        assert_eq!(
-            ring.release(ReturnBuf::new(wrong_group)),
-            Err(LeaseError::InvalidBufId { buf_id: id0 })
-        );
+        assert_eq!(ring.release(ReturnBuf::new(wrong_group)), Err(LeaseError::InvalidBufId { buf_id: id0 }));
         let mut peer_ring = must_ok(BufferRing::new(group, 2, brand));
         let peer_lease = must_ok(peer_ring.acquire_for_rx(32));
         let peer_id = peer_lease.buf_id();
-        assert_eq!(
-            ring.release(ReturnBuf::new(peer_lease)),
-            Err(LeaseError::InvalidBufId { buf_id: peer_id })
-        );
+        assert_eq!(ring.release(ReturnBuf::new(peer_lease)), Err(LeaseError::InvalidBufId { buf_id: peer_id }));
 
         // Re-acquire the freed slot and return it via `ReturnBuf` as a `Machine` request.
         let b2 = must_ok(ring.acquire_for_rx(96));
         assert_eq!(b2.buf_id(), id0);
         assert_eq!(ring.outstanding(), 2);
-        let driven = drive(
-            &mut ring,
-            &mut (),
-            ReturnLeaseMachine::Start(b2),
-            DriveOpts { max_steps: 4 },
-        );
+        let driven = drive(&mut ring, &mut (), ReturnLeaseMachine::Start(b2), DriveOpts { max_steps: 4 });
         assert_eq!(driven, Ok(()));
         assert_eq!(ring.outstanding(), 1);
 
@@ -164,12 +138,7 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
 
         // A rejected request still owns its lease even before submission.
         let pending = must_ok(ring.acquire_for_rx(96));
-        let rejected = drive(
-            &mut ring,
-            &mut (),
-            ReturnLeaseMachine::Start(pending),
-            DriveOpts { max_steps: 0 },
-        );
+        let rejected = drive(&mut ring, &mut (), ReturnLeaseMachine::Start(pending), DriveOpts { max_steps: 0 });
         assert_eq!(rejected, Err(DriveError::StepBudgetExhausted { max_steps: 0 }));
         assert_eq!(ring.verify_drained(), Ok(()));
     });

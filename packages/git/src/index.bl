@@ -109,7 +109,8 @@ impl<'a> CacheTree<'a> {
     #[inline]
     pub fn name<'b>(&self, index_bytes: &'b [u8], node_idx: u32) -> &'b [u8] {
         let Some(node) = self.nodes.get(crate::index32(node_idx)) else { return &[] };
-        index_bytes.get(crate::index32(node.name_start)..)
+        index_bytes
+            .get(crate::index32(node.name_start)..)
             .and_then(|tail| tail.get(..crate::index32(node.name_len)))
             .unwrap_or_default()
     }
@@ -392,9 +393,7 @@ fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
 
 fn delimited(bytes: &[u8], at: usize, end: usize, delimiter: u8) -> Result<&[u8], GitError> {
     let tail = bytes.get(at..end).ok_or_else(|| err(at, ErrorKind::Malformed))?;
-    memchr(delimiter, tail)
-        .and_then(|len| tail.get(..len))
-        .ok_or_else(|| err(at, ErrorKind::Malformed))
+    memchr(delimiter, tail).and_then(|len| tail.get(..len)).ok_or_else(|| err(at, ErrorKind::Malformed))
 }
 
 fn parse_index_body<'i, 'a>(
@@ -430,7 +429,9 @@ fn parse_index_body<'i, 'a>(
         let uid = be32(bytes, start + 28)?;
         let gid = be32(bytes, start + 32)?;
         let size = be32(bytes, start + 36)?;
-        let oid = Oid(bytes.get(start + 40..end).and_then(crate::read_array)
+        let oid = Oid(bytes
+            .get(start + 40..end)
+            .and_then(crate::read_array)
             .ok_or_else(|| err(start, ErrorKind::Malformed))?);
         let flags = be16(bytes, start + 60)?;
 
@@ -464,11 +465,9 @@ fn parse_index_body<'i, 'a>(
             while byte & 0x80 != 0 {
                 byte = *bytes.get(pos).filter(|_| pos < end).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
                 pos += 1;
-                drop = drop
-                    .checked_add(1)
-                    .and_then(|d| d.checked_mul(128))
-                    .ok_or_else(|| err(pos, ErrorKind::Malformed))?
-                    | u64::from(byte & 0x7f);
+                drop =
+                    drop.checked_add(1).and_then(|d| d.checked_mul(128)).ok_or_else(|| err(pos, ErrorKind::Malformed))?
+                        | u64::from(byte & 0x7f);
             }
             let drop = crate::narrow::<_, usize>(drop, err(at, ErrorKind::Malformed))?;
             let kept = prev_v4.len().checked_sub(drop).ok_or_else(|| err(at, ErrorKind::Malformed))?;
@@ -501,8 +500,7 @@ fn parse_index_body<'i, 'a>(
         };
 
         let paths: &[u8] = if is_v4 { &v4_paths } else { bytes };
-        let path_slice = paths.get(path_start..path_start + path_len)
-            .ok_or_else(|| err(start, ErrorKind::Malformed))?;
+        let path_slice = paths.get(path_start..path_start + path_len).ok_or_else(|| err(start, ErrorKind::Malformed))?;
         let worktree_path = match mode {
             0o040000 if skip_worktree && stage == 0 => {
                 path_slice.strip_suffix(b"/").ok_or_else(|| err(start, ErrorKind::Malformed))?
@@ -600,16 +598,7 @@ fn parse_index_body<'i, 'a>(
         at = data_end;
     }
 
-    Ok(ParsedIndex {
-        raw: bytes,
-        version,
-        is_v4,
-        entries,
-        conflicts,
-        v4_paths,
-        conflicted_count,
-        cache_tree,
-    })
+    Ok(ParsedIndex { raw: bytes, version, is_v4, entries, conflicts, v4_paths, conflicted_count, cache_tree })
 }
 
 /// Parse the recursive `TREE` extension iteratively using an explicit stack (bounded depth).
@@ -652,10 +641,8 @@ fn parse_cache_tree<'a>(
         pos += name.len() + 1;
 
         let counts = delimited(bytes, pos, end, b'\n')?;
-        let counts_str =
-            core::str::from_utf8(counts).map_err(|e| err(pos + e.valid_up_to(), ErrorKind::Malformed))?;
-        let (ec_str, sc_str) =
-            counts_str.split_once(' ').ok_or_else(|| err(pos, ErrorKind::Malformed))?;
+        let counts_str = core::str::from_utf8(counts).map_err(|e| err(pos + e.valid_up_to(), ErrorKind::Malformed))?;
+        let (ec_str, sc_str) = counts_str.split_once(' ').ok_or_else(|| err(pos, ErrorKind::Malformed))?;
         let bad_count = |at, cause: core::num::ParseIntError| {
             use core::num::IntErrorKind;
             let kind = if matches!(cause.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
@@ -667,16 +654,13 @@ fn parse_cache_tree<'a>(
         };
         let entry_count: i32 = ec_str.parse().map_err(|e| bad_count(pos, e))?;
         let subtree_count: u32 = sc_str.parse().map_err(|e| bad_count(pos + ec_str.len() + 1, e))?;
-        if entry_count < -1 || entry_count > count
-            || (nodes.is_empty() && entry_count >= 0 && entry_count != count)
-        {
+        if entry_count < -1 || entry_count > count || (nodes.is_empty() && entry_count >= 0 && entry_count != count) {
             return Err(err(pos, ErrorKind::Malformed));
         }
         pos += counts.len() + 1;
 
         let oid = if entry_count >= 0 {
-            let o = Oid(bytes.get(pos..end).and_then(crate::read_array)
-                .ok_or_else(|| err(pos, ErrorKind::Malformed))?);
+            let o = Oid(bytes.get(pos..end).and_then(crate::read_array).ok_or_else(|| err(pos, ErrorKind::Malformed))?);
             pos += 20;
             Some(o)
         } else {
@@ -695,10 +679,12 @@ fn parse_cache_tree<'a>(
         // Attach to parent if stack is non-empty.
         if let Some((parent_idx, rem, last_child)) = stack.last_mut() {
             if *last_child == u32::MAX {
-                nodes.get_mut(crate::index32(*parent_idx)).ok_or_else(|| err(pos, ErrorKind::Malformed))?
-                    .first_child = my_idx;
+                nodes.get_mut(crate::index32(*parent_idx)).ok_or_else(|| err(pos, ErrorKind::Malformed))?.first_child =
+                    my_idx;
             } else {
-                nodes.get_mut(crate::index32(*last_child)).ok_or_else(|| err(pos, ErrorKind::Malformed))?
+                nodes
+                    .get_mut(crate::index32(*last_child))
+                    .ok_or_else(|| err(pos, ErrorKind::Malformed))?
                     .next_sibling = my_idx;
             }
             *last_child = my_idx;

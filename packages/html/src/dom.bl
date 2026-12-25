@@ -49,11 +49,7 @@ pub type HtmlLimits(
 )
 
 impl HtmlLimits {
-    pub const SHIPPED: Self = Self {
-        max_nodes: 16_384,
-        max_depth: 128,
-        max_attrs_per_tag: 32,
-    };
+    pub const SHIPPED: Self = Self { max_nodes: 16_384, max_depth: 128, max_attrs_per_tag: 32 };
 }
 
 /// Semantic HTML5 tag classification.
@@ -162,10 +158,7 @@ impl Tag {
         for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
             *dst = src.to_ascii_lowercase();
         }
-        let lower = buf
-            .get(..bytes.len())
-            .and_then(|s| core::str::from_utf8(s).ok())
-            .unwrap_or("");
+        let lower = buf.get(..bytes.len()).and_then(|s| core::str::from_utf8(s).ok()).unwrap_or("");
         match lower {
             "html" => Self::Html,
             "head" => Self::Head,
@@ -275,10 +268,7 @@ impl Tag {
 
     /// True for non-visual elements whose subtrees are skipped during document rendering.
     pub const fn is_non_visual(move self) -> bool {
-        matches!(
-            self,
-            Self::Head | Self::Style | Self::Script | Self::Template | Self::Title | Self::Meta | Self::Link
-        )
+        matches!(self, Self::Head | Self::Style | Self::Script | Self::Template | Self::Title | Self::Meta | Self::Link)
     }
 
     /// True for block-level tags that implicitly close an open `<p>`.
@@ -336,22 +326,14 @@ impl Tag {
 /// Decoded HTML attribute stored in [`Document::attrs`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub type Attr(
-    pub name: String,
-    pub value: String,
-)
+pub type Attr(pub name: String, pub value: String)
 
 /// Node payload inside [`Document::nodes`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
 pub type NodeKind {
     Document |
-    Element(
-        tag: Tag,
-        tag_name: String,
-        attr_start: u32,
-        attr_len: u32,
-    ) |
+    Element(tag: Tag, tag_name: String, attr_start: u32, attr_len: u32) |
     Text(String) |
     Comment
 }
@@ -369,20 +351,11 @@ pub type Node(
 
 /// Media attributes borrowed from the selected `<picture>` or `<img>`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub type PictureChoice<'doc>(
-    pub src: &'doc str,
-    pub alt: &'doc str,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-)
+pub type PictureChoice<'doc>(pub src: &'doc str, pub alt: &'doc str, pub width: Option<u32>, pub height: Option<u32>)
 
 /// Arena-allocated HTML5 DOM tree.
 #[blaze::linear]
-pub type Document(
-    pub nodes: Vec<Node>,
-    pub attrs: Vec<Attr>,
-    pub truncated: bool,
-)
+pub type Document(pub nodes: Vec<Node>, pub attrs: Vec<Attr>, pub truncated: bool)
 
 impl<'a> DropWith<Alloc<'a>> for Attr {
     fn drop_with(move self, move alloc: Alloc<'a>) {
@@ -485,8 +458,7 @@ impl Document {
         }
         if let Some(style) = self.attr(id, "style") {
             for decl in style.split(';') {
-                if let Some((_, v)) = decl.split_once(':')
-                    .filter(|(k, _)| k.trim().eq_ignore_ascii_case("text-align"))
+                if let Some((_, v)) = decl.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("text-align"))
                 {
                     let val = v.trim();
                     if val.eq_ignore_ascii_case("center") {
@@ -515,7 +487,9 @@ impl Document {
                 if tag == Tag::Source && matched_src.is_none() {
                     let media = self.attr(cid, "media").unwrap_or("");
                     if media_matches_scheme(media, scheme) {
-                        matched_src = self.attr(cid, "srcset").and_then(first_srcset_url)
+                        matched_src = self
+                            .attr(cid, "srcset")
+                            .and_then(first_srcset_url)
                             .filter(|url| crate::href::safe_href(url) == *url);
                     }
                 } else if tag == Tag::Img && fallback_img.is_none() {
@@ -526,8 +500,7 @@ impl Document {
 
         let img_id = fallback_img;
         let src = matched_src
-            .or_else(|| img_id.and_then(|id| self.attr(id, "src"))
-                .filter(|url| crate::href::safe_href(url) == *url))
+            .or_else(|| img_id.and_then(|id| self.attr(id, "src")).filter(|url| crate::href::safe_href(url) == *url))
             .unwrap_or("");
         if src.is_empty() {
             return None;
@@ -540,9 +513,7 @@ impl Document {
 
     /// Resolve a standalone `<img>` element into [`PictureChoice`].
     pub fn resolve_img(self, move img_id: NodeId) -> Option<PictureChoice<'_>> {
-        let src = self.attr(img_id, "src")
-            .filter(|url| crate::href::safe_href(url) == *url)
-            .unwrap_or("");
+        let src = self.attr(img_id, "src").filter(|url| crate::href::safe_href(url) == *url).unwrap_or("");
         let alt = self.attr(img_id, "alt").unwrap_or("");
         if src.is_empty() && alt.is_empty() {
             return None;
@@ -555,20 +526,21 @@ impl Document {
         })
     }
 
-    fn append_node(mut self, move parent: NodeId, #[blaze::consumes] move kind: NodeKind) -> Result<Option<NodeId>, AllocFailure> using alloc: Alloc<'_> {
+    fn append_node(
+        mut self,
+        move parent: NodeId,
+        #[blaze::consumes] move kind: NodeKind,
+    ) -> Result<Option<NodeId>, AllocFailure> using alloc: Alloc<'_> {
         let Ok(next_idx) = u32::try_from(self.nodes.len()) else {
             kind.drop_with(alloc);
             self.truncated = true;
             return Ok(None);
         };
         let new_id = NodeId(next_idx);
-        crate::push_owned(&mut self.nodes, Node {
-            parent: Some(parent),
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            kind,
-        })?;
+        crate::push_owned(
+            &mut self.nodes,
+            Node { parent: Some(parent), first_child: None, last_child: None, next_sibling: None, kind },
+        )?;
         let prev_last = self.nodes.get(parent.index()).and_then(|p| p.last_child);
         if let Some(prev_id) = prev_last {
             if let Some(prev) = self.nodes.get_mut_at(prev_id.index()) {
@@ -602,13 +574,10 @@ fn parse_html_scoped(
         return Ok(doc);
     }
     let mut doc = LinearGuard::new(move doc, |d| d.drop_with(alloc));
-    crate::push_owned(&mut doc.nodes, Node {
-        parent: None,
-        first_child: None,
-        last_child: None,
-        next_sibling: None,
-        kind: NodeKind::Document,
-    })?;
+    crate::push_owned(
+        &mut doc.nodes,
+        Node { parent: None, first_child: None, last_child: None, next_sibling: None, kind: NodeKind::Document },
+    )?;
     let mut open = LinearGuard::new(BrandedVec::<(NodeId, Tag)>::new(), |v| v.free(cx));
     open.try_push(cx, (NodeId::ROOT, Tag::Html)).map_err(|e| e.why)?;
 
@@ -649,8 +618,8 @@ fn parse_html_scoped(
                 // Flattening would expose descendants of non-visual elements as siblings.
                 // HTML ignores a trailing slash on hidden containers and RCDATA elements.
                 // Keep their contents inside the element even for e.g. `<script/>`.
-                let opens = !tag.is_void()
-                    && (!self_closing || tag.is_non_visual() || name.eq_ignore_ascii_case("textarea"));
+                let opens =
+                    !tag.is_void() && (!self_closing || tag.is_non_visual() || name.eq_ignore_ascii_case("textarea"));
                 if opens && self_closing {
                     tok.enter_text_mode(name);
                 }
@@ -661,7 +630,8 @@ fn parse_html_scoped(
                     break;
                 }
                 let attrs = LinearGuard::new(move attrs, |v| v.drop_with(alloc));
-                let (Ok(attr_start), Ok(attr_count)) = (u32::try_from(doc.attrs.len()), u32::try_from(attrs.len())) else {
+                let (Ok(attr_start), Ok(attr_count)) = (u32::try_from(doc.attrs.len()), u32::try_from(attrs.len()))
+                else {
                     doc.truncated = true;
                     break;
                 };
@@ -676,10 +646,9 @@ fn parse_html_scoped(
                 tag_name.as_mut_str().make_ascii_lowercase();
 
                 let parent = open.last().map_or(NodeId::ROOT, |&(id, _)| id);
-                let Some(new_id) = doc.append_node(
-                    parent,
-                    NodeKind::Element { tag, tag_name, attr_start, attr_len: attr_count },
-                )? else {
+                let Some(new_id) =
+                    doc.append_node(parent, NodeKind::Element { tag, tag_name, attr_start, attr_len: attr_count })?
+                else {
                     break;
                 };
                 if opens {
@@ -738,10 +707,11 @@ fn apply_implicit_closes(open: &mut BrandedVec<'_, (NodeId, Tag)>, move incoming
     if incoming.closes_p() && matches!(open.last(), Some(&(_, Tag::P))) {
         let _ = open.pop();
     }
-    if matches!((incoming, open.last()),
+    if matches!(
+        (incoming, open.last()),
         (Tag::Li, Some(&(_, Tag::Li)))
-        | (Tag::Dt | Tag::Dd, Some(&(_, Tag::Dt | Tag::Dd)))
-        | (Tag::Td | Tag::Th, Some(&(_, Tag::Td | Tag::Th)))
+            | (Tag::Dt | Tag::Dd, Some(&(_, Tag::Dt | Tag::Dd)))
+            | (Tag::Td | Tag::Th, Some(&(_, Tag::Td | Tag::Th)))
     ) {
         let _ = open.pop();
     } else if incoming == Tag::Tr {
@@ -749,9 +719,7 @@ fn apply_implicit_closes(open: &mut BrandedVec<'_, (NodeId, Tag)>, move incoming
             let _ = open.pop();
         }
     } else if matches!(incoming, Tag::Thead | Tag::Tbody | Tag::Tfoot) {
-        while let Some(&(_, Tag::Td | Tag::Th | Tag::Tr | Tag::Thead | Tag::Tbody | Tag::Tfoot)) =
-            open.last()
-        {
+        while let Some(&(_, Tag::Td | Tag::Th | Tag::Tr | Tag::Thead | Tag::Tbody | Tag::Tfoot)) = open.last() {
             let _ = open.pop();
         }
     }
@@ -762,10 +730,8 @@ fn media_matches_scheme(media: &str, move scheme: ColorScheme) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let has_dark = contains_ascii_ci(trimmed, "prefers-color-scheme")
-        && contains_ascii_ci(trimmed, "dark");
-    let has_light = contains_ascii_ci(trimmed, "prefers-color-scheme")
-        && contains_ascii_ci(trimmed, "light");
+    let has_dark = contains_ascii_ci(trimmed, "prefers-color-scheme") && contains_ascii_ci(trimmed, "dark");
+    let has_light = contains_ascii_ci(trimmed, "prefers-color-scheme") && contains_ascii_ci(trimmed, "light");
     match scheme {
         ColorScheme::Dark => has_dark || !has_light,
         ColorScheme::Light => has_light || !has_dark,

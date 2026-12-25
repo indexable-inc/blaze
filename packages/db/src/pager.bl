@@ -19,11 +19,17 @@
 
 use core::alloc::Allocator;
 
-use blaze_int::Int;
-use blaze_own::{Alloc, Erased, cap::{SmallVec, Vec}};
-use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_digest::Blake3;
-use blaze_storage::{BLOCK_SIZE, BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, BlockVol, IoBatch, Lba, StorageError};
+use blaze_int::Int;
+use blaze_own::planted::{NoPlant, Planted, Plants};
+use blaze_own::{
+    Alloc, Erased,
+    cap::{SmallVec, Vec},
+};
+use blaze_storage::{
+    BLOCK_SIZE, BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, BlockVol, IoBatch, Lba,
+    StorageError,
+};
 pub use blaze_storage::{BlockIoDriver, ReadOnlySnapshot, SnapId, TimeTravelVolume};
 
 use crate::bytes::{copy_into, page_tag, read_u64_or_zero};
@@ -109,16 +115,10 @@ impl PageRef {
         if bytes.len() < Self::LEN {
             return Err(DbError::CorruptPage { page: 0, reason: "truncated page reference" });
         }
-        let reference = Self {
-            pba: read_u64_or_zero(bytes, 0),
-            txg: read_u64_or_zero(bytes, 8),
-            tag: read_u64_or_zero(bytes, 16),
-        };
+        let reference =
+            Self { pba: read_u64_or_zero(bytes, 0), txg: read_u64_or_zero(bytes, 8), tag: read_u64_or_zero(bytes, 16) };
         if reference != Self::EMPTY && (reference.pba < 2 || reference.txg == 0) {
-            return Err(DbError::CorruptPage {
-                page: reference.pba,
-                reason: "invalid page reference",
-            });
+            return Err(DbError::CorruptPage { page: reference.pba, reason: "invalid page reference" });
         }
         Ok(reference)
     }
@@ -203,27 +203,18 @@ impl<'a> CompleteFrame<'a> {
         let txg = read_u64_or_zero(raw, 16);
         let trailer_txg = read_u64_or_zero(raw, 4060);
         if txg != trailer_txg {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "torn superblock txg",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "torn superblock txg" });
         }
 
         let stored_digest = raw.get(128..160).unwrap_or(&[]);
         let trailer_digest = raw.get(4068..4096).unwrap_or(&[]);
         if stored_digest.get(0..28) != Some(trailer_digest) {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "torn superblock digest mirror",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "torn superblock digest mirror" });
         }
         // Slot zero starts blank. Its first prefix write may stop before
         // reaching the generation, leaving both mirrors entirely zero.
         if txg == 0 && raw.get(16..).is_some_and(|tail| tail.iter().all(|&byte| byte == 0)) {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "unwritten superblock frame",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "unwritten superblock frame" });
         }
         Ok(Self { lba: expected_lba, txg, block })
     }
@@ -233,41 +224,25 @@ impl<'a> CompleteFrame<'a> {
         let raw = block.as_bytes();
         // Matching mirrors alone cannot authenticate the header. A bad
         // checksum here must stop recovery even if the other slot is valid.
-        let prefix = raw.get(..128).ok_or(DbError::CorruptSuperblock {
-            lba: expected_lba,
-            reason: "truncated superblock header",
-        })?;
+        let prefix = raw
+            .get(..128)
+            .ok_or(DbError::CorruptSuperblock { lba: expected_lba, reason: "truncated superblock header" })?;
         if raw.get(128..160) != Some(superblock_digest(prefix).as_slice()) {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "superblock BLAKE3 checksum mismatch",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "superblock BLAKE3 checksum mismatch" });
         }
         if raw.get(..8) != Some(SUPERBLOCK_MAGIC.as_slice()) {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "invalid superblock magic",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "invalid superblock magic" });
         }
         if raw.get(4052..4060) != Some(SUPERBLOCK_TRAILER_MAGIC.as_slice()) {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "invalid superblock trailer magic",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "invalid superblock trailer magic" });
         }
         // The v2 digest ends before this reserved gap. Encoders always zero it.
         if !raw.get(160..4052).is_some_and(|gap| gap.iter().all(|&byte| byte == 0)) {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "nonzero superblock padding",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "nonzero superblock padding" });
         }
         let version = read_u64_or_zero(raw, 8);
         if version != SUPERBLOCK_VERSION {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "unsupported superblock version",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "unsupported superblock version" });
         }
         let lba_self = read_u64_or_zero(raw, 120);
         if txg == 0 || lba_self != expected_lba || (txg & 1) != expected_lba {
@@ -300,10 +275,7 @@ impl<'a> CompleteFrame<'a> {
             || catalog_root_pba.pba >= next_page
             || catalog_root_pba.pba == free_bitmap_pba.pba
         {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "catalog_root_pba out of range",
-            });
+            return Err(DbError::CorruptSuperblock { lba: expected_lba, reason: "catalog_root_pba out of range" });
         }
 
         Ok(VerifiedSuperblock(Superblock {
@@ -332,8 +304,7 @@ fn encode_bitmap_page(pba: u64, txg: u64, bits: &[u8]) -> (PageRef, Block4K) {
     write_u64_le(raw, 8, pba);
     write_u64_le(raw, 16, txg);
     let copy_len = bits.len().min(BITMAP_DATA_BYTES);
-    if let (Some(dst), Some(src)) =
-        (raw.get_mut(BITMAP_HEADER_LEN..BITMAP_HEADER_LEN + copy_len), bits.get(..copy_len))
+    if let (Some(dst), Some(src)) = (raw.get_mut(BITMAP_HEADER_LEN..BITMAP_HEADER_LEN + copy_len), bits.get(..copy_len))
     {
         dst.copy_from_slice(src);
     }
@@ -361,10 +332,7 @@ fn decode_bitmap_page(expected: PageRef, block: &Block4K) -> Result<&[u8], DbErr
     let stored_tag = read_u64_or_zero(raw, 24);
     let trailer_tag = read_u64_or_zero(raw, 4088);
     if stored_tag != trailer_tag {
-        return Err(DbError::CorruptPage {
-            page: expected_pba,
-            reason: "torn bitmap checksum mirror",
-        });
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "torn bitmap checksum mirror" });
     }
     let actual_tag = page_tag(
         BM_HASH_DOMAIN,
@@ -372,10 +340,7 @@ fn decode_bitmap_page(expected: PageRef, block: &Block4K) -> Result<&[u8], DbErr
         raw.get(BITMAP_HEADER_LEN..BITMAP_HEADER_LEN + BITMAP_DATA_BYTES).unwrap_or(&[]),
     );
     if stored_tag != actual_tag {
-        return Err(DbError::CorruptPage {
-            page: expected_pba,
-            reason: "bitmap BLAKE3 checksum mismatch",
-        });
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "bitmap BLAKE3 checksum mismatch" });
     }
     raw.get(BITMAP_HEADER_LEN..BITMAP_HEADER_LEN + BITMAP_DATA_BYTES)
         .ok_or(DbError::CorruptPage { page: expected_pba, reason: "truncated bitmap" })
@@ -504,8 +469,8 @@ pub enum PagerCommitPhase {
 // the exact candidate header authorized by the preceding operation.
 mod durability {
     use super::{
-        Allocator, Block4K, BlockDriver, BlockVol, COMMIT_BATCH_CAP, DbError, Int, IoBatch,
-        Lba, MAX_BITMAP_BLOCKS, PagerPlant, Planted, PreparedPagerCommit, StorageError, Superblock,
+        Allocator, Block4K, BlockDriver, BlockVol, COMMIT_BATCH_CAP, DbError, Int, IoBatch, Lba, MAX_BITMAP_BLOCKS,
+        PagerPlant, Planted, PreparedPagerCommit, StorageError, Superblock,
     };
 
     #[must_use]
@@ -564,10 +529,7 @@ mod durability {
     }
 
     impl WrittenSuperblock {
-        pub(super) fn sync(
-            self,
-            driver: &mut impl BlockDriver,
-        ) -> Result<CommittedGeneration, DbError> {
+        pub(super) fn sync(self, driver: &mut impl BlockDriver) -> Result<CommittedGeneration, DbError> {
             driver.execute_sync(BlockVol::<MAX_BITMAP_BLOCKS>::grant_for_host().sync())?;
             Ok(CommittedGeneration(self.0))
         }
@@ -600,10 +562,7 @@ mod durability {
             }
             let done = driver.execute_batch(vol.submit_batch(&batch), &mut slots)?;
             if usize::from(done.completed) != chunk.len() {
-                return Err(DbError::ShortBatchWrite {
-                    expected: chunk.len(),
-                    completed: done.completed,
-                });
+                return Err(DbError::ShortBatchWrite { expected: chunk.len(), completed: done.completed });
             }
             *pages_written = pages_written.saturating_add(chunk.len().widen_to::<u64>());
         }
@@ -838,12 +797,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     }
 
     /// Opens an existing volume with a custom bounded clock cache size.
-    pub fn open_with_cache(
-        mut driver: D,
-        read_only: bool,
-        cache_slots: usize,
-        alloc: A,
-    ) -> Result<Self, DbError> {
+    pub fn open_with_cache(mut driver: D, read_only: bool, cache_slots: usize, alloc: A) -> Result<Self, DbError> {
         let capacity = driver.capacity_blocks();
         if capacity < MIN_VOLUME_BLOCKS {
             return Err(DbError::VolumeTooSmall { capacity, min_blocks: MIN_VOLUME_BLOCKS });
@@ -884,10 +838,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
                 // Neither the recorded volume nor the allocation high-water
                 // mark can shrink across a CoW publication.
                 if newer.page_count < older.page_count || newer.next_page < older.next_page {
-                    return Err(DbError::CorruptSuperblock {
-                        lba: newer.txg & 1,
-                        reason: "regressing volume bounds",
-                    });
+                    return Err(DbError::CorruptSuperblock { lba: newer.txg & 1, reason: "regressing volume bounds" });
                 }
                 (selected, Some(older.free_bitmap_pba.pba))
             }
@@ -923,10 +874,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         }
         for pba in [0, 1, chosen.free_bitmap_pba.pba, chosen.catalog_root_pba.pba] {
             if !bitmap_is_set(committed_bitmap, pba) {
-                return Err(DbError::CorruptPage {
-                    page: pba,
-                    reason: "committed metadata marked free",
-                });
+                return Err(DbError::CorruptPage { page: pba, reason: "committed metadata marked free" });
             }
         }
         let mut buffers = PagerBuffers::new(alloc, cache_slots, committed_bitmap)?;
@@ -957,14 +905,10 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             return false;
         }
         let mut blk = Block4K::ZERO;
-        if driver.read_block(Lba(0), &mut blk).is_ok()
-            && Superblock::verify_and_decode(0, &blk).is_ok()
-        {
+        if driver.read_block(Lba(0), &mut blk).is_ok() && Superblock::verify_and_decode(0, &blk).is_ok() {
             return true;
         }
-        if driver.read_block(Lba(1), &mut blk).is_ok()
-            && Superblock::verify_and_decode(1, &blk).is_ok()
-        {
+        if driver.read_block(Lba(1), &mut blk).is_ok() && Superblock::verify_and_decode(1, &blk).is_ok() {
             return true;
         }
         false
@@ -974,10 +918,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     /// alone do not rule out a damaged database or data from another format.
     pub fn is_uninitialized(driver: &D) -> Result<bool, DbError> {
         if driver.capacity_blocks() < MIN_VOLUME_BLOCKS {
-            return Err(DbError::VolumeTooSmall {
-                capacity: driver.capacity_blocks(),
-                min_blocks: MIN_VOLUME_BLOCKS,
-            });
+            return Err(DbError::VolumeTooSmall { capacity: driver.capacity_blocks(), min_blocks: MIN_VOLUME_BLOCKS });
         }
         let mut block = Block4K::ZERO;
         for pba in 0..driver.capacity_blocks() {
@@ -1000,11 +941,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     #[inline]
     #[must_use]
     pub const fn active_txg(&self) -> u64 {
-        if self.is_in_tx() {
-            self.committed_sb.txg + 1
-        } else {
-            self.committed_sb.txg
-        }
+        if self.is_in_tx() { self.committed_sb.txg + 1 } else { self.committed_sb.txg }
     }
 
     /// Effective usable blocks, including newly available space on a grown volume.
@@ -1024,22 +961,14 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     #[inline]
     #[must_use]
     pub const fn catalog_root_pba(&self) -> PageRef {
-        if self.is_in_tx() {
-            self.tx_catalog_root
-        } else {
-            self.committed_sb.catalog_root_pba
-        }
+        if self.is_in_tx() { self.tx_catalog_root } else { self.committed_sb.catalog_root_pba }
     }
 
     /// Effective schema hash (tentative inside an active transaction, committed otherwise).
     #[inline]
     #[must_use]
     pub const fn schema_hash(&self) -> [u8; 32] {
-        if self.is_in_tx() {
-            self.tx_schema_hash
-        } else {
-            self.committed_sb.schema_hash
-        }
+        if self.is_in_tx() { self.tx_schema_hash } else { self.committed_sb.schema_hash }
     }
 
     /// Read-only view of the transaction and any frozen commit plan.
@@ -1193,7 +1122,9 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         if self.buffers.tx_slots.is_empty() {
             let len = self.capacity.truncate_to::<usize>();
             let heap = Erased::new(self.buffers.alloc);
-            with alloc = heap.handle() { self.buffers.tx_slots.try_resize(len, TX_UNUSED)?; }
+            with alloc = heap.handle() {
+                self.buffers.tx_slots.try_resize(len, TX_UNUSED)?;
+            }
         } else {
             self.buffers.tx_slots.as_mut_slice().fill(TX_UNUSED);
         }
@@ -1210,11 +1141,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     }
 
     /// Updates the tentative catalog root reference and schema hash inside an active transaction.
-    pub(crate) fn set_catalog_root(
-        &mut self,
-        root_pba: PageRef,
-        schema_hash: [u8; 32],
-    ) -> Result<(), DbError> {
+    pub(crate) fn set_catalog_root(&mut self, root_pba: PageRef, schema_hash: [u8; 32]) -> Result<(), DbError> {
         self.require_active()?;
         self.tx_catalog_root = root_pba;
         self.tx_schema_hash = schema_hash;
@@ -1229,7 +1156,10 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         self.require_active()?;
         let pba = find_free_pba(self.buffers.working_bitmap.as_slice(), self.tx_first_free, self.capacity)
             .ok_or(DbError::OutOfSpace { needed: 1, capacity: self.capacity })?;
-        *self.buffers.tx_slots.get_mut(pba.truncate_to::<usize>())
+        *self
+            .buffers
+            .tx_slots
+            .get_mut(pba.truncate_to::<usize>())
             .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })? = TX_RESERVED;
         self.tx_first_free = pba + 1;
         set_bitmap_bit(&mut self.buffers.working_bitmap, pba);
@@ -1255,21 +1185,21 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         }
         // A free PBA could be allocated again in this transaction. Queuing it for
         // trim would then clear a live bit and discard the newly published page.
-        if pba == self.committed_sb.free_bitmap_pba.pba
-            || !bitmap_is_set(self.buffers.working_bitmap.as_slice(), pba)
-        {
+        if pba == self.committed_sb.free_bitmap_pba.pba || !bitmap_is_set(self.buffers.working_bitmap.as_slice(), pba) {
             return Err(DbError::CorruptPage { page: pba, reason: "retiring bitmap or free page" });
         }
         let idx = pba.truncate_to::<usize>();
-        let current = self.buffers.tx_slots.get_mut(idx)
-            .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?;
+        let current =
+            self.buffers.tx_slots.get_mut(idx).ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?;
         match *current {
             TX_RETIRED => {
                 return Err(DbError::CorruptPage { page: pba, reason: "page already retired" });
             }
             TX_UNUSED => {
                 let heap = Erased::new(self.buffers.alloc);
-                with alloc = heap.handle() { self.buffers.tx_retired.try_push(pba)?; }
+                with alloc = heap.handle() {
+                    self.buffers.tx_retired.try_push(pba)?;
+                }
                 *current = TX_RETIRED;
                 return Ok(());
             }
@@ -1281,13 +1211,16 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
                 }
                 self.buffers.dirty_pages.remove_swap(pos);
                 if let Some((moved, _)) = self.buffers.dirty_pages.get(pos) {
-                    *self.buffers.tx_slots.get_mut((*moved).truncate_to::<usize>())
+                    *self
+                        .buffers
+                        .tx_slots
+                        .get_mut((*moved).truncate_to::<usize>())
                         .ok_or(DbError::PageOutOfRange { page: *moved, capacity: self.capacity })? = slot;
                 }
             }
         }
-        *self.buffers.tx_slots.get_mut(idx)
-            .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })? = TX_UNUSED;
+        *self.buffers.tx_slots.get_mut(idx).ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })? =
+            TX_UNUSED;
         clear_bitmap_bit(&mut self.buffers.working_bitmap, pba);
         self.tx_first_free = self.tx_first_free.min(pba);
         Ok(())
@@ -1314,21 +1247,19 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         }
         page.verify_header(&block)?;
         if page.txg != self.active_txg() {
-            return Err(DbError::CorruptGeneration {
-                page: pba,
-                expected: self.active_txg(),
-                actual: page.txg,
-            });
+            return Err(DbError::CorruptGeneration { page: pba, expected: self.active_txg(), actual: page.txg });
         }
         let idx = pba.truncate_to::<usize>();
-        let current = self.buffers.tx_slots.get_mut(idx)
-            .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?;
+        let current =
+            self.buffers.tx_slots.get_mut(idx).ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?;
         if *current != TX_RESERVED {
             return Err(DbError::CorruptPage { page: pba, reason: "page already staged" });
         }
         let slot = u16::try_from(self.buffers.dirty_pages.len())?;
         let heap = Erased::new(self.buffers.alloc);
-        with alloc = heap.handle() { self.buffers.dirty_pages.try_push((pba, block))?; }
+        with alloc = heap.handle() {
+            self.buffers.dirty_pages.try_push((pba, block))?;
+        }
         *current = slot;
         Ok(())
     }
@@ -1346,8 +1277,13 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         // Retired committed pages stay allocated until publication for rollback,
         // but may no longer be copied into a new path in this transaction.
         let slot = if self.is_in_tx() {
-            Some(*self.buffers.tx_slots.get(pba.truncate_to::<usize>())
-                .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?)
+            Some(
+                *self
+                    .buffers
+                    .tx_slots
+                    .get(pba.truncate_to::<usize>())
+                    .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?,
+            )
         } else {
             None
         };
@@ -1356,7 +1292,10 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         }
         if !committed {
             let slot = slot.ok_or(DbError::CorruptPage { page: pba, reason: "free page" })?;
-            let (_, image) = self.buffers.dirty_pages.get(usize::from(slot))
+            let (_, image) = self
+                .buffers
+                .dirty_pages
+                .get(usize::from(slot))
                 .ok_or(DbError::CorruptPage { page: pba, reason: "free or unstaged page" })?;
             expected.verify_header(image)?;
             return Ok(Some(image));
@@ -1395,11 +1334,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
 
     /// Discards all uncommitted writes and allocations in O(dirty_pages).
     pub fn rollback_tx(&mut self) -> Result<(), DbError> {
-        if self.rollback_if_possible() {
-            Ok(())
-        } else {
-            self.require_active()
-        }
+        if self.rollback_if_possible() { Ok(()) } else { self.require_active() }
     }
 
     pub(crate) fn rollback_if_possible(&mut self) -> bool {
@@ -1467,10 +1402,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             }
             let root = self.tx_catalog_root;
             if root != PageRef::EMPTY {
-                if root.pba < 2
-                    || root.pba >= self.capacity
-                    || !bitmap_is_set(next_bitmap.as_slice(), root.pba)
-                {
+                if root.pba < 2 || root.pba >= self.capacity || !bitmap_is_set(next_bitmap.as_slice(), root.pba) {
                     return Err(DbError::CorruptCatalog { reason: "catalog root is not a live page" });
                 }
                 if root != self.committed_sb.catalog_root_pba {
@@ -1484,8 +1416,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             }
             set_bitmap_bit(next_bitmap, new_bm_pba);
 
-            let (free_bitmap_pba, bm_block) =
-                encode_bitmap_page(new_bm_pba, new_txg, next_bitmap.as_slice());
+            let (free_bitmap_pba, bm_block) = encode_bitmap_page(new_bm_pba, new_txg, next_bitmap.as_slice());
 
             let pages_to_write = &mut plan.pages_to_write;
             pages_to_write.try_reserve_exact(self.buffers.dirty_pages.len() + 1)?;
@@ -1508,17 +1439,12 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
     }
 
     /// Executes one phase of a [`PreparedPagerCommit`], returning the next phase.
-    pub fn step_commit_phase<P: Planted<PagerPlant>>(
-        &mut self,
-        plant: P,
-    ) -> Result<PagerCommitPhase, DbError> {
+    pub fn step_commit_phase<P: Planted<PagerPlant>>(&mut self, plant: P) -> Result<PagerCommitPhase, DbError> {
         self.tx_state.prepared_mut()?;
         // Park the pager in a fail-closed state while moving the receipt out.
         // A failed data phase leaves only disposable CoW images. Once publication
         // starts, even a failed write may have installed a complete new slot.
-        let TxState::Publishing(mut prepared) =
-            core::mem::replace(&mut self.tx_state, TxState::ReopenRequired)
-        else {
+        let TxState::Publishing(mut prepared) = core::mem::replace(&mut self.tx_state, TxState::ReopenRequired) else {
             return Err(DbError::ReopenRequired);
         };
         let progress = core::mem::replace(&mut prepared.progress, Publication::DirtyDataPages);
@@ -1554,12 +1480,8 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
                     self.buffers.cache.insert(pba, blk);
                 }
                 self.committed_sb = committed.install();
-                self.buffers.committed_bitmap
-                    .as_mut_slice()
-                    .copy_from_slice(prepared.next_bitmap.as_slice());
-                self.buffers.working_bitmap
-                    .as_mut_slice()
-                    .copy_from_slice(prepared.next_bitmap.as_slice());
+                self.buffers.committed_bitmap.as_mut_slice().copy_from_slice(prepared.next_bitmap.as_slice());
+                self.buffers.working_bitmap.as_mut_slice().copy_from_slice(prepared.next_bitmap.as_slice());
                 self.buffers.dirty_pages.clear();
                 self.buffers.tx_retired.clear();
                 self.tx_catalog_root = self.committed_sb.catalog_root_pba;
@@ -1692,18 +1614,16 @@ fn write_u64_le(dst: &mut [u8], off: usize, v: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BITMAP_DATA_BYTES, DriverRef, MAX_BITMAP_BLOCKS, PageRef, Pager, Superblock,
-        encode_bitmap_page, set_bitmap_bit,
+        BITMAP_DATA_BYTES, DriverRef, MAX_BITMAP_BLOCKS, PageRef, Pager, Superblock, encode_bitmap_page, set_bitmap_bit,
     };
+    use crate::{DbError, must_ok};
     use blaze_own::testing::TestHeap;
     use blaze_storage::{BLOCK_SIZE, Block4K, Lba, SimBlockVol};
-    use crate::{DbError, must_ok};
 
     #[test]
     fn clock_tags_track_images_through_replacement_and_invalidation() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager =
-            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 2, TestHeap), "format");
+        let mut pager = must_ok(Pager::format_with_cache(DriverRef(&mut disk), 2, TestHeap), "format");
         let cache = &mut pager.buffers.cache;
         let high = MAX_BITMAP_BLOCKS - 1;
         let a = Block4K([1; BLOCK_SIZE]);
@@ -1726,11 +1646,9 @@ mod tests {
     #[test]
     fn committed_page_cannot_be_retired_twice() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager =
-            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
+        let mut pager = must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         must_ok(pager.begin_tx(), "begin");
-        let root =
-            must_ok(crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b"), "insert").root_pba;
+        let root = must_ok(crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b"), "insert").root_pba;
         must_ok(pager.commit_tx(), "commit");
         must_ok(pager.begin_tx(), "begin");
         must_ok(pager.retire_page(root.pba), "retire");
@@ -1745,8 +1663,7 @@ mod tests {
     #[test]
     fn authenticated_successor_cannot_shrink_volume_or_high_water_mark() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager =
-            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
+        let mut pager = must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let first = pager.committed_superblock();
         must_ok(pager.begin_tx(), "begin");
         must_ok(pager.commit_tx(), "commit");
@@ -1768,8 +1685,7 @@ mod tests {
     #[test]
     fn authenticated_successor_cannot_keep_trimmed_bitmap_live() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager =
-            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
+        let mut pager = must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let retired = pager.committed_superblock().free_bitmap_pba.pba;
         must_ok(pager.begin_tx(), "begin");
         must_ok(pager.commit_tx(), "commit");
@@ -1793,16 +1709,13 @@ mod tests {
     #[test]
     fn lazy_tree_roots_must_own_a_live_page() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager =
-            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
+        let mut pager = must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         assert!(pager.require_live(pager.committed_superblock().free_bitmap_pba).is_err());
         must_ok(pager.begin_tx(), "begin");
-        let (catalog, _) =
-            must_ok(crate::Catalog::empty(TestHeap).save(&mut pager, PageRef::EMPTY), "catalog");
+        let (catalog, _) = must_ok(crate::Catalog::empty(TestHeap).save(&mut pager, PageRef::EMPTY), "catalog");
         assert_ne!(catalog, PageRef::EMPTY);
         assert!(pager.require_live(catalog).is_err());
-        let root =
-            must_ok(crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b"), "insert").root_pba;
+        let root = must_ok(crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b"), "insert").root_pba;
         must_ok(pager.require_live(root), "staged");
         must_ok(pager.commit_tx(), "commit");
         must_ok(pager.begin_tx(), "begin");
@@ -1818,8 +1731,7 @@ mod tests {
     #[test]
     fn superblock_rejects_unhashed_padding() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let pager =
-            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
+        let pager = must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let sb = pager.committed_superblock();
         for offset in [160, 4051] {
             let mut block = sb.encode();
@@ -1834,8 +1746,7 @@ mod tests {
     #[test]
     fn reject_nonconsecutive_authenticated_slots() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let pager =
-            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
+        let pager = must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let mut stale_pair = pager.committed_superblock();
         drop(pager);
         stale_pair.txg = 4;
@@ -1851,8 +1762,7 @@ mod tests {
     #[test]
     fn only_torn_frames_allow_previous_generation_recovery() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let pager =
-            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
+        let pager = must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let mut bad = pager.committed_superblock();
         drop(pager);
         bad.txg = 2; // Checksummed successor still points at the generation-one bitmap.
@@ -1876,8 +1786,7 @@ mod tests {
         block.as_bytes_mut()[4095] ^= 1;
         must_ok(disk.write_unsynced(Lba(0), &block).map_err(DbError::from), "tear");
         must_ok(disk.sync_platter().map_err(DbError::from), "sync");
-        let old =
-            must_ok(Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap), "recover");
+        let old = must_ok(Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap), "recover");
         assert_eq!(old.committed_txg(), 1);
     }
 }

@@ -25,9 +25,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
     let tone_gh_closed = fill(w, "tone_gh_closed");
     let radius_control = var_f32(w, "radius_control");
 
-    m.child("look")
-        .set(tone_ink_muted)
-        .set(shape(radius_control, 4.0, 0.0, 0.0));
+    m.child("look").set(tone_ink_muted).set(shape(radius_control, 4.0, 0.0, 0.0));
     m.child("rest").set(tone_clear);
     m.child("meta").set(tone_ink_muted);
     m.child("hover").set(tone_wash);
@@ -36,22 +34,13 @@ pub(crate) fn build(w: WorldRef<'_>) {
     let _live = m.child("live");
 
     let marks = m.child("marks");
-    let success = marks
-        .child("success")
-        .set(inline_glyph("\u{f444}"))
-        .set(tone_gh_ci_success);
+    let success = marks.child("success").set(inline_glyph("\u{f444}")).set(tone_gh_ci_success);
     success.child("card").set(inline_glyph("\u{f42e}"));
 
-    let failure = marks
-        .child("failure")
-        .set(inline_glyph("\u{f444}"))
-        .set(tone_gh_ci_failure);
+    let failure = marks.child("failure").set(inline_glyph("\u{f444}")).set(tone_gh_ci_failure);
     failure.child("card").set(inline_glyph("\u{f467}"));
 
-    let pending = marks
-        .child("pending")
-        .set(inline_glyph("\u{f444}"))
-        .set(tone_gh_ci_pending);
+    let pending = marks.child("pending").set(inline_glyph("\u{f444}")).set(tone_gh_ci_pending);
     pending.child("card").set(inline_glyph("\u{f444}"));
 
     let path = m.child("Path").set(InlineRef {
@@ -62,12 +51,9 @@ pub(crate) fn build(w: WorldRef<'_>) {
         feed: ScriptString::from("fs"),
         ..InlineRef::default()
     });
-    path.child("folder")
-        .set(InlineRef { file_icon: true, folder: true, ..InlineRef::default() });
-    path.child("file")
-        .set(InlineRef { file_icon: true, ..InlineRef::default() });
-    path.child("unknown")
-        .set(InlineRef { file_icon: true, ..InlineRef::default() });
+    path.child("folder").set(InlineRef { file_icon: true, folder: true, ..InlineRef::default() });
+    path.child("file").set(InlineRef { file_icon: true, ..InlineRef::default() });
+    path.child("unknown").set(InlineRef { file_icon: true, ..InlineRef::default() });
 
     m.child("Cite").set(InlineRef {
         target: ScriptString::from("loc"),
@@ -85,15 +71,9 @@ pub(crate) fn build(w: WorldRef<'_>) {
         feed: ScriptString::from("fs"),
         ..InlineRef::default()
     });
-    file_ref
-        .child("folder")
-        .set(InlineRef { file_icon: true, folder: true, ..InlineRef::default() });
-    file_ref
-        .child("file")
-        .set(InlineRef { file_icon: true, ..InlineRef::default() });
-    file_ref
-        .child("unknown")
-        .set(InlineRef { file_icon: true, ..InlineRef::default() });
+    file_ref.child("folder").set(InlineRef { file_icon: true, folder: true, ..InlineRef::default() });
+    file_ref.child("file").set(InlineRef { file_icon: true, ..InlineRef::default() });
+    file_ref.child("unknown").set(InlineRef { file_icon: true, ..InlineRef::default() });
 
     m.child("Symbol").set(InlineRef {
         target: ScriptString::from("loc"),
@@ -113,9 +93,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         feed: ScriptString::from("page"),
         ..InlineRef::default()
     });
-    link.child("unknown")
-        .set(inline_glyph("\u{eb01}"))
-        .set(tone_ink_muted);
+    link.child("unknown").set(inline_glyph("\u{eb01}")).set(tone_ink_muted);
 
     let pr = m.child("PR").set(InlineRef {
         target: ScriptString::from(""),

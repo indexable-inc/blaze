@@ -199,7 +199,9 @@ impl Parser {
                         }
                         // Both ESC and CSI entry clear the parameter buffers. A lone ESC
                         // uses ground_char so that the next feed can continue it.
-                        if byte == 0x1B && let Some(remaining) = tail.strip_prefix(b"[") {
+                        if byte == 0x1B
+                            && let Some(remaining) = tail.strip_prefix(b"[")
+                        {
                             self.clear();
                             self.state = State::CsiEntry;
                             rest = self.csi_bytes(remaining, sink);
@@ -209,7 +211,9 @@ impl Parser {
                     } else {
                         if !self.utf8.pending() {
                             let n = sink.print_utf8(rest);
-                            if n != 0 && let Some(remaining) = rest.get(n..) {
+                            if n != 0
+                                && let Some(remaining) = rest.get(n..)
+                            {
                                 rest = remaining;
                                 continue;
                             }
@@ -232,16 +236,9 @@ impl Parser {
                     }
                     self.sequence_byte(byte, sink);
                 }
-                State::Escape
-                | State::EscapeIntermediate
-                | State::CsiIntermediate
-                | State::CsiIgnore
-                | State::DcsEntry
-                | State::DcsParam
-                | State::DcsIntermediate
-                | State::DcsPassthrough
-                | State::DcsIgnore
-                | State::OscString => {
+                State::Escape | State::EscapeIntermediate | State::CsiIntermediate | State::CsiIgnore
+                | State::DcsEntry | State::DcsParam | State::DcsIntermediate | State::DcsPassthrough
+                | State::DcsIgnore | State::OscString => {
                     self.sequence_byte(byte, sink);
                 }
             }
@@ -268,7 +265,9 @@ impl Parser {
             rest = tail;
         }
         self.utf8 = decoder;
-        if n != 0 && let Some(run) = chars.get(..n) {
+        if n != 0
+            && let Some(run) = chars.get(..n)
+        {
             sink.print_chars(run);
         }
         rest
@@ -292,8 +291,7 @@ impl Parser {
         let (next, act) = transition(self.state, b);
         // A C1 SOS, PM or APC starts a fresh string even inside another such
         // string. Otherwise the two payloads reach the sink as one command.
-        let change = next != self.state
-            || (self.state == State::SosPmApcString && matches!(b, 0x98 | 0x9E | 0x9F));
+        let change = next != self.state || (self.state == State::SosPmApcString && matches!(b, 0x98 | 0x9E | 0x9F));
         if change {
             self.exit(b, sink);
         }
@@ -306,9 +304,7 @@ impl Parser {
 
     fn exit(&mut self, b: u8, sink: &mut impl Sink) {
         match self.state {
-            State::OscString => {
-                sink.osc_end(if b == 0x07 { Terminator::Bel } else { Terminator::St })
-            }
+            State::OscString => sink.osc_end(if b == 0x07 { Terminator::Bel } else { Terminator::St }),
             State::DcsPassthrough => {
                 if self.dcs_hooked {
                     self.dcs_hooked = false;
@@ -316,16 +312,8 @@ impl Parser {
                 }
             }
             State::SosPmApcString => sink.apc_end(),
-            State::Ground
-            | State::Escape
-            | State::EscapeIntermediate
-            | State::CsiEntry
-            | State::CsiIntermediate
-            | State::CsiParam
-            | State::CsiIgnore
-            | State::DcsEntry
-            | State::DcsParam
-            | State::DcsIntermediate
+            State::Ground | State::Escape | State::EscapeIntermediate | State::CsiEntry | State::CsiIntermediate
+            | State::CsiParam | State::CsiIgnore | State::DcsEntry | State::DcsParam | State::DcsIntermediate
             | State::DcsIgnore => {}
         }
     }
@@ -379,10 +367,7 @@ impl Parser {
             Act::Param => {
                 self.read_params(&[b]);
             }
-            Act::EscDispatch => sink.esc(&Esc {
-                intermediates: self.intermediate_bytes(),
-                final_byte: b,
-            }),
+            Act::EscDispatch => sink.esc(&Esc { intermediates: self.intermediate_bytes(), final_byte: b }),
             Act::CsiDispatch => self.csi(b, sink),
             Act::Put => {
                 if self.dcs_hooked {
@@ -435,9 +420,13 @@ impl Parser {
         let mut started = self.acc_started;
         let mut count = self.n_params;
         while let Some((&b, tail)) = rest.split_first() {
-            if !(b'0'..=b';').contains(&b) { break; }
+            if !(b'0'..=b';').contains(&b) {
+                break;
+            }
             rest = tail;
-            if usize::from(count) >= MAX_PARAMS { continue; }
+            if usize::from(count) >= MAX_PARAMS {
+                continue;
+            }
             if b <= b'9' {
                 let next = u32::from(acc) * 10 + u32::from(b - b'0');
                 acc = u16::try_from(next).unwrap_or(u16::MAX);
@@ -537,9 +526,7 @@ fn own(state: State, b: u8) -> Option<(State, Act)> {
             0x50 => (S::DcsEntry, Act::None),
             0x5B => (S::CsiEntry, Act::None),
             0x5D => (S::OscString, Act::None),
-            0x30..=0x4F | 0x51..=0x57 | 0x59 | 0x5A | 0x5C | 0x60..=0x7E => {
-                (S::Ground, Act::EscDispatch)
-            }
+            0x30..=0x4F | 0x51..=0x57 | 0x59 | 0x5A | 0x5C | 0x60..=0x7E => (S::Ground, Act::EscDispatch),
             _ => return None,
         },
         S::EscapeIntermediate => match b {

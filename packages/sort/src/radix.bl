@@ -214,12 +214,7 @@ impl<E: Copy> Drop for Scatter<E> {
 /// computation `key(e).byte(at)` (including `RadixKey::byte`) must return the
 /// same digit for a value and all its copies. Each run then receives exactly
 /// as many keys as counted, keeping every write inside `scratch` or `v`.
-pub(crate) unsafe fn lsd<E: Copy, W: Word>(
-    v: &mut [E],
-    scratch: *mut E,
-    digits: &[u8],
-    key: impl Fn(&E) -> W,
-) {
+pub(crate) unsafe fn lsd<E: Copy, W: Word>(v: &mut [E], scratch: *mut E, digits: &[u8], key: impl Fn(&E) -> W) {
     let Some(&first) = digits.first() else { return };
     if v.len() < 2 || size_of::<E>() == 0 {
         return;
@@ -277,12 +272,7 @@ pub(crate) unsafe fn lsd<E: Copy, W: Word>(
 /// `scratch` is non-null, aligned and exclusively available for `v.len()` values
 /// of `E`, disjoint from `v`. For each position, `byte` returns the same digit
 /// for a value and all its copies during counting and scattering.
-pub(crate) unsafe fn lsd_bytes<E: Copy>(
-    v: &mut [E],
-    scratch: *mut E,
-    bytes: usize,
-    byte: impl Fn(&E, usize) -> u8,
-) {
+pub(crate) unsafe fn lsd_bytes<E: Copy>(v: &mut [E], scratch: *mut E, bytes: usize, byte: impl Fn(&E, usize) -> u8) {
     let n = v.len();
     if n < 2 || size_of::<E>() == 0 {
         return;
@@ -391,11 +381,7 @@ fn partition<T: Copy, W: Word>(
 /// (least significant first, as [`varying`] gives them). Unstable: for a `RadixKey`, where
 /// equal keys are one value, that is not observable. No allocation: an explicit stack of at
 /// most `LEVELS` frames (2 KiB each) on the call's stack, `LEVELS` the word's bytes.
-pub(crate) fn msd<T: Copy, W: Word, const LEVELS: usize>(
-    v: &mut [T],
-    digits: &[u8],
-    key: impl Fn(&T) -> W,
-) {
+pub(crate) fn msd<T: Copy, W: Word, const LEVELS: usize>(v: &mut [T], digits: &[u8], key: impl Fn(&T) -> W) {
     let mut msb = [0u8; 16];
     let levels = digits.len();
     if levels == 0 {

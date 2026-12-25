@@ -72,10 +72,8 @@ pub(crate) fn snap_nm(v: f64) -> i64 {
 
 impl Placement {
     /// No placement.
-    pub const IDENTITY: Placement = Placement {
-        linear: [[1 << 40, 0, 0], [0, 1 << 40, 0], [0, 0, 1 << 40]],
-        shift: [0; 3],
-    };
+    pub const IDENTITY: Placement =
+        Placement { linear: [[1 << 40, 0, 0], [0, 1 << 40, 0], [0, 0, 1 << 40]], shift: [0; 3] };
 
     /// A shift by `(x, y, z)`.
     pub const fn shift(x: Length, y: Length, z: Length) -> Placement {

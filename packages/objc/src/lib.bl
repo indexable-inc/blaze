@@ -151,15 +151,8 @@ pub fn ns_string_from_str(s: &str) -> Id {
     }
     // SAFETY: `s.as_ptr()` is valid for `s.len()` UTF-8 bytes; `initWithBytes:length:encoding:`
     // copies the bytes and returns an owned (+1) `NSString*` (or nil).
-    let init: Id = unsafe {
-        msg3(
-            raw,
-            sel(c"initWithBytes:length:encoding:"),
-            s.as_ptr(),
-            s.len(),
-            NS_UTF8_STRING_ENCODING,
-        )
-    };
+    let init: Id =
+        unsafe { msg3(raw, sel(c"initWithBytes:length:encoding:"), s.as_ptr(), s.len(), NS_UTF8_STRING_ENCODING) };
     if init.is_null() {
         return core::ptr::null_mut();
     }
@@ -182,9 +175,7 @@ pub unsafe fn utf8<'a>(string: Id) -> Option<&'a str> {
     if bytes.is_null() {
         return None;
     }
-    let len: usize = unsafe {
-        msg1(string, sel(c"lengthOfBytesUsingEncoding:"), NS_UTF8_STRING_ENCODING)
-    };
+    let len: usize = unsafe { msg1(string, sel(c"lengthOfBytesUsingEncoding:"), NS_UTF8_STRING_ENCODING) };
     if len > isize::MAX as usize {
         return None;
     }
@@ -233,8 +224,7 @@ impl Drop for Owned {
 #[inline]
 pub unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
     // SAFETY: the selector contract fixes the ABI, including the return convention.
-    let send: unsafe extern "C" fn(Id, Sel) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
+    let send: unsafe extern "C" fn(Id, Sel) -> R = unsafe { core::mem::transmute(message_entry::<R>()) };
     unsafe { send(obj, selector) }
 }
 
@@ -244,8 +234,7 @@ pub unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
 #[inline]
 pub unsafe fn msg1<A, R>(obj: Id, selector: Sel, a: A) -> R {
     // SAFETY: the selector contract fixes the ABI, including the return convention.
-    let send: unsafe extern "C" fn(Id, Sel, A) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
+    let send: unsafe extern "C" fn(Id, Sel, A) -> R = unsafe { core::mem::transmute(message_entry::<R>()) };
     unsafe { send(obj, selector, a) }
 }
 
@@ -255,8 +244,7 @@ pub unsafe fn msg1<A, R>(obj: Id, selector: Sel, a: A) -> R {
 #[inline]
 pub unsafe fn msg2<A, B, R>(obj: Id, selector: Sel, a: A, b: B) -> R {
     // SAFETY: the selector contract fixes the ABI, including the return convention.
-    let send: unsafe extern "C" fn(Id, Sel, A, B) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
+    let send: unsafe extern "C" fn(Id, Sel, A, B) -> R = unsafe { core::mem::transmute(message_entry::<R>()) };
     unsafe { send(obj, selector, a, b) }
 }
 
@@ -266,8 +254,7 @@ pub unsafe fn msg2<A, B, R>(obj: Id, selector: Sel, a: A, b: B) -> R {
 #[inline]
 pub unsafe fn msg3<A, B, C, R>(obj: Id, selector: Sel, a: A, b: B, c: C) -> R {
     // SAFETY: the selector contract fixes the ABI, including the return convention.
-    let send: unsafe extern "C" fn(Id, Sel, A, B, C) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
+    let send: unsafe extern "C" fn(Id, Sel, A, B, C) -> R = unsafe { core::mem::transmute(message_entry::<R>()) };
     unsafe { send(obj, selector, a, b, c) }
 }
 
@@ -277,8 +264,7 @@ pub unsafe fn msg3<A, B, C, R>(obj: Id, selector: Sel, a: A, b: B, c: C) -> R {
 #[inline]
 pub unsafe fn msg4<A, B, C, D, R>(obj: Id, selector: Sel, a: A, b: B, c: C, d: D) -> R {
     // SAFETY: the selector contract fixes the ABI, including the return convention.
-    let send: unsafe extern "C" fn(Id, Sel, A, B, C, D) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
+    let send: unsafe extern "C" fn(Id, Sel, A, B, C, D) -> R = unsafe { core::mem::transmute(message_entry::<R>()) };
     unsafe { send(obj, selector, a, b, c, d) }
 }
 
@@ -288,8 +274,7 @@ pub unsafe fn msg4<A, B, C, D, R>(obj: Id, selector: Sel, a: A, b: B, c: C, d: D
 #[inline]
 pub unsafe fn msg5<A, B, C, D, E, R>(obj: Id, selector: Sel, a: A, b: B, c: C, d: D, e: E) -> R {
     // SAFETY: the selector contract fixes the ABI, including the return convention.
-    let send: unsafe extern "C" fn(Id, Sel, A, B, C, D, E) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
+    let send: unsafe extern "C" fn(Id, Sel, A, B, C, D, E) -> R = unsafe { core::mem::transmute(message_entry::<R>()) };
     unsafe { send(obj, selector, a, b, c, d, e) }
 }
 

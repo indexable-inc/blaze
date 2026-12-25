@@ -6,7 +6,8 @@ use blaze_sim::{Broke, Context};
 
 // This case injects the exact corruption it wants to observe.
 #[blaze_sim_test::test(without(Crashes, IoFailures, Delays))]
-fn blobs_are_kept_under_what_they_are_and_checked_as_they_are_read(cx: &Cx) -> Result<(), Broke> using objects: Dir<ReadWrite> {
+fn blobs_are_kept_under_what_they_are_and_checked_as_they_are_read(cx: &Cx) -> Result<(), Broke>
+using objects: Dir<ReadWrite> {
     let blobs = Blobs::beneath(&objects);
     let id = blobs.put_synced(cx, b"some bytes").harness()?;
     assert_eq!(id, BlobId::of(b"some bytes"));

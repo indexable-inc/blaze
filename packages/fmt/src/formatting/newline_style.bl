@@ -8,15 +8,9 @@ use crate::NewlineStyle;
 ///
 /// If the style is set to `Auto` and `raw_input_text` contains no
 /// newlines, the `Native` style will be used.
-pub(crate) fn apply_newline_style(
-    newline_style: NewlineStyle,
-    formatted_text: &mut String,
-    raw_input_text: &str,
-) {
+pub(crate) fn apply_newline_style(newline_style: NewlineStyle, formatted_text: &mut String, raw_input_text: &str) {
     let windows = match newline_style {
-        NewlineStyle::Auto => raw_input_text
-            .split_once('\n')
-            .map_or(cfg!(windows), |(first, _)| first.ends_with('\r')),
+        NewlineStyle::Auto => raw_input_text.split_once('\n').map_or(cfg!(windows), |(first, _)| first.ends_with('\r')),
         NewlineStyle::Native => cfg!(windows),
         NewlineStyle::Windows => true,
         NewlineStyle::Unix => false,

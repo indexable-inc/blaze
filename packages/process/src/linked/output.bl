@@ -33,15 +33,15 @@ use blaze_own::{
     cap::Vec,
     planted::{NoPlant, Planted, Plants},
 };
-use blaze_text::{PutDisplay as _, Put, Show, Shown, Writes as _};
+use blaze_text::{Put, PutDisplay as _, Show, Shown, Writes as _};
 
 use super::{
     Exit, Spawner, Waited,
     run::{Input, Output, ParentDeath, Pipes, Read, Run, RunSpec, Started, Streams},
 };
 use blaze_process_effects::RunError;
-use blaze_stop::Stopped;
 use blaze_runtime::cx::Cx;
+use blaze_stop::Stopped;
 
 #[cfg(test)]
 mod tests;
@@ -293,11 +293,7 @@ fn has_byte(bytes: &[u8], needle: u8) -> bool {
 /// `bytes` holds no NUL.
 #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
 fn no_nul(bytes: &[u8], at: Part) -> Result<(), OutputFault> {
-    if has_byte(bytes, 0) {
-        Err(part(at, PartFault::Nul))
-    } else {
-        Ok(())
-    }
+    if has_byte(bytes, 0) { Err(part(at, PartFault::Nul)) } else { Ok(()) }
 }
 
 impl<'a> OutputSpec<'a> {
@@ -558,8 +554,7 @@ impl Spawner {
     /// task's deadline passing first ([`OutputFault::Run`]), a stream past its most
     /// ([`OutputFault::TooMuch`]), or no memory ([`OutputFault::Stopped`]).
     pub fn output<'s>(&self, cx: &Cx, spec: &OutputSpec<'s>) -> Result<Collected, OutputError<'s>>
-    using alloc: Alloc<'_>
-    {
+    using alloc: Alloc<'_> {
         let refuse = |fault| OutputError { program: spec.program, fault };
         let scratch = Alloc::of(cx.frame());
         let program = text(spec.program.as_os_str(), Part::Program).map_err(refuse)?;
@@ -626,8 +621,9 @@ impl Spawner {
                             OutStream::Stdout => &mut kept.0,
                             OutStream::Stderr => &mut kept.1,
                         };
-                        into.try_extend_from_slice(&buf[..len])
-                            .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: len }))?;
+                        into.try_extend_from_slice(&buf[..len]).map_err(|_| {
+                            OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: len })
+                        })?;
                     }
                 }
                 Step::Look => {
@@ -666,8 +662,9 @@ impl Spawner {
 
 /// `parts` as text for [`RunSpec::args`].
 fn texts<'p>(out: &mut Vec<&'p str>, parts: &[&'p OsStr]) -> Result<(), OutputFault> using alloc: Alloc<'_> {
-    out.try_reserve(parts.len())
-        .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: parts.len() * size_of::<&str>() }))?;
+    out.try_reserve(parts.len()).map_err(|_| {
+        OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: parts.len() * size_of::<&str>() })
+    })?;
     for (at, arg) in parts.iter().enumerate() {
         out.push(text(arg, Part::Arg(u32::try_from(at).unwrap_or(u32::MAX)))?);
     }
@@ -676,10 +673,13 @@ fn texts<'p>(out: &mut Vec<&'p str>, parts: &[&'p OsStr]) -> Result<(), OutputFa
 
 /// `pairs` as text for [`RunSpec::env`].
 fn env_texts<'p>(out: &mut Vec<(&'p str, &'p str)>, pairs: &[(&'p OsStr, &'p OsStr)]) -> Result<(), OutputFault>
-using alloc: Alloc<'_>
-{
-    out.try_reserve(pairs.len())
-        .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: pairs.len() * size_of::<(&str, &str)>() }))?;
+using alloc: Alloc<'_> {
+    out.try_reserve(pairs.len()).map_err(|_| {
+        OutputFault::Stopped(Stopped::OutOfMemory {
+            arena: OUTPUT_SPAN,
+            asked: pairs.len() * size_of::<(&str, &str)>(),
+        })
+    })?;
     for (at, (name, value)) in pairs.iter().enumerate() {
         let at = u32::try_from(at).unwrap_or(u32::MAX);
         out.push((text(name, Part::EnvName(at))?, text(value, Part::EnvValue(at))?));

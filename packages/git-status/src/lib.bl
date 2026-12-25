@@ -21,19 +21,20 @@ use blaze_git::guarded::Scratch;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::NoPlant};
 
 pub use blaze_git::{
-    AheadBehindMode, Detail, Divergence, ErrorKind, FileKind, FileStat, GitError, GitFile, Head,
-    IncrementalPlan, Limits, ObjectKind, Oid, PromptStatus, PromptStyle, RepoState, ShortOid,
-    Snapshot, StatusCounts, StatusMachine, StatusOpts, Step, TagMode, Truncated, UntrackedMode,
-    Upstream, WorktreeKind, format_status,
+    AheadBehindMode, Detail, Divergence, ErrorKind, FileKind, FileStat, GitError, GitFile, Head, IncrementalPlan,
+    Limits, ObjectKind, Oid, PromptStatus, PromptStyle, RepoState, ShortOid, Snapshot, StatusCounts, StatusMachine,
+    StatusOpts, Step, TagMode, Truncated, UntrackedMode, Upstream, WorktreeKind, format_status,
     machine::{
-        DirEntry, DirListing, FileData, FullReason, Got, PathScope, RangeData, RangeRead,
-        ScopedPath, StatEntry, Want,
+        DirEntry, DirListing, FileData, FullReason, Got, PathScope, RangeData, RangeRead, ScopedPath, StatEntry, Want,
     },
 };
 
-use blaze_path::{Path, RelPath};
-use blaze_runtime::{cx::Cx, mem::{Bytes, Frame, Tag}};
 use blaze_file_system::{Dir, EntryKind, FsError, FsKind, Look, ReadOnly};
+use blaze_path::{Path, RelPath};
+use blaze_runtime::{
+    cx::Cx,
+    mem::{Bytes, Frame, Tag},
+};
 
 /// Errors produced by [`Repo::open`] or [`Repo::status`].
 #[derive(Debug)]
@@ -125,11 +126,7 @@ impl Repo {
                     let mut cb = Bytes::new_in(cx.frame(), "blaze_git_status");
                     gd.read_all(cx, &common_path, &mut cb)?;
                     let cstr = core::str::from_utf8(cb.as_slice())
-                        .map_err(|_| GitError {
-                            file: GitFile::CommonDir,
-                            at: 0,
-                            kind: ErrorKind::Malformed,
-                        })?
+                        .map_err(|_| GitError { file: GitFile::CommonDir, at: 0, kind: ErrorKind::Malformed })?
                         .trim();
                     let rel_c = Path::new(cstr).map_err(|_| RepoError::GitDirOutsideGrant)?;
                     gd.subdir(&rel_c)
@@ -147,8 +144,7 @@ impl Repo {
         }
 
         // Check for bare repository (`HEAD` file + `objects` dir).
-        if looks.get(1).map(|l| l.kind) == Some(EntryKind::File)
-            && looks.get(2).map(|l| l.kind) == Some(EntryKind::Dir)
+        if looks.get(1).map(|l| l.kind) == Some(EntryKind::File) && looks.get(2).map(|l| l.kind) == Some(EntryKind::Dir)
         {
             return Ok(Repo {
                 worktree: None,
@@ -184,8 +180,7 @@ impl Repo {
         opts: StatusOpts,
         alloc: Alloc<'a>,
     ) -> Result<(PromptStatus<'a>, StatusTiming), RepoError> {
-        let mut scratch = Frame::with_reserve(128 << 20, Tag::Other)
-            .map_err(|_| RepoError::OutOfMemory)?;
+        let mut scratch = Frame::with_reserve(128 << 20, Tag::Other).map_err(|_| RepoError::OutOfMemory)?;
         let mut machine = StatusMachine::new(opts, self.kind, alloc, NoPlant);
         let mut timing = StatusTiming::default();
         let elapsed_us = |start: blaze_clock::Instant| {
@@ -201,10 +196,16 @@ impl Repo {
                 Step::Need(want) => {
                     timing.rounds = timing.rounds.saturating_add(1);
                     let (total_us, batch) = match &want {
-                        Want::ReadFiles(v) => (&mut timing.read_files_us, Some((&mut timing.read_files_count, v.len()))),
-                        Want::ReadWithStat(v) => (&mut timing.read_with_stat_us, Some((&mut timing.read_with_stat_count, v.len()))),
+                        Want::ReadFiles(v) => {
+                            (&mut timing.read_files_us, Some((&mut timing.read_files_count, v.len())))
+                        }
+                        Want::ReadWithStat(v) => {
+                            (&mut timing.read_with_stat_us, Some((&mut timing.read_with_stat_count, v.len())))
+                        }
                         Want::ListDirs(v) => (&mut timing.list_dirs_us, Some((&mut timing.list_dirs_count, v.len()))),
-                        Want::StatPaths(v) => (&mut timing.stat_paths_us, Some((&mut timing.stat_paths_count, v.len()))),
+                        Want::StatPaths(v) => {
+                            (&mut timing.stat_paths_us, Some((&mut timing.stat_paths_count, v.len())))
+                        }
                         Want::ReadLinks(_) => (&mut timing.read_links_us, None),
                         Want::ReadRanges(_) => (&mut timing.read_ranges_us, None),
                     };
@@ -228,14 +229,8 @@ impl Repo {
     /// All returned strings and scratch tables are allocated in `alloc`. Temporary read buffers
     /// live in a bounded per-call frame reset after each IO batch, so `cx.frame()` is never
     /// polluted across repeated calls.
-    pub fn status<'a>(
-        &self,
-        cx: &Cx,
-        opts: StatusOpts,
-        alloc: Alloc<'a>,
-    ) -> Result<PromptStatus<'a>, RepoError> {
-        let mut scratch = Frame::with_reserve(128 << 20, Tag::Other)
-            .map_err(|_| RepoError::OutOfMemory)?;
+    pub fn status<'a>(&self, cx: &Cx, opts: StatusOpts, alloc: Alloc<'a>) -> Result<PromptStatus<'a>, RepoError> {
+        let mut scratch = Frame::with_reserve(128 << 20, Tag::Other).map_err(|_| RepoError::OutOfMemory)?;
         let mut machine = StatusMachine::new(opts, self.kind, alloc, NoPlant);
         loop {
             match machine.poll()? {
@@ -257,12 +252,8 @@ impl Repo {
         }
     }
 
-    fn execute<'a>(
-        &self,
-        cx: &Cx,
-        scratch: &Frame,
-        want: Want<'a>,
-    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+    fn execute<'a>(&self, cx: &Cx, scratch: &Frame, want: Want<'a>) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a>
+    {
         match want {
             Want::ReadFiles(paths) => self.exec_read_files(cx, scratch, &paths),
             Want::ReadWithStat(paths) => self.exec_read_with_stat(cx, &paths),
@@ -273,12 +264,8 @@ impl Repo {
         }
     }
 
-    fn exec_read_files<'a>(
-        &self,
-        cx: &Cx,
-        scratch: &Frame,
-        paths: &[ScopedPath<'a>],
-    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+    fn exec_read_files<'a>(&self, cx: &Cx, scratch: &Frame, paths: &[ScopedPath<'a>]) -> Result<Got<'a>, RepoError>
+    using alloc: Alloc<'a> {
         let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for _ in 0..paths.len() {
             out.push(None);
@@ -307,9 +294,7 @@ impl Repo {
             if present_paths.is_empty() {
                 continue;
             }
-            let mut bufs = LinearGuard::new(
-                Vec::with_capacity(present_paths.len()), move |v| v.drop_with(alloc),
-            );
+            let mut bufs = LinearGuard::new(Vec::with_capacity(present_paths.len()), move |v| v.drop_with(alloc));
             for _ in 0..present_paths.len() {
                 bufs.push(Bytes::new_in(scratch, "blaze_git_status"));
             }
@@ -323,11 +308,8 @@ impl Repo {
         Ok(Got::Files(out))
     }
 
-    fn exec_read_with_stat<'a>(
-        &self,
-        cx: &Cx,
-        paths: &[ScopedPath<'a>],
-    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+    fn exec_read_with_stat<'a>(&self, cx: &Cx, paths: &[ScopedPath<'a>]) -> Result<Got<'a>, RepoError>
+    using alloc: Alloc<'a> {
         let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for _ in 0..paths.len() {
             out.push(FileData { bytes: None, stat: None });
@@ -361,12 +343,8 @@ impl Repo {
         Ok(Got::FilesWithStat(out))
     }
 
-    fn exec_list_dirs<'a>(
-        &self,
-        cx: &Cx,
-        scratch: &Frame,
-        dirs: &[ScopedPath<'a>],
-    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+    fn exec_list_dirs<'a>(&self, cx: &Cx, scratch: &Frame, dirs: &[ScopedPath<'a>]) -> Result<Got<'a>, RepoError>
+    using alloc: Alloc<'a> {
         let mut out = Scratch::with_capacity_in(dirs.len(), alloc);
         for _ in 0..dirs.len() {
             out.push(None);
@@ -393,9 +371,7 @@ impl Repo {
             if slots.is_empty() {
                 continue;
             }
-            let mut refs = LinearGuard::new(
-                Vec::with_capacity(owned_paths.len()), move |v| v.drop_with(alloc),
-            );
+            let mut refs = LinearGuard::new(Vec::with_capacity(owned_paths.len()), move |v| v.drop_with(alloc));
             for opt in owned_paths.iter() {
                 refs.push(opt.as_ref());
             }
@@ -405,7 +381,8 @@ impl Repo {
                     file: GitFile::Worktree,
                     at: 0,
                     kind: ErrorKind::UnexpectedReply,
-                })? else {
+                })?
+                else {
                     continue;
                 };
                 // Flat packed DirListing: zero per-entry String heap allocations!
@@ -422,12 +399,8 @@ impl Repo {
         Ok(Got::Dirs(out))
     }
 
-    fn exec_stat_paths<'a>(
-        &self,
-        cx: &Cx,
-        scratch: &Frame,
-        paths: &[ScopedPath<'a>],
-    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+    fn exec_stat_paths<'a>(&self, cx: &Cx, scratch: &Frame, paths: &[ScopedPath<'a>]) -> Result<Got<'a>, RepoError>
+    using alloc: Alloc<'a> {
         let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for _ in 0..paths.len() {
             out.push(StatEntry { stat: FileStat::GONE });
@@ -444,9 +417,7 @@ impl Repo {
             }
             // `.git/index` entries are already strictly sorted by bytes: use `Dir::facts_of` so
             // dense folders run parallel `getattrlistbulk` instead of N individual `fstatat` calls!
-            let strictly_sorted = parsed_paths
-                .windows(2)
-                .all(|w| w[0].as_str().as_bytes() < w[1].as_str().as_bytes());
+            let strictly_sorted = parsed_paths.windows(2).all(|w| w[0].as_str().as_bytes() < w[1].as_str().as_bytes());
             if strictly_sorted && parsed_paths.len() >= 16 {
                 let mut offset: usize = 0;
                 while offset < parsed_paths.len() {
@@ -455,22 +426,20 @@ impl Repo {
                     let slot_chunk: &[usize] = &slot_indices[offset..end];
                     let facts: blaze_file_system::Facts<'_> =
                         dir.facts_of(cx, path_chunk, scratch).map_err(|e| match e {
-                        blaze_file_system::FactsError::Fs(fs) => RepoError::Fs(fs),
-                        blaze_file_system::FactsError::OutOfMemory(_) => RepoError::OutOfMemory,
-                        blaze_file_system::FactsError::Unsorted { .. } => RepoError::Git(GitError {
-                            file: GitFile::Worktree,
-                            at: 0,
-                            kind: ErrorKind::Malformed,
-                        }),
-                        blaze_file_system::FactsError::TooMany { asked, most } => RepoError::Git(GitError {
-                            file: GitFile::Worktree,
-                            at: 0,
-                            kind: ErrorKind::TooManyEntries {
-                                count: u32::try_from(asked).unwrap_or(u32::MAX),
-                                most: u32::try_from(most).unwrap_or(u32::MAX),
-                            },
-                        }),
-                    })?;
+                            blaze_file_system::FactsError::Fs(fs) => RepoError::Fs(fs),
+                            blaze_file_system::FactsError::OutOfMemory(_) => RepoError::OutOfMemory,
+                            blaze_file_system::FactsError::Unsorted { .. } => {
+                                RepoError::Git(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::Malformed })
+                            }
+                            blaze_file_system::FactsError::TooMany { asked, most } => RepoError::Git(GitError {
+                                file: GitFile::Worktree,
+                                at: 0,
+                                kind: ErrorKind::TooManyEntries {
+                                    count: u32::try_from(asked).unwrap_or(u32::MAX),
+                                    most: u32::try_from(most).unwrap_or(u32::MAX),
+                                },
+                            }),
+                        })?;
                     for (k, &slot) in slot_chunk.iter().enumerate() {
                         if let Some(look) = facts.get(k) {
                             out[slot] = StatEntry { stat: look_to_file_stat(look, facts.mode(k)) };
@@ -497,12 +466,8 @@ impl Repo {
         Ok(Got::Stats(out))
     }
 
-    fn exec_read_links<'a>(
-        &self,
-        cx: &Cx,
-        scratch: &Frame,
-        paths: &[ScopedPath<'a>],
-    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+    fn exec_read_links<'a>(&self, cx: &Cx, scratch: &Frame, paths: &[ScopedPath<'a>]) -> Result<Got<'a>, RepoError>
+    using alloc: Alloc<'a> {
         let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for sp in paths.iter() {
             let Some(dir) = self.dir_for(sp.scope) else {
@@ -527,12 +492,8 @@ impl Repo {
         Ok(Got::Links(out))
     }
 
-    fn exec_read_ranges<'a>(
-        &self,
-        cx: &Cx,
-        scratch: &Frame,
-        reads: &[RangeRead<'a>],
-    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+    fn exec_read_ranges<'a>(&self, cx: &Cx, scratch: &Frame, reads: &[RangeRead<'a>]) -> Result<Got<'a>, RepoError>
+    using alloc: Alloc<'a> {
         let mut out = Scratch::with_capacity_in(reads.len(), alloc);
         for rr in reads.iter() {
             let Some(dir) = self.dir_for(rr.scope) else {
@@ -562,12 +523,8 @@ impl Repo {
     }
 }
 
-fn collect_paths(
-    paths: &[ScopedPath<'_>],
-    scope: PathScope,
-    slots: &mut Vec<usize>,
-    parsed: &mut Vec<Path>,
-) using alloc: Alloc<'_> {
+fn collect_paths(paths: &[ScopedPath<'_>], scope: PathScope, slots: &mut Vec<usize>, parsed: &mut Vec<Path>)
+using alloc: Alloc<'_> {
     for (i, sp) in paths.iter().enumerate() {
         if sp.scope != scope {
             continue;
@@ -597,10 +554,13 @@ mod tests {
     use blaze_git::ObjectKind;
 
     use super::{Divergence, Oid, Path, PromptStyle, Repo, StatusOpts, format_status};
-    use blaze_sim_test::test::BUDGET;
-    use blaze_runtime::test::expect_ok;
     use blaze_file_system::{Content, Durable};
-    use blaze_runtime::{io::{Io, Limits as IoLimits, SimWorld}, mem::TASK_FRAME};
+    use blaze_runtime::test::expect_ok;
+    use blaze_runtime::{
+        io::{Io, Limits as IoLimits, SimWorld},
+        mem::TASK_FRAME,
+    };
+    use blaze_sim_test::test::BUDGET;
 
     fn make_v2_index(entries: &[(&str, Oid, u32, u32, u32)], root_tree: Option<Oid>) -> Vec<u8> {
         let mut out = Vec::new();

@@ -25,75 +25,18 @@ use std::char;
 use crate::parse::HtmlScanGuard;
 pub(crate) use crate::puncttable::{is_ascii_punctuation, is_punctuation};
 use crate::strings::CowStr;
-use crate::{entities, BlockQuoteKind, HeadingLevel};
 use crate::{Alignment, LinkType};
+use crate::{BlockQuoteKind, HeadingLevel, entities};
 
 use blaze_memchr::{memchr, memchr3};
 
 // sorted for binary search
 const HTML_TAGS: [&str; 62] = [
-    "address",
-    "article",
-    "aside",
-    "base",
-    "basefont",
-    "blockquote",
-    "body",
-    "caption",
-    "center",
-    "col",
-    "colgroup",
-    "dd",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "frame",
-    "frameset",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "head",
-    "header",
-    "hr",
-    "html",
-    "iframe",
-    "legend",
-    "li",
-    "link",
-    "main",
-    "menu",
-    "menuitem",
-    "nav",
-    "noframes",
-    "ol",
-    "optgroup",
-    "option",
-    "p",
-    "param",
-    "search",
-    "section",
-    "summary",
-    "table",
-    "tbody",
-    "td",
-    "tfoot",
-    "th",
-    "thead",
-    "title",
-    "tr",
-    "track",
-    "ul",
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup",
+    "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame",
+    "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link",
+    "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
 ];
 
 /// Analysis of the beginning of a line, including indentation and container
@@ -131,13 +74,7 @@ pub(crate) struct LineStart<'a> {
 
 impl<'a> LineStart<'a> {
     pub(crate) fn new(bytes: &[u8]) -> LineStart<'_> {
-        LineStart {
-            bytes,
-            tab_start: 0,
-            ix: 0,
-            spaces_remaining: 0,
-            min_hrule_offset: 0,
-        }
+        LineStart { bytes, tab_start: 0, ix: 0, spaces_remaining: 0, min_hrule_offset: 0 }
     }
 
     /// Try to scan a number of spaces.
@@ -189,18 +126,12 @@ impl<'a> LineStart<'a> {
     /// Scan all available ASCII whitespace (not including eol).
     pub(crate) fn scan_all_space(&mut self) {
         self.spaces_remaining = 0;
-        self.ix += self.bytes[self.ix..]
-            .iter()
-            .take_while(|&&b| b == b' ' || b == b'\t')
-            .count();
+        self.ix += self.bytes[self.ix..].iter().take_while(|&&b| b == b' ' || b == b'\t').count();
     }
 
     /// Determine whether we're at end of line (includes end of file).
     pub(crate) fn is_at_eol(&self) -> bool {
-        self.bytes
-            .get(self.ix)
-            .map(|&c| c == b'\r' || c == b'\n')
-            .unwrap_or(true)
+        self.bytes.get(self.ix).map(|&c| c == b'\r' || c == b'\n').unwrap_or(true)
     }
 
     fn scan_ch(&mut self, c: u8) -> bool {
@@ -279,10 +210,7 @@ impl<'a> LineStart<'a> {
     ///
     /// Return value is the amount of indentation, or `None` if it's not a
     /// definition list marker.
-    pub(crate) fn scan_definition_list_definition_marker_with_indent(
-        &mut self,
-        indent: usize,
-    ) -> Option<usize> {
+    pub(crate) fn scan_definition_list_definition_marker_with_indent(&mut self, indent: usize) -> Option<usize> {
         let save = self.clone();
         if self.scan_ch(b':') {
             let save = self.clone();
@@ -304,10 +232,7 @@ impl<'a> LineStart<'a> {
     /// Return value is the character, the start index, and the indent in spaces.
     /// For ordered list markers, the character will be one of b'.' or b')'. For
     /// bullet list markers, it will be one of b'-', b'+', or b'*'.
-    pub(crate) fn scan_list_marker_with_indent(
-        &mut self,
-        indent: usize,
-    ) -> Option<(u8, u64, usize)> {
+    pub(crate) fn scan_list_marker_with_indent(&mut self, indent: usize) -> Option<(u8, u64, usize)> {
         let save = self.clone();
         if self.ix < self.bytes.len() {
             let c = self.bytes[self.ix];
@@ -351,12 +276,7 @@ impl<'a> LineStart<'a> {
         None
     }
 
-    fn finish_list_marker(
-        &mut self,
-        c: u8,
-        start: u64,
-        mut indent: usize,
-    ) -> Option<(u8, u64, usize)> {
+    fn finish_list_marker(&mut self, c: u8, start: u64, mut indent: usize) -> Option<(u8, u64, usize)> {
         let save = self.clone();
 
         // skip the rest of the line if it's blank
@@ -401,12 +321,7 @@ impl<'a> LineStart<'a> {
             *self = save;
             return None;
         }
-        if !self
-            .bytes
-            .get(self.ix)
-            .map(|&b| is_ascii_whitespace(b))
-            .unwrap_or(false)
-        {
+        if !self.bytes.get(self.ix).map(|&b| is_ascii_whitespace(b)).unwrap_or(false) {
             *self = save;
             return None;
         }
@@ -447,19 +362,12 @@ fn is_digit(c: u8) -> bool {
 }
 
 fn is_valid_unquoted_attr_value_char(c: u8) -> bool {
-    !matches!(
-        c,
-        b'\'' | b'"' | b' ' | b'=' | b'>' | b'<' | b'`' | b'\n' | b'\r'
-    )
+    !matches!(c, b'\'' | b'"' | b' ' | b'=' | b'>' | b'<' | b'`' | b'\n' | b'\r')
 }
 
 // scan a single character
 pub(crate) fn scan_ch(data: &[u8], c: u8) -> usize {
-    if !data.is_empty() && data[0] == c {
-        1
-    } else {
-        0
-    }
+    if !data.is_empty() && data[0] == c { 1 } else { 0 }
 }
 
 pub(crate) fn scan_while<F>(data: &[u8], mut f: F) -> usize
@@ -511,11 +419,7 @@ pub(crate) fn scan_nextline(bytes: &[u8]) -> usize {
 
 // return: end byte for closing code fence, or None
 // if the line is not a closing code fence
-pub(crate) fn scan_closing_code_fence(
-    bytes: &[u8],
-    fence_char: u8,
-    n_fence_char: usize,
-) -> Option<usize> {
+pub(crate) fn scan_closing_code_fence(bytes: &[u8], fence_char: u8, n_fence_char: usize) -> Option<usize> {
     if bytes.is_empty() {
         return Some(0);
     }
@@ -612,11 +516,7 @@ pub(crate) fn scan_hrule(bytes: &[u8]) -> Result<usize, usize> {
         }
         i += 1;
     }
-    if n >= 3 {
-        Ok(i)
-    } else {
-        Err(i)
-    }
+    if n >= 3 { Ok(i) } else { Err(i) }
 }
 
 /// Scan an ATX heading opening sequence.
@@ -624,11 +524,7 @@ pub(crate) fn scan_hrule(bytes: &[u8]) -> Result<usize, usize> {
 /// Returns number of bytes in prefix and level.
 pub(crate) fn scan_atx_heading(data: &[u8]) -> Option<HeadingLevel> {
     let level = scan_ch_repeat(data, b'#');
-    if data.get(level).copied().map_or(true, is_ascii_whitespace) {
-        HeadingLevel::try_from(level).ok()
-    } else {
-        None
-    }
+    if data.get(level).copied().map_or(true, is_ascii_whitespace) { HeadingLevel::try_from(level).ok() } else { None }
 }
 
 /// Scan a setext heading underline.
@@ -798,11 +694,7 @@ pub(crate) fn scan_metadata_block(
 
 pub(crate) fn scan_blockquote_start(data: &[u8]) -> Option<usize> {
     if data.first().copied() == Some(b'>') {
-        let space = if data.get(1).copied() == Some(b' ') {
-            1
-        } else {
-            0
-        };
+        let space = if data.get(1).copied() == Some(b' ') { 1 } else { 0 };
         Some(1 + space)
     } else {
         None
@@ -844,52 +736,39 @@ pub(crate) fn scan_listitem(bytes: &[u8]) -> Option<(usize, u8, usize, usize)> {
 
 // returns (number of bytes, parsed decimal)
 fn parse_decimal(bytes: &[u8], limit: usize) -> (usize, usize) {
-    match bytes
-        .iter()
-        .take(limit)
-        .take_while(|&&b| is_digit(b))
-        .try_fold((0, 0usize), |(count, acc), c| {
-            let digit = usize::from(c - b'0');
-            match acc
-                .checked_mul(10)
-                .and_then(|ten_acc| ten_acc.checked_add(digit))
-            {
-                Some(number) => Ok((count + 1, number)),
-                // stop early on overflow
-                None => Err((count, acc)),
-            }
-        }) {
+    match bytes.iter().take(limit).take_while(|&&b| is_digit(b)).try_fold((0, 0usize), |(count, acc), c| {
+        let digit = usize::from(c - b'0');
+        match acc.checked_mul(10).and_then(|ten_acc| ten_acc.checked_add(digit)) {
+            Some(number) => Ok((count + 1, number)),
+            // stop early on overflow
+            None => Err((count, acc)),
+        }
+    }) {
         Ok(p) | Err(p) => p,
     }
 }
 
 // returns (number of bytes, parsed hex)
 fn parse_hex(bytes: &[u8], limit: usize) -> (usize, usize) {
-    match bytes
-        .iter()
-        .take(limit)
-        .try_fold((0, 0usize), |(count, acc), c| {
-            let mut c = *c;
-            let digit = if c.is_ascii_digit() {
-                usize::from(c - b'0')
+    match bytes.iter().take(limit).try_fold((0, 0usize), |(count, acc), c| {
+        let mut c = *c;
+        let digit = if c.is_ascii_digit() {
+            usize::from(c - b'0')
+        } else {
+            // make lower case
+            c |= 0x20;
+            if (b'a'..=b'f').contains(&c) {
+                usize::from(c - b'a' + 10)
             } else {
-                // make lower case
-                c |= 0x20;
-                if (b'a'..=b'f').contains(&c) {
-                    usize::from(c - b'a' + 10)
-                } else {
-                    return Err((count, acc));
-                }
-            };
-            match acc
-                .checked_mul(16)
-                .and_then(|sixteen_acc| sixteen_acc.checked_add(digit))
-            {
-                Some(number) => Ok((count + 1, number)),
-                // stop early on overflow
-                None => Err((count, acc)),
+                return Err((count, acc));
             }
-        }) {
+        };
+        match acc.checked_mul(16).and_then(|sixteen_acc| sixteen_acc.checked_add(digit)) {
+            Some(number) => Ok((count + 1, number)),
+            // stop early on overflow
+            None => Err((count, acc)),
+        }
+    }) {
         Ok(p) | Err(p) => p,
     }
 }
@@ -917,10 +796,7 @@ pub(crate) fn scan_entity(bytes: &[u8]) -> (usize, Option<CowStr<'static>>) {
         return if bytecount == 0 || bytes.get(end) != Some(&b';') {
             (0, None)
         } else {
-            (
-                end + 1,
-                Some(char_from_codepoint(codepoint).unwrap_or('\u{FFFD}').into()),
-            )
+            (end + 1, Some(char_from_codepoint(codepoint).unwrap_or('\u{FFFD}').into()))
         };
     }
     end += scan_while(&bytes[end..], is_ascii_alphanumeric);
@@ -949,11 +825,7 @@ pub(crate) fn scan_wikilink_pipe(data: &str, start_ix: usize, len: usize) -> Opt
 // note: dest returned is raw, still needs to be unescaped
 // TODO: check that nested parens are really not allowed for refdefs
 // TODO(performance): this func should probably its own unescaping
-pub(crate) fn scan_link_dest(
-    data: &str,
-    start_ix: usize,
-    max_next: usize,
-) -> Option<(usize, &str)> {
+pub(crate) fn scan_link_dest(data: &str, start_ix: usize, max_next: usize) -> Option<(usize, &str)> {
     let bytes = &data.as_bytes()[start_ix..];
     let mut i = scan_ch(bytes, b'<');
 
@@ -1009,11 +881,7 @@ pub(crate) fn scan_link_dest(
 fn scan_attribute_name(data: &[u8]) -> Option<usize> {
     let (&c, tail) = data.split_first()?;
     if is_ascii_alpha(c) || c == b'_' || c == b':' {
-        Some(
-            1 + scan_while(tail, |c| {
-                is_ascii_alphanumeric(c) || c == b'_' || c == b'.' || c == b':' || c == b'-'
-            }),
-        )
+        Some(1 + scan_while(tail, |c| is_ascii_alphanumeric(c) || c == b'_' || c == b'.' || c == b':' || c == b'-'))
     } else {
         None
     }
@@ -1033,13 +901,7 @@ fn scan_attribute(
     let ix_after_attribute = ix;
     ix = scan_whitespace_with_newline_handler_without_buffer(data, ix, newline_handler)?;
     if data.get(ix) == Some(&b'=') {
-        ix = scan_whitespace_with_newline_handler(
-            data,
-            ix_after_attribute,
-            newline_handler,
-            buffer,
-            buffer_ix,
-        )?;
+        ix = scan_whitespace_with_newline_handler(data, ix_after_attribute, newline_handler, buffer, buffer_ix)?;
         ix += 1;
         ix = scan_whitespace_with_newline_handler(data, ix, newline_handler, buffer, buffer_ix)?;
         ix = scan_attribute_value(data, ix, newline_handler, buffer, buffer_ix)?;
@@ -1395,8 +1257,8 @@ fn scan_email(text: &str, start_ix: usize) -> Option<(usize, CowStr<'_>)> {
         i += 1;
         match c {
             c if is_ascii_alphanumeric(c) => (),
-            b'.' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'/' | b'=' | b'?'
-            | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~' | b'-' => (),
+            b'.' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'/' | b'=' | b'?' | b'^' | b'_' | b'`'
+            | b'{' | b'|' | b'}' | b'~' | b'-' => (),
             b'@' if i > 1 => break,
             _ => return None,
         }
@@ -1438,11 +1300,7 @@ fn scan_email(text: &str, start_ix: usize) -> Option<(usize, CowStr<'_>)> {
 
 /// Scan comment, declaration, or CDATA section, with initial "<!" already consumed.
 /// Returns byte offset on match.
-pub(crate) fn scan_inline_html_comment(
-    bytes: &[u8],
-    mut ix: usize,
-    scan_guard: &mut HtmlScanGuard,
-) -> Option<usize> {
+pub(crate) fn scan_inline_html_comment(bytes: &[u8], mut ix: usize, scan_guard: &mut HtmlScanGuard) -> Option<usize> {
     let c = *bytes.get(ix)?;
     ix += 1;
     match c {
@@ -1539,9 +1397,7 @@ mod test {
 
     #[test]
     fn overflow_list() {
-        assert!(
-            scan_listitem(b"4444444444444444444444444444444444444444444444444444444444!").is_none()
-        );
+        assert!(scan_listitem(b"4444444444444444444444444444444444444444444444444444444444!").is_none());
     }
 
     #[test]

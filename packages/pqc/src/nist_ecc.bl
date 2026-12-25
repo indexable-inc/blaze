@@ -349,11 +349,7 @@ impl<const N: usize> Curve<N> {
     }
 
     fn generator(&self) -> Point<N> {
-        Point {
-            x: self.fp.to_mont(self.gx),
-            y: self.fp.to_mont(self.gy),
-            z: self.fp.r,
-        }
+        Point { x: self.fp.to_mont(self.gx), y: self.fp.to_mont(self.gy), z: self.fp.r }
     }
 
     fn b_mont(&self) -> [u64; N] {
@@ -403,18 +399,9 @@ impl<const N: usize> Curve<N> {
         let mut y_prod = fp.mont_mul(p1.y, p2.y);
         let mut z_prod = fp.mont_mul(p1.z, p2.z);
 
-        let mut xy = fp.sub(
-            fp.mont_mul(fp.add(p1.x, p1.y), fp.add(p2.x, p2.y)),
-            fp.add(x_prod, y_prod),
-        );
-        let mut yz = fp.sub(
-            fp.mont_mul(fp.add(p1.y, p1.z), fp.add(p2.y, p2.z)),
-            fp.add(y_prod, z_prod),
-        );
-        let mut xz = fp.sub(
-            fp.mont_mul(fp.add(p1.x, p1.z), fp.add(p2.x, p2.z)),
-            fp.add(x_prod, z_prod),
-        );
+        let mut xy = fp.sub(fp.mont_mul(fp.add(p1.x, p1.y), fp.add(p2.x, p2.y)), fp.add(x_prod, y_prod));
+        let mut yz = fp.sub(fp.mont_mul(fp.add(p1.y, p1.z), fp.add(p2.y, p2.z)), fp.add(y_prod, z_prod));
+        let mut xz = fp.sub(fp.mont_mul(fp.add(p1.x, p1.z), fp.add(p2.x, p2.z)), fp.add(x_prod, z_prod));
 
         let mut xz3 = fp.add(fp.add(xz, xz), xz);
         let mut b3_z = fp.mont_mul(b3, z_prod);
@@ -435,9 +422,8 @@ impl<const N: usize> Curve<N> {
         p1.wipe();
         p2.wipe();
         for scratch in [
-            &mut x_prod, &mut y_prod, &mut z_prod, &mut xy, &mut yz, &mut xz,
-            &mut xz3, &mut b3_z, &mut a_plus, &mut a_minus, &mut x3_term,
-            &mut z3_term, &mut z9_term, &mut b3_xz, &mut b_term, &mut c_term,
+            &mut x_prod, &mut y_prod, &mut z_prod, &mut xy, &mut yz, &mut xz, &mut xz3, &mut b3_z, &mut a_plus,
+            &mut a_minus, &mut x3_term, &mut z3_term, &mut z9_term, &mut b3_xz, &mut b_term, &mut c_term,
         ] {
             zeroize_u64(scratch);
         }
@@ -555,36 +541,11 @@ impl<const N: usize> Curve<N> {
 // ---------------------------------------------------------------------------
 
 const P256: Curve<4> = Curve {
-    fp: MontParams::new([
-        0xffff_ffff_ffff_ffff,
-        0x0000_0000_ffff_ffff,
-        0x0000_0000_0000_0000,
-        0xffff_ffff_0000_0001,
-    ]),
-    fq: MontParams::new([
-        0xf3b9_cac2_fc63_2551,
-        0xbce6_faad_a717_9e84,
-        0xffff_ffff_ffff_ffff,
-        0xffff_ffff_0000_0000,
-    ]),
-    b: [
-        0x3bce_3c3e_27d2_604b,
-        0x651d_06b0_cc53_b0f6,
-        0xb3eb_bd55_7698_86bc,
-        0x5ac6_35d8_aa3a_93e7,
-    ],
-    gx: [
-        0xf4a1_3945_d898_c296,
-        0x7703_7d81_2deb_33a0,
-        0xf8bc_e6e5_63a4_40f2,
-        0x6b17_d1f2_e12c_4247,
-    ],
-    gy: [
-        0xcbb6_4068_37bf_51f5,
-        0x2bce_3357_6b31_5ece,
-        0x8ee7_eb4a_7c0f_9e16,
-        0x4fe3_42e2_fe1a_7f9b,
-    ],
+    fp: MontParams::new([0xffff_ffff_ffff_ffff, 0x0000_0000_ffff_ffff, 0x0000_0000_0000_0000, 0xffff_ffff_0000_0001]),
+    fq: MontParams::new([0xf3b9_cac2_fc63_2551, 0xbce6_faad_a717_9e84, 0xffff_ffff_ffff_ffff, 0xffff_ffff_0000_0000]),
+    b: [0x3bce_3c3e_27d2_604b, 0x651d_06b0_cc53_b0f6, 0xb3eb_bd55_7698_86bc, 0x5ac6_35d8_aa3a_93e7],
+    gx: [0xf4a1_3945_d898_c296, 0x7703_7d81_2deb_33a0, 0xf8bc_e6e5_63a4_40f2, 0x6b17_d1f2_e12c_4247],
+    gy: [0xcbb6_4068_37bf_51f5, 0x2bce_3357_6b31_5ece, 0x8ee7_eb4a_7c0f_9e16, 0x4fe3_42e2_fe1a_7f9b],
 };
 
 const P384: Curve<6> = Curve {
@@ -665,11 +626,7 @@ fn parse_ecdsa_der_sig<const N: usize>(sig_der: &[u8]) -> Option<([u64; N], [u64
 }
 
 /// Encode `(r, s)` as canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` into a fixed buffer.
-fn encode_ecdsa_der_sig<const N: usize>(
-    r: &[u64; N],
-    s: &[u64; N],
-    out: &mut [u8; 104],
-) -> Option<usize> {
+fn encode_ecdsa_der_sig<const N: usize>(r: &[u64; N], s: &[u64; N], out: &mut [u8; 104]) -> Option<usize> {
     let mut r_be = [0u8; 48];
     let mut s_be = [0u8; 48];
     let width = N.checked_mul(8)?;
@@ -748,13 +705,11 @@ const OID_P256_TLV: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x
 const OID_P384_TLV: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
 
 const PKCS8_ALG_ID_P256: &[u8] = &[
-    0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
-    0xce, 0x3d, 0x03, 0x01, 0x07,
+    0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03,
+    0x01, 0x07,
 ];
-const PKCS8_ALG_ID_P384: &[u8] = &[
-    0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04,
-    0x00, 0x22,
-];
+const PKCS8_ALG_ID_P384: &[u8] =
+    &[0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
 
 // ---------------------------------------------------------------------------
 // Public P-256 & P-384 ECDHE and ECDSA Verification API
@@ -910,12 +865,7 @@ pub fn p384_verify_ecdsa_sha256(public_key: &[u8], message: &[u8], sig_der: &[u8
 // ---------------------------------------------------------------------------
 
 impl<const N: usize> Curve<N> {
-    fn sign_candidate(
-        &self,
-        nonce: &[u64; N],
-        d_m: &[u64; N],
-        z_m: &[u64; N],
-    ) -> Option<([u8; 104], usize)> {
+    fn sign_candidate(&self, nonce: &[u64; N], d_m: &[u64; N], z_m: &[u64; N]) -> Option<([u8; 104], usize)> {
         if !self.is_valid_scalar(nonce) {
             return None;
         }
@@ -1026,8 +976,7 @@ impl P256SigningKey {
 
     /// Parse a SEC1 DER `ECPrivateKey`.
     pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-        let (raw, embedded) = parse_sec1_ec_private_key::<32>(der, OID_P256_TLV)
-            .ok_or(InvalidEccInput)?;
+        let (raw, embedded) = parse_sec1_ec_private_key::<32>(der, OID_P256_TLV).ok_or(InvalidEccInput)?;
         let key = Self::from_scalar_be(raw)?;
         if let Some(point) = embedded {
             if !crate::ct::ct_eq_bytes(point, &key.public_key).declassify_bool() {
@@ -1083,8 +1032,7 @@ impl P384SigningKey {
 
     /// Parse a SEC1 DER `ECPrivateKey`.
     pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-        let (raw, embedded) = parse_sec1_ec_private_key::<48>(der, OID_P384_TLV)
-            .ok_or(InvalidEccInput)?;
+        let (raw, embedded) = parse_sec1_ec_private_key::<48>(der, OID_P384_TLV).ok_or(InvalidEccInput)?;
         let key = Self::from_scalar_be(raw)?;
         if let Some(point) = embedded {
             if !crate::ct::ct_eq_bytes(point, &key.public_key).declassify_bool() {
@@ -1115,9 +1063,8 @@ impl P256SigningKey {
         // SEQUENCE (65): INTEGER 0, AlgorithmIdentifier (ecPublicKey + prime256v1),
         // OCTET STRING (39): SEQUENCE (37): INTEGER 1, OCTET STRING (32) <d>
         const PREFIX: [u8; 35] = [
-            0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
-            0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x27,
-            0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20,
+            0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+            0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x27, 0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20,
         ];
         for (dst, &byte) in out.iter_mut().zip(PREFIX.iter().chain(&self.scalar_be)) {
             *dst = byte;
@@ -1143,9 +1090,9 @@ impl P384SigningKey {
 #[cfg(test)]
 mod tests {
     use super::{
-        InvalidEccInput, P256, P256SigningKey, P384, P384SigningKey, limbs_to_be_bytes, p256_ecdh,
-        p256_public_key, p256_scalar_from_random, p256_verify_ecdsa_sha256, p384_ecdh,
-        p384_public_key, p384_scalar_from_random, p384_verify_ecdsa_sha384, parse_ecdsa_der_sig,
+        InvalidEccInput, P256, P256SigningKey, P384, P384SigningKey, limbs_to_be_bytes, p256_ecdh, p256_public_key,
+        p256_scalar_from_random, p256_verify_ecdsa_sha256, p384_ecdh, p384_public_key, p384_scalar_from_random,
+        p384_verify_ecdsa_sha384, parse_ecdsa_der_sig,
     };
     use crate::decode_hex;
 
@@ -1214,15 +1161,9 @@ mod tests {
     #[test]
     fn rfc5903_ecdh_p256_and_p384_kat() {
         // RFC 5903 §8.1 P-256 (Group 19) test vector.
-        let di = decode_hex::<32>(
-            b"c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433",
-        );
-        let dr = decode_hex::<32>(
-            b"c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53",
-        );
-        let expected_shared_256 = decode_hex::<32>(
-            b"d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de",
-        );
+        let di = decode_hex::<32>(b"c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433");
+        let dr = decode_hex::<32>(b"c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53");
+        let expected_shared_256 = decode_hex::<32>(b"d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de");
         let pub_i = crate::ok(p256_public_key(&di), "p256 pub i");
         let pub_r = crate::ok(p256_public_key(&dr), "p256 pub r");
         assert_eq!(p256_ecdh(&di, &pub_r), Ok(expected_shared_256));
@@ -1250,16 +1191,10 @@ mod tests {
     #[test]
     fn rfc6979_ecdsa_p256_and_p384_kat_and_tamper() {
         // RFC 6979 Appendix A.2.5: ECDSA P-256 / SHA-256, message = "sample".
-        let x256 = decode_hex::<32>(
-            b"c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
-        );
+        let x256 = decode_hex::<32>(b"c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
         let sk256 = crate::ok(P256SigningKey::from_scalar_be(&x256), "p256 key");
-        let expected_r = decode_hex::<32>(
-            b"efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
-        );
-        let expected_s = decode_hex::<32>(
-            b"f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
-        );
+        let expected_r = decode_hex::<32>(b"efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716");
+        let expected_s = decode_hex::<32>(b"f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
         let (sig_buf, sig_len) = sk256.sign_sha256_der(b"sample");
         let sig = &sig_buf[..sig_len];
         let (r_limbs, s_limbs) = crate::some(parse_ecdsa_der_sig::<4>(sig), "valid DER");

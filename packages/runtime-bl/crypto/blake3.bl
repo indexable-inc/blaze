@@ -1,10 +1,7 @@
 //! BLAKE3 with a bounded-depth tree walk and no heap allocation.
 
 type Cv = [u32; 8];
-const IV: Cv = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
+const IV: Cv = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 const CHUNK_START: u32 = 1;
 const CHUNK_END: u32 = 2;
 const PARENT: u32 = 4;
@@ -51,8 +48,7 @@ impl Output {
                 mix(&mut v, i, i + 4, i + 8, i + 12, m[2 * i], m[2 * i + 1]);
             }
             for i in 0..4 {
-                mix(&mut v, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4,
-                    12 + (i + 3) % 4, m[8 + 2 * i], m[9 + 2 * i]);
+                mix(&mut v, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, m[8 + 2 * i], m[9 + 2 * i]);
             }
             if round < 6 {
                 let prev = m;
@@ -124,9 +120,7 @@ fn tree(mut input: &[u8], count: u64, key: Cv, mode: u32) -> Output {
             for i in 0..16 {
                 block[i] = word(&tail, 4 * i);
             }
-            return Output {
-                cv, block, count, len: input.len() as u32, flags: flags | CHUNK_END,
-            };
+            return Output { cv, block, count, len: input.len() as u32, flags: flags | CHUNK_END };
         }
         for i in 0..16 {
             block[i] = word(input, 4 * i);
@@ -162,15 +156,13 @@ pub fn blake3_derive_key(context: &str, input: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{blake3_hash, blake3_xof, blake3_keyed_hash, blake3_derive_key};
     use super::super::to_hex;
+    use super::{blake3_derive_key, blake3_hash, blake3_keyed_hash, blake3_xof};
 
     #[test]
     fn short_inputs() {
-        assert_eq!(to_hex(&blake3_hash(b"")),
-            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
-        assert_eq!(to_hex(&blake3_hash(b"abc")),
-            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+        assert_eq!(to_hex(&blake3_hash(b"")), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+        assert_eq!(to_hex(&blake3_hash(b"abc")), "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
     }
 
     #[test]
@@ -179,22 +171,27 @@ mod tests {
         for i in 0..2048 {
             m[i] = (i % 251) as u8;
         }
-        assert_eq!(to_hex(&blake3_hash(&m)),
-            "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a");
+        assert_eq!(to_hex(&blake3_hash(&m)), "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a");
         let key = b"whats the Elvish word for friend";
-        assert_eq!(to_hex(&blake3_keyed_hash(key, &m)),
-            "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1");
+        assert_eq!(
+            to_hex(&blake3_keyed_hash(key, &m)),
+            "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1"
+        );
         let context = "BLAKE3 2019-12-27 16:29:52 test vectors context";
-        assert_eq!(to_hex(&blake3_derive_key(context, &m)),
-            "7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23");
+        assert_eq!(
+            to_hex(&blake3_derive_key(context, &m)),
+            "7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23"
+        );
     }
 
     #[test]
     fn extended_output() {
         let mut out = [0; 64];
         blake3_xof(b"", &mut out);
-        assert_eq!(to_hex(&out),
-            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a");
+        assert_eq!(
+            to_hex(&out),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a"
+        );
         let mut longer = [0; 67];
         blake3_xof(b"", &mut longer);
         assert_eq!(&longer[..64], &out[..]);

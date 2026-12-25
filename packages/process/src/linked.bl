@@ -31,14 +31,14 @@ use blaze_core::{
     wait::Deadline,
 };
 
+use crate::Spawner;
+use crate::{ProcsError, ProcsOp};
+use blaze_process_effects::ProcId;
 #[cfg(any(unix, windows))]
 use blaze_runtime::io::Io;
+use blaze_runtime::{cx::Cx, hosted::Refused};
 #[cfg(unix)]
 use blaze_stop::Stopped;
-use blaze_process_effects::ProcId;
-use blaze_runtime::{cx::Cx, hosted::Refused};
-use crate::{ProcsError, ProcsOp};
-use crate::Spawner;
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -110,7 +110,11 @@ impl Spawner {
         let command = Command {
             program: String::from(spec.program).into(),
             args: spec.args.iter().map(|it| String::from(*it).into()).collect(),
-            env: spec.env.iter().map(|(name, value)| (String::from(*name).into(), String::from(*value).into())).collect(),
+            env: spec
+                .env
+                .iter()
+                .map(|(name, value)| (String::from(*name).into(), String::from(*value).into()))
+                .collect(),
             dir: String::from(spec.dir).into(),
             stdin: Vec::new(),
             sandbox: Sandbox::Off,
@@ -155,7 +159,11 @@ impl Linked {
     pub fn kill_group(self, cx: &Cx) -> Result<Exit, ProcsError> {
         let _ = cx;
         let proc = Some(self.id());
-        self.piped.child.kill_group().map_err(|error| ProcsError { op: ProcsOp::KillGroup, proc, kind: refused(&error) })
+        self.piped.child.kill_group().map_err(|error| ProcsError {
+            op: ProcsOp::KillGroup,
+            proc,
+            kind: refused(&error),
+        })
     }
 }
 

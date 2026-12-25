@@ -55,12 +55,7 @@ const ADD_SPEC: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "update", short: Some('u'), help: "Stage modified and deleted tracked files only", .. },
         FlagSpec { long: "force", short: Some('f'), help: "Allow adding otherwise ignored files", .. },
     ],
-    positionals: &[PositionalSpec {
-        name: "PATH",
-        multiple: true,
-        help: "Files or directories to stage",
-        ..
-    }],
+    positionals: &[PositionalSpec { name: "PATH", multiple: true, help: "Files or directories to stage", .. }],
     ..
 };
 
@@ -93,7 +88,12 @@ const BRANCH_SPEC: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "list", short: Some('l'), help: "List branches", .. },
         FlagSpec { long: "show-current", help: "Print the name of the current branch", .. },
         FlagSpec { long: "delete", short: Some('d'), help: "Delete a fully merged branch", .. },
-        FlagSpec { long: "force-delete", short: Some('D'), help: "Force-delete a branch regardless of merge state", .. },
+        FlagSpec {
+            long: "force-delete",
+            short: Some('D'),
+            help: "Force-delete a branch regardless of merge state",
+            ..
+        },
         FlagSpec { long: "move", short: Some('m'), help: "Rename a branch", .. },
         FlagSpec { long: "force-move", short: Some('M'), help: "Force-rename a branch", .. },
         FlagSpec { long: "force", short: Some('f'), help: "Reset branch to start-point even if it exists", .. },
@@ -115,7 +115,13 @@ const CHECKOUT_SPEC: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "detach", short: Some('d'), help: "Detach HEAD at named commit", .. },
     ],
     opts: &[
-        OptSpec { long: "create", short: Some('b'), value_name: "BRANCH", help: "Create and checkout a new branch", .. },
+        OptSpec {
+            long: "create",
+            short: Some('b'),
+            value_name: "BRANCH",
+            help: "Create and checkout a new branch",
+            ..
+        },
         OptSpec {
             long: "force-create",
             short: Some('B'),
@@ -141,7 +147,13 @@ const SWITCH_SPEC: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "detach", short: Some('d'), help: "Switch to a commit for inspection (detached HEAD)", .. },
     ],
     opts: &[
-        OptSpec { long: "create", short: Some('c'), value_name: "BRANCH", help: "Create and switch to a new branch", .. },
+        OptSpec {
+            long: "create",
+            short: Some('c'),
+            value_name: "BRANCH",
+            help: "Create and switch to a new branch",
+            ..
+        },
         OptSpec {
             long: "force-create",
             short: Some('C'),
@@ -182,11 +194,7 @@ const SHOW_SPEC: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "name-only", help: "Show only changed file names", .. },
         FlagSpec { long: "no-color", help: "Disable ANSI colors", .. },
     ],
-    positionals: &[PositionalSpec {
-        name: "OBJECT",
-        help: "Commit, tag, tree, or `<rev>:<path>` (default: HEAD)",
-        ..
-    }],
+    positionals: &[PositionalSpec { name: "OBJECT", help: "Commit, tag, tree, or `<rev>:<path>` (default: HEAD)", .. }],
     ..
 };
 
@@ -239,13 +247,7 @@ const RM_SPEC: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "force", short: Some('f'), help: "Force removal", .. },
         FlagSpec { long: "recursive", short: Some('r'), help: "Allow recursive removal of directories", .. },
     ],
-    positionals: &[PositionalSpec {
-        name: "PATH",
-        required: true,
-        multiple: true,
-        help: "Path(s) to remove",
-        ..
-    }],
+    positionals: &[PositionalSpec { name: "PATH", required: true, multiple: true, help: "Path(s) to remove", .. }],
     ..
 };
 
@@ -276,12 +278,7 @@ const TAG_SPEC: CommandSpec<'static> = CommandSpec {
         help: "Tag message (implies -a annotated tag)",
         ..
     }],
-    positionals: &[PositionalSpec {
-        name: "TAG",
-        multiple: true,
-        help: "Tag name (and optional target revision)",
-        ..
-    }],
+    positionals: &[PositionalSpec { name: "TAG", multiple: true, help: "Tag name (and optional target revision)", .. }],
     ..
 };
 
@@ -371,26 +368,10 @@ const REMOTE_SPEC: CommandSpec<'static> = CommandSpec {
     flags: &[FlagSpec { long: "verbose", short: Some('v'), help: "Show remote URLs", .. }],
     subcommands: &[
         SubcommandSpec { name: "add", about: "Add a new remote", spec: &REMOTE_ADD_SPEC, .. },
-        SubcommandSpec {
-            name: "remove",
-            aliases: &["rm"],
-            about: "Remove a remote",
-            spec: &REMOTE_REMOVE_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "remove", aliases: &["rm"], about: "Remove a remote", spec: &REMOTE_REMOVE_SPEC, .. },
         SubcommandSpec { name: "rename", about: "Rename a remote", spec: &REMOTE_RENAME_SPEC, .. },
-        SubcommandSpec {
-            name: "get-url",
-            about: "Print URL for a remote",
-            spec: &REMOTE_GET_URL_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "set-url",
-            about: "Update URL for a remote",
-            spec: &REMOTE_SET_URL_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "get-url", about: "Print URL for a remote", spec: &REMOTE_GET_URL_SPEC, .. },
+        SubcommandSpec { name: "set-url", about: "Update URL for a remote", spec: &REMOTE_SET_URL_SPEC, .. },
     ],
     ..
 };
@@ -431,11 +412,7 @@ const STASH_PUSH_SPEC: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const STASH_LIST_SPEC: CommandSpec<'static> = CommandSpec {
-    name: "list",
-    about: "List saved stash entries",
-    ..
-};
+const STASH_LIST_SPEC: CommandSpec<'static> = CommandSpec { name: "list", about: "List saved stash entries", .. };
 
 const STASH_POP_SPEC: CommandSpec<'static> = CommandSpec {
     name: "pop",
@@ -465,11 +442,7 @@ const STASH_SHOW_SPEC: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const STASH_CLEAR_SPEC: CommandSpec<'static> = CommandSpec {
-    name: "clear",
-    about: "Remove all stash entries",
-    ..
-};
+const STASH_CLEAR_SPEC: CommandSpec<'static> = CommandSpec { name: "clear", about: "Remove all stash entries", .. };
 
 const STASH_SPEC: CommandSpec<'static> = CommandSpec {
     name: "stash",
@@ -548,12 +521,7 @@ const FETCH_SPEC: CommandSpec<'static> = CommandSpec {
     about: "Download objects and refs via Git Protocol v2 (HTTP/2+TLS1.3 or SSH)",
     opts: &[
         OptSpec { long: "depth", value_name: "N", help: "Limit fetching to N commits (shallow)", .. },
-        OptSpec {
-            long: "filter",
-            value_name: "SPEC",
-            help: "Partial clone filter (e.g. blob:none or tree:0)",
-            ..
-        },
+        OptSpec { long: "filter", value_name: "SPEC", help: "Partial clone filter (e.g. blob:none or tree:0)", .. },
     ],
     positionals: &[PositionalSpec {
         name: "REMOTE",
@@ -606,11 +574,7 @@ const WT_ADD_SPEC: CommandSpec<'static> = CommandSpec {
             help: "Branch name (or worktree path when 3 arguments are given)",
             ..
         },
-        PositionalSpec {
-            name: "BRANCH",
-            help: "Branch name (when repo directory is specified first)",
-            ..
-        },
+        PositionalSpec { name: "BRANCH", help: "Branch name (when repo directory is specified first)", .. },
     ],
     ..
 };
@@ -627,12 +591,7 @@ const WT_SYNC_SPEC: CommandSpec<'static> = CommandSpec {
     about: "Sync worktrees against tracked branches (runs automatically via Git hooks)",
     flags: &[
         FlagSpec { long: "dry-run", help: "Show planned merges/deletions without modifying disk", .. },
-        FlagSpec {
-            long: "force",
-            short: Some('f'),
-            help: "Delete merged worktrees even with local changes",
-            ..
-        },
+        FlagSpec { long: "force", short: Some('f'), help: "Delete merged worktrees even with local changes", .. },
         FlagSpec { long: "from-hook", hidden: true, .. },
     ],
     positionals: &[PositionalSpec { name: "REPO", help: "Repository directory (default: .)", .. }],
@@ -669,11 +628,7 @@ const WT_REMOVE_SPEC: CommandSpec<'static> = CommandSpec {
             help: "Worktree path/branch (or repo directory when 2 arguments are given)",
             ..
         },
-        PositionalSpec {
-            name: "TARGET",
-            help: "Worktree path or branch (when repo directory is specified first)",
-            ..
-        },
+        PositionalSpec { name: "TARGET", help: "Worktree path or branch (when repo directory is specified first)", .. },
     ],
     ..
 };
@@ -682,31 +637,15 @@ const WORKTREE_SPEC: CommandSpec<'static> = CommandSpec {
     name: "worktree",
     about: "Manage auto-merging, auto-deleting bgit worktrees",
     subcommands: &[
-        SubcommandSpec {
-            name: "add",
-            about: "Create a new tracked worktree",
-            spec: &WT_ADD_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "list",
-            aliases: &["ls"],
-            about: "List registered worktrees",
-            spec: &WT_LIST_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "add", about: "Create a new tracked worktree", spec: &WT_ADD_SPEC, .. },
+        SubcommandSpec { name: "list", aliases: &["ls"], about: "List registered worktrees", spec: &WT_LIST_SPEC, .. },
         SubcommandSpec {
             name: "sync",
             about: "Manually trigger worktree sync (automatic on git merge/push)",
             spec: &WT_SYNC_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "watch",
-            about: "Poll and sync worktrees continuously",
-            spec: &WT_WATCH_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "watch", about: "Poll and sync worktrees continuously", spec: &WT_WATCH_SPEC, .. },
         SubcommandSpec {
             name: "remove",
             aliases: &["rm"],
@@ -725,12 +664,7 @@ const MOUNT_SPEC: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "list", short: Some('l'), help: "List active lazy VFS mounts", .. },
         FlagSpec { long: "ro", help: "Mount read-only", .. },
         FlagSpec { long: "read-only", hidden: true, .. },
-        FlagSpec {
-            long: "foreground",
-            short: Some('f'),
-            help: "Run the NFSv3 server in the foreground",
-            ..
-        },
+        FlagSpec { long: "foreground", short: Some('f'), help: "Run the NFSv3 server in the foreground", .. },
     ],
     positionals: &[
         PositionalSpec { name: "REPO", help: "Repository directory", .. },
@@ -744,12 +678,7 @@ const UNMOUNT_SPEC: CommandSpec<'static> = CommandSpec {
     name: "unmount",
     about: "Unmount an active lazy VFS mount and stop its daemon",
     flags: &[FlagSpec { long: "force", short: Some('f'), help: "Force unmount (`umount -f`)", .. }],
-    positionals: &[PositionalSpec {
-        name: "MOUNTPOINT",
-        required: true,
-        help: "Mounted directory path",
-        ..
-    }],
+    positionals: &[PositionalSpec { name: "MOUNTPOINT", required: true, help: "Mounted directory path", .. }],
     ..
 };
 
@@ -786,12 +715,7 @@ const DISINFECT_SPEC: CommandSpec<'static> = CommandSpec {
     about: "Export a .bgit store back into a standard .git directory (parallel PACK v2 + idx)",
     positionals: &[
         PositionalSpec { name: "DIR", required: true, help: "Source .bgit repository", .. },
-        PositionalSpec {
-            name: "OUT_GIT_DIR",
-            required: true,
-            help: "Destination .git directory",
-            ..
-        },
+        PositionalSpec { name: "OUT_GIT_DIR", required: true, help: "Destination .git directory", .. },
     ],
     ..
 };
@@ -845,16 +769,8 @@ const MERGE_SPEC: CommandSpec<'static> = CommandSpec {
             help: "Write merge commit (or fast-forward) and update target branch ref",
             ..
         },
-        FlagSpec {
-            long: "keep-worktree",
-            help: "Do not auto-delete the merged branch's worktree folder",
-            ..
-        },
-        FlagSpec {
-            long: "no-sync",
-            help: "Do not auto-merge updates into downstream tracking worktrees",
-            ..
-        },
+        FlagSpec { long: "keep-worktree", help: "Do not auto-delete the merged branch's worktree folder", .. },
+        FlagSpec { long: "no-sync", help: "Do not auto-merge updates into downstream tracking worktrees", .. },
     ],
     positionals: &[
         PositionalSpec {
@@ -895,11 +811,7 @@ const LS_REMOTE_SPEC: CommandSpec<'static> = CommandSpec {
 const CLONE_SPEC: CommandSpec<'static> = CommandSpec {
     name: "clone",
     about: "Clone a remote repo via Protocol v2 (HTTP/2+TLS1.3 or SSH) into .bgit",
-    flags: &[FlagSpec {
-        long: "vfs",
-        help: "Mount cloned repo lazily via NFSv3 with 0 checked-out files",
-        ..
-    }],
+    flags: &[FlagSpec { long: "vfs", help: "Mount cloned repo lazily via NFSv3 with 0 checked-out files", .. }],
     opts: &[
         OptSpec { long: "depth", value_name: "N", help: "Create a shallow clone truncated to N commits", .. },
         OptSpec {
@@ -916,11 +828,7 @@ const CLONE_SPEC: CommandSpec<'static> = CommandSpec {
             help: "Remote URL (https://github.com/org/repo, git@github.com:org/repo, github:org/repo, http://...)",
             ..
         },
-        PositionalSpec {
-            name: "DEST_DIR",
-            help: "Destination directory (defaults to repository name)",
-            ..
-        },
+        PositionalSpec { name: "DEST_DIR", help: "Destination directory (defaults to repository name)", .. },
     ],
     ..
 };
@@ -1060,7 +968,12 @@ const VFS_ADD_SPEC: CommandSpec<'static> = CommandSpec {
     name: "add",
     about: "Stage virtual files/subtrees from work_tree into index_tree in O(K * depth)",
     opts: &[DB_OPT],
-    positionals: &[PositionalSpec { name: "PATH", multiple: true, help: "Virtual path(s) to stage (default: all)", .. }],
+    positionals: &[PositionalSpec {
+        name: "PATH",
+        multiple: true,
+        help: "Virtual path(s) to stage (default: all)",
+        ..
+    }],
     ..
 };
 
@@ -1097,7 +1010,12 @@ const VFS_EXPORT_SPEC: CommandSpec<'static> = CommandSpec {
     opts: &[
         DB_OPT,
         OptSpec { long: "tar", value_name: "OUT_TAR", help: "Write standard POSIX ustar archive to OUT_TAR", .. },
-        OptSpec { long: "dir", value_name: "OUT_DIR", help: "Materialize virtual tree into host directory OUT_DIR", .. },
+        OptSpec {
+            long: "dir",
+            value_name: "OUT_DIR",
+            help: "Materialize virtual tree into host directory OUT_DIR",
+            ..
+        },
     ],
     ..
 };
@@ -1140,19 +1058,11 @@ const TX_BEGIN_SPEC: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const TX_STATUS_SPEC: CommandSpec<'static> = CommandSpec {
-    name: "status",
-    about: "Show pending edits in the open VFS transaction",
-    opts: &[DB_OPT],
-    ..
-};
+const TX_STATUS_SPEC: CommandSpec<'static> =
+    CommandSpec { name: "status", about: "Show pending edits in the open VFS transaction", opts: &[DB_OPT], .. };
 
-const TX_ABORT_SPEC: CommandSpec<'static> = CommandSpec {
-    name: "abort",
-    about: "Abort and discard the open VFS transaction",
-    opts: &[DB_OPT],
-    ..
-};
+const TX_ABORT_SPEC: CommandSpec<'static> =
+    CommandSpec { name: "abort", about: "Abort and discard the open VFS transaction", opts: &[DB_OPT], .. };
 
 const TX_COMMIT_SPEC: CommandSpec<'static> = CommandSpec {
     name: "commit",
@@ -1171,7 +1081,12 @@ const TX_SPEC: CommandSpec<'static> = CommandSpec {
     subcommands: &[
         SubcommandSpec { name: "begin", about: "Begin a VFS transaction", spec: &TX_BEGIN_SPEC, .. },
         SubcommandSpec { name: "write", about: "Write a file into the open transaction", spec: &VFS_WRITE_SPEC, .. },
-        SubcommandSpec { name: "mkdir", about: "Create a directory in the open transaction", spec: &VFS_MKDIR_SPEC, .. },
+        SubcommandSpec {
+            name: "mkdir",
+            about: "Create a directory in the open transaction",
+            spec: &VFS_MKDIR_SPEC,
+            ..
+        },
         SubcommandSpec { name: "rm", about: "Remove a path in the open transaction", spec: &VFS_RM_SPEC, .. },
         SubcommandSpec { name: "mv", about: "Move a path in the open transaction", spec: &VFS_MV_SPEC, .. },
         SubcommandSpec { name: "status", about: "Inspect staged transaction diff", spec: &TX_STATUS_SPEC, .. },
@@ -1187,7 +1102,14 @@ const SQUASH_SPEC: CommandSpec<'static> = CommandSpec {
     flags: &[FlagSpec { long: "no-sign", help: "Skip automatic Ed25519 SSH commit signing", .. }],
     opts: &[
         DB_OPT,
-        OptSpec { long: "message", short: Some('m'), value_name: "MSG", multiple: true, help: "Squashed commit message", .. },
+        OptSpec {
+            long: "message",
+            short: Some('m'),
+            value_name: "MSG",
+            multiple: true,
+            help: "Squashed commit message",
+            ..
+        },
     ],
     positionals: &[PositionalSpec {
         name: "BASE_REV",
@@ -1205,17 +1127,19 @@ const KEY_INIT_SPEC: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const KEY_SHOW_SPEC: CommandSpec<'static> = CommandSpec {
-    name: "show",
-    about: "Print the public Ed25519 SSH signing key for GitHub registration",
-    ..
-};
+const KEY_SHOW_SPEC: CommandSpec<'static> =
+    CommandSpec { name: "show", about: "Print the public Ed25519 SSH signing key for GitHub registration", .. };
 
 const KEY_SPEC: CommandSpec<'static> = CommandSpec {
     name: "key",
     about: "Manage non-interactive Ed25519 SSH commit-signing keys (GitHub Verified commits)",
     subcommands: &[
-        SubcommandSpec { name: "init", about: "Generate ~/.blaze/keys/commit-signing.ed25519", spec: &KEY_INIT_SPEC, .. },
+        SubcommandSpec {
+            name: "init",
+            about: "Generate ~/.blaze/keys/commit-signing.ed25519",
+            spec: &KEY_INIT_SPEC,
+            ..
+        },
         SubcommandSpec { name: "show", about: "Display public signing key", spec: &KEY_SHOW_SPEC, .. },
     ],
     ..
@@ -1227,13 +1151,7 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
     about: "bgit — sans-IO, Git-wire-compatible VCS engine (macOS / APFS native .bgit store)",
     version: Some(env!("CARGO_PKG_VERSION")),
     subcommands: &[
-        SubcommandSpec {
-            name: "status",
-            aliases: &["st"],
-            about: "Show working tree status",
-            spec: &STATUS_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "status", aliases: &["st"], about: "Show working tree status", spec: &STATUS_SPEC, .. },
         SubcommandSpec {
             name: "diff",
             aliases: &["df"],
@@ -1241,12 +1159,7 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             spec: &DIFF_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "add",
-            about: "Stage file contents into the index",
-            spec: &ADD_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "add", about: "Stage file contents into the index", spec: &ADD_SPEC, .. },
         SubcommandSpec {
             name: "commit",
             aliases: &["ci"],
@@ -1268,13 +1181,7 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             spec: &CHECKOUT_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "switch",
-            aliases: &["sw"],
-            about: "Switch branches cleanly",
-            spec: &SWITCH_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "switch", aliases: &["sw"], about: "Switch branches cleanly", spec: &SWITCH_SPEC, .. },
         SubcommandSpec { name: "log", about: "Walk commit history", spec: &LOG_SPEC, .. },
         SubcommandSpec {
             name: "show",
@@ -1294,24 +1201,9 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             spec: &RESET_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "restore",
-            about: "Restore working tree or staged files",
-            spec: &RESTORE_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "stash",
-            about: "Stash changes in a dirty working directory",
-            spec: &STASH_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "tag",
-            about: "List, create, or delete tags",
-            spec: &TAG_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "restore", about: "Restore working tree or staged files", spec: &RESTORE_SPEC, .. },
+        SubcommandSpec { name: "stash", about: "Stash changes in a dirty working directory", spec: &STASH_SPEC, .. },
+        SubcommandSpec { name: "tag", about: "List, create, or delete tags", spec: &TAG_SPEC, .. },
         SubcommandSpec {
             name: "worktree",
             aliases: &["wt"],
@@ -1319,31 +1211,11 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             spec: &WORKTREE_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "remote",
-            about: "Manage tracked remote repositories",
-            spec: &REMOTE_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "fetch",
-            about: "Fetch objects and refs via Git Protocol v2",
-            spec: &FETCH_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "pull",
-            about: "Fetch and merge from a remote repository",
-            spec: &PULL_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "remote", about: "Manage tracked remote repositories", spec: &REMOTE_SPEC, .. },
+        SubcommandSpec { name: "fetch", about: "Fetch objects and refs via Git Protocol v2", spec: &FETCH_SPEC, .. },
+        SubcommandSpec { name: "pull", about: "Fetch and merge from a remote repository", spec: &PULL_SPEC, .. },
         SubcommandSpec { name: "push", about: "Push a ref via receive-pack", spec: &PUSH_SPEC, .. },
-        SubcommandSpec {
-            name: "clone",
-            about: "Clone a remote repo (or --vfs lazily)",
-            spec: &CLONE_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "clone", about: "Clone a remote repo (or --vfs lazily)", spec: &CLONE_SPEC, .. },
         SubcommandSpec {
             name: "cherry-pick",
             about: "Apply changes from an existing commit via ORT merge",
@@ -1356,24 +1228,9 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             spec: &REVERT_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "rm",
-            about: "Remove files from working tree and index",
-            spec: &RM_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "mv",
-            about: "Move or rename a file in working tree and index",
-            spec: &MV_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "clean",
-            about: "Remove untracked files from working tree",
-            spec: &CLEAN_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "rm", about: "Remove files from working tree and index", spec: &RM_SPEC, .. },
+        SubcommandSpec { name: "mv", about: "Move or rename a file in working tree and index", spec: &MV_SPEC, .. },
+        SubcommandSpec { name: "clean", about: "Remove untracked files from working tree", spec: &CLEAN_SPEC, .. },
         SubcommandSpec {
             name: "config",
             about: "Get, set, unset, or list repository/global config",
@@ -1386,25 +1243,10 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             spec: &REV_PARSE_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "show-ref",
-            about: "List references in the local repository",
-            spec: &SHOW_REF_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "merge-base",
-            about: "Find LCA via CGPH commit-graph",
-            spec: &MERGE_BASE_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "show-ref", about: "List references in the local repository", spec: &SHOW_REF_SPEC, .. },
+        SubcommandSpec { name: "merge-base", about: "Find LCA via CGPH commit-graph", spec: &MERGE_BASE_SPEC, .. },
         SubcommandSpec { name: "init", about: "Initialize an empty .bgit repo", spec: &INIT_SPEC, .. },
-        SubcommandSpec {
-            name: "mount",
-            about: "Lazily mount a repo via NFSv3 CoW VFS",
-            spec: &MOUNT_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "mount", about: "Lazily mount a repo via NFSv3 CoW VFS", spec: &MOUNT_SPEC, .. },
         SubcommandSpec {
             name: "unmount",
             aliases: &["umount"],
@@ -1425,24 +1267,9 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             spec: &DISINFECT_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "verify",
-            about: "Verify BGIX + slab CRC-32 + SHA-1 integrity",
-            spec: &VERIFY_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "serve",
-            about: "Serve Smart HTTP or stdio Git protocol",
-            spec: &SERVE_SPEC,
-            ..
-        },
-        SubcommandSpec {
-            name: "ls-remote",
-            about: "List remote refs via Protocol v2",
-            spec: &LS_REMOTE_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "verify", about: "Verify BGIX + slab CRC-32 + SHA-1 integrity", spec: &VERIFY_SPEC, .. },
+        SubcommandSpec { name: "serve", about: "Serve Smart HTTP or stdio Git protocol", spec: &SERVE_SPEC, .. },
+        SubcommandSpec { name: "ls-remote", about: "List remote refs via Protocol v2", spec: &LS_REMOTE_SPEC, .. },
         SubcommandSpec {
             name: "vfs",
             about: "Virtual-First BLAKE3 Merkle VFS operations (zero OS checkout / zero FUSE)",
@@ -1467,12 +1294,7 @@ pub(crate) const BGIT_CLI: CommandSpec<'static> = CommandSpec {
             spec: &KEY_SPEC,
             ..
         },
-        SubcommandSpec {
-            name: "bench",
-            about: "Head-to-head .bgit vs git benchmark",
-            spec: &BENCH_SPEC,
-            ..
-        },
+        SubcommandSpec { name: "bench", about: "Head-to-head .bgit vs git benchmark", spec: &BENCH_SPEC, .. },
     ],
     ..
 };

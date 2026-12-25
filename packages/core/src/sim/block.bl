@@ -94,7 +94,10 @@ impl fmt::Display for ShapeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ShapeError::Logical { logical } => {
-                write!(f, "a simulated block device of {logical}-byte logical blocks: not a power of two from 512 to 65536")
+                write!(
+                    f,
+                    "a simulated block device of {logical}-byte logical blocks: not a power of two from 512 to 65536"
+                )
             }
             ShapeError::Physical { logical, physical } => write!(
                 f,
@@ -108,7 +111,10 @@ impl fmt::Display for ShapeError {
                 write!(f, "a simulated block device with a queue of {queue_depth}: not 1 to {MOST_QUEUE}")
             }
             ShapeError::Blocks { blocks } => {
-                write!(f, "a simulated block device of {blocks} blocks: not 1 to {MOST_BLOCKS} (sim::block::MOST_BLOCKS)")
+                write!(
+                    f,
+                    "a simulated block device of {blocks} blocks: not 1 to {MOST_BLOCKS} (sim::block::MOST_BLOCKS)"
+                )
             }
             ShapeError::Bad { bad, blocks } => {
                 write!(f, "a simulated block device of {blocks} blocks with block {bad} bad: past its end")
@@ -211,7 +217,11 @@ impl fmt::Display for SimBlockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             SimBlockError::Unaligned { at, len, logical } => {
-                write!(f, "simulated block device: bytes {at}..{} are not whole {logical}-byte blocks", u128::from(at) + u128::from(len))
+                write!(
+                    f,
+                    "simulated block device: bytes {at}..{} are not whole {logical}-byte blocks",
+                    u128::from(at) + u128::from(len)
+                )
             }
             SimBlockError::Past { at, len, bytes } => {
                 write!(f, "simulated block device: bytes {at}..{} past its {bytes}", u128::from(at) + u128::from(len))
@@ -505,7 +515,9 @@ pub enum Seen {
 impl fmt::Display for Seen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Seen::ReadDiffers { unit } => write!(f, "atomic unit {unit} reads other bytes than were last written to it"),
+            Seen::ReadDiffers { unit } => {
+                write!(f, "atomic unit {unit} reads other bytes than were last written to it")
+            }
             Seen::LostDurable { unit } => {
                 write!(f, "after a crash atomic unit {unit} lost a write acknowledged durable")
             }
@@ -733,7 +745,10 @@ mod tests {
                     // device's, and no reader may rely on either), nor a forced write with any.
                     let start = crate::ok(usize::try_from(first));
                     let range = start..start + crate::ok(usize::try_from(count));
-                    if device.in_flight() >= blaze_own::blaze_int::idx(shape.queue_depth) || fua || range.clone().any(|u| busy[u]) {
+                    if device.in_flight() >= blaze_own::blaze_int::idx(shape.queue_depth)
+                        || fua
+                        || range.clone().any(|u| busy[u])
+                    {
                         while device.complete_any().is_some() {}
                         busy.iter_mut().for_each(|b| *b = false);
                     }

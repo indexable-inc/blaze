@@ -19,9 +19,20 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
         cli::OptSpec { long: "query", short: Some('f'), value_name: "QUERY", help: "the terms to match", .. },
         cli::OptSpec { long: "filter", value_name: "QUERY", help: "alias of --query", .. },
         cli::OptSpec { long: "limit", value_name: "N", help: "print the best N results (0 for all)", .. },
-        cli::OptSpec { long: "threads", short: Some('j'), value_name: "N", help: "maximum workers (1 to 8, currently uses one)", .. },
+        cli::OptSpec {
+            long: "threads",
+            short: Some('j'),
+            value_name: "N",
+            help: "maximum workers (1 to 8, currently uses one)",
+            ..
+        },
     ],
-    positionals: &[cli::PositionalSpec { name: "ARG", multiple: true, help: "the query and an optional file (default stdin)", .. }],
+    positionals: &[cli::PositionalSpec {
+        name: "ARG",
+        multiple: true,
+        help: "the query and an optional file (default stdin)",
+        ..
+    }],
     after_help: "Use ^prefix, suffix$, 'substring, 'word', !exclude or backslash-space for a literal space.",
     ..
 };

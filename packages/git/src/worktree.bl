@@ -29,8 +29,8 @@ use crate::{
     commit_graph::CommitGraph,
     guarded::{Scratch, Text, guard},
     merge::{
-        BlobMerge, MergeConflict, MergeLimits, MergeOpts, MergeStatus, find_merge_bases_in,
-        commit_tree, merge_blobs, merge_commits, read_blob, read_tree,
+        BlobMerge, MergeConflict, MergeLimits, MergeOpts, MergeStatus, commit_tree, find_merge_bases_in, merge_blobs,
+        merge_commits, read_blob, read_tree,
     },
     objects::{TreeEntry, TreeIter},
     storage::{ObjectStore, RefStore, git_tree_name_cmp},
@@ -80,8 +80,8 @@ fn valid_record(name: &str, path: &str, branch: &str, track: &str) -> bool {
 }
 
 /// Encode `records` into `BGWT` v1 binary format protected by a trailing CRC-32 checksum.
-pub fn encode_worktrees<'a>(records: &[WorktreeRecord<'_>]) -> Result<Scratch<'a, u8>, GitError>
-using alloc: Alloc<'a> {
+pub fn encode_worktrees<'a>(records: &[WorktreeRecord<'_>]) -> Result<Scratch<'a, u8>, GitError> using alloc: Alloc<'a>
+{
     let budget = GitError { file: GitFile::Worktree, at: 8, kind: ErrorKind::BudgetExceeded };
     if records.len() > MAX_WORKTREES {
         return Err(budget);
@@ -99,8 +99,8 @@ using alloc: Alloc<'a> {
         }
         // Four lengths, three OIDs, flags, and room for the final checksum.
         let fields = [&r.name, &r.path, &r.branch, &r.track_branch];
-        let bytes = fields.iter().try_fold(4 * 4 + 3 * 20 + 1 + 4usize, |n, field| n.checked_add(field.len()))
-            .ok_or(budget)?;
+        let bytes =
+            fields.iter().try_fold(4 * 4 + 3 * 20 + 1 + 4usize, |n, field| n.checked_add(field.len())).ok_or(budget)?;
         out.try_reserve(bytes).map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why))?;
         for field in fields {
             let len: u32 = crate::narrow(field.len(), budget)?;
@@ -126,15 +126,9 @@ using alloc: Alloc<'a> {
 }
 
 /// Decode and CRC-32 verify a `BGWT` v1 worktree registry manifest (`verify-once`).
-pub fn decode_worktrees<'a>(
-    bytes: &[u8],
-    most_records: usize,
-) -> Result<Scratch<'a, WorktreeRecord<'a>>, GitError> using alloc: Alloc<'a> {
-    let mal = |at: usize| GitError {
-        file: GitFile::Worktree,
-        at: crate::offset(at),
-        kind: ErrorKind::Malformed,
-    };
+pub fn decode_worktrees<'a>(bytes: &[u8], most_records: usize) -> Result<Scratch<'a, WorktreeRecord<'a>>, GitError>
+using alloc: Alloc<'a> {
+    let mal = |at: usize| GitError { file: GitFile::Worktree, at: crate::offset(at), kind: ErrorKind::Malformed };
     if bytes.len() < 16 {
         return Err(mal(0));
     }
@@ -143,11 +137,7 @@ pub fn decode_worktrees<'a>(
     }
     let ver = u32::from_le_bytes(bytes.get(4..).and_then(crate::read_array).ok_or(mal(4))?);
     if ver != BGWT_VERSION {
-        return Err(GitError {
-            file: GitFile::Worktree,
-            at: 4,
-            kind: ErrorKind::UnsupportedVersion(ver),
-        });
+        return Err(GitError { file: GitFile::Worktree, at: 4, kind: ErrorKind::UnsupportedVersion(ver) });
     }
     let body_end = bytes.len() - 4;
     let stored_crc = u32::from_le_bytes(bytes.get(body_end..).and_then(crate::read_array).ok_or(mal(body_end))?);
@@ -208,16 +198,12 @@ pub fn decode_worktrees<'a>(
     Ok(out)
 }
 
-fn read_str<'a>(
-    bytes: &'a [u8],
-    at: &mut usize,
-) -> Result<&'a str, GitError> {
+fn read_str<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a str, GitError> {
     let mal = |pos: usize| GitError { file: GitFile::Worktree, at: crate::offset(pos), kind: ErrorKind::Malformed };
     let len = crate::index32(u32::from_le_bytes(bytes.get(*at..).and_then(crate::read_array).ok_or(mal(*at))?));
     *at += 4;
     let end = at.checked_add(len).ok_or(mal(*at))?;
-    let s = core::str::from_utf8(bytes.get(*at..end).ok_or(mal(*at))?)
-        .map_err(|e| mal(*at + e.valid_up_to()))?;
+    let s = core::str::from_utf8(bytes.get(*at..end).ok_or(mal(*at))?).map_err(|e| mal(*at + e.valid_up_to()))?;
     *at = end;
     Ok(s)
 }
@@ -254,17 +240,9 @@ pub enum WorktreeSyncDecision<'a> {
     /// Tracked upstream branch ref does not exist.
     MissingTrackedBranch,
     /// Worktree's branch had commits that are now merged into `track_branch`: delete the folder!
-    MergedIntoTracked {
-        branch_oid: Oid,
-        track_oid: Oid,
-    },
+    MergedIntoTracked { branch_oid: Oid, track_oid: Oid },
     /// Worktree's branch can cleanly fast-forward to `track_oid` (no local commits yet, or ff).
-    FastForward {
-        old_commit: Oid,
-        new_commit: Oid,
-        old_tree: Oid,
-        new_tree: Oid,
-    },
+    FastForward { old_commit: Oid, new_commit: Oid, old_tree: Oid, new_tree: Oid },
     /// Worktree's branch and `track_branch` diverged: ORT 3-way merge result ready to project!
     AutoMerge {
         old_commit: Oid,
@@ -277,11 +255,7 @@ pub enum WorktreeSyncDecision<'a> {
 }
 
 /// Read the root tree OID of commit `commit_oid`.
-pub fn commit_tree_oid<'a>(
-    store: &impl ObjectStore<'a>,
-    commit_oid: Oid,
-    alloc: Alloc<'a>,
-) -> Result<Oid, GitError> {
+pub fn commit_tree_oid<'a>(store: &impl ObjectStore<'a>, commit_oid: Oid, alloc: Alloc<'a>) -> Result<Oid, GitError> {
     with alloc = alloc { commit_tree(store, None, commit_oid) }
 }
 
@@ -412,7 +386,9 @@ struct Projection<'a> {
 impl Projection<'_> {
     fn charge(&mut self, bytes: usize) -> Result<(), GitError> {
         self.remaining = self.remaining.checked_sub(bytes).ok_or(GitError {
-            file: GitFile::Worktree, at: 0, kind: ErrorKind::BudgetExceeded,
+            file: GitFile::Worktree,
+            at: 0,
+            kind: ErrorKind::BudgetExceeded,
         })?;
         Ok(())
     }
@@ -442,16 +418,7 @@ where
     };
     let mut plan = Projection { output, remaining: crate::slab::MAX_OBJECT_BYTES };
     with alloc = alloc {
-        diff_trees_for_fs(
-            store,
-            Some(base_tree),
-            Some(target_tree),
-            "",
-            0,
-            &mut read_disk,
-            opts,
-            &mut plan,
-        )
+        diff_trees_for_fs(store, Some(base_tree), Some(target_tree), "", 0, &mut read_disk, opts, &mut plan)
     }?;
     Ok(plan.output)
 }
@@ -465,7 +432,8 @@ fn diff_trees_for_fs<'a, F>(
     read_disk: &mut F,
     opts: MergeOpts<'_>,
     plan: &mut Projection<'a>,
-) -> Result<(), GitError> using alloc: Alloc<'a>
+) -> Result<(), GitError>
+using alloc: Alloc<'a>
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
@@ -475,11 +443,7 @@ where
     }
     let most = opts.limits.most_tree_depth.min(u16::try_from(crate::MAX_PATH_DEPTH).unwrap_or(u16::MAX));
     if depth > most || usize::from(depth) >= crate::MAX_PATH_DEPTH {
-        return Err(GitError {
-            file: GitFile::Worktree,
-            at: 0,
-            kind: ErrorKind::DepthExceeded { most },
-        });
+        return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::DepthExceeded { most } });
     }
 
     let base_raw = match base_tree {
@@ -550,9 +514,7 @@ where
                             handle_target_only(store, after, prefix, depth, read_disk, opts, plan)?;
                         } else {
                             let path = join_rel(prefix, before)?;
-                            reconcile_modified_file(
-                                store, path, before, after, read_disk, opts, plan,
-                            )?;
+                            reconcile_modified_file(store, path, before, after, read_disk, opts, plan)?;
                         }
                         next_b = bases.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
                         next_t = targets.as_mut().map(TreeIter::next_entry).transpose()?.flatten();
@@ -573,22 +535,14 @@ fn handle_base_only<'a, F>(
     read_disk: &mut F,
     opts: MergeOpts<'_>,
     plan: &mut Projection<'a>,
-) -> Result<(), GitError> using alloc: Alloc<'a>
+) -> Result<(), GitError>
+using alloc: Alloc<'a>
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
     let path = join_rel(prefix, b)?;
     if b.is_dir() {
-        return diff_trees_for_fs(
-            store,
-            Some(b.oid),
-            None,
-            path.as_str(),
-            depth + 1,
-            read_disk,
-            opts,
-            plan,
-        );
+        return diff_trees_for_fs(store, Some(b.oid), None, path.as_str(), depth + 1, read_disk, opts, plan);
     }
     let Some(disk) = read_disk(path.as_str()) else {
         // Already deleted locally.
@@ -597,11 +551,7 @@ where
     if normalize_mode(disk.mode) == normalize_mode(b.mode) && oid_of(ObjectKind::Blob, &disk.bytes) == b.oid {
         plan.output.actions.push(FsAction::DeleteFile { path });
     } else {
-        plan.output.conflicts.push(FsConflict {
-            path,
-            kind: FsConflictKind::ModifyDelete,
-            merged_with_markers: None,
-        });
+        plan.output.conflicts.push(FsConflict { path, kind: FsConflictKind::ModifyDelete, merged_with_markers: None });
     }
     Ok(())
 }
@@ -614,22 +564,14 @@ fn handle_target_only<'a, F>(
     read_disk: &mut F,
     opts: MergeOpts<'_>,
     plan: &mut Projection<'a>,
-) -> Result<(), GitError> using alloc: Alloc<'a>
+) -> Result<(), GitError>
+using alloc: Alloc<'a>
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
     let path = join_rel(prefix, t)?;
     if t.is_dir() {
-        return diff_trees_for_fs(
-            store,
-            None,
-            Some(t.oid),
-            path.as_str(),
-            depth + 1,
-            read_disk,
-            opts,
-            plan,
-        );
+        return diff_trees_for_fs(store, None, Some(t.oid), path.as_str(), depth + 1, read_disk, opts, plan);
     }
     let t_bytes = read_blob(store, t.oid)?;
     plan.charge(t_bytes.len())?;
@@ -656,7 +598,8 @@ fn reconcile_modified_file<'a, F>(
     read_disk: &mut F,
     opts: MergeOpts<'_>,
     plan: &mut Projection<'a>,
-) -> Result<(), GitError> using alloc: Alloc<'a>
+) -> Result<(), GitError>
+using alloc: Alloc<'a>
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
@@ -664,11 +607,7 @@ where
     plan.charge(t_bytes.len())?;
 
     let Some(disk) = read_disk(path.as_str()) else {
-        plan.output.conflicts.push(FsConflict {
-            path,
-            kind: FsConflictKind::DeleteModify,
-            merged_with_markers: None,
-        });
+        plan.output.conflicts.push(FsConflict { path, kind: FsConflictKind::DeleteModify, merged_with_markers: None });
         return Ok(());
     };
 
@@ -699,11 +638,8 @@ where
         BlobMerge::Clean(merged) => {
             plan.charge(merged.len())?;
             plan.output.auto_merged_files = plan.output.auto_merged_files.saturating_add(1);
-            let mode = if normalize_mode(disk.mode) != normalize_mode(b.mode) {
-                normalize_mode(disk.mode)
-            } else {
-                t.mode
-            };
+            let mode =
+                if normalize_mode(disk.mode) != normalize_mode(b.mode) { normalize_mode(disk.mode) } else { t.mode };
             plan.output.actions.push(FsAction::WriteFile { path, mode, bytes: merged });
         }
         BlobMerge::Conflicted(marked) => {
@@ -744,8 +680,7 @@ fn normalize_mode(mode: u32) -> u32 {
     }
 }
 
-fn join_rel<'a>(prefix: &str, entry: TreeEntry<'_>) -> Result<Text<'a>, GitError>
-using alloc: Alloc<'a> {
+fn join_rel<'a>(prefix: &str, entry: TreeEntry<'_>) -> Result<Text<'a>, GitError> using alloc: Alloc<'a> {
     let name = entry.name;
     if !crate::valid_git_entry(name, entry.mode)
         || prefix.len() + usize::from(!prefix.is_empty()) + name.len() > crate::MAX_PATH_BYTES

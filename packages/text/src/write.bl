@@ -241,7 +241,10 @@ pub trait Writes: Put {
 
     /// `[a, b]`, the entries from `build`: `out.debug_list(|l| l.entries(self.iter()))`.
     #[inline]
-    fn debug_list(&mut self, build: impl for<'b, 'o> FnOnce(&'b mut DebugList<'o>) -> &'b mut DebugList<'o>) -> &mut Self {
+    fn debug_list(
+        &mut self,
+        build: impl for<'b, 'o> FnOnce(&'b mut DebugList<'o>) -> &'b mut DebugList<'o>,
+    ) -> &mut Self {
         let mut sink: &mut Self = self;
         build(&mut DebugList::new(&mut sink, b'[', b']')).finish();
         self
@@ -249,7 +252,10 @@ pub trait Writes: Put {
 
     /// `{a, b}`, the entries from `build`: `out.debug_set(|s| s.entry(&a).entry(&b))`.
     #[inline]
-    fn debug_set(&mut self, build: impl for<'b, 'o> FnOnce(&'b mut DebugList<'o>) -> &'b mut DebugList<'o>) -> &mut Self {
+    fn debug_set(
+        &mut self,
+        build: impl for<'b, 'o> FnOnce(&'b mut DebugList<'o>) -> &'b mut DebugList<'o>,
+    ) -> &mut Self {
         let mut sink: &mut Self = self;
         build(&mut DebugList::new(&mut sink, b'{', b'}')).finish();
         self

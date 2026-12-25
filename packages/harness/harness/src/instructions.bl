@@ -59,7 +59,8 @@ impl Instructions {
             for dir in dirs {
                 let path = dir.join(FILE);
                 if let Some(text) = read(&path)? {
-                    let shown = path.strip_prefix(git).map_or_else(|_| path.display().to_string(), |p| p.display().to_string());
+                    let shown =
+                        path.strip_prefix(git).map_or_else(|_| path.display().to_string(), |p| p.display().to_string());
                     files.push(File { shown, text });
                 }
             }
@@ -75,11 +76,15 @@ impl Instructions {
         }
         let mut s = String::new();
         for f in &self.0 {
-            s.push_str(&format!("# Instructions: {}
+            s.push_str(&format!(
+                "# Instructions: {}
 
 {}
 
-", f.shown, f.text.trim()));
+",
+                f.shown,
+                f.text.trim()
+            ));
         }
         s.push_str(NESTED);
         s
@@ -129,8 +134,10 @@ mod tests {
         let shown: Vec<(&str, &str)> = got.0.iter().map(|f| (f.shown.as_str(), f.text.as_str())).collect();
         assert_eq!(shown, [("~/.harness/AGENTS.md", "user"), ("AGENTS.md", "root"), ("crates/a/AGENTS.md", "a")]);
         let note = got.note();
-        assert!(note.find("# Instructions: AGENTS.md").context("missing root instructions")?
-            < note.find("# Instructions: crates/a/AGENTS.md").context("missing nested instructions")?);
+        assert!(
+            note.find("# Instructions: AGENTS.md").context("missing root instructions")?
+                < note.find("# Instructions: crates/a/AGENTS.md").context("missing nested instructions")?
+        );
         assert!(note.ends_with(NESTED));
         Ok(())
     }
@@ -152,7 +159,8 @@ mod tests {
     fn too_big_is_an_error() -> Result<()> {
         let d = tree("big")?;
         std::fs::write(d.join("repo/AGENTS.md"), "x".repeat(MAX_BYTES + 1))?;
-        let err = Instructions::from(&d.join("home"), &d.join("repo")).err().context("oversize file accepted")?.to_string();
+        let err =
+            Instructions::from(&d.join("home"), &d.join("repo")).err().context("oversize file accepted")?.to_string();
         assert!(err.contains("AGENTS.md") && err.contains("past the"), "{err}");
         Ok(())
     }
@@ -162,7 +170,11 @@ mod tests {
     fn blazes_file_fits() -> Result<()> {
         let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
         let got = Instructions::from(&std::env::temp_dir().join("harness-no-home"), &root)?;
-        assert!(got.0.iter().any(|f| f.shown == "AGENTS.md"), "{:?}", got.0.iter().map(|f| &f.shown).collect::<Vec<_>>());
+        assert!(
+            got.0.iter().any(|f| f.shown == "AGENTS.md"),
+            "{:?}",
+            got.0.iter().map(|f| &f.shown).collect::<Vec<_>>()
+        );
         Ok(())
     }
 }

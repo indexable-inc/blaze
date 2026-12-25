@@ -4,9 +4,9 @@
 
 #[cfg(test)]
 extern crate std;
+mod features;
 #[cfg(test)]
 mod tests;
-mod features;
 
 const INDEX: &str = include_str!("index.txt");
 const ROOT: &str = "https://github.com/indexable-inc/blaze/tree/main/";
@@ -39,9 +39,12 @@ fn package(row: &'static str) -> Package {
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '.' | '/'))
-        .filter(|s| !s.is_empty() && !"a an the to of in i want need and for with my from on is it that how do can"
-            .split_ascii_whitespace().any(|skip| skip.eq_ignore_ascii_case(s)))
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '.' | '/')).filter(|s| {
+        !s.is_empty()
+            && !"a an the to of in i want need and for with my from on is it that how do can"
+                .split_ascii_whitespace()
+                .any(|skip| skip.eq_ignore_ascii_case(s))
+    })
 }
 
 fn contains(text: &str, word: &str) -> bool {
@@ -55,7 +58,9 @@ fn starts(text: &str, word: &str) -> bool {
 fn stem(word: &str) -> &str {
     for suffix in ["ing", "ion", "es", "ed", "s"] {
         if let Some(i) = word.len().checked_sub(suffix.len()) {
-            if word[i..].eq_ignore_ascii_case(suffix) { return &word[..i]; }
+            if word[i..].eq_ignore_ascii_case(suffix) {
+                return &word[..i];
+            }
         }
     }
     word
@@ -64,15 +69,21 @@ fn stem(word: &str) -> &str {
 // Only a yes or no is needed. At the first differing byte, try spending one
 // of at most two edits on insertion, deletion, substitution or a swap.
 fn close(a: &[u8], b: &[u8], left: usize) -> bool {
-    if a.len().abs_diff(b.len()) > left { return false; }
-    if left == 0 { return a.eq_ignore_ascii_case(b); }
+    if a.len().abs_diff(b.len()) > left {
+        return false;
+    }
+    if left == 0 {
+        return a.eq_ignore_ascii_case(b);
+    }
     let same = a.iter().zip(b).take_while(|(x, y)| x.eq_ignore_ascii_case(y)).count();
     let a = &a[same..];
     let b = &b[same..];
-    if a.is_empty() || b.is_empty() { return true; }
-    if close(&a[1..], &b[1..], left - 1)
-        || close(&a[1..], b, left - 1)
-        || close(a, &b[1..], left - 1) { return true; }
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    if close(&a[1..], &b[1..], left - 1) || close(&a[1..], b, left - 1) || close(a, &b[1..], left - 1) {
+        return true;
+    }
     if let ([x, y, rest_a @ ..], [u, v, rest_b @ ..]) = (a, b) {
         return x.eq_ignore_ascii_case(v) && y.eq_ignore_ascii_case(u) && close(rest_a, rest_b, left - 1);
     }
@@ -82,26 +93,50 @@ fn close(a: &[u8], b: &[u8], left: usize) -> bool {
 // Twice the score, so fractional weights and ties stay exact. The index puts the
 // display order first, then all remaining packages in name order.
 fn score(p: &Package, w: &str) -> usize {
-    if p.name.eq_ignore_ascii_case(w) { return 20; }
-    if starts(p.name, w) { return 14; }
-    let limit = if w.len() > 6 { 2 } else if w.len() > 3 { 1 } else { 0 };
+    if p.name.eq_ignore_ascii_case(w) {
+        return 20;
+    }
+    if starts(p.name, w) {
+        return 14;
+    }
+    let limit = if w.len() > 6 {
+        2
+    } else if w.len() > 3 {
+        1
+    } else {
+        0
+    };
     let near = |s: &str| limit > 0 && close(w.as_bytes(), s.as_bytes(), limit);
-    if near(p.name) { return 12; }
-    if w.len() > 2 && contains(p.name, w) { return 10; }
+    if near(p.name) {
+        return 12;
+    }
+    if w.len() > 2 && contains(p.name, w) {
+        return 10;
+    }
     let mut best = if w.len() > 2 && contains(p.area, w) { 3 } else { 0 };
     let extra = if p.area.is_empty() { "" } else { p.subjects };
     for q in words(p.about).chain(words(extra)) {
-        if q.eq_ignore_ascii_case(w) { return 9; }
-        let points = if w.len() > 2 && starts(q, w) { 8 }
-            else if w.len() > 3 && stem(q).len() > 2 && stem(q).eq_ignore_ascii_case(stem(w)) { 7 }
-            else if near(q) { 4 } else { 0 };
+        if q.eq_ignore_ascii_case(w) {
+            return 9;
+        }
+        let points = if w.len() > 2 && starts(q, w) {
+            8
+        } else if w.len() > 3 && stem(q).len() > 2 && stem(q).eq_ignore_ascii_case(stem(w)) {
+            7
+        } else if near(q) {
+            4
+        } else {
+            0
+        };
         best = best.max(points);
     }
     best
 }
 
 fn link(out: &mut impl core::fmt::Write, p: &Package, hit: bool) -> core::fmt::Result {
-    if !p.path.starts_with("packages/") || !p.path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'/')) {
+    if !p.path.starts_with("packages/")
+        || !p.path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'/'))
+    {
         return Err(core::fmt::Error);
     }
     write!(out, r#"<a href="{ROOT}{}""#, p.path)?;
@@ -119,9 +154,13 @@ fn link(out: &mut impl core::fmt::Write, p: &Package, hit: bool) -> core::fmt::R
 fn shelf(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let mut area = "";
     for p in INDEX.lines().map(package) {
-        if p.area.is_empty() { break; }
+        if p.area.is_empty() {
+            break;
+        }
         if area != p.area {
-            if !area.is_empty() { out.write_str("</dd></dl>")?; }
+            if !area.is_empty() {
+                out.write_str("</dd></dl>")?;
+            }
             area = p.area;
             out.write_str("<dl><dt>")?;
             subject(mut *out, area)?;
@@ -137,7 +176,9 @@ fn results(out: &mut impl core::fmt::Write, query: &str) -> Result<bool, core::f
     let count = words(query).count();
     if count == 0 {
         for p in INDEX.lines().map(package) {
-            if p.area.is_empty() { break; }
+            if p.area.is_empty() {
+                break;
+            }
             link(mut *out, &p, true)?;
         }
         return Ok(true);
@@ -145,23 +186,35 @@ fn results(out: &mut impl core::fmt::Write, query: &str) -> Result<bool, core::f
     for row in INDEX.lines() {
         let p = package(row);
         let mut points = 0;
-        for w in words(query) { points += score(&p, w); }
-        if p.name.eq_ignore_ascii_case(query) { points = 20 * count + 1; }
-        if points < 2 * count || points == 0 { continue; }
+        for w in words(query) {
+            points += score(&p, w);
+        }
+        if p.name.eq_ignore_ascii_case(query) {
+            points = 20 * count + 1;
+        }
+        if points < 2 * count || points == 0 {
+            continue;
+        }
         let mut hit = (points, row);
         for slot in &mut hits {
-            if hit.0 > slot.0 { core::mem::swap(mut *slot, mut hit); }
+            if hit.0 > slot.0 {
+                core::mem::swap(mut *slot, mut hit);
+            }
         }
     }
     for (points, row) in &hits {
-        if *points == 0 { break; }
+        if *points == 0 {
+            break;
+        }
         link(mut *out, &package(row), true)?;
     }
     Ok(hits[0].0 != 0)
 }
 
 fn draw(out: &mut impl core::fmt::Write, query: &str) -> core::fmt::Result {
-    if query.trim().is_empty() { return shelf(mut *out); }
+    if query.trim().is_empty() {
+        return shelf(mut *out);
+    }
     results(mut *out, query.trim())?;
     Ok(())
 }
@@ -176,7 +229,11 @@ fn update(out: &mut impl core::fmt::Write, id: u32, query: &str) -> core::fmt::R
             let about = if q.is_empty() {
                 shelf(mut *out)?;
                 HELP
-            } else if results(mut *out, q)? { "" } else { EMPTY };
+            } else if results(mut *out, q)? {
+                ""
+            } else {
+                EMPTY
+            };
             write!(out, r##"</template><template data-target="#about">{about}</template>"##)
         }
         183 => {

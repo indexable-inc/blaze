@@ -121,10 +121,7 @@ mod tests {
         };
         assert_eq!(
             read,
-            MacroSelectors(vec![
-                MacroSelector::All,
-                MacroSelector::Name(MacroName::new("lazy_static".to_owned())),
-            ])
+            MacroSelectors(vec![MacroSelector::All, MacroSelector::Name(MacroName::new("lazy_static".to_owned())),])
         );
     }
 

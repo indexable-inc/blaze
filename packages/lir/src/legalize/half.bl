@@ -51,13 +51,16 @@ impl Out<'_, '_, '_> {
         let second = || args.get(1).copied().ok_or_else(missing);
         let value = match kind {
             FloatOp::Binary(
-                FloatBinary::Fadd | FloatBinary::Fsub | FloatBinary::Fmul | FloatBinary::Fdiv
-                | FloatBinary::Frem | FloatBinary::FminNum | FloatBinary::FmaxNum
-                | FloatBinary::Fminimum | FloatBinary::Fmaximum,
+                FloatBinary::Fadd | FloatBinary::Fsub | FloatBinary::Fmul | FloatBinary::Fdiv | FloatBinary::Frem
+                | FloatBinary::FminNum | FloatBinary::FmaxNum | FloatBinary::Fminimum | FloatBinary::Fmaximum,
             )
             | FloatOp::Unary(
-                FloatUnary::Sqrt | FloatUnary::Floor | FloatUnary::Ceil | FloatUnary::Ftrunc
-                | FloatUnary::Nearest | FloatUnary::Fround,
+                FloatUnary::Sqrt
+                | FloatUnary::Floor
+                | FloatUnary::Ceil
+                | FloatUnary::Ftrunc
+                | FloatUnary::Nearest
+                | FloatUnary::Fround,
             ) => self.in_f32(op, flags, args),
             // "fused or not as the consumer finds faster" (op.bl, `Fmuladd`): not fused, each
             // step rounded to `f16` as the unfused form is.
@@ -92,7 +95,9 @@ impl Out<'_, '_, '_> {
                     let wide = self.widen(first()?);
                     self.emit(Op::Fpext, flags, Ty::F64, 0, &[wide])
                 }
-                Some(_) | None => return Err(self.refuse(inst, "an `fpext` of `f16` to a type that is not a wider float")),
+                Some(_) | None => {
+                    return Err(self.refuse(inst, "an `fpext` of `f16` to a type that is not a wider float"))
+                }
             },
             FloatOp::Fptrunc => match src.elem().float_format() {
                 Some(FloatFormat { bits: 32, .. }) => return Ok(None),
@@ -103,12 +108,13 @@ impl Out<'_, '_, '_> {
                     let quad = self.routine(inst, SoftFloat::ExtendDfTf2, args)?;
                     self.routine(inst, SoftFloat::TruncTfHf2, &[quad])?
                 }
-                Some(_) | None => return Err(self.refuse(inst, "an `fptrunc` to `f16` from a type that is not a wider float")),
+                Some(_) | None => {
+                    return Err(self.refuse(inst, "an `fptrunc` to `f16` from a type that is not a wider float"))
+                }
             },
             FloatOp::Fconst | FloatOp::FconstWide | FloatOp::Bitcast => return Ok(None),
         };
-        self.stats.widened = self.stats.widened.checked_add(1)
-            .ok_or(LegalizeError::full("widened operations"))?;
+        self.stats.widened = self.stats.widened.checked_add(1).ok_or(LegalizeError::full("widened operations"))?;
         Ok(Some(value))
     }
 

@@ -7,10 +7,10 @@ use std::process::{Child, Command, Stdio};
 
 /// What ends a record.
 pub type End {
-    Byte(u8)
-    | /// Lines without a character.
-      Paragraph
-    | Pattern(posix_patterns::Finder<'static>)
+    Byte(u8) |
+    /// Lines without a character.
+    Paragraph |
+    Pattern(posix_patterns::Finder<'static>)
 }
 
 /// A file or the output of a command, cut into records.
@@ -58,9 +58,13 @@ impl Reader {
         self.ends.clear();
         let mut room = [0; 4096];
         let got = loop {
-            let read = if self.whole { (&mut self.from).take(SIZE as u64).read_to_end(&mut self.buffer) } else { self.from.read(&mut room) };
+            let read = if self.whole {
+                (&mut self.from).take(SIZE as u64).read_to_end(&mut self.buffer)
+            } else {
+                self.from.read(&mut room)
+            };
             match move read {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
                 Ok(got) => break got,
             }
@@ -113,16 +117,19 @@ impl Reader {
                     let to = self.ends.next(&self.buffer, self.at + looked).map(|to| to - self.at);
                     looked = rest.len();
                     to.map(|to| (to, to + 1))
-                },
+                }
                 End::Paragraph => {
                     skip = rest.iter().take_while(|byte| **byte == b'\n').count();
                     memchr::memmem::find(&rest[skip..], b"\n\n").map(|ahead| (skip + ahead, skip + ahead + 2))
-                },
+                }
                 End::Pattern(finder) => {
                     // A match that goes to the end of what is known may be longer.
-                    let found = finder.on(rest).find(0).filter(|found| found.end > found.start && (self.over || found.end < rest.len()));
+                    let found = finder
+                        .on(rest)
+                        .find(0)
+                        .filter(|found| found.end > found.start && (self.over || found.end < rest.len()));
                     found.map(|found| (found.start, found.end))
-                },
+                }
             };
             if let Some((length, whole)) = found {
                 let from = self.at;
@@ -143,7 +150,11 @@ impl Reader {
                     to -= 1;
                 }
             }
-            return Ok(if from + skip < to || (from < self.buffer.len() && skip == 0) { Some((from + skip, to)) } else { None });
+            return Ok(if from + skip < to || (from < self.buffer.len() && skip == 0) {
+                Some((from + skip, to))
+            } else {
+                None
+            });
         }
     }
 

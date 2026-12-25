@@ -135,11 +135,17 @@ impl fmt::Display for Refused {
         match self {
             Refused::KeyEncoding(why) => write!(f, "Ed25519: the public key is refused: {why}"),
             Refused::KeySmallOrder => f.write_str("Ed25519: the public key is a point of small order"),
-            Refused::KeyMixedOrder => f.write_str("Ed25519: the public key has a small-order component (its order is not L)"),
-            Refused::SNotBelowOrder => f.write_str("Ed25519: the signature's S is not below the group order L (a malleated signature)"),
+            Refused::KeyMixedOrder => {
+                f.write_str("Ed25519: the public key has a small-order component (its order is not L)")
+            }
+            Refused::SNotBelowOrder => {
+                f.write_str("Ed25519: the signature's S is not below the group order L (a malleated signature)")
+            }
             Refused::REncoding(why) => write!(f, "Ed25519: the signature's R is refused: {why}"),
             Refused::RSmallOrder => f.write_str("Ed25519: the signature's R is a point of small order"),
-            Refused::Mismatch => f.write_str("Ed25519: the signature is not the key's over this message ([S]B != R + [k]A)"),
+            Refused::Mismatch => {
+                f.write_str("Ed25519: the signature is not the key's over this message ([S]B != R + [k]A)")
+            }
         }
     }
 }

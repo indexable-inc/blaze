@@ -225,8 +225,10 @@ fn validate_authority(raw: &str) -> Result<(), UrlError> {
     // of letting different parsers pick different hosts.
     let address = match split_byte(raw, b'@') {
         Some((user, address)) => {
-            if user.is_empty() || matches!(user.as_bytes(), [b':'])
-                || split_byte(user, b'[').is_some() || split_byte(user, b']').is_some()
+            if user.is_empty()
+                || matches!(user.as_bytes(), [b':'])
+                || split_byte(user, b'[').is_some()
+                || split_byte(user, b']').is_some()
             {
                 return Err(Authority);
             }
@@ -433,15 +435,28 @@ mod tests {
     #[blaze::may(block, suspend, positions, state)]
     fn numeric_authorities_distinguish_ports_octets_and_groups() {
         for host in [
-            "127.0.0.1.:00001", "[::]", "[1:2:3:4:5:6:7::]", "[1:2:3:4:5:6:7:8]",
-            "[1:2:3:4:5:6:192.0.2.1]", "[::192.0.2.1]:00065535",
+            "127.0.0.1.:00001",
+            "[::]",
+            "[1:2:3:4:5:6:7::]",
+            "[1:2:3:4:5:6:7:8]",
+            "[1:2:3:4:5:6:192.0.2.1]",
+            "[::192.0.2.1]:00065535",
         ] {
             assert!(Url::parse(&format!("https://{host}")).is_ok(), "{host}");
         }
         for host in [
-            "01.2.3.4", "1.2.3", "1.2.3.4.5", "[:::]", "[1::2::3]", "[1:2:3:4:5:6:7]",
-            "[1:2:3:4:5:6:7:8::]", "[1:2:3:4:5:6::192.0.2.1]", "[::192.00.2.1]",
-            "[192.0.2.1::]", "[::00000]", "[::1:]",
+            "01.2.3.4",
+            "1.2.3",
+            "1.2.3.4.5",
+            "[:::]",
+            "[1::2::3]",
+            "[1:2:3:4:5:6:7]",
+            "[1:2:3:4:5:6:7:8::]",
+            "[1:2:3:4:5:6::192.0.2.1]",
+            "[::192.00.2.1]",
+            "[192.0.2.1::]",
+            "[::00000]",
+            "[::1:]",
         ] {
             assert_eq!(Url::parse(&format!("https://{host}")), Err(UrlError::Authority), "{host}");
         }
@@ -505,17 +520,50 @@ mod tests {
     #[blaze::may(block, suspend, positions, state)]
     fn web_authority_requires_one_host_and_a_valid_optional_port() {
         for authority in [
-            "host:1", "host:65535", "127.0.0.1", "[::1]", "[2001:db8::1]:80",
-            "[::ffff:192.0.2.1]:443", "example.org.",
+            "host:1",
+            "host:65535",
+            "127.0.0.1",
+            "[::1]",
+            "[2001:db8::1]:80",
+            "[::ffff:192.0.2.1]:443",
+            "example.org.",
         ] {
             assert!(Url::parse(&format!("http://{authority}/path")).is_ok(), "{authority}");
         }
         for authority in [
-            "@host", ":@host", "user@", "a@b@c", "a@@host", "[::1]@host", ":80", ".", ".host", "a..b",
-            "-host", "host-", "host%2fother", "host%40other", "999.0.0.1",
-            "[]", "[::1", "::1]", "::1", "[gg::1]", "[::1]]", "[::1]x", "[::1]:", "[::1]:0",
-            "[::1]:65536", "host:", "host:0", "host:+1", "host:-1", "host:1:2", "host:12a",
-            "host:65536", "host:18446744073709551616",
+            "@host",
+            ":@host",
+            "user@",
+            "a@b@c",
+            "a@@host",
+            "[::1]@host",
+            ":80",
+            ".",
+            ".host",
+            "a..b",
+            "-host",
+            "host-",
+            "host%2fother",
+            "host%40other",
+            "999.0.0.1",
+            "[]",
+            "[::1",
+            "::1]",
+            "::1",
+            "[gg::1]",
+            "[::1]]",
+            "[::1]x",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:65536",
+            "host:",
+            "host:0",
+            "host:+1",
+            "host:-1",
+            "host:1:2",
+            "host:12a",
+            "host:65536",
+            "host:18446744073709551616",
         ] {
             assert!(Url::parse(&format!("https://{authority}?q=@host")).is_err(), "{authority}");
         }
@@ -526,9 +574,12 @@ mod tests {
     fn explicit_links_reject_component_injection() {
         for bad in [" ", "\r", "\n", "\t", "\0", "%0D", "%0a", "%00", "\\"] {
             for raw in [
-                format!("ht{bad}tp://host"), format!("http://u{bad}ser@host"),
-                format!("http://ho{bad}st"), format!("http://host/a{bad}b"),
-                format!("http://host?q=a{bad}b"), format!("http://host#a{bad}b"),
+                format!("ht{bad}tp://host"),
+                format!("http://u{bad}ser@host"),
+                format!("http://ho{bad}st"),
+                format!("http://host/a{bad}b"),
+                format!("http://host?q=a{bad}b"),
+                format!("http://host#a{bad}b"),
             ] {
                 assert!(Url::parse(&raw).is_err(), "{raw:?}");
             }

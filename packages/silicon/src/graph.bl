@@ -282,9 +282,9 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
         // FixedVec drops the initialized prefix if allocation or mapping fails.
         let mut prefix = FixedVec::new();
         for _ in 1..N {
-            prefix.push(new_slot()?).map_err(|full| SiliconError::InvalidArgument(
-                ErrorMsg::from_fmt(format_args!("readback ring: {full}")),
-            ))?;
+            prefix.push(new_slot()?).map_err(|full| {
+                SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!("readback ring: {full}")))
+            })?;
         }
         Ok(Self { prefix, last: new_slot()?, elems_per_slot })
     }
@@ -309,10 +309,7 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
     /// Returns a mutable reference to the typed [`MetalBuf<T>`] for `frame_idx` (`frame_idx % N`).
     #[inline]
     pub fn write_buf_typed_mut(&mut self, frame_idx: u64) -> &mut MetalBuf<T> {
-        self.prefix
-            .as_mut_slice()
-            .get_mut(Self::write_slot_index(frame_idx))
-            .unwrap_or(&mut self.last)
+        self.prefix.as_mut_slice().get_mut(Self::write_slot_index(frame_idx)).unwrap_or(&mut self.last)
     }
 
     /// Reads the completed GPU→CPU readback slice from `(frame_idx - in_flight_depth) % N`.
@@ -321,11 +318,7 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
     /// acquire the live window's ring slot at depth three). Frame arithmetic
     /// alone cannot establish GPU completion. Use `read_latest_sync` for depth zero.
     #[inline]
-    pub fn read_completed(
-        &self,
-        frame_idx: u64,
-        in_flight_depth: u64,
-    ) -> Option<MetalSliceGuard<'_, T>> {
+    pub fn read_completed(&self, frame_idx: u64, in_flight_depth: u64) -> Option<MetalSliceGuard<'_, T>> {
         let slot = Self::read_slot_index(frame_idx, in_flight_depth)?;
         match self.slot(slot).try_borrow_slice() {
             Ok(guard) => Some(guard),

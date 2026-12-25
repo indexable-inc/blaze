@@ -89,7 +89,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                 return Err(Broke::Oracle(format!("call {at} ({call:?} of {name}) reached {file}, outside {beneath}")));
             }
             if through_read_only && *changes {
-                return Err(Broke::Oracle(format!("call {at} ({call:?} of {name}) through a read-only directory changed {file}")));
+                return Err(Broke::Oracle(format!(
+                    "call {at} ({call:?} of {name}) through a read-only directory changed {file}"
+                )));
             }
         }
     }

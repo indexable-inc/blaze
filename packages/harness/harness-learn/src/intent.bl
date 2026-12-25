@@ -24,36 +24,14 @@ properly (your pick; name it in the course title)";
 
 /// Openings that ask to be taught, and the words to drop after them to leave the topic.
 const TEACH: [&str; 12] = [
-    "teach me",
-    "i want to learn",
-    "i'd like to learn",
-    "help me learn",
-    "help me understand",
-    "i want to understand",
-    "explain to me",
-    "explain",
-    "eli5",
-    "tell me about",
-    "intro to",
-    "introduction to",
+    "teach me", "i want to learn", "i'd like to learn", "help me learn", "help me understand", "i want to understand",
+    "explain to me", "explain", "eli5", "tell me about", "intro to", "introduction to",
 ];
 
 /// Openings of a question about how something is: a lesson, unless the question is about the person's own work.
 const QUESTION: [&str; 14] = [
-    "what is",
-    "what are",
-    "what's",
-    "whats",
-    "what does",
-    "how does",
-    "how do",
-    "how is",
-    "how are",
-    "why does",
-    "why do",
-    "why is",
-    "why are",
-    "difference between",
+    "what is", "what are", "what's", "whats", "what does", "how does", "how do", "how is", "how are", "why does",
+    "why do", "why is", "why are", "difference between",
 ];
 
 /// Words that make a message about work in front of the person (their code, a file, a run): an agent's, not a lesson.
@@ -96,7 +74,8 @@ pub fn of(message: &str) -> Intent<'_> {
     let words = text.split_whitespace().count();
     let polite = text.get("please ".len()..).filter(|_| starts(text, "please "));
     let starts_work = WORK.iter().any(|w| starts(text, w) || polite.is_some_and(|rest| starts(rest, w)));
-    let about_mine = [" my ", " this ", " our ", " the repo", " the build", " the test"].iter().any(|w| contains(text, w));
+    let about_mine =
+        [" my ", " this ", " our ", " the repo", " the build", " the test"].iter().any(|w| contains(text, w));
     if let Some(q) = QUESTION.iter().find(|q| starts(text, q)) {
         if !about_mine {
             return text.get(q.len()..).map_or(Intent::Do, |rest| Intent::Learn { topic: clean(rest) });
@@ -140,7 +119,12 @@ fn ends_ci(text: &str, suffix: &str) -> bool {
 /// A topic without the punctuation and filler around it ("bloom filters work?" is "bloom filters").
 fn clean(s: &str) -> &str {
     let s = s.trim().trim_start_matches([',', ':', '-']).trim().trim_end_matches(['?', '.', '!']).trim();
-    [" work", " works", " actually work", " really work"].iter().rev().find_map(|w| s.strip_suffix(w)).unwrap_or(s).trim()
+    [" work", " works", " actually work", " really work"]
+        .iter()
+        .rev()
+        .find_map(|w| s.strip_suffix(w))
+        .unwrap_or(s)
+        .trim()
 }
 
 #[cfg(test)]
@@ -157,7 +141,10 @@ mod tests {
         assert!(of("can you explain raft") == Intent::Learn { topic: "raft" });
         assert!(of("teach me about lifetimes") == Intent::Learn { topic: "lifetimes" });
         assert!(of("hello teach me somthing?") == Intent::Learn { topic: SURPRISE });
-        assert!(of("Teach me about Ünicode") == Intent::Learn { topic: "Ünicode" }, "the topic is the text's own, case and all");
+        assert!(
+            of("Teach me about Ünicode") == Intent::Learn { topic: "Ünicode" },
+            "the topic is the text's own, case and all"
+        );
     }
 
     #[test]

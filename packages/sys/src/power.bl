@@ -64,8 +64,10 @@ mod image {
     impl Image {
         pub(crate) fn open(path: &CStr) -> Option<Self> {
             if path != const { crate::cstr_from_nul(b"/System/Library/Frameworks/IOKit.framework/IOKit\0") }
-                && path != const { crate::cstr_from_nul(b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0") }
-                && path != const { crate::cstr_from_nul(b"/System/Library/Frameworks/Hypervisor.framework/Hypervisor\0") }
+                && path
+                    != const { crate::cstr_from_nul(b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0") }
+                && path
+                    != const { crate::cstr_from_nul(b"/System/Library/Frameworks/Hypervisor.framework/Hypervisor\0") }
             {
                 return None;
             }
@@ -75,8 +77,7 @@ mod image {
             // SAFETY: the resolved POSIX dlclose function has the Close signature.
             let close = unsafe { core::mem::transmute::<*mut c_void, Close>(close.as_ptr()) };
             // SAFETY: path is a NUL-terminated system framework path.
-            let handle =
-                unsafe { dlopen(path.as_ptr(), (RtldFlags::LAZY | RtldFlags::LOCAL).bits()) };
+            let handle = unsafe { dlopen(path.as_ptr(), (RtldFlags::LAZY | RtldFlags::LOCAL).bits()) };
             Some(Self { handle: NonNull::new(handle)?, close })
         }
 
@@ -100,8 +101,9 @@ fn macos_power_source() -> Option<PowerSource> {
     use core::ffi::{CStr, c_char, c_void};
 
     let io = Image::open(const { crate::cstr_from_nul(b"/System/Library/Frameworks/IOKit.framework/IOKit\0") })?;
-    let cf =
-        Image::open(const { crate::cstr_from_nul(b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0") })?;
+    let cf = Image::open(
+        const { crate::cstr_from_nul(b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0") },
+    )?;
 
     type CopyInfo = unsafe extern "C" fn() -> *const c_void;
     type ProvidingType = unsafe extern "C" fn(*const c_void) -> *const c_void;
@@ -116,8 +118,7 @@ fn macos_power_source() -> Option<PowerSource> {
     // with its exact capacity before the single release of non-null info.
     unsafe {
         let copy_info = core::mem::transmute::<*mut c_void, CopyInfo>(copy_info.as_ptr());
-        let providing_type =
-            core::mem::transmute::<*mut c_void, ProvidingType>(providing_type.as_ptr());
+        let providing_type = core::mem::transmute::<*mut c_void, ProvidingType>(providing_type.as_ptr());
         let get_c_string = core::mem::transmute::<*mut c_void, GetCString>(get_c_string.as_ptr());
         let release = core::mem::transmute::<*mut c_void, Release>(release.as_ptr());
         let mut bytes = [0u8; 64];
@@ -131,8 +132,7 @@ fn macos_power_source() -> Option<PowerSource> {
         let source = providing_type(info);
         const UTF8: u32 = 0x0800_0100;
         // The source is borrowed from info and used before releasing info.
-        let copied = !source.is_null()
-            && get_c_string(source, bytes.as_mut_ptr().cast(), capacity, UTF8) != 0;
+        let copied = !source.is_null() && get_c_string(source, bytes.as_mut_ptr().cast(), capacity, UTF8) != 0;
         release(info);
         if !copied {
             return None;
@@ -156,8 +156,8 @@ fn macos_power_source() -> Option<PowerSource> {
 fn linux_power_source() -> PowerSource {
     use core::ffi::CStr;
 
-    use crate::{Errno, Path};
     use crate::linux::{CWD, OpenFlags, close, openat, read};
+    use crate::{Errno, Path};
 
     #[blaze::limit(panic, alloc)]
     fn probe<'a>(path: &CStr, buf: &'a mut [u8; 32]) -> Result<&'a [u8], Errno> {
@@ -198,7 +198,10 @@ fn linux_power_source() -> PowerSource {
     if offline {
         return PowerSource::Battery;
     }
-    for path in [const { crate::cstr_from_nul(b"/sys/class/power_supply/BAT0/status\0") }, const { crate::cstr_from_nul(b"/sys/class/power_supply/BAT1/status\0") }] {
+    for path in [
+        const { crate::cstr_from_nul(b"/sys/class/power_supply/BAT0/status\0") },
+        const { crate::cstr_from_nul(b"/sys/class/power_supply/BAT1/status\0") },
+    ] {
         match probe(path, &mut buffer) {
             Ok(status) if status.starts_with(b"Discharging") => return PowerSource::Battery,
             Ok(b"Charging" | b"Full") => return PowerSource::Ac,

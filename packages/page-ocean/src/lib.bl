@@ -7,9 +7,9 @@ fn test_voyage() -> Voyage<'static> {
     with alloc = own::testing::heap().alloc() { Voyage::new().unwrap() }
 }
 
-mod ship;
-mod loads;
 mod bedding;
+mod loads;
+mod ship;
 
 const SKY: &str = r##"
 <defs>
@@ -59,7 +59,14 @@ const SKY: &str = r##"
 <use href="#gull" x="1020" y="309"/>
 "##;
 
-fn wave(out: &mut impl core::fmt::Write, sea: ocean::Sea, t: f64, layer: i32, level: i32, fill: &str) -> core::fmt::Result {
+fn wave(
+    out: &mut impl core::fmt::Write,
+    sea: ocean::Sea,
+    t: f64,
+    layer: i32,
+    level: i32,
+    fill: &str,
+) -> core::fmt::Result {
     let scale = layer as f64;
     let mut heights = [0i32; 81];
     for (i, y) in heights.iter_mut().enumerate() {
@@ -92,7 +99,10 @@ fn draw(out: &mut impl core::fmt::Write, t: f64, wind: u32, crew: u32, steer: f6
     out.write_str(SKY)?;
     if flash > 0.0 {
         let light = (flash.min(1.0) * 100.0) as u32;
-        write!(out, r##"<g opacity="{light}%"><rect width="1200" height="600" fill="#e6faff" opacity=".52"/><path d="M210 0L292 64L256 77L315 124L301 139L361 171L309 178L402 323L280 168L323 164L281 141L303 127L236 74L274 60Z" fill="white"/><path d="M284 167l-67 12 30 26-93 58 40 13-53 49" fill="none" stroke="white" stroke-width="2"/></g>"##)?;
+        write!(
+            out,
+            r##"<g opacity="{light}%"><rect width="1200" height="600" fill="#e6faff" opacity=".52"/><path d="M210 0L292 64L256 77L315 124L301 139L361 171L309 178L402 323L280 168L323 164L281 141L303 127L236 74L274 60Z" fill="white"/><path d="M284 167l-67 12 30 26-93 58 40 13-53 49" fill="none" stroke="white" stroke-width="2"/></g>"##
+        )?;
     }
     wave(mut out, sea, t, 1, 376, "#658a99")?;
     wave(mut out, sea, t, 2, 395, "#35677c")?;
@@ -104,7 +114,15 @@ fn draw(out: &mut impl core::fmt::Write, t: f64, wind: u32, crew: u32, steer: f6
     let y = 428.0 - (aft + 2.0 * sample(x) + bow) * 2.5;
     let pitch = math::atan((aft - bow) * 10.0 / 318.0) * 57.296;
     let pitch = math::round(pitch * 10.0) as i32;
-    write!(out, r#"<g transform="translate({} {}) rotate({}{}.{})">"#, x as i32, y as i32, if pitch < 0 { "-" } else { "" }, pitch.abs()/10, pitch.abs()%10)?;
+    write!(
+        out,
+        r#"<g transform="translate({} {}) rotate({}{}.{})">"#,
+        x as i32,
+        y as i32,
+        if pitch < 0 { "-" } else { "" },
+        pitch.abs() / 10,
+        pitch.abs() % 10
+    )?;
     ship::draw(mut out, t, wind, crew.clamp(4, 40))?;
     out.write_str("</g>")?;
     wave(mut out, sea, t, 4, 438, "url(#brine)")?;
@@ -113,7 +131,10 @@ fn draw(out: &mut impl core::fmt::Write, t: f64, wind: u32, crew: u32, steer: f6
     let dy = ((t * 410.0) as i64) % 83;
     let dx = ((t * 138.0) as i64) % 111;
     let rain = (wind - 3) * 2;
-    write!(out, r#"<path transform="translate({dx} {dy})" fill="url(#squall-rain)" opacity="{rain}%" d="M-120-90H1200V600H-120Z"/>"#)
+    write!(
+        out,
+        r#"<path transform="translate({dx} {dy})" fill="url(#squall-rain)" opacity="{rain}%" d="M-120-90H1200V600H-120Z"/>"#
+    )
 }
 
 #[cfg(test)]
@@ -135,40 +156,40 @@ fn sample() {
     assert_eq!(out.matches("href=\"#reef\"").count(), 6);
 }
 
-mod graph;
-mod sky;
-mod rig;
-mod rope;
-mod spray;
 mod fire;
+mod graph;
 mod material;
 mod portrait;
-mod spectrum;
-mod water;
+mod rig;
+mod rope;
 mod shader;
+mod sky;
+mod spectrum;
+mod spray;
+mod water;
 pub use shader::wgsl;
-mod storm;
-mod voyage;
-mod mooring;
 mod anchor;
 mod deck;
 mod lightning;
+mod mooring;
+mod storm;
+mod voyage;
 mod watch;
-pub use storm::{render,frame,Surface};
+pub use storm::{Surface, frame, render};
 pub use voyage::Voyage;
 
 #[test]
 fn a_second_camera_leaves_selection_and_the_first_lens_alone() {
     let mut ship = crate::test_voyage();
     let mut out = std::string::String::new();
-    render(mut out, mut ship, 1.0,18,24,0.0,0.0,1200.0,600.0,0,0.2,0.6,true,0).unwrap();
+    render(mut out, mut ship, 1.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.2, 0.6, true, 0).unwrap();
     let before = ship.deck.lens.eye;
     let pose = ship.pose;
-    for subject in [3,0,6] {
+    for subject in [3, 0, 6] {
         out.clear();
-        frame(mut out, mut ship, 1.0,18,24,0.0,0.0,277.0,231.0,0,0.0,0.0,false,0,Some(subject)).unwrap();
-        assert_eq!(ship.deck.lens.eye,before);
-        assert_eq!(ship.pose,pose);
+        frame(mut out, mut ship, 1.0, 18, 24, 0.0, 0.0, 277.0, 231.0, 0, 0.0, 0.0, false, 0, Some(subject)).unwrap();
+        assert_eq!(ship.deck.lens.eye, before);
+        assert_eq!(ship.pose, pose);
         assert!(!out.contains("NaN"));
         assert!(out.contains(r#""panel":0"#));
         if subject == 3 {
@@ -182,23 +203,32 @@ fn a_second_camera_leaves_selection_and_the_first_lens_alone() {
 fn storm_camera() {
     let mut out = std::string::String::new();
     let mut voyage = crate::test_voyage();
-    render(mut out, mut voyage, 0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    render(mut out, mut voyage, 0.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
     assert!(!out.contains("NaN"));
 }
 
 #[test]
 fn surface_uses_css_coordinates_for_the_lens_and_device_pixels_for_the_buffers() {
     let mut surface = Surface {
-        width: 271, height: 189, density: 3.0, limit: 4096,
-        left: 30.5, top: 125.0, wide: 271.5, tall: 189.5,
-        viewport: 850.0, pointer: 261.0, dark: true, still: true,
+        width: 271,
+        height: 189,
+        density: 3.0,
+        limit: 4096,
+        left: 30.5,
+        top: 125.0,
+        wide: 271.5,
+        tall: 189.5,
+        viewport: 850.0,
+        pointer: 261.0,
+        dark: true,
+        still: true,
     };
-    assert_eq!(surface.resolution(), [434,302]);
+    assert_eq!(surface.resolution(), [434, 302]);
     assert_eq!(surface.mouse(), 1.0);
     assert_eq!(surface.parallax(), (250.0 + 189.5 - 850.0) / 850.0);
     let mut ship = crate::test_voyage();
     let mut out = std::string::String::new();
-    surface.draw(mut out, mut ship, 1.0,18,24,0.0,0.0,false,0,None).unwrap();
+    surface.draw(mut out, mut ship, 1.0, 18, 24, 0.0, 0.0, false, 0, None).unwrap();
     assert!(out.contains(r#""view":[434,302]"#));
     assert!(out.contains(r#""mirror":[217,151"#));
     assert!(out.contains(r#""ghost":[108,75"#));
@@ -209,9 +239,9 @@ fn surface_uses_css_coordinates_for_the_lens_and_device_pixels_for_the_buffers()
     surface.height = 500;
     surface.limit = 1024;
     assert_eq!(surface.mouse(), 0.0);
-    assert_eq!(surface.resolution(), [1024,512]);
+    assert_eq!(surface.resolution(), [1024, 512]);
     out.clear();
-    surface.draw(mut out, mut ship, 9.0,18,24,0.0,0.0,false,0,None).unwrap();
+    surface.draw(mut out, mut ship, 9.0, 18, 24, 0.0, 0.0, false, 0, None).unwrap();
     assert!(out.contains(r#""night":0"#));
     assert_eq!(ship.seconds, 0.0);
 }
@@ -220,17 +250,17 @@ fn surface_uses_css_coordinates_for_the_lens_and_device_pixels_for_the_buffers()
 fn the_graph_sizes_crew_and_wave_targets_from_their_inputs() {
     let mut out = std::string::String::new();
     graph::write(mut out).unwrap();
-    let vertices = page_ship::capsule().len() / core::mem::size_of::<[f32;4]>();
+    let vertices = page_ship::capsule().len() / core::mem::size_of::<[f32; 4]>();
     assert!(out.contains(&std::format!(r#""capsule":[{vertices},[4]"#)));
     assert!(out.contains(r#""disp":[256,256,"rgba16float",3,9]"#));
-    assert_eq!(out.matches(r#"["draw","disp""#).count(),3);
+    assert_eq!(out.matches(r#"["draw","disp""#).count(), 3);
     out.clear();
     wgsl(mut out).unwrap();
-    for name in ["full","flatScreen","water","front","lookShip","lookMan","spectrum","probe","lightning"] {
+    for name in ["full", "flatScreen", "water", "front", "lookShip", "lookMan", "spectrum", "probe", "lightning"] {
         assert!(out.contains(&std::format!("fn {name}(")));
     }
-    for name in ["settleLayer","fabric","bedLight"] {
-        assert_eq!(out.matches(&std::format!("fn {name}(")).count(),1);
+    for name in ["settleLayer", "fabric", "bedLight"] {
+        assert_eq!(out.matches(&std::format!("fn {name}(")).count(), 1);
     }
 }
 
@@ -238,35 +268,35 @@ fn the_graph_sizes_crew_and_wave_targets_from_their_inputs() {
 fn storm_modules_and_boarding() {
     let mut out = std::string::String::new();
     let mut voyage = crate::test_voyage();
-    render(mut out, mut voyage, 2.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();
+    render(mut out, mut voyage, 2.0, 18, 24, 0.0, 0.0, 480.0, 520.0, 1, 0.0, 0.0, true, 7).unwrap();
     assert!(out.contains(r#""wind":2.5"#));
     assert!(out.contains(r#""pose":0,"#));
     assert!(out.contains(r#""close":1,"bounce":true,"over":0"#));
     assert!(!out.contains("NaN"));
     out.clear();
-    render(mut out, mut voyage, -1.0,18,24,0.0,0.0,480.0,520.0,1,0.0,0.0,true,7).unwrap();
-    assert_eq!(out.matches(r#""stage":256"#).count(),2);
-    assert_eq!(out.matches(r#"["keep","#).count(),3);
+    render(mut out, mut voyage, -1.0, 18, 24, 0.0, 0.0, 480.0, 520.0, 1, 0.0, 0.0, true, 7).unwrap();
+    assert_eq!(out.matches(r#""stage":256"#).count(), 2);
+    assert_eq!(out.matches(r#"["keep","#).count(), 3);
 }
 
 #[test]
 fn the_first_still_frame_has_a_trail_without_advancing_the_clock() {
     let mut ship = crate::test_voyage();
     let mut out = std::string::String::new();
-    render(mut out, mut ship, -1.0,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
+    render(mut out, mut ship, -1.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 2, 0.0, 0.0, false, 0).unwrap();
     let (once, passes) = out.split_once(r#""passes":"#).unwrap();
-    assert_eq!(once.matches(r#"["group","waves""#).count(),10);
-    assert_eq!(once.matches(r#"["swap","past","disp"]"#).count(),10);
-    assert_eq!(once.matches(r#"["draw","wake""#).count(),70);
-    assert_eq!(once.matches(r#"["swap","trail","wake"]"#).count(),70);
-    assert_eq!(passes.matches(r#"["draw","wake""#).count(),1);
+    assert_eq!(once.matches(r#"["group","waves""#).count(), 10);
+    assert_eq!(once.matches(r#"["swap","past","disp"]"#).count(), 10);
+    assert_eq!(once.matches(r#"["draw","wake""#).count(), 70);
+    assert_eq!(once.matches(r#"["swap","trail","wake"]"#).count(), 70);
+    assert_eq!(passes.matches(r#"["draw","wake""#).count(), 1);
     assert!(!ship.started);
-    ship.advance(1.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
+    ship.advance(1.0, 18.0, 0.0, 0, false, 0.0, 0.0, true).unwrap();
     let origin = ship.origin;
     assert!(origin[0] > ship.east && origin[1] > ship.north);
-    ship.advance(2.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
-    assert_eq!(ship.origin,origin);
-    let before = [ship.east,ship.north];
-    ship.advance(2.1,18.0,0.0,0,false,0.0,0.0,false).unwrap();
-    assert_eq!(ship.origin,before);
+    ship.advance(2.0, 18.0, 0.0, 0, false, 0.0, 0.0, true).unwrap();
+    assert_eq!(ship.origin, origin);
+    let before = [ship.east, ship.north];
+    ship.advance(2.1, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
+    assert_eq!(ship.origin, before);
 }

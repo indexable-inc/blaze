@@ -21,9 +21,7 @@ use crate::schema::{Column, Table};
 /// Rejects empty names, NULs and names Postgres would truncate before writing any text.
 #[blaze::limit(alloc, block)]
 pub fn create_table(table: &Table<'_>, backend: Backend, out: &mut impl fmt::Write) -> fmt::Result {
-    if !valid_name(table.name, backend)
-        || table.columns.iter().any(|column| !valid_name(column.name, backend))
-    {
+    if !valid_name(table.name, backend) || table.columns.iter().any(|column| !valid_name(column.name, backend)) {
         return Err(fmt::Error);
     }
     let keys = table.columns.iter().filter(|column| column.primary_key).count();

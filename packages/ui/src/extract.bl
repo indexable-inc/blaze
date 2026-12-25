@@ -11,9 +11,8 @@ use blaze_ecs::{Entity, World};
 use blaze_own::{Alloc, FixedString};
 
 use crate::components::{
-    Active, BadgeTone, CanvasBatch, ComputedRect, Disabled, Focused, GpuSlot, Hovered, LabelText,
-    ScrollOffset, Selected, SliderState, SubText, TextInputState, ToggleState, TreeRowState,
-    WidgetKind,
+    Active, BadgeTone, CanvasBatch, ComputedRect, Disabled, Focused, GpuSlot, Hovered, LabelText, ScrollOffset,
+    Selected, SliderState, SubText, TextInputState, ToggleState, TreeRowState, WidgetKind,
 };
 use crate::dock::{DOCK_HEADER_H, DockWorkspace, SplitDir};
 use crate::draw::DrawList;
@@ -29,8 +28,7 @@ pub fn extract_dock_chrome<'a, A: Allocator + Copy + 'static>(
     pointer_x: f32,
     pointer_y: f32,
     draw: &mut DrawList<A>,
-) -> Result<(), UiError>
-using alloc: Alloc<'a> {
+) -> Result<(), UiError> using alloc: Alloc<'a> {
     if !pointer_x.is_finite() || !pointer_y.is_finite() {
         return Err(UiError::CapacityExceeded);
     }
@@ -78,11 +76,7 @@ using alloc: Alloc<'a> {
             draw.rounded_rect_bordered(tr, theme.radius_sm, bg, border, if is_active || is_hov { 1.0 } else { 0.0 })?;
             if is_active {
                 // Signature fire top accent bar on active tab
-                draw.rounded_rect(
-                    Rect::new(tr.x + 6.0, tr.y, (tr.w - 12.0).max(4.0), 2.0),
-                    1.0,
-                    theme.fire,
-                )?;
+                draw.rounded_rect(Rect::new(tr.x + 6.0, tr.y, (tr.w - 12.0).max(4.0), 2.0), 1.0, theme.fire)?;
             }
             let text_y = tr.y + (tr.h - theme.font_sm) * 0.5;
             let _ = draw.text_max_width(tr.x + 10.0, text_y, name, theme.font_sm, ink, tr.w - 16.0)?;
@@ -102,7 +96,13 @@ using alloc: Alloc<'a> {
                 1.0,
             )?;
         }
-        let exp_col = if is_max { theme.fire } else if exp_hov { theme.ink1 } else { theme.ink3 };
+        let exp_col = if is_max {
+            theme.fire
+        } else if exp_hov {
+            theme.ink1
+        } else {
+            theme.ink3
+        };
         let _ = draw.text(exp_r.x + 6.0, exp_r.y + (exp_r.h - theme.font_sm) * 0.5, "⤢", theme.font_sm, exp_col)?;
 
         draw.pop_clip();
@@ -126,7 +126,8 @@ using alloc: Alloc<'a> {
     if let Some(drag) = dock.dragging_tab {
         draw.set_overlay(true);
         if let Some((_, _, preview)) = drag.target {
-            let inset = Rect::new(preview.x + 3.0, preview.y + 3.0, (preview.w - 6.0).max(4.0), (preview.h - 6.0).max(4.0));
+            let inset =
+                Rect::new(preview.x + 3.0, preview.y + 3.0, (preview.w - 6.0).max(4.0), (preview.h - 6.0).max(4.0));
             draw.rounded_rect_bordered(inset, theme.radius_md, theme.fire_soft, theme.fire, 2.0)?;
         }
         let label = world.entity_name(drag.tab).unwrap_or("Pane");
@@ -150,8 +151,7 @@ pub fn extract_entities<'a, A: Allocator + Copy + 'static>(
     time: f32,
     extract_epoch: u64,
     draw: &mut DrawList<A>,
-) -> Result<u32, UiError>
-using alloc: Alloc<'a> {
+) -> Result<u32, UiError> using alloc: Alloc<'a> {
     let mut visited: u32 = 0;
 
     for &entity in paint_order {
@@ -209,8 +209,7 @@ pub fn patch_entity_gpu<'a, A: Allocator + Copy + 'static>(
     extract_epoch: u64,
     scratch: &mut DrawList<A>,
     draw: &mut DrawList<A>,
-) -> Result<bool, UiError>
-using alloc: Alloc<'a> {
+) -> Result<bool, UiError> using alloc: Alloc<'a> {
     if !world.is_alive(entity) {
         return Ok(true);
     }
@@ -258,18 +257,14 @@ using alloc: Alloc<'a> {
 #[inline]
 const fn entity_slack(kind: WidgetKind) -> (u32, u32) {
     match kind {
-        WidgetKind::Button
-        | WidgetKind::Badge
-        | WidgetKind::Label
-        | WidgetKind::Toggle
-        | WidgetKind::Slider
-        | WidgetKind::TextInput
-        | WidgetKind::TreeRow
-        | WidgetKind::PropertyRow
-        | WidgetKind::Tooltip => (2, 32),
+        WidgetKind::Button | WidgetKind::Badge | WidgetKind::Label | WidgetKind::Toggle | WidgetKind::Slider
+        | WidgetKind::TextInput | WidgetKind::TreeRow | WidgetKind::PropertyRow | WidgetKind::Tooltip => (2, 32),
         WidgetKind::Panel | WidgetKind::Card | WidgetKind::Toolbar => (1, 0),
-        WidgetKind::Container | WidgetKind::Canvas | WidgetKind::DockSplit
-        | WidgetKind::DockLeaf | WidgetKind::DockTab => (0, 0),
+        WidgetKind::Container
+        | WidgetKind::Canvas
+        | WidgetKind::DockSplit
+        | WidgetKind::DockLeaf
+        | WidgetKind::DockTab => (0, 0),
     }
 }
 
@@ -280,18 +275,14 @@ fn extract_single_entity<'a, A: Allocator + Copy + 'static>(
     theme: &Theme,
     time: f32,
     draw: &mut DrawList<A>,
-) -> Result<(), UiError>
-using alloc: Alloc<'a> {
+) -> Result<(), UiError> using alloc: Alloc<'a> {
     if !cr.rect.is_valid() || !cr.content_rect.is_valid() || !time.is_finite() {
         return Err(UiError::InvalidEntity(entity));
     }
     draw.set_overlay(cr.layer > 0);
     draw.push_clip_id(cr.clip_id)?;
 
-    let style = world
-        .get_inherited::<PaintStyle>(entity)?
-        .copied()
-        .unwrap_or_else(|| PaintStyle::transparent(theme));
+    let style = world.get_inherited::<PaintStyle>(entity)?.copied().unwrap_or_else(|| PaintStyle::transparent(theme));
     if !style.is_finite() {
         return Err(UiError::InvalidEntity(entity));
     }
@@ -382,14 +373,7 @@ using alloc: Alloc<'a> {
                 let tw = draw.measure_text(lbl.0.as_str(), style.text_size);
                 let tx = cr.rect.x + ((cr.rect.w - tw) * 0.5).max(6.0);
                 let ty = cr.rect.y + (cr.rect.h - style.text_size) * 0.5;
-                let _ = draw.text_max_width(
-                    tx,
-                    ty,
-                    lbl.0.as_str(),
-                    style.text_size,
-                    ink,
-                    (cr.rect.w - 12.0).max(4.0),
-                )?;
+                let _ = draw.text_max_width(tx, ty, lbl.0.as_str(), style.text_size, ink, (cr.rect.w - 12.0).max(4.0))?;
             }
         }
         WidgetKind::Toggle => {
@@ -416,10 +400,8 @@ using alloc: Alloc<'a> {
             draw.circle(knob_cx, py + pill_h * 0.5, 5.5, 0.0, Rgba::WHITE)?;
         }
         WidgetKind::Slider => {
-            let st = world
-                .get::<SliderState>(entity)?
-                .copied()
-                .unwrap_or_else(|| SliderState::new(0.0, 0.0, 1.0, 0.0, 2));
+            let st =
+                world.get::<SliderState>(entity)?.copied().unwrap_or_else(|| SliderState::new(0.0, 0.0, 1.0, 0.0, 2));
             let ty = cr.rect.y + (cr.rect.h - style.text_size) * 0.5;
             if let Some(lbl) = world.get::<LabelText<A>>(entity)? {
                 let _ = draw.text_max_width(
@@ -435,13 +417,7 @@ using alloc: Alloc<'a> {
             let track_w = (cr.rect.w * 0.56 - 44.0).max(24.0);
             let track_y = cr.rect.y + cr.rect.h * 0.5 - 2.5;
             let norm = st.normalized();
-            draw.rounded_rect_bordered(
-                Rect::new(track_x0, track_y, track_w, 5.0),
-                2.5,
-                theme.bg,
-                theme.line,
-                1.0,
-            )?;
+            draw.rounded_rect_bordered(Rect::new(track_x0, track_y, track_w, 5.0), 2.5, theme.bg, theme.line, 1.0)?;
             let fill_w = (track_w * norm).max(3.0);
             draw.rounded_rect(Rect::new(track_x0, track_y, fill_w, 5.0), 2.5, theme.fire)?;
             let thumb_cx = track_x0 + track_w * norm;
@@ -453,14 +429,8 @@ using alloc: Alloc<'a> {
             let mut num_buf = FixedString::<44>::new();
             let precision = usize::from(st.decimals.min(3));
             write!(num_buf, "{:.*}", precision, st.value)?;
-            let _ = draw.text_max_width(
-                track_x0 + track_w + 8.0,
-                ty,
-                num_buf.as_str(),
-                style.text_size,
-                theme.ink1,
-                38.0,
-            )?;
+            let _ =
+                draw.text_max_width(track_x0 + track_w + 8.0, ty, num_buf.as_str(), style.text_size, theme.ink1, 38.0)?;
         }
         WidgetKind::TextInput => {
             if let Some(st) = world.get::<TextInputState<A>>(entity)? {
@@ -484,10 +454,7 @@ using alloc: Alloc<'a> {
                     }
                 }
                 if is_foc && st.text.is_empty() {
-                    draw.fill_rect(
-                        Rect::new(tx + 1.0, cr.rect.y + 5.0, 1.5, (cr.rect.h - 10.0).max(6.0)),
-                        theme.fire,
-                    )?;
+                    draw.fill_rect(Rect::new(tx + 1.0, cr.rect.y + 5.0, 1.5, (cr.rect.h - 10.0).max(6.0)), theme.fire)?;
                 }
             }
         }
@@ -496,17 +463,12 @@ using alloc: Alloc<'a> {
             let indent = f32::from(row_st.depth.min(16)) * 12.0;
             let x0 = cr.rect.x + 8.0 + indent;
             let ty = cr.rect.y + (cr.rect.h - style.text_size) * 0.5;
-            let glyph = if row_st.has_children {
-                if row_st.expanded { "▾" } else { "▸" }
-            } else {
-                "·"
-            };
+            let glyph = if row_st.has_children { if row_st.expanded { "▾" } else { "▸" } } else { "·" };
             let glyph_col = if is_sel { theme.fire } else { theme.ink3 };
             let _ = draw.text(x0, ty, glyph, style.text_size, glyph_col)?;
 
-            let sub_w = world
-                .get::<SubText<A>>(entity)?
-                .map_or(0.0, |s| draw.measure_text(s.0.as_str(), theme.font_sm) + 12.0);
+            let sub_w =
+                world.get::<SubText<A>>(entity)?.map_or(0.0, |s| draw.measure_text(s.0.as_str(), theme.font_sm) + 12.0);
             if let Some(lbl) = world.get::<LabelText<A>>(entity)? {
                 let max_lbl = (cr.rect.right() - (x0 + 14.0) - sub_w - 6.0).max(16.0);
                 let lbl_col = if is_sel { theme.ink1 } else { ink };
@@ -570,8 +532,13 @@ using alloc: Alloc<'a> {
                 }
             }
         }
-        WidgetKind::Container | WidgetKind::Panel | WidgetKind::Card | WidgetKind::Toolbar
-        | WidgetKind::DockSplit | WidgetKind::DockLeaf | WidgetKind::DockTab => {}
+        WidgetKind::Container
+        | WidgetKind::Panel
+        | WidgetKind::Card
+        | WidgetKind::Toolbar
+        | WidgetKind::DockSplit
+        | WidgetKind::DockLeaf
+        | WidgetKind::DockTab => {}
     }
 
     // Subtle scrollbar thumb for scrollable containers whose content overflows vertically.
@@ -585,11 +552,7 @@ using alloc: Alloc<'a> {
             let max_scroll = (scroll.content_h - cr.content_rect.h).max(1.0);
             let progress = scroll.y.clamp(0.0, max_scroll) / max_scroll;
             let thumb_y = cr.content_rect.y + progress * (cr.content_rect.h - thumb_h);
-            draw.rounded_rect(
-                Rect::new(cr.rect.right() - 5.0, thumb_y, 3.0, thumb_h),
-                1.5,
-                theme.line2,
-            )?;
+            draw.rounded_rect(Rect::new(cr.rect.right() - 5.0, thumb_y, 3.0, thumb_h), 1.5, theme.line2)?;
         }
     }
 

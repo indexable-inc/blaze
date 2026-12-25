@@ -99,10 +99,7 @@ fn slot_counts_include_both_trailing_segments() {
     assert_eq!(checked_slot_counts(1, 1 << 31), None);
     for length in [1u32, 4, 1 << 18] {
         let largest = u32::MAX / length - 2;
-        assert_eq!(
-            checked_slot_counts(largest, length),
-            Some((largest * length, (largest + 2) * length)),
-        );
+        assert_eq!(checked_slot_counts(largest, length), Some((largest * length, (largest + 2) * length)),);
         assert_eq!(checked_slot_counts(largest + 1, length), None);
     }
 }

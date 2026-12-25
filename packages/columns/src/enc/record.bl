@@ -1,8 +1,8 @@
 //! A record schema names the encoding of each Slice<u8>. Open all fields once
 //! with one RowCount and keep the returned views for the lifetime of the mapping.
 
+use super::{EncError, IdView, IntView, StrView};
 use blaze_format_core::{Slice, Verified};
-use super::{IntView, StrView, IdView, EncError};
 
 /// A field type supplies its own decoder and row count. The record layer
 /// has already checked the relative reference and byte extent.
@@ -15,7 +15,9 @@ impl<'a> Stored<'a> for IntView<'a> {
     fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
         Self::open_record(bytes)
     }
-    fn rows(&self) -> usize { self.len() }
+    fn rows(&self) -> usize {
+        self.len()
+    }
 }
 
 /// An integer field with a schema-defined exclusive upper bound.
@@ -28,7 +30,9 @@ impl<'a, const LIMIT: u64> Stored<'a> for Codes<'a, LIMIT> {
         column.check_range(LIMIT, 0)?;
         Ok(Self(column))
     }
-    fn rows(&self) -> usize { self.0.len() }
+    fn rows(&self) -> usize {
+        self.0.len()
+    }
 }
 
 impl<const LIMIT: u64> Codes<'_, LIMIT> {
@@ -41,21 +45,27 @@ impl<'a> Stored<'a> for StrView<'a> {
     fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
         Self::open(bytes)
     }
-    fn rows(&self) -> usize { self.len() }
+    fn rows(&self) -> usize {
+        self.len()
+    }
 }
 
 impl<'a> Stored<'a> for super::front::FrontView<'a> {
     fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
         Self::open(bytes)
     }
-    fn rows(&self) -> usize { self.len() }
+    fn rows(&self) -> usize {
+        self.len()
+    }
 }
 
 impl<'a, const W: usize> Stored<'a> for IdView<'a, W> {
     fn open_field(bytes: &'a [u8]) -> Result<Self, EncError> {
         Self::open(bytes)
     }
-    fn rows(&self) -> usize { self.len() }
+    fn rows(&self) -> usize {
+        self.len()
+    }
 }
 
 #[derive(Default)]
@@ -67,10 +77,7 @@ impl RowCount {
         let column = C::open_field(field.items().as_slice())?;
         let rows = column.rows();
         if *self.0.get_or_insert(rows) != rows {
-            return Err(EncError::Corrupt {
-                what: "columns of unequal length",
-                at: Verified::at(field),
-            });
+            return Err(EncError::Corrupt { what: "columns of unequal length", at: Verified::at(field) });
         }
         Ok(column)
     }
@@ -79,8 +86,11 @@ impl RowCount {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_format_core::{Own, Writer, WriterOpts, schema, open_as};
-    use crate::enc::{IntPolicy, encode_ints, encode_ids, tests::{buffer, global}};
+    use crate::enc::{
+        IntPolicy, encode_ids, encode_ints,
+        tests::{buffer, global},
+    };
+    use blaze_format_core::{Own, Writer, WriterOpts, open_as, schema};
 
     #[test]
     fn a_single_validity_bit_can_be_one_but_never_two() {

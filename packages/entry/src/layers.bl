@@ -136,12 +136,24 @@ fn classify(effect: &Effect) -> LayerEffect<'_> {
 /// Whether `effect` changes the world (the module's rule).
 pub fn changes(effect: &Effect) -> bool {
     match classify(effect) {
-        LayerEffect::ReadAll(_) | LayerEffect::Timer | LayerEffect::Random
-        | LayerEffect::Roots | LayerEffect::Now | LayerEffect::OtherRead => false,
-        LayerEffect::Write(..) | LayerEffect::Append(..) | LayerEffect::Remove(_)
-        | LayerEffect::Rename(..) | LayerEffect::MakeDir(_) | LayerEffect::WriteUnsynced(_)
-        | LayerEffect::RenameUnsynced(..) | LayerEffect::Swap(..) | LayerEffect::Allocate(_)
-        | LayerEffect::Discard(_) | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
+        LayerEffect::ReadAll(_)
+        | LayerEffect::Timer
+        | LayerEffect::Random
+        | LayerEffect::Roots
+        | LayerEffect::Now
+        | LayerEffect::OtherRead => false,
+        LayerEffect::Write(..)
+        | LayerEffect::Append(..)
+        | LayerEffect::Remove(_)
+        | LayerEffect::Rename(..)
+        | LayerEffect::MakeDir(_)
+        | LayerEffect::WriteUnsynced(_)
+        | LayerEffect::RenameUnsynced(..)
+        | LayerEffect::Swap(..)
+        | LayerEffect::Allocate(_)
+        | LayerEffect::Discard(_)
+        | LayerEffect::WriteMany(..)
+        | LayerEffect::RemoveDir
         | LayerEffect::OtherChange => true,
     }
 }
@@ -159,10 +171,16 @@ pub fn kind(effect: &Effect) -> &'static str {
         LayerEffect::Remove(..) => "remove",
         LayerEffect::Rename(..) => "rename",
         LayerEffect::MakeDir(..) => "make dir",
-        LayerEffect::Now | LayerEffect::WriteUnsynced(_) | LayerEffect::RenameUnsynced(..)
-        | LayerEffect::Swap(..) | LayerEffect::Allocate(_) | LayerEffect::Discard(_)
-        | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
-        | LayerEffect::OtherRead | LayerEffect::OtherChange => "an effect the hosted wire does not carry",
+        LayerEffect::Now
+        | LayerEffect::WriteUnsynced(_)
+        | LayerEffect::RenameUnsynced(..)
+        | LayerEffect::Swap(..)
+        | LayerEffect::Allocate(_)
+        | LayerEffect::Discard(_)
+        | LayerEffect::WriteMany(..)
+        | LayerEffect::RemoveDir
+        | LayerEffect::OtherRead
+        | LayerEffect::OtherChange => "an effect the hosted wire does not carry",
     }
 }
 
@@ -171,12 +189,22 @@ pub fn capability(effect: &Effect) -> &'static str {
     match classify(effect) {
         LayerEffect::Timer | LayerEffect::Now => "clock",
         LayerEffect::Random => "rng",
-        LayerEffect::ReadAll(..) | LayerEffect::Write(..) | LayerEffect::Append(..)
-        | LayerEffect::Remove(..) | LayerEffect::Rename(..) | LayerEffect::MakeDir(..) => "fs",
-        LayerEffect::Roots | LayerEffect::WriteUnsynced(_) | LayerEffect::RenameUnsynced(..)
-        | LayerEffect::Swap(..) | LayerEffect::Allocate(_) | LayerEffect::Discard(_)
-        | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
-        | LayerEffect::OtherRead | LayerEffect::OtherChange => "an effect the hosted wire does not carry",
+        LayerEffect::ReadAll(..)
+        | LayerEffect::Write(..)
+        | LayerEffect::Append(..)
+        | LayerEffect::Remove(..)
+        | LayerEffect::Rename(..)
+        | LayerEffect::MakeDir(..) => "fs",
+        LayerEffect::Roots
+        | LayerEffect::WriteUnsynced(_)
+        | LayerEffect::RenameUnsynced(..)
+        | LayerEffect::Swap(..)
+        | LayerEffect::Allocate(_)
+        | LayerEffect::Discard(_)
+        | LayerEffect::WriteMany(..)
+        | LayerEffect::RemoveDir
+        | LayerEffect::OtherRead
+        | LayerEffect::OtherChange => "an effect the hosted wire does not carry",
     }
 }
 
@@ -204,15 +232,25 @@ impl core::fmt::Display for Scope<'_> {
 /// What an effect reaches: the second half of what `ask` asks and keeps.
 pub fn scope(effect: &Effect) -> Scope<'_> {
     match classify(effect) {
-        LayerEffect::ReadAll(file) | LayerEffect::Write(file, _)
-        | LayerEffect::Append(file, _) | LayerEffect::Remove(file) => Scope::Name(file),
+        LayerEffect::ReadAll(file)
+        | LayerEffect::Write(file, _)
+        | LayerEffect::Append(file, _)
+        | LayerEffect::Remove(file) => Scope::Name(file),
         LayerEffect::Rename(from, to) => Scope::Rename { from, to },
         LayerEffect::MakeDir(dir) => Scope::Name(dir),
-        LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
-        | LayerEffect::WriteUnsynced(_) | LayerEffect::RenameUnsynced(..)
-        | LayerEffect::Swap(..) | LayerEffect::Allocate(_) | LayerEffect::Discard(_)
-        | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
-        | LayerEffect::OtherRead | LayerEffect::OtherChange => Scope::Nothing,
+        LayerEffect::Timer
+        | LayerEffect::Now
+        | LayerEffect::Random
+        | LayerEffect::Roots
+        | LayerEffect::WriteUnsynced(_)
+        | LayerEffect::RenameUnsynced(..)
+        | LayerEffect::Swap(..)
+        | LayerEffect::Allocate(_)
+        | LayerEffect::Discard(_)
+        | LayerEffect::WriteMany(..)
+        | LayerEffect::RemoveDir
+        | LayerEffect::OtherRead
+        | LayerEffect::OtherChange => Scope::Nothing,
     }
 }
 
@@ -243,8 +281,13 @@ pub fn performed(effect: &Effect) -> Done {
             }
             Done::WrittenMany { bytes }
         }
-        LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
-        | LayerEffect::ReadAll(_) | LayerEffect::OtherRead | LayerEffect::OtherChange => Done::Failed(IoError(alloc::format!(
+        LayerEffect::Timer
+        | LayerEffect::Now
+        | LayerEffect::Random
+        | LayerEffect::Roots
+        | LayerEffect::ReadAll(_)
+        | LayerEffect::OtherRead
+        | LayerEffect::OtherChange => Done::Failed(IoError(alloc::format!(
             "runtime: `{}` was withheld (not performed), and what it would answer cannot be made up",
             kind(effect)
         ))),
@@ -366,8 +409,13 @@ fn changed_names(effect: &Effect) -> [Option<&FileName>; 2] {
         LayerEffect::Rename(from, to) | LayerEffect::RenameUnsynced(from, to) => [Some(from), Some(to)],
         LayerEffect::Swap(a, b) => [Some(a), Some(b)],
         LayerEffect::MakeDir(dir) => [Some(dir), None],
-        LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
-        | LayerEffect::ReadAll(_) | LayerEffect::OtherRead | LayerEffect::OtherChange
+        LayerEffect::Timer
+        | LayerEffect::Now
+        | LayerEffect::Random
+        | LayerEffect::Roots
+        | LayerEffect::ReadAll(_)
+        | LayerEffect::OtherRead
+        | LayerEffect::OtherChange
         | LayerEffect::RemoveDir => [None, None],
     }
 }
@@ -536,7 +584,9 @@ impl Folder {
     fn parent_is_there(&self, name: &FileName) -> bool {
         match name.as_str().rfind('/') {
             None => true,
-            Some(slash) => FileName::new(&name.as_str()[..slash]).is_some_and(|dir| self.entries.get(&dir) == Some(&Entry::Dir)),
+            Some(slash) => {
+                FileName::new(&name.as_str()[..slash]).is_some_and(|dir| self.entries.get(&dir) == Some(&Entry::Dir))
+            }
         }
     }
 
@@ -583,7 +633,9 @@ impl Folder {
                     }
                     Some(Done::Renamed)
                 }
-                Some(Entry::File(_)) => failed(alloc::format!("runtime fake fs: `{to}` cannot be renamed onto (its directory is not there, or it is one)")),
+                Some(Entry::File(_)) => failed(alloc::format!(
+                    "runtime fake fs: `{to}` cannot be renamed onto (its directory is not there, or it is one)"
+                )),
                 Some(Entry::Dir) | None => failed(alloc::format!("runtime fake fs: no file `{from}` to rename")),
             },
             LayerEffect::MakeDir(dir) => {
@@ -597,11 +649,19 @@ impl Folder {
                 self.entries.insert(dir.clone(), Entry::Dir);
                 Some(Done::MadeDir)
             }
-            LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
-            | LayerEffect::WriteUnsynced(_) | LayerEffect::RenameUnsynced(..)
-            | LayerEffect::Swap(..) | LayerEffect::Allocate(_) | LayerEffect::Discard(_)
-            | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
-            | LayerEffect::OtherRead | LayerEffect::OtherChange => None,
+            LayerEffect::Timer
+            | LayerEffect::Now
+            | LayerEffect::Random
+            | LayerEffect::Roots
+            | LayerEffect::WriteUnsynced(_)
+            | LayerEffect::RenameUnsynced(..)
+            | LayerEffect::Swap(..)
+            | LayerEffect::Allocate(_)
+            | LayerEffect::Discard(_)
+            | LayerEffect::WriteMany(..)
+            | LayerEffect::RemoveDir
+            | LayerEffect::OtherRead
+            | LayerEffect::OtherChange => None,
         }
     }
 }
@@ -654,14 +714,20 @@ impl Recorded {
 
 use blaze_file_system::{Dir, FsError, ReadWrite};
 use blaze_path::Path;
-use blaze_runtime::{Cx, Io, io::{Missing, Offers}, replay::{Boundary, Event, Report as RunReport}};
+use blaze_runtime::{
+    Cx, Io,
+    io::{Missing, Offers},
+    replay::{Boundary, Event, Report as RunReport},
+};
 use core::time::Duration;
 
 /// Hand the file to the reader once on success. A folder can lend its bytes
 /// directly. A driver keeps the temporary read in its own bounded frame.
 pub trait Files {
     fn read(&self, path: &Path, take: &mut dyn FnMut(&[u8])) -> Result<(), FsError>;
-    fn writer(&self) -> Option<&dyn WriteFiles> { None }
+    fn writer(&self) -> Option<&dyn WriteFiles> {
+        None
+    }
 }
 
 pub trait WriteFiles {
@@ -698,7 +764,9 @@ impl Files for Directory<'_> {
         Ok(())
     }
 
-    fn writer(&self) -> Option<&dyn WriteFiles> { Some(self) }
+    fn writer(&self) -> Option<&dyn WriteFiles> {
+        Some(self)
+    }
 }
 
 impl WriteFiles for Directory<'_> {
@@ -734,15 +802,21 @@ impl<T: WallClock> WallClock for Boundary<T> {
 }
 
 impl WallClock for blaze_clock::Clock {
-    fn wall_ns(&self) -> u64 { self.wall().as_ns() }
+    fn wall_ns(&self) -> u64 {
+        self.wall().as_ns()
+    }
 }
 
 pub struct Still(u64);
 
-pub fn still(ns: u64) -> Still { Still(ns) }
+pub fn still(ns: u64) -> Still {
+    Still(ns)
+}
 
 impl WallClock for Still {
-    fn wall_ns(&self) -> u64 { self.0 }
+    fn wall_ns(&self) -> u64 {
+        self.0
+    }
 }
 
 pub trait Environment {
@@ -788,10 +862,18 @@ impl Providers<'_> {
 }
 
 impl Guest<'_> {
-    pub fn fs(&self) -> Option<&dyn Files> { self.providers.fs }
-    pub fn clock(&self) -> Option<&dyn WallClock> { self.providers.clock }
-    pub fn env(&self) -> Option<&dyn Environment> { self.providers.env }
-    pub fn out(&self) -> Option<&dyn Output> { self.providers.out }
+    pub fn fs(&self) -> Option<&dyn Files> {
+        self.providers.fs
+    }
+    pub fn clock(&self) -> Option<&dyn WallClock> {
+        self.providers.clock
+    }
+    pub fn env(&self) -> Option<&dyn Environment> {
+        self.providers.env
+    }
+    pub fn out(&self) -> Option<&dyn Output> {
+        self.providers.out
+    }
 
     pub fn run<V>(&self, offers: Offers, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
         Providers {
@@ -799,6 +881,7 @@ impl Guest<'_> {
             clock: self.providers.clock.filter(|_| offers.clock),
             env: self.providers.env.filter(|_| offers.env),
             out: self.providers.out.filter(|_| offers.out),
-        }.run(body)
+        }
+        .run(body)
     }
 }

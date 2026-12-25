@@ -14,14 +14,13 @@
 use blaze_own::cap::{CompactVec, String};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
+use crate::gpu::{
+    AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, FusedSink, FusedStage, GpuBuiltinKind, MonoidOp, NodeId,
+    NodeKind, NumericPolicy, RangeU32, RegionId, ScalarTy, UnaryOp, ValDef, ValId,
+};
 use crate::lower_gpu::LowerGpuError;
 use crate::numeric::u64_low_u8;
 use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
-use crate::gpu::{
-    AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, FusedSink, FusedStage,
-    GpuBuiltinKind, MonoidOp, NodeId, NodeKind, NumericPolicy, RangeU32, RegionId, ScalarTy,
-    UnaryOp, ValDef, ValId,
-};
 
 /// IEEE-754 `f32` bits of `log2(e) = 1.44269504...` for `exp(x) = ex2(x * log2(e))`.
 const LOG2_E_F32_BITS: u32 = 0x3FB8_AA3B;
@@ -118,10 +117,9 @@ impl Default for PtxEmitOpts<'_> {
 fn check_ptx_type(ty: AirGpuTy) -> Result<(), LowerGpuError> {
     match ty {
         AirGpuTy::Unit | AirGpuTy::State => Ok(()),
-        AirGpuTy::Ptr { elem: ScalarTy::Bool, .. } => Err(LowerGpuError::UnsupportedType {
-            ty: ScalarTy::Bool,
-            target: "PTX buffer element",
-        }),
+        AirGpuTy::Ptr { elem: ScalarTy::Bool, .. } => {
+            Err(LowerGpuError::UnsupportedType { ty: ScalarTy::Bool, target: "PTX buffer element" })
+        }
         AirGpuTy::Scalar(elem)
         | AirGpuTy::Ptr { elem, .. }
         | AirGpuTy::Stream { elem, .. }
@@ -142,16 +140,8 @@ fn check_ptx_type(ty: AirGpuTy) -> Result<(), LowerGpuError> {
 #[derive(Clone, Copy)]
 enum PtxFinish {
     FuncRoot,
-    IfThen {
-        else_region: RegionId,
-        label_id: u32,
-        inputs: RangeU32,
-        node_outputs: RangeU32,
-    },
-    IfElse {
-        label_id: u32,
-        node_outputs: RangeU32,
-    },
+    IfThen { else_region: RegionId, label_id: u32, inputs: RangeU32, node_outputs: RangeU32 },
+    IfElse { label_id: u32, node_outputs: RangeU32 },
     SwitchArm {
         arms: RangeU32,
         next_arm: usize,
@@ -160,26 +150,10 @@ enum PtxFinish {
         inputs: RangeU32,
         node_outputs: RangeU32,
     },
-    SwitchDefault {
-        label_id: u32,
-        node_outputs: RangeU32,
-    },
-    ForBody {
-        label_id: u32,
-        iv_val: ValId,
-        iv_scalar: ScalarTy,
-        step_val: ValId,
-        node_outputs: RangeU32,
-    },
-    WhileCond {
-        body_region: RegionId,
-        label_id: u32,
-        node_outputs: RangeU32,
-    },
-    WhileBody {
-        label_id: u32,
-        node_outputs: RangeU32,
-    },
+    SwitchDefault { label_id: u32, node_outputs: RangeU32 },
+    ForBody { label_id: u32, iv_val: ValId, iv_scalar: ScalarTy, step_val: ValId, node_outputs: RangeU32 },
+    WhileCond { body_region: RegionId, label_id: u32, node_outputs: RangeU32 },
+    WhileBody { label_id: u32, node_outputs: RangeU32 },
     TileBody,
 }
 
@@ -201,10 +175,7 @@ pub fn emit_ptx(
         return Err(LowerGpuError::ProofMismatch);
     }
     let Some(&func) = module.funcs.as_slice().get(func_idx) else {
-        return Err(LowerGpuError::InvalidFuncIndex {
-            index: func_idx,
-            count: module.func_count(),
-        });
+        return Err(LowerGpuError::InvalidFuncIndex { index: func_idx, count: module.func_count() });
     };
 
     let entry_name = opts.entry_name.unwrap_or_else(|| {
@@ -212,14 +183,11 @@ pub fn emit_ptx(
         if n.is_empty() { "air_gpu_kernel" } else { n }
     });
     if !crate::valid_gpu_identifier(entry_name) {
-        return Err(LowerGpuError::UnsupportedOperation {
-            what: "PTX: invalid kernel entry identifier",
-        });
+        return Err(LowerGpuError::UnsupportedOperation { what: "PTX: invalid kernel entry identifier" });
     }
     let root = func.root_region;
     let root_params = module.region_params(root);
-    let [wg_x, wg_y, wg_z] =
-        if func.is_gpu_kernel { func.workgroup_size } else { opts.workgroup_size };
+    let [wg_x, wg_y, wg_z] = if func.is_gpu_kernel { func.workgroup_size } else { opts.workgroup_size };
     let threads = wg_x.checked_mul(wg_y).and_then(|xy| xy.checked_mul(wg_z));
     if wg_z > 64 || !matches!(threads, Some(1..=1024)) {
         return Err(LowerGpuError::UnsupportedOperation {
@@ -229,18 +197,12 @@ pub fn emit_ptx(
 
     // The verifier gives each region one parent. Only params and node outputs
     // define registers. Region results alias these definitions.
-    let mut registers = LinearGuard::new(
-        CompactVec::new(),
-        |v: CompactVec<ValId>| v.drop_with(alloc),
-    );
+    let mut registers = LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
     // Collect fused pipeline node IDs for register declarations and check for unfused stream ops.
-    let mut fused_nodes = LinearGuard::new(
-        CompactVec::new(),
-        |v: CompactVec<(NodeId, ScalarTy, Option<ScalarTy>)>| v.drop_with(alloc),
-    );
+    let mut fused_nodes =
+        LinearGuard::new(CompactVec::new(), |v: CompactVec<(NodeId, ScalarTy, Option<ScalarTy>)>| v.drop_with(alloc));
     {
-        let mut scan_stack =
-            LinearGuard::new(CompactVec::new(), |v: CompactVec<RegionId>| v.drop_with(alloc));
+        let mut scan_stack = LinearGuard::new(CompactVec::new(), |v: CompactVec<RegionId>| v.drop_with(alloc));
         scan_stack.push(root);
         while let Some(rid) = scan_stack.pop() {
             for &value in module.region_params(rid) {
@@ -275,9 +237,7 @@ pub fn emit_ptx(
                     NodeKind::Tile { body_region, .. } => {
                         // The inline tile path uses captures. Unlike For and If,
                         // it has no binding for formal parameters or outputs.
-                        if !module.region_params(body_region).is_empty()
-                            || !module.node_outputs(nid).is_empty()
-                        {
+                        if !module.region_params(body_region).is_empty() || !module.node_outputs(nid).is_empty() {
                             return Err(LowerGpuError::UnsupportedOperation {
                                 what: "PTX: tile parameters and outputs require explicit bindings",
                             });
@@ -368,9 +328,7 @@ pub fn emit_ptx(
                     what: "PTX: shared kernel parameter requires a shared tile declaration",
                 });
             }
-            Some(AirGpuTy::Ptr {
-                space: AddrSpace::Global | AddrSpace::Constant | AddrSpace::Uniform, ..
-            }) => ".u64",
+            Some(AirGpuTy::Ptr { space: AddrSpace::Global | AddrSpace::Constant | AddrSpace::Uniform, .. }) => ".u64",
             Some(AirGpuTy::Scalar(s)) => ptx_param_ty(s)?,
             Some(
                 AirGpuTy::Unit
@@ -403,15 +361,15 @@ pub fn emit_ptx(
 
     let mut shared_bytes = 0u32;
     for &p in root_params {
-        if let (Some(tile), Some(AirGpuTy::Ptr { elem, .. })) =
-            (module.shared_tile(p), module.val_ty(p))
-        {
+        if let (Some(tile), Some(AirGpuTy::Ptr { elem, .. })) = (module.shared_tile(p), module.val_ty(p)) {
             if crate::verify::add_shared_bytes(
                 &mut shared_bytes,
                 u64::from(tile.shared_bytes),
                 elem.byte_width(),
                 MAX_STATIC_SMEM_BYTES,
-            ).is_err() {
+            )
+            .is_err()
+            {
                 return Err(LowerGpuError::UnsupportedOperation {
                     what: "PTX: aligned static shared memory exceeds 48 KiB per block",
                 });
@@ -512,8 +470,7 @@ pub fn emit_ptx(
     }
 
     // Iterative RVSDG region emission.
-    let mut stack =
-        LinearGuard::new(CompactVec::new(), |v: CompactVec<PtxFrame>| v.drop_with(alloc));
+    let mut stack = LinearGuard::new(CompactVec::new(), |v: CompactVec<PtxFrame>| v.drop_with(alloc));
     stack.push(PtxFrame { region: root, next_node: 0, finish: PtxFinish::FuncRoot });
 
     while let Some(top) = stack.as_mut_slice().last_mut() {
@@ -523,11 +480,9 @@ pub fn emit_ptx(
         if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
             let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
-            let policy =
-                module.node_policies().get(nid.index()).copied().ok_or(LowerGpuError::ProofMismatch)?;
+            let policy = module.node_policies().get(nid.index()).copied().ok_or(LowerGpuError::ProofMismatch)?;
             let outs = module.node_outputs(nid);
-            let out_range = *module.node_output_ranges().get(nid.index())
-                .ok_or(LowerGpuError::ProofMismatch)?;
+            let out_range = *module.node_output_ranges().get(nid.index()).ok_or(LowerGpuError::ProofMismatch)?;
             // Verification rejects repeated nodes, so the node ID uniquely names its labels.
             let lbl = nid.0;
 
@@ -542,24 +497,12 @@ pub fn emit_ptx(
                     push_u32(&mut out, lbl);
                     out.push_str(";\n");
 
-                    emit_copy_regs(
-                        module,
-                        &mut out,
-                        module.region_params(then_region),
-                        module.val_slice(inputs),
-                    )?;
-                    stack.push(
-                        PtxFrame {
-                            region: then_region,
-                            next_node: 0,
-                            finish: PtxFinish::IfThen {
-                                else_region,
-                                label_id: lbl,
-                                inputs,
-                                node_outputs: out_range,
-                            },
-                        },
-                    );
+                    emit_copy_regs(module, &mut out, module.region_params(then_region), module.val_slice(inputs))?;
+                    stack.push(PtxFrame {
+                        region: then_region,
+                        next_node: 0,
+                        finish: PtxFinish::IfThen { else_region, label_id: lbl, inputs, node_outputs: out_range },
+                    });
                 }
 
                 NodeKind::Switch { scrutinee, inputs, arms, default_region } => {
@@ -567,10 +510,7 @@ pub fn emit_ptx(
                         return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
                     }
                     let arm_slice = module.switch_arm_slice(arms);
-                    let sc_s = module
-                        .val_ty(scrutinee)
-                        .and_then(AirGpuTy::scalar)
-                        .ok_or(LowerGpuError::ProofMismatch)?;
+                    let sc_s = module.val_ty(scrutinee).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
                     for (i, arm) in arm_slice.iter().enumerate() {
                         out.push_str("    setp.eq.");
                         out.push_str(ptx_op_ty(sc_s)?);
@@ -601,20 +541,18 @@ pub fn emit_ptx(
                             module.region_params(first_arm.region),
                             module.val_slice(inputs),
                         )?;
-                        stack.push(
-                            PtxFrame {
-                                region: first_arm.region,
-                                next_node: 0,
-                                finish: PtxFinish::SwitchArm {
-                                    arms,
-                                    next_arm: 1,
-                                    default_region,
-                                    label_id: lbl,
-                                    inputs,
-                                    node_outputs: out_range,
-                                },
+                        stack.push(PtxFrame {
+                            region: first_arm.region,
+                            next_node: 0,
+                            finish: PtxFinish::SwitchArm {
+                                arms,
+                                next_arm: 1,
+                                default_region,
+                                label_id: lbl,
+                                inputs,
+                                node_outputs: out_range,
                             },
-                        );
+                        });
                     } else {
                         out.push_str("L_sw_def_");
                         push_u32(&mut out, lbl);
@@ -625,16 +563,11 @@ pub fn emit_ptx(
                             module.region_params(default_region),
                             module.val_slice(inputs),
                         )?;
-                        stack.push(
-                            PtxFrame {
-                                region: default_region,
-                                next_node: 0,
-                                finish: PtxFinish::SwitchDefault {
-                                    label_id: lbl,
-                                    node_outputs: out_range,
-                                },
-                            },
-                        );
+                        stack.push(PtxFrame {
+                            region: default_region,
+                            next_node: 0,
+                            finish: PtxFinish::SwitchDefault { label_id: lbl, node_outputs: out_range },
+                        });
                     }
                 }
 
@@ -642,10 +575,10 @@ pub fn emit_ptx(
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
                     }
-                    let (&iv_val, carried) = module.region_params(body_region).split_first()
-                        .ok_or(LowerGpuError::ProofMismatch)?;
-                    let iv_scalar = module.val_ty(iv_val).and_then(AirGpuTy::scalar)
-                        .ok_or(LowerGpuError::ProofMismatch)?;
+                    let (&iv_val, carried) =
+                        module.region_params(body_region).split_first().ok_or(LowerGpuError::ProofMismatch)?;
+                    let iv_scalar =
+                        module.val_ty(iv_val).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
 
                     emit_copy_regs(module, &mut out, outs, module.val_slice(init_vals))?;
                     emit_mov(module, &mut out, iv_val, start)?;
@@ -663,19 +596,17 @@ pub fn emit_ptx(
                     out.push_str(";\n");
 
                     emit_copy_regs(module, &mut out, carried, outs)?;
-                    stack.push(
-                        PtxFrame {
-                            region: body_region,
-                            next_node: 0,
-                            finish: PtxFinish::ForBody {
-                                label_id: lbl,
-                                iv_val,
-                                iv_scalar,
-                                step_val: step,
-                                node_outputs: out_range,
-                            },
+                    stack.push(PtxFrame {
+                        region: body_region,
+                        next_node: 0,
+                        finish: PtxFinish::ForBody {
+                            label_id: lbl,
+                            iv_val,
+                            iv_scalar,
+                            step_val: step,
+                            node_outputs: out_range,
                         },
-                    );
+                    });
                 }
 
                 NodeKind::While { init_vals, cond_region, body_region } => {
@@ -687,41 +618,24 @@ pub fn emit_ptx(
                     out.push_str("L_while_hdr_");
                     push_u32(&mut out, lbl);
                     out.push_str(":\n");
-                    emit_copy_regs(
-                        module,
-                        &mut out,
-                        module.region_params(cond_region),
-                        outs,
-                    )?;
+                    emit_copy_regs(module, &mut out, module.region_params(cond_region), outs)?;
 
-                    stack.push(
-                        PtxFrame {
-                            region: cond_region,
-                            next_node: 0,
-                            finish: PtxFinish::WhileCond {
-                                body_region,
-                                label_id: lbl,
-                                node_outputs: out_range,
-                            },
-                        },
-                    );
+                    stack.push(PtxFrame {
+                        region: cond_region,
+                        next_node: 0,
+                        finish: PtxFinish::WhileCond { body_region, label_id: lbl, node_outputs: out_range },
+                    });
                 }
 
                 NodeKind::Tile { body_region, .. } => {
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
                     }
-                    stack.push(
-                        PtxFrame { region: body_region, next_node: 0, finish: PtxFinish::TileBody },
-                    );
+                    stack.push(PtxFrame { region: body_region, next_node: 0, finish: PtxFinish::TileBody });
                 }
 
-                NodeKind::FusedPipeline {
-                    source_buf, rhs_buf, len, elem, stages, sink, ..
-                } => {
-                    emit_ptx_fused_pipeline(
-                        module, &mut out, nid, source_buf, rhs_buf, len, elem, stages, sink, outs,
-                    )?;
+                NodeKind::FusedPipeline { source_buf, rhs_buf, len, elem, stages, sink, .. } => {
+                    emit_ptx_fused_pipeline(module, &mut out, nid, source_buf, rhs_buf, len, elem, stages, sink, outs)?;
                 }
 
                 NodeKind::Source { .. }
@@ -767,57 +681,27 @@ pub fn emit_ptx(
                     out.push_str("    ret;\n}\n");
                 }
                 PtxFinish::IfThen { else_region, label_id, inputs, node_outputs } => {
-                    emit_copy_regs(
-                        module,
-                        &mut out,
-                        module.val_slice(node_outputs),
-                        results,
-                    )?;
+                    emit_copy_regs(module, &mut out, module.val_slice(node_outputs), results)?;
                     out.push_str("    bra L_merge_");
                     push_u32(&mut out, label_id);
                     out.push_str(";\nL_else_");
                     push_u32(&mut out, label_id);
                     out.push_str(":\n");
-                    emit_copy_regs(
-                        module,
-                        &mut out,
-                        module.region_params(else_region),
-                        module.val_slice(inputs),
-                    )?;
-                    stack.push(
-                        PtxFrame {
-                            region: else_region,
-                            next_node: 0,
-                            finish: PtxFinish::IfElse { label_id, node_outputs },
-                        },
-                    );
+                    emit_copy_regs(module, &mut out, module.region_params(else_region), module.val_slice(inputs))?;
+                    stack.push(PtxFrame {
+                        region: else_region,
+                        next_node: 0,
+                        finish: PtxFinish::IfElse { label_id, node_outputs },
+                    });
                 }
-                PtxFinish::IfElse { label_id, node_outputs }
-                | PtxFinish::SwitchDefault { label_id, node_outputs } => {
-                    emit_copy_regs(
-                        module,
-                        &mut out,
-                        module.val_slice(node_outputs),
-                        results,
-                    )?;
+                PtxFinish::IfElse { label_id, node_outputs } | PtxFinish::SwitchDefault { label_id, node_outputs } => {
+                    emit_copy_regs(module, &mut out, module.val_slice(node_outputs), results)?;
                     out.push_str("L_merge_");
                     push_u32(&mut out, label_id);
                     out.push_str(":\n");
                 }
-                PtxFinish::SwitchArm {
-                    arms,
-                    next_arm,
-                    default_region,
-                    label_id,
-                    inputs,
-                    node_outputs,
-                } => {
-                    emit_copy_regs(
-                        module,
-                        &mut out,
-                        module.val_slice(node_outputs),
-                        results,
-                    )?;
+                PtxFinish::SwitchArm { arms, next_arm, default_region, label_id, inputs, node_outputs } => {
+                    emit_copy_regs(module, &mut out, module.val_slice(node_outputs), results)?;
                     out.push_str("    bra L_merge_");
                     push_u32(&mut out, label_id);
                     out.push_str(";\n");
@@ -831,26 +715,19 @@ pub fn emit_ptx(
                         };
                         push_u32(&mut out, arm_index);
                         out.push_str(":\n");
-                        emit_copy_regs(
-                            module,
-                            &mut out,
-                            module.region_params(arm.region),
-                            module.val_slice(inputs),
-                        )?;
-                        stack.push(
-                            PtxFrame {
-                                region: arm.region,
-                                next_node: 0,
-                                finish: PtxFinish::SwitchArm {
-                                    arms,
-                                    next_arm: next_arm + 1,
-                                    default_region,
-                                    label_id,
-                                    inputs,
-                                    node_outputs,
-                                },
+                        emit_copy_regs(module, &mut out, module.region_params(arm.region), module.val_slice(inputs))?;
+                        stack.push(PtxFrame {
+                            region: arm.region,
+                            next_node: 0,
+                            finish: PtxFinish::SwitchArm {
+                                arms,
+                                next_arm: next_arm + 1,
+                                default_region,
+                                label_id,
+                                inputs,
+                                node_outputs,
                             },
-                        );
+                        });
                     } else {
                         out.push_str("L_sw_def_");
                         push_u32(&mut out, label_id);
@@ -861,22 +738,15 @@ pub fn emit_ptx(
                             module.region_params(default_region),
                             module.val_slice(inputs),
                         )?;
-                        stack.push(
-                            PtxFrame {
-                                region: default_region,
-                                next_node: 0,
-                                finish: PtxFinish::SwitchDefault { label_id, node_outputs },
-                            },
-                        );
+                        stack.push(PtxFrame {
+                            region: default_region,
+                            next_node: 0,
+                            finish: PtxFinish::SwitchDefault { label_id, node_outputs },
+                        });
                     }
                 }
                 PtxFinish::ForBody { label_id, iv_val, iv_scalar, step_val, node_outputs } => {
-                    emit_copy_regs(
-                        module,
-                        &mut out,
-                        module.val_slice(node_outputs),
-                        results,
-                    )?;
+                    emit_copy_regs(module, &mut out, module.val_slice(node_outputs), results)?;
                     out.push_str("    add.");
                     out.push_str(ptx_op_ty(iv_scalar)?);
                     out.push_str(" ");
@@ -903,21 +773,14 @@ pub fn emit_ptx(
                         module.region_params(body_region),
                         module.val_slice(node_outputs),
                     )?;
-                    stack.push(
-                        PtxFrame {
-                            region: body_region,
-                            next_node: 0,
-                            finish: PtxFinish::WhileBody { label_id, node_outputs },
-                        },
-                    );
+                    stack.push(PtxFrame {
+                        region: body_region,
+                        next_node: 0,
+                        finish: PtxFinish::WhileBody { label_id, node_outputs },
+                    });
                 }
                 PtxFinish::WhileBody { label_id, node_outputs } => {
-                    emit_copy_regs(
-                        module,
-                        &mut out,
-                        module.val_slice(node_outputs),
-                        results,
-                    )?;
+                    emit_copy_regs(module, &mut out, module.val_slice(node_outputs), results)?;
                     out.push_str("    bra L_while_hdr_");
                     push_u32(&mut out, label_id);
                     out.push_str(";\nL_while_exit_");
@@ -945,8 +808,7 @@ fn emit_ptx_fused_pipeline(
     outs: &[ValId],
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
     let acc_val = *outs.first().ok_or(LowerGpuError::ProofMismatch)?;
-    let acc_scalar = module.val_ty(acc_val).and_then(AirGpuTy::scalar)
-        .ok_or(LowerGpuError::ProofMismatch)?;
+    let acc_scalar = module.val_ty(acc_val).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
 
     match sink {
         FusedSink::Reduce { init, .. } | FusedSink::Scan { init, .. } => {
@@ -1000,12 +862,9 @@ fn emit_ptx_fused_pipeline(
     let mut cur_scalar = elem;
     for &stage in module.fused_stage_slice(stages) {
         let region = match stage {
-            FusedStage::Map { region }
-            | FusedStage::ZipMap { region }
-            | FusedStage::Filter { region } => region,
+            FusedStage::Map { region } | FusedStage::ZipMap { region } | FusedStage::Filter { region } => region,
         };
-        let (&first, rest) = module.region_params(region).split_first()
-            .ok_or(LowerGpuError::ProofMismatch)?;
+        let (&first, rest) = module.region_params(region).split_first().ok_or(LowerGpuError::ProofMismatch)?;
         out.push_str("    mov.");
         out.push_str(ptx_mov_ty(cur_scalar)?);
         out.push(' ');
@@ -1015,8 +874,7 @@ fn emit_ptx_fused_pipeline(
         out.push_str(";\n");
         if let FusedStage::ZipMap { .. } = stage {
             let rhs_param = *rest.first().ok_or(LowerGpuError::ProofMismatch)?;
-            let rhs = module.val_ty(rhs_param).and_then(AirGpuTy::scalar)
-                .ok_or(LowerGpuError::ProofMismatch)?;
+            let rhs = module.val_ty(rhs_param).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
             out.push_str("    mov.");
             out.push_str(ptx_mov_ty(rhs)?);
             out.push(' ');
@@ -1035,8 +893,7 @@ fn emit_ptx_fused_pipeline(
             out.push_str(";\n");
         } else {
             current = Some(result);
-            cur_scalar = module.val_ty(result).and_then(AirGpuTy::scalar)
-                .ok_or(LowerGpuError::ProofMismatch)?;
+            cur_scalar = module.val_ty(result).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
         }
     }
 
@@ -1099,12 +956,8 @@ fn emit_ptx_fused_pipeline(
     Ok(())
 }
 
-fn push_fused_current(
-    out: &mut String,
-    module: &AirGpuModule,
-    nid: NodeId,
-    current: Option<ValId>,
-) using alloc: Alloc<'_> {
+fn push_fused_current(out: &mut String, module: &AirGpuModule, nid: NodeId, current: Option<ValId>)
+using alloc: Alloc<'_> {
     if let Some(value) = current {
         push_reg(out, module, value);
     } else {
@@ -1164,11 +1017,7 @@ fn emit_ptx_monoid_update(
             out.push_str(ty);
             out.push(' ');
             push_reg(out, module, acc_val);
-            out.push_str(if scalar == ScalarTy::F64 {
-                ", 0d7FF8000000000000;\n"
-            } else {
-                ", 0f7FC00000;\n"
-            });
+            out.push_str(if scalar == ScalarTy::F64 { ", 0d7FF8000000000000;\n" } else { ", 0f7FC00000;\n" });
             return Ok(());
         }
     };
@@ -1185,15 +1034,11 @@ fn emit_ptx_monoid_update(
     Ok(())
 }
 
-fn emit_ptx_pure_region(
-    module: &AirGpuModule,
-    out: &mut String,
-    region: RegionId,
-) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
+fn emit_ptx_pure_region(module: &AirGpuModule, out: &mut String, region: RegionId) -> Result<(), LowerGpuError>
+using alloc: Alloc<'_> {
     for &nid in module.region_nodes(region) {
         let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
-        let policy =
-            module.node_policies().get(nid.index()).copied().ok_or(LowerGpuError::ProofMismatch)?;
+        let policy = module.node_policies().get(nid.index()).copied().ok_or(LowerGpuError::ProofMismatch)?;
         let outs = module.node_outputs(nid);
         emit_ptx_simple_node(module, out, kind, policy, outs)?;
     }
@@ -1252,12 +1097,10 @@ fn emit_ptx_simple_node(
         NodeKind::Barrier { scope, .. } => {
             // Both synchronizing forms order prior shared and global accesses
             // among participants. No device-wide rendezvous is requested.
-            out.push_str(
-                match scope {
-                    BarrierScope::Workgroup => "    bar.sync 0;\n",
-                    BarrierScope::Subgroup => "    bar.warp.sync 0xffffffff;\n",
-                },
-            );
+            out.push_str(match scope {
+                BarrierScope::Workgroup => "    bar.sync 0;\n",
+                BarrierScope::Subgroup => "    bar.warp.sync 0xffffffff;\n",
+            });
         }
         NodeKind::MatMulTile { .. } | NodeKind::AttentionTile { .. } => {
             return Err(LowerGpuError::UnsupportedOperation {
@@ -1266,10 +1109,8 @@ fn emit_ptx_simple_node(
         }
         NodeKind::Unary { op, arg } => {
             let dst = output?;
-            let src_s = module.val_ty(arg).and_then(AirGpuTy::scalar)
-                .ok_or(LowerGpuError::ProofMismatch)?;
-            let dst_s = module.val_ty(dst).and_then(AirGpuTy::scalar)
-                .ok_or(LowerGpuError::ProofMismatch)?;
+            let src_s = module.val_ty(arg).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
+            let dst_s = module.val_ty(dst).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
             match op {
                 UnaryOp::Neg => {
                     out.push_str("    neg.");
@@ -1281,15 +1122,14 @@ fn emit_ptx_simple_node(
                     out.push_str(";\n");
                 }
                 UnaryOp::Not => {
-                    out.push_str(
-                        match src_s {
-                            ScalarTy::Bool => "    not.pred ",
-                            ScalarTy::I64 | ScalarTy::U64 => "    not.b64 ",
-                            ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 | ScalarTy::U8
-                            | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::Fp8 | ScalarTy::F16
-                            | ScalarTy::Bf16 | ScalarTy::F32 | ScalarTy::F64 => "    not.b32 ",
-                        },
-                    );
+                    out.push_str(match src_s {
+                        ScalarTy::Bool => "    not.pred ",
+                        ScalarTy::I64 | ScalarTy::U64 => "    not.b64 ",
+                        ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32
+                        | ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::F32 | ScalarTy::F64 => {
+                            "    not.b32 "
+                        }
+                    });
                     push_reg(out, module, dst);
                     out.push_str(", ");
                     push_reg(out, module, arg);
@@ -1323,11 +1163,7 @@ fn emit_ptx_simple_node(
                         out.push_str(ptx_op_ty(dst_s)?);
                         out.push(' ');
                         push_reg(out, module, dst);
-                        out.push_str(if dst_s == ScalarTy::F64 {
-                            ", 0d3FF0000000000000, "
-                        } else {
-                            ", 0f3F800000, "
-                        });
+                        out.push_str(if dst_s == ScalarTy::F64 { ", 0d3FF0000000000000, " } else { ", 0f3F800000, " });
                         push_reg(out, module, dst);
                         out.push_str(";\n");
                     }
@@ -1404,16 +1240,13 @@ fn emit_ptx_simple_node(
                         out.push_str(ptx_op_ty(dst_s)?);
                         out.push(' ');
                         push_reg(out, module, dst);
-                        out.push_str(
-                            match dst_s {
-                                ScalarTy::F32 => ", 0f3F800000, 0f00000000, ",
-                                ScalarTy::F64 => ", 0d3FF0000000000000, 0d0000000000000000, ",
-                                ScalarTy::Bool | ScalarTy::I8 | ScalarTy::I16
-                                | ScalarTy::I32 | ScalarTy::I64 | ScalarTy::U8
-                                | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::U64
-                                | ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 => ", 1, 0, ",
-                            },
-                        );
+                        out.push_str(match dst_s {
+                            ScalarTy::F32 => ", 0f3F800000, 0f00000000, ",
+                            ScalarTy::F64 => ", 0d3FF0000000000000, 0d0000000000000000, ",
+                            ScalarTy::Bool | ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 | ScalarTy::I64
+                            | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::U64 | ScalarTy::Fp8
+                            | ScalarTy::F16 | ScalarTy::Bf16 => ", 1, 0, ",
+                        });
                         push_reg(out, module, arg);
                         out.push_str(";\n");
                     } else if dst_s == ScalarTy::Bool {
@@ -1423,16 +1256,13 @@ fn emit_ptx_simple_node(
                         push_reg(out, module, dst);
                         out.push_str(", ");
                         push_reg(out, module, arg);
-                        out.push_str(
-                            match src_s {
-                                ScalarTy::F32 => ", 0f00000000;\n",
-                                ScalarTy::F64 => ", 0d0000000000000000;\n",
-                                ScalarTy::Bool | ScalarTy::I8 | ScalarTy::I16
-                                | ScalarTy::I32 | ScalarTy::I64 | ScalarTy::U8
-                                | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::U64
-                                | ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 => ", 0;\n",
-                            },
-                        );
+                        out.push_str(match src_s {
+                            ScalarTy::F32 => ", 0f00000000;\n",
+                            ScalarTy::F64 => ", 0d0000000000000000;\n",
+                            ScalarTy::Bool | ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 | ScalarTy::I64
+                            | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::U64 | ScalarTy::Fp8
+                            | ScalarTy::F16 | ScalarTy::Bf16 => ", 0;\n",
+                        });
                     } else {
                         out.push_str("    cvt.");
                         if dst_s.is_float() && !src_s.is_float() {
@@ -1471,8 +1301,7 @@ fn emit_ptx_simple_node(
         }
         NodeKind::Binary { op, lhs, rhs } => {
             let dst = output?;
-            let s = module.val_ty(lhs).and_then(AirGpuTy::scalar)
-                .ok_or(LowerGpuError::ProofMismatch)?;
+            let s = module.val_ty(lhs).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
 
             // NumericPolicy-aware FMA contraction: when `contract_fma` is enabled and `Add`
             // consumes a float `Mul(a, b)`, emit `fma.rn.f32` / `fma.rn.f64`.
@@ -1498,9 +1327,8 @@ fn emit_ptx_simple_node(
                     BinaryOp::And => "    and.pred ",
                     BinaryOp::Or => "    or.pred ",
                     BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Xor => "    xor.pred ",
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
-                    | BinaryOp::Rem | BinaryOp::Min | BinaryOp::Max | BinaryOp::Shl
-                    | BinaryOp::Shr | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Min
+                    | BinaryOp::Max | BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt
                     | BinaryOp::Ge | BinaryOp::Pow | BinaryOp::Atan2 => {
                         return Err(LowerGpuError::UnsupportedOperation {
                             what: "PTX: invalid boolean binary operation",
@@ -1532,9 +1360,8 @@ fn emit_ptx_simple_node(
                 BinaryOp::Le => Some("le"),
                 BinaryOp::Gt => Some("gt"),
                 BinaryOp::Ge => Some("ge"),
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
-                | BinaryOp::Rem | BinaryOp::Min | BinaryOp::Max | BinaryOp::And
-                | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Min
+                | BinaryOp::Max | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr
                 | BinaryOp::Pow | BinaryOp::Atan2 => None,
             };
             if let Some(cmp) = comparison {
@@ -1562,10 +1389,9 @@ fn emit_ptx_simple_node(
                     BinaryOp::Div => "div.rn.",
                     BinaryOp::Min => "min.",
                     BinaryOp::Max => "max.",
-                    BinaryOp::Rem | BinaryOp::Pow | BinaryOp::Atan2
-                    | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor
-                    | BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Eq | BinaryOp::Ne
-                    | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                    BinaryOp::Rem | BinaryOp::Pow | BinaryOp::Atan2 | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor
+                    | BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                    | BinaryOp::Gt | BinaryOp::Ge => {
                         return Err(LowerGpuError::UnsupportedOperation {
                             what: "PTX: unsupported floating-point binary operation",
                         });
@@ -1756,10 +1582,7 @@ fn emit_ptx_simple_node(
     Ok(())
 }
 
-fn ptx_atomic_space(
-    module: &AirGpuModule,
-    buf: ValId,
-) -> Result<&'static str, LowerGpuError> {
+fn ptx_atomic_space(module: &AirGpuModule, buf: ValId) -> Result<&'static str, LowerGpuError> {
     match module.val_ty(buf) {
         Some(AirGpuTy::Ptr { space: AddrSpace::Global, .. }) => Ok("global"),
         Some(AirGpuTy::Ptr { space: AddrSpace::Shared, .. }) => Ok("shared"),
@@ -1791,11 +1614,8 @@ struct PtxAtomicRmw {
     elem_bytes: u32,
 }
 
-fn emit_ptx_atomic_rmw(
-    module: &AirGpuModule,
-    out: &mut String,
-    spec: PtxAtomicRmw,
-) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
+fn emit_ptx_atomic_rmw(module: &AirGpuModule, out: &mut String, spec: PtxAtomicRmw) -> Result<(), LowerGpuError>
+using alloc: Alloc<'_> {
     let space = ptx_atomic_space(module, spec.buf)?;
     emit_ptx_val_addr(module, out, spec.buf, spec.idx, spec.elem_bytes)?;
     out.push_str("    atom.");
@@ -1810,11 +1630,7 @@ fn emit_ptx_atomic_rmw(
     Ok(())
 }
 
-fn match_fma_operands(
-    module: &AirGpuModule,
-    lhs: ValId,
-    rhs: ValId,
-) -> Option<(ValId, ValId, ValId)> {
+fn match_fma_operands(module: &AirGpuModule, lhs: ValId, rhs: ValId) -> Option<(ValId, ValId, ValId)> {
     for (product, addend) in [(lhs, rhs), (rhs, lhs)] {
         if let Some(&ValDef::NodeOutput { node, output: 0 }) = module.val_defs().get(product.index()) {
             if let Some(NodeKind::Binary { op: BinaryOp::Mul, lhs: a, rhs: b }) = module.node_kind(node) {
@@ -1827,13 +1643,8 @@ fn match_fma_operands(
     None
 }
 
-fn emit_ptx_builtin(
-    module: &AirGpuModule,
-    out: &mut String,
-    kind: GpuBuiltinKind,
-    axis: u8,
-    dst: ValId,
-) using alloc: Alloc<'_> {
+fn emit_ptx_builtin(module: &AirGpuModule, out: &mut String, kind: GpuBuiltinKind, axis: u8, dst: ValId)
+using alloc: Alloc<'_> {
     let ax = match axis {
         0 => ".x",
         1 => ".y",
@@ -1878,12 +1689,7 @@ fn emit_ptx_builtin(
     }
 }
 
-fn emit_ptx_idx_addr_reg(
-    out: &mut String,
-    buf: ValId,
-    nid: u32,
-    elem_bytes: u32,
-) using alloc: Alloc<'_> {
+fn emit_ptx_idx_addr_reg(out: &mut String, buf: ValId, nid: u32, elem_bytes: u32) using alloc: Alloc<'_> {
     out.push_str("    cvt.u64.u32 %rd_idx, %f_i");
     push_u32(out, nid);
     out.push_str(";\n    mul.lo.u64 %rd_off, %rd_idx, ");
@@ -1900,8 +1706,7 @@ fn emit_ptx_val_addr(
     idx: ValId,
     elem_bytes: u32,
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
-    let idx_s = module.val_ty(idx).and_then(AirGpuTy::scalar)
-        .ok_or(LowerGpuError::ProofMismatch)?;
+    let idx_s = module.val_ty(idx).and_then(AirGpuTy::scalar).ok_or(LowerGpuError::ProofMismatch)?;
     if idx_s == ScalarTy::U64 {
         out.push_str("    mov.u64 %rd_idx, ");
         push_reg(out, module, idx);
@@ -1945,12 +1750,8 @@ fn ptx_value_scalar(module: &AirGpuModule, value: ValId) -> Option<ScalarTy> {
     ty.scalar()
 }
 
-fn emit_mov(
-    module: &AirGpuModule,
-    out: &mut String,
-    dst: ValId,
-    src: ValId,
-) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
+fn emit_mov(module: &AirGpuModule, out: &mut String, dst: ValId, src: ValId) -> Result<(), LowerGpuError>
+using alloc: Alloc<'_> {
     let Some(s) = ptx_value_scalar(module, dst) else {
         return Ok(());
     };
@@ -1967,9 +1768,7 @@ fn emit_mov(
 #[inline]
 fn ptx_pointer(module: &AirGpuModule, buf: ValId) -> Result<(ScalarTy, AddrSpace), LowerGpuError> {
     let Some(AirGpuTy::Ptr { elem, space }) = module.val_ty(buf) else {
-        return Err(LowerGpuError::UnsupportedOperation {
-            what: "PTX: buffer operand must be a typed pointer",
-        });
+        return Err(LowerGpuError::UnsupportedOperation { what: "PTX: buffer operand must be a typed pointer" });
     };
     Ok((elem, space))
 }
@@ -2086,11 +1885,7 @@ fn ptx_mov_ty(s: ScalarTy) -> Result<&'static str, LowerGpuError> {
 }
 
 #[inline]
-fn push_reg(
-    out: &mut String,
-    module: &AirGpuModule,
-    v: ValId,
-) using alloc: Alloc<'_> {
+fn push_reg(out: &mut String, module: &AirGpuModule, v: ValId) using alloc: Alloc<'_> {
     if module.val_ty(v) == Some(AirGpuTy::BOOL) {
         out.push_str("%p_v");
     } else {
@@ -2121,10 +1916,7 @@ const fn hex_char(nibble: u8) -> char {
     }
 }
 
-fn push_ptx_f32_hex(
-    out: &mut String,
-    bits: u32,
-) using alloc: Alloc<'_> {
+fn push_ptx_f32_hex(out: &mut String, bits: u32) using alloc: Alloc<'_> {
     out.push_str("0f");
     for b in bits.to_be_bytes() {
         out.push(hex_char(b >> 4));
@@ -2132,10 +1924,7 @@ fn push_ptx_f32_hex(
     }
 }
 
-fn push_u64(
-    out: &mut String,
-    mut v: u64,
-) using alloc: Alloc<'_> {
+fn push_u64(out: &mut String, mut v: u64) using alloc: Alloc<'_> {
     if v == 0 {
         out.push('0');
         return;
@@ -2158,17 +1947,11 @@ fn push_u64(
 }
 
 #[inline]
-fn push_u32(
-    out: &mut String,
-    v: u32,
-) using alloc: Alloc<'_> {
+fn push_u32(out: &mut String, v: u32) using alloc: Alloc<'_> {
     push_u64(out, u64::from(v));
 }
 
-fn push_i64(
-    out: &mut String,
-    v: i64,
-) using alloc: Alloc<'_> {
+fn push_i64(out: &mut String, v: i64) using alloc: Alloc<'_> {
     if v < 0 {
         out.push('-');
     }
@@ -2180,7 +1963,10 @@ mod tests {
     use super::*;
     use crate::gpu::{EffectMask, RegionKind, Uniformity};
     use crate::verify::verify_module;
-    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+    use blaze_own::{
+        Erased,
+        testing::{Counting, TestHeap},
+    };
 
     #[test]
     fn scalar_operations_preserve_width_or_refuse_unsupported_math() -> Result<(), &'static str> {
@@ -2205,7 +1991,10 @@ mod tests {
                 let rhs = m.region_params(root)[1];
                 let node = m.push_node(
                     NodeKind::Binary { op, lhs, rhs },
-                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[port],
+                    EffectMask::PURE,
+                    Uniformity::Uniform,
+                    NumericPolicy::STRICT,
+                    &[port],
                 );
                 m.seal_region(root, &[node], &[]);
                 m.push_func("binary", root, true, [1, 1, 1]);
@@ -2238,7 +2027,10 @@ mod tests {
                 let arg = m.region_params(root)[0];
                 let node = m.push_node(
                     NodeKind::Unary { op, arg },
-                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[port],
+                    EffectMask::PURE,
+                    Uniformity::Uniform,
+                    NumericPolicy::STRICT,
+                    &[port],
                 );
                 m.seal_region(root, &[node], &[]);
                 m.push_func("unary", root, true, [1, 1, 1]);
@@ -2261,21 +2053,19 @@ mod tests {
         with alloc = erased.handle() {
             let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
             let m = &mut *m_guard;
-            let port = |elem| (
-                AirGpuTy::Ptr { elem, space: AddrSpace::Shared },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            );
-            let root = m.create_region(RegionKind::FuncRoot, &[
-                port(ScalarTy::U32), port(ScalarTy::U64), port(ScalarTy::U32),
-            ]);
+            let port = |elem| (AirGpuTy::Ptr { elem, space: AddrSpace::Shared }, Uniformity::Uniform, EffectMask::PURE);
+            let root =
+                m.create_region(RegionKind::FuncRoot, &[port(ScalarTy::U32), port(ScalarTy::U64), port(ScalarTy::U32)]);
             for (i, shared_bytes) in [4, 8, MAX_STATIC_SMEM_BYTES - 12].into_iter().enumerate() {
                 let param = m.region_params(root)[i];
-                m.shared_tiles.push((param, CuteTileAnnotation {
-                    layout: CuteLayoutAnnotation::new_2d(1, 1, 1, 1),
-                    swizzle: None,
-                    shared_bytes,
-                }));
+                m.shared_tiles.push((
+                    param,
+                    CuteTileAnnotation {
+                        layout: CuteLayoutAnnotation::new_2d(1, 1, 1, 1),
+                        swizzle: None,
+                        shared_bytes,
+                    },
+                ));
             }
             m.seal_region(root, &[], &[]);
             m.push_func("padded", root, true, [1, 1, 1]);
@@ -2302,9 +2092,7 @@ mod tests {
                 ("private_ptr", AirGpuTy::Ptr { elem: ScalarTy::U32, space: AddrSpace::Private }),
                 ("shared_ptr", AirGpuTy::Ptr { elem: ScalarTy::U32, space: AddrSpace::Shared }),
             ] {
-                let root = m.create_region(
-                    RegionKind::FuncRoot, &[(ty, Uniformity::Uniform, EffectMask::PURE)],
-                );
+                let root = m.create_region(RegionKind::FuncRoot, &[(ty, Uniformity::Uniform, EffectMask::PURE)]);
                 m.seal_region(root, &[], &[]);
                 m.push_func(name, root, true, [1, 1, 1]);
             }
@@ -2314,10 +2102,11 @@ mod tests {
             let body_region = m.create_region(RegionKind::TileBody, &[port]);
             m.seal_region(body_region, &[], &[m.region_params(body_region)[0]]);
             let tile = m.push_node(
-                NodeKind::Tile {
-                    input, tile_m: 1, tile_n: 1, tile_k: 1, body_region, cute_tile: None,
-                },
-                EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[port],
+                NodeKind::Tile { input, tile_m: 1, tile_n: 1, tile_k: 1, body_region, cute_tile: None },
+                EffectMask::PURE,
+                Uniformity::Uniform,
+                NumericPolicy::STRICT,
+                &[port],
             );
             m.seal_region(root, &[tile], &[m.node_outputs(tile)[0]]);
             m.push_func("tile_ports", root, true, [1, 1, 1]);
@@ -2350,20 +2139,31 @@ mod tests {
                 let arg = m.region_params(root)[0];
                 let mul = m.push_node(
                     NodeKind::Binary { op: BinaryOp::Mul, lhs: arg, rhs: arg },
-                    EffectMask::PURE, Uniformity::Uniform, policy, &[port],
+                    EffectMask::PURE,
+                    Uniformity::Uniform,
+                    policy,
+                    &[port],
                 );
                 let lhs = m.node_outputs(mul)[0];
                 let add = m.push_node(
                     NodeKind::Binary { op: BinaryOp::Add, lhs, rhs: arg },
-                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::RELAXED, &[port],
+                    EffectMask::PURE,
+                    Uniformity::Uniform,
+                    NumericPolicy::RELAXED,
+                    &[port],
                 );
                 let rsqrt = m.push_node(
                     NodeKind::Unary { op: UnaryOp::Rsqrt, arg },
-                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[port],
+                    EffectMask::PURE,
+                    Uniformity::Uniform,
+                    NumericPolicy::STRICT,
+                    &[port],
                 );
                 let cast = m.push_node(
                     NodeKind::Unary { op: UnaryOp::Cast(ScalarTy::I64), arg },
-                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT,
+                    EffectMask::PURE,
+                    Uniformity::Uniform,
+                    NumericPolicy::STRICT,
                     &[(AirGpuTy::I64, Uniformity::Uniform, EffectMask::PURE)],
                 );
                 m.seal_region(root, &[mul, add, rsqrt, cast], &[]);
@@ -2399,30 +2199,42 @@ mod tests {
                 let m = &mut *m_guard;
                 let ptr = AirGpuTy::Ptr { elem: ScalarTy::U32, space: AddrSpace::Constant };
                 let result = (AirGpuTy::Scalar(dst), Uniformity::Uniform, EffectMask::PURE);
-                let root = m.create_region(RegionKind::FuncRoot, &[
-                    (ptr, Uniformity::Uniform, EffectMask::PURE),
-                    result,
-                    (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
-                ]);
+                let root = m.create_region(
+                    RegionKind::FuncRoot,
+                    &[
+                        (ptr, Uniformity::Uniform, EffectMask::PURE),
+                        result,
+                        (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
+                    ],
+                );
                 let source_buf = m.region_params(root)[0];
                 let init = m.region_params(root)[1];
                 let state = m.region_params(root)[2];
-                let region = m.create_region(
-                    RegionKind::Combinator, &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
-                );
+                let region =
+                    m.create_region(RegionKind::Combinator, &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)]);
                 let arg = m.region_params(region)[0];
                 let cast = m.push_node(
                     NodeKind::Unary { op: UnaryOp::Cast(dst), arg },
-                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[result],
+                    EffectMask::PURE,
+                    Uniformity::Uniform,
+                    NumericPolicy::STRICT,
+                    &[result],
                 );
                 m.seal_region(region, &[cast], &[m.node_outputs(cast)[0]]);
                 let stages = m.push_fused_stages(&[FusedStage::Map { region }]);
                 let pipeline = m.push_node(
                     NodeKind::FusedPipeline {
-                        source_buf, rhs_buf: None, len: 8, elem: ScalarTy::U32, state, stages,
+                        source_buf,
+                        rhs_buf: None,
+                        len: 8,
+                        elem: ScalarTy::U32,
+                        state,
+                        stages,
                         sink: FusedSink::Reduce { op, init },
                     },
-                    EffectMask::READ_MEM, Uniformity::Uniform, NumericPolicy::STRICT,
+                    EffectMask::READ_MEM,
+                    Uniformity::Uniform,
+                    NumericPolicy::STRICT,
                     &[result, (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM)],
                 );
                 m.seal_region(root, &[pipeline], &[m.node_outputs(pipeline)[1]]);
@@ -2473,7 +2285,10 @@ mod tests {
             let if_false = m.region_params(root)[2];
             let select = m.push_node(
                 NodeKind::Select { cond, if_true, if_false },
-                EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[ptr],
+                EffectMask::PURE,
+                Uniformity::Uniform,
+                NumericPolicy::STRICT,
+                &[ptr],
             );
             let inputs = m.push_val_list(&[m.node_outputs(select)[0]]);
             let then_region = m.create_region(RegionKind::IfThen, &[ptr]);
@@ -2483,7 +2298,10 @@ mod tests {
             }
             let branch = m.push_node(
                 NodeKind::If { cond, inputs, then_region, else_region },
-                EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[ptr],
+                EffectMask::PURE,
+                Uniformity::Uniform,
+                NumericPolicy::STRICT,
+                &[ptr],
             );
             m.seal_region(root, &[select, branch], &[]);
             m.push_func("addresses", root, true, [1, 1, 1]);

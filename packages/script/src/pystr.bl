@@ -31,10 +31,7 @@ pub fn rstrip(s: &str) -> &str {
 
 /// Whether `c` ends a line for `str.splitlines`.
 fn is_boundary(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
+    matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 /// `s.splitlines()`: the lines without their ends; `\r\n` is one end, and a last end makes no

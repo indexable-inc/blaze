@@ -197,7 +197,10 @@ fn two_values<T>(text: &str, at: usize) -> Result<T, Fault> {
 fn word(text: &str, at: usize) -> Result<(Value, usize), Fault> {
     let bytes = text.as_bytes();
     let mut end = at;
-    while bytes.get(end).is_some_and(|byte| !is_blank(*byte) && !matches!(byte, b',' | b':' | b'[' | b']' | b'{' | b'}' | b'"')) {
+    while bytes
+        .get(end)
+        .is_some_and(|byte| !is_blank(*byte) && !matches!(byte, b',' | b':' | b'[' | b']' | b'{' | b'}' | b'"'))
+    {
         end += 1;
     }
     let word = &text[at..end];

@@ -103,7 +103,9 @@ impl Swizzle {
     /// Returns `true` when this swizzle performs no permutation.
     #[inline]
     pub const fn is_none(self) -> bool {
-        self.bits == 0 || self.shift == 0 || u32_from_u8(self.bits) >= usize::BITS
+        self.bits == 0
+            || self.shift == 0
+            || u32_from_u8(self.bits) >= usize::BITS
             || u32_from_u8(self.base) + u32_from_u8(self.shift) >= usize::BITS
     }
 
@@ -386,12 +388,7 @@ pub struct CuteLayout {
 impl Default for CuteLayout {
     #[inline]
     fn default() -> Self {
-        Self {
-            modes: [Mode::UNIT; MAX_MODES],
-            rank: 1,
-            swizzle: Swizzle::NONE,
-            group_split: 0,
-        }
+        Self { modes: [Mode::UNIT; MAX_MODES], rank: 1, swizzle: Swizzle::NONE, group_split: 0 }
     }
 }
 
@@ -894,12 +891,7 @@ impl CuteLayout {
         let b_modes = rhs.active_modes();
 
         if b_modes.is_empty() {
-            return Ok(CuteLayout {
-                modes: [Mode::UNIT; MAX_MODES],
-                rank: 0,
-                swizzle: self.swizzle,
-                group_split: 0,
-            });
+            return Ok(CuteLayout { modes: [Mode::UNIT; MAX_MODES], rank: 0, swizzle: self.swizzle, group_split: 0 });
         }
 
         let mut out = [Mode::UNIT; MAX_MODES];
@@ -1091,8 +1083,7 @@ impl CuteLayout {
                 return Err(LayoutAlgebraError::ZeroShape);
             }
             if m.shape > 1 && m.stride > 0 {
-                *items.get_mut(count).ok_or(LayoutAlgebraError::TooManyModes)? =
-                    (m.shape, m.stride, pre);
+                *items.get_mut(count).ok_or(LayoutAlgebraError::TooManyModes)? = (m.shape, m.stride, pre);
                 count += 1;
             }
             pre = pre.checked_mul(m.shape).ok_or(LayoutAlgebraError::Overflow)?;
@@ -1149,8 +1140,7 @@ impl CuteLayout {
                 if m.stride == 0 {
                     return Err(LayoutAlgebraError::NonInjective);
                 }
-                *items.get_mut(count).ok_or(LayoutAlgebraError::TooManyModes)? =
-                    (m.shape, m.stride, pre);
+                *items.get_mut(count).ok_or(LayoutAlgebraError::TooManyModes)? = (m.shape, m.stride, pre);
                 count += 1;
             }
             pre = pre.checked_mul(m.shape).ok_or(LayoutAlgebraError::Overflow)?;
@@ -1254,12 +1244,7 @@ impl CuteLayout {
     /// `((sub_m : sub_n, outer_m : outer_n * sub_m * sub_n), (sub_n : 1, outer_n : sub_m * sub_n))`.
     /// Each ZA sub-tile is contiguous in memory with stride-1 horizontal `MOVA` slices, and
     /// [`Self::transpose_2d`] cleanly swaps the M and N mode groups.
-    pub fn sme2_za_tile(
-        tile_m: u32,
-        tile_n: u32,
-        sub_m: u32,
-        sub_n: u32,
-    ) -> Result<Self, LayoutAlgebraError> {
+    pub fn sme2_za_tile(tile_m: u32, tile_n: u32, sub_m: u32, sub_n: u32) -> Result<Self, LayoutAlgebraError> {
         if tile_m == 0 || tile_n == 0 || sub_m == 0 || sub_n == 0 {
             return Err(LayoutAlgebraError::ZeroShape);
         }
@@ -1487,25 +1472,15 @@ impl TvLayout {
 
     /// Constructs a canonical 2D Thread-Value partition of a `(thr_m * val_m) × (thr_n * val_n)`
     /// row-major tile where each thread `(tm, tn)` owns a `val_m × val_n` micro-tile.
-    pub fn from_2d_partition(
-        thr_m: u32,
-        thr_n: u32,
-        val_m: u32,
-        val_n: u32,
-    ) -> Result<Self, LayoutAlgebraError> {
+    pub fn from_2d_partition(thr_m: u32, thr_n: u32, val_m: u32, val_n: u32) -> Result<Self, LayoutAlgebraError> {
         if thr_m == 0 || thr_n == 0 || val_m == 0 || val_n == 0 {
             return Err(LayoutAlgebraError::ZeroShape);
         }
         let total_n = thr_n.checked_mul(val_n).ok_or(LayoutAlgebraError::Overflow)?;
         let thr_row_stride = val_m.checked_mul(total_n).ok_or(LayoutAlgebraError::Overflow)?;
-        let thr = CuteLayout::new(&[
-            Mode { shape: thr_m, stride: thr_row_stride },
-            Mode { shape: thr_n, stride: val_n },
-        ])?;
-        let val = CuteLayout::new(&[
-            Mode { shape: val_m, stride: total_n },
-            Mode { shape: val_n, stride: 1 },
-        ])?;
+        let thr =
+            CuteLayout::new(&[Mode { shape: thr_m, stride: thr_row_stride }, Mode { shape: thr_n, stride: val_n }])?;
+        let val = CuteLayout::new(&[Mode { shape: val_m, stride: total_n }, Mode { shape: val_n, stride: 1 }])?;
         make_tv_layout(thr, val)
     }
 
@@ -1606,12 +1581,7 @@ impl LayoutGraph {
     /// Creates an empty [`LayoutGraph`].
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            nodes: [None; MAX_NODES],
-            num_nodes: 0,
-            edges: [None; MAX_EDGES],
-            num_edges: 0,
-        }
+        Self { nodes: [None; MAX_NODES], num_nodes: 0, edges: [None; MAX_EDGES], num_edges: 0 }
     }
 
     /// Appends `node` to the graph and returns its dense node index.
@@ -1686,18 +1656,16 @@ fn validate_node_layout(
     if layout.size() == 0 {
         return Err(LayoutInferError::Algebra { node: node_idx, err: LayoutAlgebraError::ZeroShape });
     }
-    let span = layout.checked_span_elems().ok_or(LayoutInferError::Algebra {
-        node: node_idx,
-        err: LayoutAlgebraError::Overflow,
-    })?;
+    let span = layout
+        .checked_span_elems()
+        .ok_or(LayoutInferError::Algebra { node: node_idx, err: LayoutAlgebraError::Overflow })?;
     // Padding is allowed, but spare rows cannot cover missing columns or vice versa.
     if node.rows > layout.rows() || node.cols > layout.cols() {
         return Err(LayoutInferError::InvalidNodeShape { node: node_idx });
     }
-    let required = u64_from_usize(span).checked_mul(u64::from(node.elem_bytes)).ok_or(LayoutInferError::Algebra {
-        node: node_idx,
-        err: LayoutAlgebraError::Overflow,
-    })?;
+    let required = u64_from_usize(span)
+        .checked_mul(u64::from(node.elem_bytes))
+        .ok_or(LayoutInferError::Algebra { node: node_idx, err: LayoutAlgebraError::Overflow })?;
     match node.space {
         SpaceKind::Shared => {
             if required > u64::from(target.shared_mem_bytes) {
@@ -1716,10 +1684,7 @@ fn validate_node_layout(
         }
         SpaceKind::TensorMem => {
             if target.tensor_mem_bytes == 0 {
-                return Err(LayoutInferError::Algebra {
-                    node: node_idx,
-                    err: LayoutAlgebraError::IncompatibleTarget,
-                });
+                return Err(LayoutInferError::Algebra { node: node_idx, err: LayoutAlgebraError::IncompatibleTarget });
             }
             if required > u64::from(target.tensor_mem_bytes) {
                 return Err(LayoutInferError::SharedMemExceeded {
@@ -1742,10 +1707,7 @@ fn synthesize_free_layout(
     target: &TargetModel,
 ) -> Result<(CuteLayout, ConflictFreeProof), LayoutInferError> {
     if node.space == SpaceKind::TensorMem && target.tensor_mem_bytes == 0 {
-        return Err(LayoutInferError::Algebra {
-            node: node_idx,
-            err: LayoutAlgebraError::IncompatibleTarget,
-        });
+        return Err(LayoutInferError::Algebra { node: node_idx, err: LayoutAlgebraError::IncompatibleTarget });
     }
     if target.banks > 0 {
         let cfg = target.bank_config();
@@ -1755,7 +1717,8 @@ fn synthesize_free_layout(
             if node.space == SpaceKind::Shared {
                 return Ok((layout, proof));
             }
-            layout.check_bank_conflicts(node.elem_bytes, cfg)
+            layout
+                .check_bank_conflicts(node.elem_bytes, cfg)
                 .map(|proof| (layout, proof))
                 .map_err(|conflict| LayoutInferError::BankConflict { node: node_idx, conflict })
         };
@@ -1891,9 +1854,8 @@ fn propagate_common(
                 LayoutEdgeKind::Transpose => match endpoints {
                     (Some(lu), Some(lv)) => {
                         if check_conflicts {
-                            let expected = lu
-                                .transpose_2d()
-                                .map_err(|err| LayoutInferError::Algebra { node: edge.from, err })?;
+                            let expected =
+                                lu.transpose_2d().map_err(|err| LayoutInferError::Algebra { node: edge.from, err })?;
                             if expected != lv {
                                 return Err(LayoutInferError::StrictConflict {
                                     edge: edge_idx,
@@ -1905,9 +1867,8 @@ fn propagate_common(
                     }
                     (Some(lu), None) => {
                         if matches!(node_v.constraint, LayoutConstraintKind::Common) {
-                            let lv = lu
-                                .transpose_2d()
-                                .map_err(|err| LayoutInferError::Algebra { node: edge.from, err })?;
+                            let lv =
+                                lu.transpose_2d().map_err(|err| LayoutInferError::Algebra { node: edge.from, err })?;
                             validate_node_layout(edge.to, node_v, &lv, target)?;
                             *resolved.get_mut(v).ok_or(LayoutInferError::InvalidNodeIndex(edge.to))? = Some(lv);
                             changed = true;
@@ -1915,9 +1876,7 @@ fn propagate_common(
                     }
                     (None, Some(lv)) => {
                         if matches!(node_u.constraint, LayoutConstraintKind::Common) {
-                            let lu = lv
-                                .transpose_2d()
-                                .map_err(|err| LayoutInferError::Algebra { node: edge.to, err })?;
+                            let lu = lv.transpose_2d().map_err(|err| LayoutInferError::Algebra { node: edge.to, err })?;
                             validate_node_layout(edge.from, node_u, &lu, target)?;
                             *resolved.get_mut(u).ok_or(LayoutInferError::InvalidNodeIndex(edge.from))? = Some(lu);
                             changed = true;
@@ -1946,10 +1905,7 @@ fn propagate_common(
 /// 3. **Stage 3 (`Free`)**: synthesizes bank-conflict-free swizzled/padded [`CuteLayout`]s for GPU
 ///    targets (`target.banks > 0`) or cache-line-aligned AoSoA / SME2 ZA [`CuteLayout`]s for CPU
 ///    targets (`target.banks == 0`), proving every shared tile conflict-free.
-pub fn infer_tile_layouts(
-    graph: &LayoutGraph,
-    target: &TargetModel,
-) -> Result<LayoutSolution, LayoutInferError> {
+pub fn infer_tile_layouts(graph: &LayoutGraph, target: &TargetModel) -> Result<LayoutSolution, LayoutInferError> {
     let nodes = graph.nodes.get(..usize::from(graph.num_nodes)).ok_or(LayoutInferError::TooManyNodes)?;
     let edges = graph.edges.get(..usize::from(graph.num_edges)).ok_or(LayoutInferError::TooManyEdges)?;
     let indexed = (0..graph.num_nodes).zip(nodes);
@@ -2021,9 +1977,9 @@ pub fn infer_tile_layouts(
 #[cfg(test)]
 mod cute_tests {
     use super::{
-        AccessAxis, BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind,
-        LayoutEdgeKind, LayoutGraph, LayoutInferError, LayoutNode, MAX_MODES, Mode, Shared, SpaceKind,
-        Swizzle, TileView, TvLayout, infer_tile_layouts, start_async_copy,
+        AccessAxis, BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdgeKind,
+        LayoutGraph, LayoutInferError, LayoutNode, MAX_MODES, Mode, Shared, SpaceKind, Swizzle, TileView, TvLayout,
+        infer_tile_layouts, start_async_copy,
     };
     use crate::schedule::TargetModel;
     use blaze_sim::Config;
@@ -2094,19 +2050,13 @@ mod cute_tests {
     #[test]
     fn swizzle_covering_the_address_width_reserves_the_partial_block() -> Result<(), core::num::TryFromIntError> {
         let bits = u8::try_from(usize::BITS)?;
-        let layout = CuteLayout::row_major(1, 9)
-            .with_swizzle(Swizzle::xor(bits - 1, 1, 1));
+        let layout = CuteLayout::row_major(1, 9).with_swizzle(Swizzle::xor(bits - 1, 1, 1));
         assert_eq!(layout.offset(0, 8), Some(12));
         assert!(TileView::<u8, Shared>::new(&[0; 9], layout).is_none());
         let mut dst = [0; 16];
-        let copied = start_async_copy(&[1; 16], &mut dst, layout, 0)
-            .and_then(|copy| copy.wait().get(0, 8).copied());
+        let copied = start_async_copy(&[1; 16], &mut dst, layout, 0).and_then(|copy| copy.wait().get(0, 8).copied());
         assert_eq!(copied, Some(1));
-        for identity in [
-            Swizzle::xor(1, 0, bits),
-            Swizzle::xor(bits, 0, 1),
-            Swizzle::xor(1, bits - 1, 1),
-        ] {
+        for identity in [Swizzle::xor(1, 0, bits), Swizzle::xor(bits, 0, 1), Swizzle::xor(1, bits - 1, 1)] {
             let unchanged = layout.with_swizzle(identity);
             assert_eq!(unchanged.span_elems(), 9);
             assert_eq!(unchanged.offset(0, 8), Some(8));
@@ -2288,38 +2238,34 @@ mod cute_tests {
         // 1. GPU (NVIDIA SM90): Strict swizzled MMA tile -> Common copy -> Common transpose + Free staging.
         let strict_mma = CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
         let mut g = LayoutGraph::new();
-        let n_strict = g
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 32,
-                elem_bytes: 4,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Strict(strict_mma),
-            })?;
-        let n_common = g
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 32,
-                elem_bytes: 4,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Common,
-            })?;
-        let n_trans = g
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 32,
-                elem_bytes: 4,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Common,
-            })?;
-        let n_free = g
-            .add_node(LayoutNode {
-                rows: 64,
-                cols: 64,
-                elem_bytes: 2,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Free,
-            })?;
+        let n_strict = g.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(strict_mma),
+        })?;
+        let n_common = g.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Common,
+        })?;
+        let n_trans = g.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Common,
+        })?;
+        let n_free = g.add_node(LayoutNode {
+            rows: 64,
+            cols: 64,
+            elem_bytes: 2,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Free,
+        })?;
         g.add_edge(n_strict, n_common, LayoutEdgeKind::Copy)?;
         g.add_edge(n_common, n_trans, LayoutEdgeKind::Transpose)?;
         g.add_edge(n_free, n_strict, LayoutEdgeKind::MatMulA)?;
@@ -2327,8 +2273,7 @@ mod cute_tests {
         let sol = infer_tile_layouts(&g, &TargetModel::NVIDIA_SM90)?;
         assert_eq!(sol.layout(n_strict), Some(strict_mma));
         assert_eq!(sol.layout(n_common), Some(strict_mma));
-        let transposed = strict_mma.transpose_2d()
-            .map_err(|err| LayoutInferError::Algebra { node: n_trans, err })?;
+        let transposed = strict_mma.transpose_2d().map_err(|err| LayoutInferError::Algebra { node: n_trans, err })?;
         assert_eq!(sol.layout(n_trans), Some(transposed));
         let free_l = sol.layout(n_free).ok_or(LayoutInferError::CannotSynthesize { node: n_free })?;
         assert!(free_l.check_bank_conflicts(2, TargetModel::NVIDIA_SM90.bank_config()).is_ok());
@@ -2337,30 +2282,27 @@ mod cute_tests {
         // 2. Conflicting Strict endpoints connected through a Common node must fail with StrictConflict.
         let other_strict = CuteLayout::col_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
         let mut g_bad = LayoutGraph::new();
-        let a0 = g_bad
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 32,
-                elem_bytes: 4,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Strict(strict_mma),
-            })?;
-        let mid = g_bad
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 32,
-                elem_bytes: 4,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Common,
-            })?;
-        let a1 = g_bad
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 32,
-                elem_bytes: 4,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Strict(other_strict),
-            })?;
+        let a0 = g_bad.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(strict_mma),
+        })?;
+        let mid = g_bad.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Common,
+        })?;
+        let a1 = g_bad.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(other_strict),
+        })?;
         g_bad.add_edge(a0, mid, LayoutEdgeKind::Copy)?;
         g_bad.add_edge(mid, a1, LayoutEdgeKind::Elementwise)?;
         assert_eq!(
@@ -2370,14 +2312,13 @@ mod cute_tests {
 
         // 3. Conflicting unswizzled Strict Shared node on GPU fails Stage 1 with BankConflict.
         let mut g_bank = LayoutGraph::new();
-        g_bank
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 32,
-                elem_bytes: 4,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Strict(CuteLayout::row_major(32, 32)),
-            })?;
+        g_bank.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(CuteLayout::row_major(32, 32)),
+        })?;
         assert!(matches!(
             infer_tile_layouts(&g_bank, &TargetModel::APPLE_M4),
             Err(LayoutInferError::BankConflict { node: 0, .. })
@@ -2386,30 +2327,28 @@ mod cute_tests {
         // 4. CPU (NEON + SME): Free Shared node synthesizes cache-line AoSoA; Free TensorMem
         //    synthesizes SME2 ZA tile.
         let mut g_cpu = LayoutGraph::new();
-        let cpu_s = g_cpu
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 4,
-                elem_bytes: 4,
-                space: SpaceKind::Shared,
-                constraint: LayoutConstraintKind::Free,
-            })?;
-        let cpu_za = g_cpu
-            .add_node(LayoutNode {
-                rows: 32,
-                cols: 32,
-                elem_bytes: 4,
-                space: SpaceKind::TensorMem,
-                constraint: LayoutConstraintKind::Free,
-            })?;
+        let cpu_s = g_cpu.add_node(LayoutNode {
+            rows: 32,
+            cols: 4,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Free,
+        })?;
+        let cpu_za = g_cpu.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::TensorMem,
+            constraint: LayoutConstraintKind::Free,
+        })?;
         let cpu_sol = infer_tile_layouts(&g_cpu, &TargetModel::CPU_NEON_SME)?;
         let blocked = cpu_sol.layout(cpu_s).ok_or(LayoutInferError::CannotSynthesize { node: cpu_s })?;
         assert_eq!((blocked.rows(), blocked.cols()), (32, 4));
         assert_eq!(blocked.offset(15, 3), Some(63));
         assert_eq!(blocked.offset(16, 0), Some(64));
         assert_eq!(blocked.offset(31, 3), Some(127));
-        let za = CuteLayout::sme2_za_tile(32, 32, 16, 16)
-            .map_err(|err| LayoutInferError::Algebra { node: cpu_za, err })?;
+        let za =
+            CuteLayout::sme2_za_tile(32, 32, 16, 16).map_err(|err| LayoutInferError::Algebra { node: cpu_za, err })?;
         assert_eq!(cpu_sol.layout(cpu_za), Some(za));
 
         // TensorMem on Apple M4 (`tensor_mem_bytes == 0`) fails with IncompatibleTarget.
@@ -2486,21 +2425,9 @@ mod cute_tests {
             let s2 = tape.int_in(1..=3, "d2");
             let perm_choice = tape.range(0..3, "perm");
             let bij = match perm_choice {
-                0 => CuteLayout::new(&[
-                    Mode::new(s0, 1),
-                    Mode::new(s1, s0),
-                    Mode::new(s2, s0 * s1),
-                ]),
-                1 => CuteLayout::new(&[
-                    Mode::new(s0, s1 * s2),
-                    Mode::new(s1, s2),
-                    Mode::new(s2, 1),
-                ]),
-                _ => CuteLayout::new(&[
-                    Mode::new(s0, s2),
-                    Mode::new(s1, s0 * s2),
-                    Mode::new(s2, 1),
-                ]),
+                0 => CuteLayout::new(&[Mode::new(s0, 1), Mode::new(s1, s0), Mode::new(s2, s0 * s1)]),
+                1 => CuteLayout::new(&[Mode::new(s0, s1 * s2), Mode::new(s1, s2), Mode::new(s2, 1)]),
+                _ => CuteLayout::new(&[Mode::new(s0, s2), Mode::new(s1, s0 * s2), Mode::new(s2, 1)]),
             }?;
             let tiler = CuteLayout::new(&[Mode::new(s0, 1)])?;
             let (tile, rest) = bij.logical_divide(&tiler)?;

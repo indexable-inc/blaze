@@ -99,12 +99,7 @@ fn diff_region(a: &str, a_off: usize, b: &str, b_off: usize, ops: &mut Vec<Op>) 
     let b_mid_off = b_off + prefix;
     if a_mid.is_empty() || b_mid.is_empty() {
         push_op(ops, Tag::Delete, a_mid_off..a_mid_off + a_mid.len(), b_mid_off..b_mid_off);
-        push_op(
-            ops,
-            Tag::Insert,
-            a_mid_off + a_mid.len()..a_mid_off + a_mid.len(),
-            b_mid_off..b_mid_off + b_mid.len(),
-        );
+        push_op(ops, Tag::Insert, a_mid_off + a_mid.len()..a_mid_off + a_mid.len(), b_mid_off..b_mid_off + b_mid.len());
     } else if a_mid.len() + b_mid.len() > CHAR_DIFF_LIMIT {
         // Line alignment only refines hunks within the limit, so it cannot recurse again.
         diff_lines(a_mid, a_mid_off, b_mid, b_mid_off, ops)?;
@@ -252,11 +247,7 @@ fn conquer<T: PartialEq>(
     n.end -= tail;
     let tail_old = o.end..o.end + tail;
     let tail_new = n.end..n.end + tail;
-    let split = if o.is_empty() || n.is_empty() {
-        None
-    } else {
-        middle_snake(old, &o, new, &n, forward, backward)
-    };
+    let split = if o.is_empty() || n.is_empty() { None } else { middle_snake(old, &o, new, &n, forward, backward) };
     if let Some((x, y)) = split {
         conquer(old, o.start..x, new, n.start..y, forward, backward, ops)?;
         conquer(old, x..o.end, new, y..n.end, forward, backward, ops)?;
@@ -362,11 +353,7 @@ mod tests {
         let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
         for i in (0..a.len()).rev() {
             for j in (0..b.len()).rev() {
-                table[i][j] = if a[i] == b[j] {
-                    table[i + 1][j + 1] + 1
-                } else {
-                    table[i + 1][j].max(table[i][j + 1])
-                };
+                table[i][j] = if a[i] == b[j] { table[i + 1][j + 1] + 1 } else { table[i + 1][j].max(table[i][j + 1]) };
             }
         }
         table[0][0]
@@ -469,10 +456,7 @@ mod tests {
     #[test]
     fn format_diff_renders_ansi_colors() {
         let chunks = diff("foo bar", "foo baz");
-        assert_eq!(
-            crate::format_diff(chunks),
-            "foo ba\x1b[41mr\x1b[0m\x1b[K\x1b[42mz\x1b[0m\x1b[K"
-        );
+        assert_eq!(crate::format_diff(chunks), "foo ba\x1b[41mr\x1b[0m\x1b[K\x1b[42mz\x1b[0m\x1b[K");
     }
 
     #[test]

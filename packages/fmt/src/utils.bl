@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use crate::ast::ExprKind as E;
 use crate::ast::YieldKind;
 use crate::ast::{
-    self, Attribute, ImplRestriction, MetaItem, MetaItemInner, MetaItemKind, MutRestriction,
-    NodeId, Path, RestrictionKind, Visibility, VisibilityKind,
+    self, Attribute, ImplRestriction, MetaItem, MetaItemInner, MetaItemKind, MutRestriction, NodeId, Path,
+    RestrictionKind, Visibility, VisibilityKind,
 };
 use crate::ast_pretty as pprust;
 use crate::feature::is_builtin_attr_name;
@@ -41,19 +41,14 @@ pub(crate) fn extra_offset(text: &str, shape: Shape) -> usize {
 }
 
 // Uses Cow to avoid allocating in the common cases.
-pub(crate) fn format_visibility(
-    context: &RewriteContext<'_>,
-    vis: &Visibility,
-) -> Cow<'static, str> {
+pub(crate) fn format_visibility(context: &RewriteContext<'_>, vis: &Visibility) -> Cow<'static, str> {
     match vis.kind {
         VisibilityKind::Public => Cow::from("pub "),
         VisibilityKind::Inherited => Cow::from(""),
         VisibilityKind::Restricted { ref path, .. } => {
             let Path { ref segments, .. } = **path;
-            let segments_iter = segments
-                .iter()
-                .skip(usize::from(path.is_global()))
-                .map(|seg| rewrite_ident(context, seg.ident));
+            let segments_iter =
+                segments.iter().skip(usize::from(path.is_global())).map(|seg| rewrite_ident(context, seg.ident));
             let is_keyword = |s: &str| s == "crate" || s == "self" || s == "super";
             let path = segments_iter.collect::<Vec<_>>().join("::");
             let in_str = if is_keyword(&path) { "" } else { "in " };
@@ -63,37 +58,21 @@ pub(crate) fn format_visibility(
     }
 }
 
-pub(crate) fn format_impl_restriction(
-    context: &RewriteContext<'_>,
-    impl_restriction: &ImplRestriction,
-) -> String {
+pub(crate) fn format_impl_restriction(context: &RewriteContext<'_>, impl_restriction: &ImplRestriction) -> String {
     format_restriction("impl", context, &impl_restriction.kind)
 }
 
-pub(crate) fn format_mut_restriction(
-    context: &RewriteContext<'_>,
-    mut_restriction: &MutRestriction,
-) -> String {
+pub(crate) fn format_mut_restriction(context: &RewriteContext<'_>, mut_restriction: &MutRestriction) -> String {
     format_restriction("mut", context, &mut_restriction.kind)
 }
 
-fn format_restriction(
-    kw: &'static str,
-    context: &RewriteContext<'_>,
-    restriction: &RestrictionKind,
-) -> String {
+fn format_restriction(kw: &'static str, context: &RewriteContext<'_>, restriction: &RestrictionKind) -> String {
     match restriction {
         RestrictionKind::Unrestricted => String::new(),
-        RestrictionKind::Restricted {
-            path,
-            id: _,
-            shorthand,
-        } => {
+        RestrictionKind::Restricted { path, id: _, shorthand } => {
             let Path { ref segments, .. } = **path;
-            let mut segments_iter = segments
-                .iter()
-                .skip(usize::from(path.is_global()))
-                .map(|seg| rewrite_ident(context, seg.ident));
+            let mut segments_iter =
+                segments.iter().skip(usize::from(path.is_global())).map(|seg| rewrite_ident(context, seg.ident));
             // FIXME use `segments_iter.intersperse("::").collect::<String>()` once
             // `#![feature(iter_intersperse)]` is re-stabilized.
             let path = crate::iter::IterExt::join(&mut segments_iter, "::");
@@ -184,12 +163,8 @@ pub(crate) fn format_extern(ext: ast::Extern, explicit_abi: bool) -> Cow<'static
         ast::Extern::Implicit(_) if explicit_abi => Cow::from("extern \"C\" "),
         ast::Extern::Implicit(_) => Cow::from("extern "),
         // turn `extern "C"` into `extern` when `explicit_abi` is set to false
-        ast::Extern::Explicit(abi, _) if abi.symbol_unescaped == sym::C && !explicit_abi => {
-            Cow::from("extern ")
-        }
-        ast::Extern::Explicit(abi, _) => {
-            Cow::from(format!(r#"extern "{}" "#, abi.symbol_unescaped))
-        }
+        ast::Extern::Explicit(abi, _) if abi.symbol_unescaped == sym::C && !explicit_abi => Cow::from("extern "),
+        ast::Extern::Explicit(abi, _) => Cow::from(format!(r#"extern "{}" "#, abi.symbol_unescaped)),
     }
 }
 
@@ -200,15 +175,8 @@ pub(crate) fn ptr_vec_to_ref_vec<T>(vec: &[Box<T>]) -> Vec<&T> {
 }
 
 #[inline]
-pub(crate) fn filter_attributes(
-    attrs: &[ast::Attribute],
-    style: ast::AttrStyle,
-) -> Vec<ast::Attribute> {
-    attrs
-        .iter()
-        .filter(|a| a.style == style)
-        .cloned()
-        .collect::<Vec<_>>()
+pub(crate) fn filter_attributes(attrs: &[ast::Attribute], style: ast::AttrStyle) -> Vec<ast::Attribute> {
+    attrs.iter().filter(|a| a.style == style).cloned().collect::<Vec<_>>()
 }
 
 #[inline]
@@ -239,9 +207,7 @@ pub(crate) fn last_line_contains_single_line_comment(s: &str) -> bool {
     // Keep lexer state from earlier lines of raw strings and block comments.
     let line_end = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
     matches!(
-        rustc_lexer::tokenize(line_end, rustc_lexer::FrontmatterAllowed::No)
-            .last()
-            .map(|token| token.kind),
+        rustc_lexer::tokenize(line_end, rustc_lexer::FrontmatterAllowed::No).last().map(|token| token.kind),
         Some(rustc_lexer::TokenKind::LineComment { .. })
     )
 }
@@ -277,11 +243,7 @@ pub(crate) fn last_line_width(s: &str, tab_spaces: usize) -> usize {
 /// The total used width of the last line.
 #[inline]
 pub(crate) fn last_line_used_width(s: &str, offset: usize, tab_spaces: usize) -> usize {
-    if s.contains('\n') {
-        last_line_width(s, tab_spaces)
-    } else {
-        offset.saturating_add(unicode_str_width(s))
-    }
+    if s.contains('\n') { last_line_width(s, tab_spaces) } else { offset.saturating_add(unicode_str_width(s)) }
 }
 
 #[inline]
@@ -329,16 +291,12 @@ fn is_skip_nested(meta_item: &MetaItemInner) -> bool {
 
 #[inline]
 pub(crate) fn contains_skip(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.meta().map_or(false, |a| is_skip(&a)))
+    attrs.iter().any(|a| a.meta().map_or(false, |a| is_skip(&a)))
 }
 
 #[inline]
 pub(crate) fn contains_custom_attributes(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.name().is_some_and(|name| !is_builtin_attr_name(name)))
+    attrs.iter().any(|a| a.name().is_some_and(|name| !is_builtin_attr_name(name)))
 }
 
 #[inline]
@@ -354,50 +312,113 @@ pub(crate) fn semicolon_for_expr(context: &RewriteContext<'_>, expr: &ast::Expr)
         ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..) => {
             context.config.trailing_semicolon()
         }
-        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
-        | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
-        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
-        | E::PrefixedBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
-        | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..) | E::InlineAsm(..)
-        | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..)
-        | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
-        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
+        E::Array(..)
+        | E::ConstBlock(..)
+        | E::Call(..)
+        | E::MethodCall(..)
+        | E::Tup(..)
+        | E::Binary(..)
+        | E::Unary(..)
+        | E::Move(..)
+        | E::Lit(..)
+        | E::Cast(..)
+        | E::Type(..)
+        | E::Let(..)
+        | E::If(..)
+        | E::While(..)
+        | E::ForLoop(..)
+        | E::Loop(..)
+        | E::Match(..)
+        | E::Closure(..)
+        | E::Block(..)
+        | E::Gen(..)
+        | E::Await(..)
+        | E::Use(..)
+        | E::PrefixedBlock(..)
+        | E::Assign(..)
+        | E::AssignOp(..)
+        | E::Field(..)
+        | E::Index(..)
+        | E::Range(..)
+        | E::Underscore
+        | E::Path(..)
+        | E::AddrOf(..)
+        | E::InlineAsm(..)
+        | E::OffsetOf(..)
+        | E::MacCall(..)
+        | E::Struct(..)
+        | E::Repeat(..)
+        | E::Paren(..)
+        | E::Try(..)
+        | E::Yield(..)
+        | E::Yeet(..)
+        | E::Become(..)
+        | E::IncludedBytes(..)
+        | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..)
+        | E::Err(..)
+        | E::Dummy => false,
     }
 }
 
 #[inline]
-pub(crate) fn semicolon_for_stmt(
-    context: &RewriteContext<'_>,
-    stmt: &ast::Stmt,
-    is_last_expr: bool,
-) -> bool {
+pub(crate) fn semicolon_for_stmt(context: &RewriteContext<'_>, stmt: &ast::Stmt, is_last_expr: bool) -> bool {
     match stmt.kind {
         ast::StmtKind::Semi(ref expr) => match expr.kind {
-            ast::ExprKind::While(..) | ast::ExprKind::Loop(..) | ast::ExprKind::ForLoop(..) => {
-                false
-            }
+            ast::ExprKind::While(..) | ast::ExprKind::Loop(..) | ast::ExprKind::ForLoop(..) => false,
             ast::ExprKind::Break(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Ret(..) => {
                 // The only time we can skip the semi-colon is if the config option is set to false
                 // **and** this is the last expr (even though any following exprs are unreachable)
                 context.config.trailing_semicolon() || !is_last_expr
             }
-            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
-            | E::Type(..) | E::Let(..) | E::If(..) | E::Match(..) | E::Closure(..)
-            | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..) | E::PrefixedBlock(..)
-            | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
-            | E::Underscore | E::Path(..) | E::AddrOf(..) | E::InlineAsm(..) | E::OffsetOf(..)
-            | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
-            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
-            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            E::Array(..)
+            | E::ConstBlock(..)
+            | E::Call(..)
+            | E::MethodCall(..)
+            | E::Tup(..)
+            | E::Binary(..)
+            | E::Unary(..)
+            | E::Move(..)
+            | E::Lit(..)
+            | E::Cast(..)
+            | E::Type(..)
+            | E::Let(..)
+            | E::If(..)
+            | E::Match(..)
+            | E::Closure(..)
+            | E::Block(..)
+            | E::Gen(..)
+            | E::Await(..)
+            | E::Use(..)
+            | E::PrefixedBlock(..)
+            | E::Assign(..)
+            | E::AssignOp(..)
+            | E::Field(..)
+            | E::Index(..)
+            | E::Range(..)
+            | E::Underscore
+            | E::Path(..)
+            | E::AddrOf(..)
+            | E::InlineAsm(..)
+            | E::OffsetOf(..)
+            | E::MacCall(..)
+            | E::Struct(..)
+            | E::Repeat(..)
+            | E::Paren(..)
+            | E::Try(..)
+            | E::Yield(..)
+            | E::Yeet(..)
+            | E::Become(..)
+            | E::IncludedBytes(..)
+            | E::FormatArgs(..)
+            | E::UnsafeBinderCast(..)
+            | E::GcaMacro(..)
+            | E::Err(..)
             | E::Dummy => true,
         },
         ast::StmtKind::Expr(..) => false,
-        ast::StmtKind::Let(_)
-        | ast::StmtKind::Item(_)
-        | ast::StmtKind::Empty
-        | ast::StmtKind::MacCall(_) => true,
+        ast::StmtKind::Let(_) | ast::StmtKind::Item(_) | ast::StmtKind::Empty | ast::StmtKind::MacCall(_) => true,
     }
 }
 
@@ -440,25 +461,11 @@ pub(crate) fn mk_sp(lo: BytePos, hi: BytePos) -> Span {
 
 // Wraps String in an Option. Returns Some when the string adheres to the
 // Rewrite constraints defined for the Rewrite trait and None otherwise.
-pub(crate) fn wrap_str(
-    s: String,
-    max_width: usize,
-    tab_spaces: usize,
-    shape: Shape,
-) -> Option<String> {
-    if filtered_str_fits(&s, max_width, tab_spaces, shape) {
-        Some(s)
-    } else {
-        None
-    }
+pub(crate) fn wrap_str(s: String, max_width: usize, tab_spaces: usize, shape: Shape) -> Option<String> {
+    if filtered_str_fits(&s, max_width, tab_spaces, shape) { Some(s) } else { None }
 }
 
-pub(crate) fn filtered_str_fits(
-    snippet: &str,
-    max_width: usize,
-    tab_spaces: usize,
-    shape: Shape,
-) -> bool {
+pub(crate) fn filtered_str_fits(snippet: &str, max_width: usize, tab_spaces: usize, shape: Shape) -> bool {
     let snippet = &filter_normal_code(snippet);
     if !snippet.is_empty() {
         // First line must fits with `shape.width`.
@@ -516,14 +523,47 @@ pub(crate) fn left_most_sub_expr(e: &ast::Expr) -> &ast::Expr {
         | ast::ExprKind::Index(ref e, _, _)
         | ast::ExprKind::Range(Some(ref e), _, _)
         | ast::ExprKind::Try(ref e) => left_most_sub_expr(e),
-        E::Array(..) | E::ConstBlock(..) | E::MethodCall(..) | E::Tup(..) | E::Unary(..)
-        | E::Move(..) | E::Lit(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
-        | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
-        | E::Use(..) | E::PrefixedBlock(..) | E::Range(..) | E::Underscore | E::Path(..)
-        | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
-        | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..)
-        | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
-        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => e,
+        E::Array(..)
+        | E::ConstBlock(..)
+        | E::MethodCall(..)
+        | E::Tup(..)
+        | E::Unary(..)
+        | E::Move(..)
+        | E::Lit(..)
+        | E::Let(..)
+        | E::If(..)
+        | E::While(..)
+        | E::ForLoop(..)
+        | E::Loop(..)
+        | E::Match(..)
+        | E::Closure(..)
+        | E::Block(..)
+        | E::Gen(..)
+        | E::Await(..)
+        | E::Use(..)
+        | E::PrefixedBlock(..)
+        | E::Range(..)
+        | E::Underscore
+        | E::Path(..)
+        | E::AddrOf(..)
+        | E::Break(..)
+        | E::Continue(..)
+        | E::Ret(..)
+        | E::InlineAsm(..)
+        | E::OffsetOf(..)
+        | E::MacCall(..)
+        | E::Struct(..)
+        | E::Repeat(..)
+        | E::Paren(..)
+        | E::Yield(..)
+        | E::Yeet(..)
+        | E::Become(..)
+        | E::IncludedBytes(..)
+        | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..)
+        | E::Err(..)
+        | E::Dummy => e,
     }
 }
 
@@ -565,9 +605,7 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
         | ast::ExprKind::GcaMacro(ref expr) => is_block_expr(context, expr, repr),
         ast::ExprKind::Closure(ref closure) => is_block_expr(context, &closure.body, repr),
         // This can only be a string lit
-        ast::ExprKind::Lit(_) => {
-            repr.contains('\n') && trimmed_last_line_width(repr) <= context.config.tab_spaces()
-        }
+        ast::ExprKind::Lit(_) => repr.contains('\n') && trimmed_last_line_width(repr) <= context.config.tab_spaces(),
         ast::ExprKind::AddrOf(..)
         | ast::ExprKind::Assign(..)
         | ast::ExprKind::AssignOp(..)
@@ -655,11 +693,7 @@ pub(crate) fn remove_trailing_white_spaces(text: &str) -> String {
 ///     ),
 /// }
 /// ```
-pub(crate) fn trim_left_preserve_layout(
-    orig: &str,
-    indent: Indent,
-    config: &Config,
-) -> Option<String> {
+pub(crate) fn trim_left_preserve_layout(orig: &str, indent: Indent, config: &Config) -> Option<String> {
     let mut lines = LineClasses::new(orig);
     let first_line = lines.next().map(|(_, s)| s.trim_end().to_owned())?;
     let mut trimmed_lines = Vec::with_capacity(16);
@@ -715,19 +749,16 @@ pub(crate) fn trim_left_preserve_layout(
             + "\n"
             + &trimmed_lines
                 .iter()
-                .map(
-                    |&(trimmed, ref line, prefix_space_width)| match prefix_space_width {
-                        _ if !trimmed => line.to_owned(),
-                        Some(original_indent_width) => {
-                            let new_indent_width = indent.width().saturating_add(
-                                original_indent_width.saturating_sub(min_prefix_space_width),
-                            );
-                            let new_indent = Indent::from_width(config, new_indent_width);
-                            format!("{}{}", new_indent.to_string(config), line)
-                        }
-                        None => String::new(),
-                    },
-                )
+                .map(|&(trimmed, ref line, prefix_space_width)| match prefix_space_width {
+                    _ if !trimmed => line.to_owned(),
+                    Some(original_indent_width) => {
+                        let new_indent_width =
+                            indent.width().saturating_add(original_indent_width.saturating_sub(min_prefix_space_width));
+                        let new_indent = Indent::from_width(config, new_indent_width);
+                        format!("{}{}", new_indent.to_string(config), line)
+                    }
+                    None => String::new(),
+                })
                 .collect::<Vec<_>>()
                 .join("\n"),
     )

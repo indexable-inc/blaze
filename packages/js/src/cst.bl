@@ -67,21 +67,13 @@ impl<'a> DropWith<Alloc<'a>> for Cst<'_> {
 
 impl<'src> Cst<'src> {
     /// Parses `source` with Blaze's own `parser` crate under Edition 2024 + all Blaze extensions.
-    pub(crate) fn parse(
-        source: &'src str,
-        limits: JsCompileLimits,
-    ) -> Result<Cst<'src>, JsEmitError> using alloc: Alloc<'_> {
+    pub(crate) fn parse(source: &'src str, limits: JsCompileLimits) -> Result<Cst<'src>, JsEmitError>
+    using alloc: Alloc<'_> {
         if source.len() > limits.max_source_bytes {
-            return Err(JsEmitError::SourceTooLarge {
-                len: source.len(),
-                limit: limits.max_source_bytes,
-            });
+            return Err(JsEmitError::SourceTooLarge { len: source.len(), limit: limits.max_source_bytes });
         }
         if u32::try_from(source.len()).is_err() {
-            return Err(JsEmitError::SourceTooLarge {
-                len: source.len(),
-                limit: limits.max_source_bytes,
-            });
+            return Err(JsEmitError::SourceTooLarge { len: source.len(), limit: limits.max_source_bytes });
         }
 
         let lexed = LexedStr::new(Edition::Edition2024, source);
@@ -90,9 +82,7 @@ impl<'src> Cst<'src> {
             return Err(JsEmitError::ParseError { byte_offset });
         }
         let input = lexed.to_input(Edition::Edition2024);
-        let exts = Extensions::UNIQ
-            .with(Extensions::ERROR_UNIONS)
-            .with(Extensions::RECORDS);
+        let exts = Extensions::UNIQ.with(Extensions::ERROR_UNIONS).with(Extensions::RECORDS);
         let tokens = input.tokens().with_extensions(exts);
 
         let mut nodes = scoped(Vec::new());
@@ -115,12 +105,7 @@ impl<'src> Cst<'src> {
             return Err(JsEmitError::ParseError { byte_offset: offset });
         }
 
-        Ok(Cst {
-            source,
-            nodes: LinearGuard::dismiss(nodes),
-            root: NodeId(0),
-            read_error: Cell::new(None),
-        })
+        Ok(Cst { source, nodes: LinearGuard::dismiss(nodes), root: NodeId(0), read_error: Cell::new(None) })
     }
 
     #[inline]
@@ -193,10 +178,7 @@ impl<'src> Cst<'src> {
     /// Iterates over all direct children of `parent`, skipping whitespace and comments.
     #[inline]
     pub(crate) fn children(&self, parent: NodeId) -> ChildIter<'_, 'src> {
-        ChildIter {
-            cst: self,
-            next: self.node(parent).first_child,
-        }
+        ChildIter { cst: self, next: self.node(parent).first_child }
     }
 
     /// First direct non-trivia child of `parent` with the given `SyntaxKind`.
@@ -278,9 +260,8 @@ impl FlatCstSink<'_, '_> {
     }
 
     fn error_invalid_link(&mut self) {
-        self.first_error = Some(JsEmitError::ParseError {
-            byte_offset: u32::try_from(self.source_len).unwrap_or(u32::MAX),
-        });
+        self.first_error =
+            Some(JsEmitError::ParseError { byte_offset: u32::try_from(self.source_len).unwrap_or(u32::MAX) });
     }
 
     fn extend_parent(&mut self, start: u32, end: u32) {
@@ -294,28 +275,19 @@ impl FlatCstSink<'_, '_> {
         }
     }
 
-    fn alloc_node(
-        &mut self,
-        kind: SyntaxKind,
-        start: u32,
-        end: u32,
-        is_token: bool,
-    ) -> Option<NodeId> using alloc: Alloc<'_> {
+    fn alloc_node(&mut self, kind: SyntaxKind, start: u32, end: u32, is_token: bool) -> Option<NodeId>
+    using alloc: Alloc<'_> {
         if self.nodes.len() >= self.limits.max_nodes {
             if self.first_error.is_none() {
-                self.first_error = Some(JsEmitError::NodeLimitExceeded {
-                    nodes: self.nodes.len(),
-                    limit: self.limits.max_nodes,
-                });
+                self.first_error =
+                    Some(JsEmitError::NodeLimitExceeded { nodes: self.nodes.len(), limit: self.limits.max_nodes });
             }
             return None;
         }
         let Some(id) = NodeId::from_usize(self.nodes.len()) else {
             if self.first_error.is_none() {
-                self.first_error = Some(JsEmitError::NodeLimitExceeded {
-                    nodes: self.nodes.len(),
-                    limit: self.limits.max_nodes,
-                });
+                self.first_error =
+                    Some(JsEmitError::NodeLimitExceeded { nodes: self.nodes.len(), limit: self.limits.max_nodes });
             }
             return None;
         };
@@ -350,10 +322,7 @@ impl TreeSink for FlatCstSink<'_, '_> {
         }
         let depth = u32::try_from(self.stack.len()).unwrap_or(u32::MAX);
         if depth >= self.limits.max_depth {
-            self.first_error = Some(JsEmitError::DepthExceeded {
-                depth,
-                limit: self.limits.max_depth,
-            });
+            self.first_error = Some(JsEmitError::DepthExceeded { depth, limit: self.limits.max_depth });
             return;
         }
         with alloc = self.alloc {

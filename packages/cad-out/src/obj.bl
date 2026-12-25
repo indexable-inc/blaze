@@ -22,7 +22,10 @@ use blaze_cad_mesh::geom::{P3, narrow, plus_zero, plus_zeros, wide};
 use blaze_cad_mesh::ids::{MaterialRole, PartId};
 use blaze_cad_mesh::{MeshLimits, MeshView, Soup, Twins, Verified, WeldError, WeldOpts, Welded, weld};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{BTreeMap, Vec}};
+use blaze_own::{
+    Alloc, AllocFailure, DropWith, LinearGuard,
+    cap::{BTreeMap, Vec},
+};
 use blaze_text::Writes;
 
 use crate::sink::{Bytes, canon};
@@ -149,9 +152,8 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8>, 
 
     // OBJ material state persists across o/g boundaries. Once the file uses
     // materials, even an unnamed role zero must select its own material.
-    let emit_roles = parts.iter().any(|part| {
-        !part.material_names.is_empty() || part.mesh.roles().iter().any(|role| role.0 != 0)
-    });
+    let emit_roles =
+        parts.iter().any(|part| !part.material_names.is_empty() || part.mesh.roles().iter().any(|role| role.0 != 0));
     // Keep generated names distinct even when a supplied name sanitizes to
     // "mat_0". Sanitization never introduces the literal letters "mat".
     let mut prefix_repeats = 1;
@@ -456,19 +458,23 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
             }
             "o" | "g" => {
                 let name = tokens.next().unwrap_or("default");
-                current_part = PartId(intern_name(&mut group_names, opts.scratch, name, opts.limits.most_parts, line_no)?);
+                current_part =
+                    PartId(intern_name(&mut group_names, opts.scratch, name, opts.limits.most_parts, line_no)?);
             }
             "usemtl" => {
                 let name = tokens.next().unwrap_or("default");
-                current_role = MaterialRole(intern_name(&mut mat_names, opts.scratch, name, opts.limits.most_parts, line_no)?);
+                current_role =
+                    MaterialRole(intern_name(&mut mat_names, opts.scratch, name, opts.limits.most_parts, line_no)?);
             }
             "f" => {
                 // Reserve the implicit group only if a face actually uses it.
                 if group_names.is_empty() {
-                    current_part = PartId(intern_name(&mut group_names, opts.scratch, "", opts.limits.most_parts, line_no)?);
+                    current_part =
+                        PartId(intern_name(&mut group_names, opts.scratch, "", opts.limits.most_parts, line_no)?);
                 }
                 if mat_names.is_empty() {
-                    current_role = MaterialRole(intern_name(&mut mat_names, opts.scratch, "", opts.limits.most_parts, line_no)?);
+                    current_role =
+                        MaterialRole(intern_name(&mut mat_names, opts.scratch, "", opts.limits.most_parts, line_no)?);
                 }
                 // Stream the fan. Even an oversized face only needs two retained corners.
                 let parse = |tok: &str| parse_face_corner(tok, line_no, &positions, &uvs, &normals);
@@ -512,12 +518,12 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
         return Err(ObjReadError::Empty);
     }
 
-    let part_count: u32 = crate::checked_int(group_names.len(), ObjReadError::Syntax {
-        line: u32::MAX, expected: "part count in u32",
-    })?;
-    let role_count: u32 = crate::checked_int(mat_names.len(), ObjReadError::Syntax {
-        line: u32::MAX, expected: "material count in u32",
-    })?;
+    let part_count: u32 =
+        crate::checked_int(group_names.len(), ObjReadError::Syntax { line: u32::MAX, expected: "part count in u32" })?;
+    let role_count: u32 = crate::checked_int(
+        mat_names.len(),
+        ObjReadError::Syntax { line: u32::MAX, expected: "material count in u32" },
+    )?;
 
     Ok(LoadedObj {
         positions: LinearGuard::dismiss(positions),
@@ -642,11 +648,7 @@ fn parse_next_f64<'a>(
 }
 
 fn parse_finite_f64(tok: &str, line: u32) -> Result<f64, ObjReadError> {
-    if tok.is_empty()
-        || !tok
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
-    {
+    if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E')) {
         return Err(ObjReadError::BadFloat { line });
     }
     let Ok(v) = tok.parse::<f64>() else {

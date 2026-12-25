@@ -4,18 +4,16 @@
 //! rebase/merge state, and a single coalesced background status worker.
 
 use crate::{CaptureLimit, capture_command};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 #[cfg(not(unix))]
 use std::time::UNIX_EPOCH;
 
-use blaze_git::{
-    ChangeKind, Divergence, Head, PromptStyle, RepoState, StatusOpts, WorktreeKind, format_status,
-};
+use blaze_git::{ChangeKind, Divergence, Head, PromptStyle, RepoState, StatusOpts, WorktreeKind, format_status};
 use blaze_own::planted::NoPlant;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -29,10 +27,12 @@ const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
 /// itself too, since a file can grow after the metadata check.
 pub(crate) fn read_limited(path: impl AsRef<Path>, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut file = File::open(path.as_ref())?;
-    let too_large = || std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("{} exceeds {limit} bytes", path.as_ref().display()),
-    );
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {limit} bytes", path.as_ref().display()),
+        )
+    };
     if file.metadata()?.len() > limit {
         return Err(too_large());
     }
@@ -238,9 +238,7 @@ impl PromptInfo {
         let cwd_display = abbreviate_home(cwd, home);
         let dir_short = short_dir_display(cwd, home, head.as_ref().map(|h| h.work_tree.as_path()));
         let root = head.as_ref().map(|h| h.work_tree.as_path());
-        let has_marker = |name: &str| {
-            Path::new(cwd).join(name).exists() || root.is_some_and(|r| r.join(name).exists())
-        };
+        let has_marker = |name: &str| Path::new(cwd).join(name).exists() || root.is_some_and(|r| r.join(name).exists());
         let in_rust_project = has_marker("Cargo.toml");
         let mut project_icons = Vec::new();
         let mut project_details = Vec::new();
@@ -341,9 +339,7 @@ impl PromptInfo {
                 self.host_label_override = Some(lbl);
             }
         }
-        if let Some(dir_ent) =
-            crate::term_server::lookup_global_dir_entity_with_ancestors(Path::new(&self.cwd))
-        {
+        if let Some(dir_ent) = crate::term_server::lookup_global_dir_entity_with_ancestors(Path::new(&self.cwd)) {
             if let Some(sym) = dir_ent.symbol {
                 self.project_symbol = Some(sym);
             }
@@ -351,12 +347,8 @@ impl PromptInfo {
                 self.project_label_override = Some(lbl);
             }
             if let Some([r, g, b, a]) = dir_ent.color {
-                self.project_color = Some([
-                    f32::from(r) / 255.0,
-                    f32::from(g) / 255.0,
-                    f32::from(b) / 255.0,
-                    f32::from(a) / 255.0,
-                ]);
+                self.project_color =
+                    Some([f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, f32::from(a) / 255.0]);
             }
             self.project_badge = dir_ent.badge;
             self.project_entity_id = Some(format!("{}:{}", dir_ent.kind.as_str(), dir_ent.id));
@@ -378,10 +370,7 @@ impl PromptInfo {
 /// - Outside a git repo: `~` or last 2–3 path segments.
 pub fn short_dir_display(cwd: &str, home: &str, work_tree: Option<&Path>) -> String {
     if let Some(root) = work_tree {
-        let root_name = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("/");
+        let root_name = root.file_name().and_then(|s| s.to_str()).unwrap_or("/");
         if let Ok(rel) = Path::new(cwd).strip_prefix(root) {
             let rel_str = rel.to_string_lossy();
             if rel_str.is_empty() {
@@ -440,14 +429,7 @@ pub fn read_git_head(cwd: &str) -> Option<GitHead> {
             let head_path = git_dir.join("HEAD");
             let head_text = read_text_limited(&head_path, MAX_REF_BYTES).ok()?;
             let (label, detached) = parse_head_contents(&head_text)?;
-            return Some(GitHead {
-                label,
-                detached,
-                git_dir,
-                common_dir,
-                work_tree: dir,
-                kind,
-            });
+            return Some(GitHead { label, detached, git_dir, common_dir, work_tree: dir, kind });
         }
         if !dir.pop() {
             break;
@@ -519,137 +501,136 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
         }
     };
     {
-            {
-                let (branch, detached) = match &status.head {
-                    Head::Branch { name, .. } => (name.as_str().to_owned(), false),
-                    Head::Detached { short, .. } => (short.as_str().to_owned(), true),
+        {
+            let (branch, detached) = match &status.head {
+                Head::Branch { name, .. } => (name.as_str().to_owned(), false),
+                Head::Detached { short, .. } => (short.as_str().to_owned(), true),
+            };
+            let tag = status.tag.as_ref().map(|t| t.as_str().to_owned());
+            let state_label = status.state.label().map(|lbl| match status.state {
+                RepoState::Rebase { step: Some(s), total: Some(t), .. }
+                | RepoState::Am { step: Some(s), total: Some(t) }
+                | RepoState::AmOrRebase { step: Some(s), total: Some(t) } => {
+                    format!("{lbl} {s}/{t}")
+                }
+                RepoState::Clean
+                | RepoState::Merge
+                | RepoState::CherryPick
+                | RepoState::Revert
+                | RepoState::Bisect
+                | RepoState::Rebase { .. }
+                | RepoState::Am { .. }
+                | RepoState::AmOrRebase { .. } => lbl.to_owned(),
+            });
+            let c = status.counts;
+            let staged = c.staged();
+            let div = status.upstream.as_ref().map(|u| u.divergence);
+            let ahead = div.map_or(0, Divergence::ahead);
+            let behind = div.map_or(0, Divergence::behind);
+
+            // Format exact Starship status bracket using `blaze-git`'s formatter.
+            let mut full_fmt = String::new();
+            let _ = format_status(&status, &PromptStyle::STARSHIP, &mut full_fmt);
+            let status_badge =
+                full_fmt.rfind(" [").and_then(|idx| full_fmt.get(idx + 1..)).map(str::to_owned).unwrap_or_default();
+
+            // Collect distinct IntelliJ SVG icons and representative file paths for uncommitted files.
+            const MAX_CHANGED_DETAILS: usize = 32;
+            let mut changed_icons: Vec<(&'static str, u32)> = Vec::new();
+            let mut changed_files: Vec<(String, &'static str, &'static str)> = Vec::new();
+            let mut changed_details: Vec<ChangedFileDetail> = Vec::new();
+            let mut tracked_diff_paths: Vec<String> = Vec::new();
+            for sample in status.changed_samples.iter() {
+                let p = sample.path.as_str();
+                let leaf = p.rsplit('/').next().unwrap_or(p);
+                let icon = crate::svg_icons::icon_name_for_file(leaf, Some("file"));
+                let tag = match sample.kind {
+                    ChangeKind::Modified => "M",
+                    ChangeKind::Untracked => "?",
+                    ChangeKind::Deleted => "D",
+                    ChangeKind::Staged => "+",
+                    ChangeKind::Conflicted => "!",
                 };
-                let tag = status.tag.as_ref().map(|t| t.as_str().to_owned());
-                let state_label = status.state.label().map(|lbl| match status.state {
-                    RepoState::Rebase { step: Some(s), total: Some(t), .. }
-                    | RepoState::Am { step: Some(s), total: Some(t) }
-                    | RepoState::AmOrRebase { step: Some(s), total: Some(t) } => {
-                        format!("{lbl} {s}/{t}")
-                    }
-                    RepoState::Clean | RepoState::Merge | RepoState::CherryPick
-                    | RepoState::Revert | RepoState::Bisect | RepoState::Rebase { .. }
-                    | RepoState::Am { .. } | RepoState::AmOrRebase { .. } => lbl.to_owned(),
-                });
-                let c = status.counts;
-                let staged = c.staged();
-                let div = status.upstream.as_ref().map(|u| u.divergence);
-                let ahead = div.map_or(0, Divergence::ahead);
-                let behind = div.map_or(0, Divergence::behind);
-
-                // Format exact Starship status bracket using `blaze-git`'s formatter.
-                let mut full_fmt = String::new();
-                let _ = format_status(&status, &PromptStyle::STARSHIP, &mut full_fmt);
-                let status_badge = full_fmt
-                    .rfind(" [")
-                    .and_then(|idx| full_fmt.get(idx + 1..))
-                    .map(str::to_owned)
-                    .unwrap_or_default();
-
-                // Collect distinct IntelliJ SVG icons and representative file paths for uncommitted files.
-                const MAX_CHANGED_DETAILS: usize = 32;
-                let mut changed_icons: Vec<(&'static str, u32)> = Vec::new();
-                let mut changed_files: Vec<(String, &'static str, &'static str)> = Vec::new();
-                let mut changed_details: Vec<ChangedFileDetail> = Vec::new();
-                let mut tracked_diff_paths: Vec<String> = Vec::new();
-                for sample in status.changed_samples.iter() {
-                    let p = sample.path.as_str();
-                    let leaf = p.rsplit('/').next().unwrap_or(p);
-                    let icon = crate::svg_icons::icon_name_for_file(leaf, Some("file"));
-                    let tag = match sample.kind {
-                        ChangeKind::Modified => "M",
-                        ChangeKind::Untracked => "?",
-                        ChangeKind::Deleted => "D",
-                        ChangeKind::Staged => "+",
-                        ChangeKind::Conflicted => "!",
-                    };
-                    changed_files.push((p.to_owned(), icon, tag));
-                    if let Some(slot) = changed_icons.iter_mut().find(|(n, _)| *n == icon) {
-                        slot.1 = slot.1.saturating_add(1);
-                    } else {
-                        changed_icons.push((icon, 1));
-                    }
-                    if changed_details.len() < MAX_CHANGED_DETAILS {
-                        let abs = head.work_tree.join(p);
-                        let size_bytes = fs::metadata(&abs)
-                            .ok()
-                            .filter(|m| m.is_file())
-                            .map(|m| m.len());
-                        let kind_label = classify_changed_file_kind(&abs, leaf);
-                        if tag != "?" {
-                            tracked_diff_paths.push(p.to_owned());
-                        }
-                        changed_details.push(ChangedFileDetail {
-                            path: p.to_owned(),
-                            icon,
-                            tag,
-                            status_label: status_label_for_tag(tag),
-                            kind_label,
-                            size_bytes,
-                            added_lines: None,
-                            deleted_lines: None,
-                        });
-                    }
-                }
-                changed_icons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-
-                if !tracked_diff_paths.is_empty() {
-                    let diff_stats = read_git_diff_numstat(&head.work_tree, &tracked_diff_paths);
-                    for detail in changed_details.iter_mut().filter(|d| d.tag != "?") {
-                        if let Some(&(added, deleted)) = diff_stats.get(detail.path.as_str()) {
-                            detail.added_lines = Some(added);
-                            detail.deleted_lines = Some(deleted);
-                        }
-                    }
-                }
-
-                let stashes = read_git_stashes(&head.common_dir, 8).unwrap_or_else(|error| {
-                    eprintln!("blaze-shell: cannot read stash log in {}: {error}", head.common_dir.display());
-                    Vec::new()
-                });
-                let stash_entries = if stashes.is_empty() {
-                    Vec::new()
+                changed_files.push((p.to_owned(), icon, tag));
+                if let Some(slot) = changed_icons.iter_mut().find(|(n, _)| *n == icon) {
+                    slot.1 = slot.1.saturating_add(1);
                 } else {
-                    read_git_stash_entries(&head.common_dir, &head.work_tree, &stashes, 6)
-                };
-                let branches = read_local_branches(&head.common_dir, &branch, 16);
-                let branch_relation = read_branch_relation(&head, &branch, detached);
-
-                let dirty = c.conflicted > 0
-                    || staged > 0
-                    || c.modified > 0
-                    || c.deleted > 0
-                    || c.typechanged > 0
-                    || c.untracked > 0;
-
-                return Some(GitStatusSummary {
-                    branch,
-                    detached,
-                    tag,
-                    state_label,
-                    status_badge,
-                    changed_icons,
-                    changed_files,
-                    changed_details,
-                    stashes,
-                    stash_entries,
-                    branches,
-                    branch_relation,
-                    dirty,
-                    conflicted: c.conflicted,
-                    staged,
-                    modified: c.modified,
-                    deleted: c.deleted,
-                    untracked: c.untracked,
-                    stashed: c.stashed,
-                    ahead,
-                    behind,
-                });
+                    changed_icons.push((icon, 1));
+                }
+                if changed_details.len() < MAX_CHANGED_DETAILS {
+                    let abs = head.work_tree.join(p);
+                    let size_bytes = fs::metadata(&abs).ok().filter(|m| m.is_file()).map(|m| m.len());
+                    let kind_label = classify_changed_file_kind(&abs, leaf);
+                    if tag != "?" {
+                        tracked_diff_paths.push(p.to_owned());
+                    }
+                    changed_details.push(ChangedFileDetail {
+                        path: p.to_owned(),
+                        icon,
+                        tag,
+                        status_label: status_label_for_tag(tag),
+                        kind_label,
+                        size_bytes,
+                        added_lines: None,
+                        deleted_lines: None,
+                    });
+                }
             }
+            changed_icons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+            if !tracked_diff_paths.is_empty() {
+                let diff_stats = read_git_diff_numstat(&head.work_tree, &tracked_diff_paths);
+                for detail in changed_details.iter_mut().filter(|d| d.tag != "?") {
+                    if let Some(&(added, deleted)) = diff_stats.get(detail.path.as_str()) {
+                        detail.added_lines = Some(added);
+                        detail.deleted_lines = Some(deleted);
+                    }
+                }
+            }
+
+            let stashes = read_git_stashes(&head.common_dir, 8).unwrap_or_else(|error| {
+                eprintln!("blaze-shell: cannot read stash log in {}: {error}", head.common_dir.display());
+                Vec::new()
+            });
+            let stash_entries = if stashes.is_empty() {
+                Vec::new()
+            } else {
+                read_git_stash_entries(&head.common_dir, &head.work_tree, &stashes, 6)
+            };
+            let branches = read_local_branches(&head.common_dir, &branch, 16);
+            let branch_relation = read_branch_relation(&head, &branch, detached);
+
+            let dirty = c.conflicted > 0
+                || staged > 0
+                || c.modified > 0
+                || c.deleted > 0
+                || c.typechanged > 0
+                || c.untracked > 0;
+
+            return Some(GitStatusSummary {
+                branch,
+                detached,
+                tag,
+                state_label,
+                status_badge,
+                changed_icons,
+                changed_files,
+                changed_details,
+                stashes,
+                stash_entries,
+                branches,
+                branch_relation,
+                dirty,
+                conflicted: c.conflicted,
+                staged,
+                modified: c.modified,
+                deleted: c.deleted,
+                untracked: c.untracked,
+                stashed: c.stashed,
+                ahead,
+                behind,
+            });
+        }
     }
 }
 
@@ -679,9 +660,7 @@ fn classify_changed_file_kind(abs: &Path, leaf: &str) -> &'static str {
     }
     let mut head_buf = [0u8; blaze_sniff::SNIFF_HEAD_BYTES];
     let n = if sym_meta.as_ref().is_some_and(|m| m.is_file()) {
-        File::open(abs)
-            .and_then(|mut f| f.read(&mut head_buf))
-            .unwrap_or(0)
+        File::open(abs).and_then(|mut f| f.read(&mut head_buf)).unwrap_or(0)
     } else {
         0
     };
@@ -702,29 +681,29 @@ fn classify_changed_file_kind(abs: &Path, leaf: &str) -> &'static str {
 fn parse_git_diff_numstat(stdout: &str) -> std::collections::HashMap<String, (u32, u32)> {
     let alloc = Alloc::global();
     let rows = with alloc = alloc { blaze_git_meta::parse_git_diff_numstat_in(stdout) };
-    let stats = rows.as_slice()
-        .iter()
-        .map(|(path, added, deleted)| (path.as_str().to_owned(), (*added, *deleted)))
-        .collect();
+    let stats =
+        rows.as_slice().iter().map(|(path, added, deleted)| (path.as_str().to_owned(), (*added, *deleted))).collect();
     rows.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
     stats
 }
 
 /// Run one fast bounded `git -C <work_tree> diff --numstat HEAD` for up to 32 tracked paths.
-fn read_git_diff_numstat(
-    work_tree: &Path,
-    tracked_paths: &[String],
-) -> std::collections::HashMap<String, (u32, u32)> {
+fn read_git_diff_numstat(work_tree: &Path, tracked_paths: &[String]) -> std::collections::HashMap<String, (u32, u32)> {
     use std::process::{Command, Stdio};
 
     if tracked_paths.is_empty() {
         return std::collections::HashMap::new();
     }
     let mut cmd = Command::new("git");
-    cmd.arg("--literal-pathspecs")
-        .arg("-C")
-        .arg(work_tree)
-        .args(["-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", "HEAD", "--"]);
+    cmd.arg("--literal-pathspecs").arg("-C").arg(work_tree).args([
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--numstat",
+        "--no-renames",
+        "HEAD",
+        "--",
+    ]);
     for p in tracked_paths.iter().take(32) {
         cmd.arg(p);
     }
@@ -795,14 +774,13 @@ fn read_git_stashes(common_dir: &Path, limit: usize) -> std::io::Result<Vec<Stri
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    Ok(raw.lines()
+    Ok(raw
+        .lines()
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(limit)
         .map(|line| {
-            line.split_once('\t')
-                .map(|(_, msg)| msg.trim().to_owned())
-                .unwrap_or_else(|| line.trim().to_owned())
+            line.split_once('\t').map(|(_, msg)| msg.trim().to_owned()).unwrap_or_else(|| line.trim().to_owned())
         })
         .collect())
 }
@@ -814,12 +792,7 @@ fn parse_stash_header(raw: &str) -> (String, String) {
 }
 
 /// Read rich per-stash file diff stats (`+added` / `-removed`), cached by `(common_dir, reflog mtime, len)`.
-fn read_git_stash_entries(
-    common_dir: &Path,
-    work_tree: &Path,
-    stashes: &[String],
-    limit: usize,
-) -> Vec<GitStashEntry> {
+fn read_git_stash_entries(common_dir: &Path, work_tree: &Path, stashes: &[String], limit: usize) -> Vec<GitStashEntry> {
     use std::collections::HashMap;
     use std::process::{Command, Stdio};
     use std::sync::{Mutex, OnceLock};
@@ -836,11 +809,7 @@ fn read_git_stash_entries(
     let (mtime_ns, len) = fs::metadata(&reflog)
         .ok()
         .map(|m| {
-            let mt = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
+            let mt = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
             (mt, m.len())
         })
         .unwrap_or((0, 0));
@@ -862,7 +831,8 @@ fn read_git_stash_entries(
         let mut total_removed = 0u32;
 
         let mut command = Command::new("git");
-        command.args(["stash", "show", "--numstat", "--include-untracked", &stash_ref])
+        command
+            .args(["stash", "show", "--numstat", "--include-untracked", &stash_ref])
             .current_dir(work_tree)
             .stdin(Stdio::null());
         if let Ok(out) = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(4 * 1024 * 1024)) {
@@ -870,8 +840,7 @@ fn read_git_stash_entries(
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
                     let mut parts = line.splitn(3, '\t');
-                    let (Some(a_s), Some(r_s), Some(path)) = (parts.next(), parts.next(), parts.next())
-                    else {
+                    let (Some(a_s), Some(r_s), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
                         continue;
                     };
                     if path.trim().is_empty() {
@@ -886,13 +855,7 @@ fn read_git_stash_entries(
                     if files.len() < 8 {
                         let leaf = path.rsplit('/').next().unwrap_or(path);
                         let icon = crate::svg_icons::icon_name_for_file(leaf, Some("file"));
-                        files.push(GitStashFileStat {
-                            path: path.to_owned(),
-                            icon,
-                            added,
-                            removed,
-                            is_binary,
-                        });
+                        files.push(GitStashFileStat { path: path.to_owned(), icon, added, removed, is_binary });
                     }
                 }
                 // Sort by largest churn first so the most meaningful files show at the top.
@@ -915,14 +878,7 @@ fn read_git_stash_entries(
         if guard.len() > 16 {
             guard.clear();
         }
-        guard.insert(
-            common_dir.to_path_buf(),
-            CachedStashes {
-                mtime_ns,
-                len,
-                entries: entries.clone(),
-            },
-        );
+        guard.insert(common_dir.to_path_buf(), CachedStashes { mtime_ns, len, entries: entries.clone() });
     }
     entries
 }
@@ -990,11 +946,7 @@ fn read_local_branches(common_dir: &Path, current: &str, limit: usize) -> Vec<St
 fn resolve_git_ref_oid(git_dir: &Path, common_dir: &Path, refname: &str) -> Option<String> {
     let mut current = refname.to_owned();
     for _ in 0..5 {
-        let loose = if current == "HEAD" {
-            git_dir.join("HEAD")
-        } else {
-            common_dir.join(&current)
-        };
+        let loose = if current == "HEAD" { git_dir.join("HEAD") } else { common_dir.join(&current) };
         let loose_ref = match read_text_limited(&loose, MAX_REF_BYTES) {
             Ok(raw) => Some(raw),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1053,23 +1005,14 @@ fn read_origin_default_branch(common_dir: &Path) -> Option<String> {
 /// - On a feature branch or detached HEAD: prefers the repo's default branch (`origin/HEAD` target,
 ///   then `main`, `origin/main`, `master`, `origin/master`).
 /// - On the default branch itself (`main`/`master`): compares against `origin/<current>` when present.
-fn pick_base_branch_ref(
-    common_dir: &Path,
-    current_branch: &str,
-    detached: bool,
-) -> Option<(String, String, String)> {
+fn pick_base_branch_ref(common_dir: &Path, current_branch: &str, detached: bool) -> Option<(String, String, String)> {
     let origin_def = read_origin_default_branch(common_dir);
     let on_default = !detached
-        && (current_branch == "main"
-            || current_branch == "master"
-            || origin_def.as_deref() == Some(current_branch));
+        && (current_branch == "main" || current_branch == "master" || origin_def.as_deref() == Some(current_branch));
 
     let mut candidates: Vec<(String, String)> = Vec::with_capacity(8);
     if on_default {
-        candidates.push((
-            format!("origin/{current_branch}"),
-            format!("refs/remotes/origin/{current_branch}"),
-        ));
+        candidates.push((format!("origin/{current_branch}"), format!("refs/remotes/origin/{current_branch}")));
     } else {
         if let Some(def) = &origin_def {
             candidates.push((def.clone(), format!("refs/heads/{def}")));
@@ -1096,11 +1039,7 @@ fn pick_base_branch_ref(
 
 /// Compute ahead/behind divergence and common ancestor (`git merge-base`) against the repository's
 /// base branch (`main`/`master`/`origin/...`), cached in-process by `(work_tree, head_oid, base_oid)`.
-fn read_branch_relation(
-    head: &GitHead,
-    current_branch: &str,
-    detached: bool,
-) -> Option<BranchRelation> {
+fn read_branch_relation(head: &GitHead, current_branch: &str, detached: bool) -> Option<BranchRelation> {
     use std::collections::HashMap;
     use std::process::{Command, Stdio};
     use std::sync::{Mutex, OnceLock};
@@ -1114,8 +1053,7 @@ fn read_branch_relation(
     static BRANCH_REL_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBranchRel>>> = OnceLock::new();
 
     let head_oid = resolve_git_ref_oid(&head.git_dir, &head.common_dir, "HEAD")?;
-    let (base_ref, full_ref, base_oid) =
-        pick_base_branch_ref(&head.common_dir, current_branch, detached)?;
+    let (base_ref, full_ref, base_oid) = pick_base_branch_ref(&head.common_dir, current_branch, detached)?;
 
     let cache = BRANCH_REL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
@@ -1131,12 +1069,12 @@ fn read_branch_relation(
     } else {
         let range = format!("{full_ref}...HEAD");
         let mut command = Command::new("git");
-        command.arg("-C")
+        command
+            .arg("-C")
             .arg(&head.work_tree)
             .args(["rev-list", "--left-right", "--count", &range])
             .stdin(Stdio::null());
-        let count_out = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(64 * 1024))
-            .ok()?;
+        let count_out = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(64 * 1024)).ok()?;
         if !count_out.status.success() {
             return None;
         }
@@ -1146,10 +1084,7 @@ fn read_branch_relation(
         let ahead = parts.next()?.parse::<u32>().ok()?;
 
         let mut command = Command::new("git");
-        command.arg("-C")
-            .arg(&head.work_tree)
-            .args(["merge-base", &full_ref, "HEAD"])
-            .stdin(Stdio::null());
+        command.arg("-C").arg(&head.work_tree).args(["merge-base", &full_ref, "HEAD"]).stdin(Stdio::null());
         let mb_oid = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(64 * 1024))
             .ok()
             .filter(|o| o.status.success())
@@ -1159,36 +1094,33 @@ fn read_branch_relation(
         (ahead, behind, mb_oid)
     };
 
-    let (merge_base_short, merge_base_time_secs, merge_base_subject) =
-        if let Some(mb) = merge_base_oid {
-            let mut command = Command::new("git");
-            command.arg("-C")
-                .arg(&head.work_tree)
-                .args(["show", "-s", "--format=%h\x1f%ct\x1f%s", &mb])
-                .stdin(Stdio::null());
-            capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(1024 * 1024))
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    let mut it = s.trim_end_matches(['\r', '\n']).splitn(3, '\x1f');
-                    let short = it.next()?.trim().to_owned();
-                    let ts = it.next()?.trim().parse::<i64>().unwrap_or(0);
-                    let subj = it.next().unwrap_or("").trim().to_owned();
-                    Some((short, ts, subj))
-                })
-                .unwrap_or_else(|| (mb.chars().take(7).collect(), 0, String::new()))
-        } else {
-            (String::new(), 0, String::new())
-        };
+    let (merge_base_short, merge_base_time_secs, merge_base_subject) = if let Some(mb) = merge_base_oid {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&head.work_tree)
+            .args(["show", "-s", "--format=%h\x1f%ct\x1f%s", &mb])
+            .stdin(Stdio::null());
+        capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(1024 * 1024))
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                let mut it = s.trim_end_matches(['\r', '\n']).splitn(3, '\x1f');
+                let short = it.next()?.trim().to_owned();
+                let ts = it.next()?.trim().parse::<i64>().unwrap_or(0);
+                let subj = it.next().unwrap_or("").trim().to_owned();
+                Some((short, ts, subj))
+            })
+            .unwrap_or_else(|| (mb.chars().take(7).collect(), 0, String::new()))
+    } else {
+        (String::new(), 0, String::new())
+    };
 
     let (total_files, total_added, total_deleted) = if ahead > 0 {
         let range = format!("{full_ref}...HEAD");
         let mut command = Command::new("git");
-        command.arg("-C")
-            .arg(&head.work_tree)
-            .args(["diff", "--shortstat", &range])
-            .stdin(Stdio::null());
+        command.arg("-C").arg(&head.work_tree).args(["diff", "--shortstat", &range]).stdin(Stdio::null());
         capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(64 * 1024))
             .ok()
             .filter(|o| o.status.success())
@@ -1198,21 +1130,12 @@ fn read_branch_relation(
         (0, 0, 0)
     };
 
-    let ahead_commits = if ahead > 0 {
-        read_git_log_commits(&head.work_tree, &format!("{full_ref}..HEAD"), 5)
-    } else {
-        Vec::new()
-    };
-    let behind_commits = if behind > 0 {
-        read_git_log_commits(&head.work_tree, &format!("HEAD..{full_ref}"), 3)
-    } else {
-        Vec::new()
-    };
-    let recent_commits = if ahead == 0 && behind == 0 {
-        read_git_log_commits(&head.work_tree, "HEAD", 3)
-    } else {
-        Vec::new()
-    };
+    let ahead_commits =
+        if ahead > 0 { read_git_log_commits(&head.work_tree, &format!("{full_ref}..HEAD"), 5) } else { Vec::new() };
+    let behind_commits =
+        if behind > 0 { read_git_log_commits(&head.work_tree, &format!("HEAD..{full_ref}"), 3) } else { Vec::new() };
+    let recent_commits =
+        if ahead == 0 && behind == 0 { read_git_log_commits(&head.work_tree, "HEAD", 3) } else { Vec::new() };
 
     let rel = Some(BranchRelation {
         base_ref: base_ref.clone(),
@@ -1233,15 +1156,7 @@ fn read_branch_relation(
         if guard.len() > 16 {
             guard.clear();
         }
-        guard.insert(
-            head.work_tree.clone(),
-            CachedBranchRel {
-                head_oid,
-                base_ref,
-                base_oid,
-                relation: rel.clone(),
-            },
-        );
+        guard.insert(head.work_tree.clone(), CachedBranchRel { head_oid, base_ref, base_oid, relation: rel.clone() });
     }
     rel
 }
@@ -1259,15 +1174,10 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
 
     let max_flag = format!("-n{limit}");
     let mut command = Command::new("git");
-    command.arg("-C")
+    command
+        .arg("-C")
         .arg(work_tree)
-        .args([
-            "log",
-            &max_flag,
-            "--shortstat",
-            "--format=\x1e%h\x1f%ct%x1f%s",
-            rev_range,
-        ])
+        .args(["log", &max_flag, "--shortstat", "--format=\x1e%h\x1f%ct%x1f%s", rev_range])
         .stdin(Stdio::null());
     let Ok(out) = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(4 * 1024 * 1024)) else {
         return Vec::new();
@@ -1278,7 +1188,8 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
     let text = String::from_utf8_lossy(&out.stdout);
     let alloc = Alloc::global();
     let commits = with alloc = alloc { blaze_git_meta::parse_git_log_commits_in(&text, limit) };
-    let history = commits.as_slice()
+    let history = commits
+        .as_slice()
         .iter()
         .map(|c| BranchCommit {
             short_sha: c.short_sha.as_str().to_owned(),
@@ -1292,16 +1203,6 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
     commits.drop_with_alloc_elems(alloc);
     history
 }
-
-
-
-
-
-
-
-
-
-
 
 // =============================================================================
 // Single coalesced background status worker
@@ -1323,47 +1224,41 @@ pub struct GitStatusWorker {
 
 impl GitStatusWorker {
     pub fn spawn() -> Self {
-        let req = Arc::new((
-            Mutex::new(WorkerSlot { pending_cwd: None, shutdown: false }),
-            Condvar::new(),
-        ));
-        let result: Arc<Mutex<Option<(String, Option<GitStatusSummary>)>>> =
-            Arc::new(Mutex::new(None));
+        let req = Arc::new((Mutex::new(WorkerSlot { pending_cwd: None, shutdown: false }), Condvar::new()));
+        let result: Arc<Mutex<Option<(String, Option<GitStatusSummary>)>>> = Arc::new(Mutex::new(None));
         let has_update = Arc::new(AtomicBool::new(false));
 
         let req_bg = Arc::clone(&req);
         let res_bg = Arc::clone(&result);
         let flag_bg = Arc::clone(&has_update);
 
-        let handle = match thread::Builder::new()
-            .name("blaze-git-status".to_owned())
-            .spawn(move || {
-                loop {
-                    let cwd = {
-                        let (lock, cvar) = &*req_bg;
-                        let Ok(mut slot) = lock.lock() else { return };
-                        while slot.pending_cwd.is_none() && !slot.shutdown {
-                            match cvar.wait(slot) {
-                                Ok(g) => slot = g,
-                                Err(_) => return,
-                            }
-                        }
-                        if slot.shutdown {
-                            return;
-                        }
-                        slot.pending_cwd.take()
-                    };
-                    if let Some(cwd) = cwd {
-                        let summary = query_blaze_git_status(&cwd);
-                        // Also keeps bgit's watcher-backed snapshot current off the UI thread, so a
-                        // typed `git status` (same opts) answers from it.
-                        if let Ok(mut out) = res_bg.lock() {
-                            *out = Some((cwd, summary));
-                            flag_bg.store(true, Ordering::Release);
+        let handle = match thread::Builder::new().name("blaze-git-status".to_owned()).spawn(move || {
+            loop {
+                let cwd = {
+                    let (lock, cvar) = &*req_bg;
+                    let Ok(mut slot) = lock.lock() else { return };
+                    while slot.pending_cwd.is_none() && !slot.shutdown {
+                        match cvar.wait(slot) {
+                            Ok(g) => slot = g,
+                            Err(_) => return,
                         }
                     }
+                    if slot.shutdown {
+                        return;
+                    }
+                    slot.pending_cwd.take()
+                };
+                if let Some(cwd) = cwd {
+                    let summary = query_blaze_git_status(&cwd);
+                    // Also keeps bgit's watcher-backed snapshot current off the UI thread, so a
+                    // typed `git status` (same opts) answers from it.
+                    if let Ok(mut out) = res_bg.lock() {
+                        *out = Some((cwd, summary));
+                        flag_bg.store(true, Ordering::Release);
+                    }
                 }
-            }) {
+            }
+        }) {
             Ok(handle) => Some(handle),
             Err(error) => {
                 use std::io::Write;
@@ -1418,10 +1313,7 @@ fn commit_authors(cwd: &str) -> impl FnMut(&str, &str, i64) -> blaze_sh::Value<'
             let _ = crate::git_meta_driver::request_avatar(email, Some(sha), gh_repo.as_ref());
         }
         if secs > 0 {
-            blaze_sh::Value::Date(blaze_sh::DateTime {
-                utc_ns: secs.saturating_mul(1_000_000_000),
-                offset_secs: 0,
-            })
+            blaze_sh::Value::Date(blaze_sh::DateTime { utc_ns: secs.saturating_mul(1_000_000_000), offset_secs: 0 })
         } else {
             blaze_sh::Value::Nothing
         }
@@ -1435,9 +1327,7 @@ fn commit_authors(cwd: &str) -> impl FnMut(&str, &str, i64) -> blaze_sh::Value<'
 pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'static>> {
     // Only plain words can be split here. Leave quoting, expansion, redirections,
     // comments and statement boundaries to blaze-sh, including for `git blame`.
-    if !src.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'-' | b'_' | b'.' | b'/')
-    }) {
+    if !src.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'-' | b'_' | b'.' | b'/')) {
         return None;
     }
     let parts: Vec<&str> = src.split_ascii_whitespace().collect();
@@ -1448,9 +1338,7 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
     let sub = parts.get(1).copied()?;
     // For `bgit`, intercept rich structured table commands (`status`, `log`, `worktree list`),
     // letting all other `bgit` subcommands run in-process via `host.bl::try_run_in_process_bgit`.
-    if cmd == "bgit"
-        && !matches!(sub, "status" | "st" | "log" | "worktree" | "wt")
-    {
+    if cmd == "bgit" && !matches!(sub, "status" | "st" | "log" | "worktree" | "wt") {
         return None;
     }
     let rest = parts.get(2..)?;
@@ -1543,23 +1431,15 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
         }
         "blame" if !rest.is_empty() => {
             // Let explicit porcelain / raw / help flags pass straight through to external `git`.
-            if rest.iter().any(|a| {
-                matches!(
-                    *a,
-                    "--porcelain" | "-p" | "--line-porcelain" | "--incremental" | "-h" | "--help"
-                )
-            }) {
+            if rest
+                .iter()
+                .any(|a| matches!(*a, "--porcelain" | "-p" | "--line-porcelain" | "--incremental" | "-h" | "--help"))
+            {
                 return None;
             }
             let mut command = std::process::Command::new("git");
-            command.arg("-C")
-                .arg(cwd)
-                .arg("blame")
-                .arg("--porcelain")
-                .args(rest)
-                .stdin(std::process::Stdio::null());
-            let out = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(16 * 1024 * 1024))
-                .ok()?;
+            command.arg("-C").arg(cwd).arg("blame").arg("--porcelain").args(rest).stdin(std::process::Stdio::null());
+            let out = capture_command(command, GIT_CAPTURE_TIMEOUT, CaptureLimit::Complete(16 * 1024 * 1024)).ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -1621,10 +1501,8 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             if entries.is_empty() {
                 return None;
             }
-            let mut tbl = blaze_sh::Table::from_col_names(
-                &["commit", "author", "modified", "summary", "email", "sha"],
-                alloc,
-            );
+            let mut tbl =
+                blaze_sh::Table::from_col_names(&["commit", "author", "modified", "summary", "email", "sha"], alloc);
             tbl.set_col_display("commit", blaze_sh::ColDisplay::GitCommit);
             tbl.set_col_display("author", blaze_sh::ColDisplay::GitAuthor);
             tbl.set_col_display("modified", blaze_sh::ColDisplay::HumanTime);
@@ -1648,10 +1526,8 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
         }
         "worktree" | "wt" if matches!(rest, ["list"] | ["ls"]) => {
             let wts = bgit::query_worktrees(Path::new(cwd), alloc).ok()??;
-            let mut tbl = blaze_sh::Table::from_col_names(
-                &["path", "branch", "tracks", "commit", "mode", "policy"],
-                alloc,
-            );
+            let mut tbl =
+                blaze_sh::Table::from_col_names(&["path", "branch", "tracks", "commit", "mode", "policy"], alloc);
             tbl.set_col_display("path", blaze_sh::ColDisplay::FileEntry);
             tbl.set_col_display("commit", blaze_sh::ColDisplay::GitCommit);
             tbl.default_grid = false;
@@ -1662,10 +1538,7 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
                     blaze_sh::Value::string(&wt.track_branch, alloc),
                     blaze_sh::Value::string(&wt.head_short, alloc),
                     blaze_sh::Value::string(if wt.is_vfs { "vfs" } else { "disk" }, alloc),
-                    blaze_sh::Value::string(
-                        if wt.auto_delete_on_merge { "auto-delete" } else { "keep" },
-                        alloc,
-                    ),
+                    blaze_sh::Value::string(if wt.auto_delete_on_merge { "auto-delete" } else { "keep" }, alloc),
                 ]);
             }
             Some(blaze_sh::Value::Table(tbl))
@@ -1687,17 +1560,12 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             ) =>
         {
             let include_all = rest.iter().any(|&a| matches!(a, "-a" | "--all" | "-av" | "-va"));
-            let remotes_only =
-                rest.iter().any(|&a| matches!(a, "-r" | "--remotes" | "-rv" | "-vr"));
-            let branches =
-                bgit::query_branches(Path::new(cwd), include_all, remotes_only, alloc).ok()??;
+            let remotes_only = rest.iter().any(|&a| matches!(a, "-r" | "--remotes" | "-rv" | "-vr"));
+            let branches = bgit::query_branches(Path::new(cwd), include_all, remotes_only, alloc).ok()??;
             if branches.is_empty() {
                 return None;
             }
-            let mut tbl = blaze_sh::Table::from_col_names(
-                &["active", "branch", "commit", "summary", "sha"],
-                alloc,
-            );
+            let mut tbl = blaze_sh::Table::from_col_names(&["active", "branch", "commit", "summary", "sha"], alloc);
             tbl.set_col_display("commit", blaze_sh::ColDisplay::GitCommit);
             tbl.hide_col_by_name("sha");
             tbl.default_grid = false;
@@ -1732,10 +1600,7 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             if rows.is_empty() {
                 return None;
             }
-            let mut tbl = blaze_sh::Table::from_col_names(
-                &["status", "path", "added", "removed", "changes"],
-                alloc,
-            );
+            let mut tbl = blaze_sh::Table::from_col_names(&["status", "path", "added", "removed", "changes"], alloc);
             tbl.set_col_display("path", blaze_sh::ColDisplay::FileEntry);
             tbl.default_grid = false;
             for r in &rows {
@@ -1828,11 +1693,7 @@ fn load_cached_index_paths(git_dir: &Path) -> Option<Arc<Vec<String>>> {
     let index_path = git_dir.join("index");
     let meta = fs::metadata(&index_path).ok()?;
     let len = meta.len();
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
+    let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
 
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = map.lock() {
@@ -1880,13 +1741,12 @@ fn paths_dir_range(paths: &[String], dir: &str) -> core::ops::Range<usize> {
     if dir.is_empty() {
         return 0..paths.len();
     }
-    let start = paths.partition_point(|p| {
-        p.bytes().cmp(dir.bytes().chain(std::iter::once(b'/'))).is_lt()
-    });
+    let start = paths.partition_point(|p| p.bytes().cmp(dir.bytes().chain(std::iter::once(b'/'))).is_lt());
     let end = start
-        + paths.get(start..).unwrap_or_default().partition_point(|p| {
-            p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
-        });
+        + paths
+            .get(start..)
+            .unwrap_or_default()
+            .partition_point(|p| p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')));
     start..end
 }
 
@@ -1955,13 +1815,10 @@ pub fn git_ls_entry_statuses(
     let owned_summary: Option<GitStatusSummary> = if hint.is_some() {
         None
     } else {
-        static STATUS_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Option<GitStatusSummary>)>>> =
-            OnceLock::new();
+        static STATUS_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Option<GitStatusSummary>)>>> = OnceLock::new();
         let cache = STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let cached = cache.lock().ok().and_then(|g| {
-            g.get(&head.work_tree)
-                .filter(|(t, _)| t.elapsed() < Duration::from_millis(750))
-                .map(|(_, s)| s.clone())
+            g.get(&head.work_tree).filter(|(t, _)| t.elapsed() < Duration::from_millis(750)).map(|(_, s)| s.clone())
         });
         if let Some(hit) = cached {
             hit
@@ -2014,11 +1871,7 @@ pub fn git_ls_entry_statuses(
             out.push(GitFileStatus::Ignored);
             continue;
         }
-        let repo_rel = if rel_dir.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{rel_dir}/{name}")
-        };
+        let repo_rel = if rel_dir.is_empty() { name.to_owned() } else { format!("{rel_dir}/{name}") };
 
         // 1. Check dirty/staged/untracked working-tree changes (bubbling up onto parent dirs).
         let mut best_dirty: Option<GitFileStatus> = None;
@@ -2049,11 +1902,7 @@ pub fn git_ls_entry_statuses(
 
         // 2. Check `.git/index` tracked membership (`O(log N)` binary search).
         let tracked = if let Some(ref paths) = index_paths {
-            if *is_dir {
-                !paths_dir_range(paths, &repo_rel).is_empty()
-            } else {
-                paths.binary_search(&repo_rel).is_ok()
-            }
+            if *is_dir { !paths_dir_range(paths, &repo_rel).is_empty() } else { paths.binary_search(&repo_rel).is_ok() }
         } else {
             false
         };
@@ -2076,8 +1925,7 @@ pub fn git_ls_entry_statuses(
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_changed_file_kind, parse_git_diff_numstat, path_from_cwd, query_blaze_git_status,
-        status_label_for_tag,
+        classify_changed_file_kind, parse_git_diff_numstat, path_from_cwd, query_blaze_git_status, status_label_for_tag,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -2100,13 +1948,8 @@ mod tests {
     }
 
     fn make_temp_repo(tag: &str) -> std::io::Result<PathBuf> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "blaze-shell-prompt-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("blaze-shell-prompt-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -2160,10 +2003,7 @@ mod tests {
             panic!("missing git status");
         };
         assert_eq!(untracked_only.changed_details.len(), 2);
-        let Some(lock) = untracked_only
-            .changed_details
-            .iter()
-            .find(|d| d.path == "k3-meta.install.lock") else {
+        let Some(lock) = untracked_only.changed_details.iter().find(|d| d.path == "k3-meta.install.lock") else {
             panic!("missing lock detail");
         };
         assert_eq!(lock.tag, "?");
@@ -2173,10 +2013,7 @@ mod tests {
         assert_eq!(lock.added_lines, None);
         assert_eq!(lock.deleted_lines, None);
 
-        let Some(env) = untracked_only
-            .changed_details
-            .iter()
-            .find(|d| d.path == "local-bf16.env") else {
+        let Some(env) = untracked_only.changed_details.iter().find(|d| d.path == "local-bf16.env") else {
             panic!("missing env detail");
         };
         assert_eq!(env.tag, "?");
@@ -2187,10 +2024,7 @@ mod tests {
         assert_eq!(env.deleted_lines, None);
 
         // 2. Mix tracked modified, deleted, and untracked files.
-        fs::write(
-            dir.join("src/lib.rs"),
-            "pub fn a() {}\npub fn c() {}\npub fn d() {}\n",
-        )?;
+        fs::write(dir.join("src/lib.rs"), "pub fn a() {}\npub fn c() {}\npub fn d() {}\n")?;
         fs::write(dir.join("config.toml"), "mode = \"fast\"\nworkers = 8\n")?;
         fs::remove_file(dir.join("old.md"))?;
 
@@ -2199,10 +2033,7 @@ mod tests {
         };
         assert_eq!(mixed.changed_details.len(), mixed.changed_files.len());
 
-        let Some(modified) = mixed
-            .changed_details
-            .iter()
-            .find(|d| d.path == "src/lib.rs") else {
+        let Some(modified) = mixed.changed_details.iter().find(|d| d.path == "src/lib.rs") else {
             panic!("missing modified lib.rs");
         };
         assert_eq!(modified.tag, "M");
@@ -2212,10 +2043,7 @@ mod tests {
         assert_eq!(modified.added_lines, Some(2));
         assert_eq!(modified.deleted_lines, Some(1));
 
-        let Some(toml) = mixed
-            .changed_details
-            .iter()
-            .find(|d| d.path == "config.toml") else {
+        let Some(toml) = mixed.changed_details.iter().find(|d| d.path == "config.toml") else {
             panic!("missing modified config.toml");
         };
         assert_eq!(toml.tag, "M");
@@ -2226,24 +2054,15 @@ mod tests {
         assert_eq!(toml.deleted_lines, Some(1));
 
         assert_eq!(mixed.deleted, 1);
-        assert_eq!(
-            classify_changed_file_kind(&dir.join("old.md"), "old.md"),
-            "Markdown"
-        );
-        assert_eq!(
-            classify_changed_file_kind(&dir.join("deleted_noext"), "deleted_noext"),
-            "File"
-        );
+        assert_eq!(classify_changed_file_kind(&dir.join("old.md"), "old.md"), "Markdown");
+        assert_eq!(classify_changed_file_kind(&dir.join("deleted_noext"), "deleted_noext"), "File");
 
         fs::remove_dir_all(&dir)
     }
 
     #[test]
     fn branch_relation_reports_divergence_and_common_ancestor() -> std::io::Result<()> {
-        let dir = std::env::temp_dir().join(format!(
-            "blaze_shell_branch_rel_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("blaze_shell_branch_rel_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
 

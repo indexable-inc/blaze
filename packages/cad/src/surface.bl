@@ -25,8 +25,10 @@
 
 #![blaze::limit(io)]
 
+use crate::VecGuard;
 use blaze_cad_field::{
-    Bound, CadPlant, CompileOpts, Detail, Graph, InspectError, Name, NodeId, Scratch, Solid, Tape, compile, eval_grad, eval_point,
+    Bound, CadPlant, CompileOpts, Detail, Graph, InspectError, Name, NodeId, Scratch, Solid, Tape, compile, eval_grad,
+    eval_point,
 };
 use blaze_cad_mesh::{FeatureProtect, FeatureRegion, MaterialRole, Mesh, MeshVecs, MeshView};
 use blaze_cad_out::{Image, Limits, Material, PngKind, PngOpts, png_planted};
@@ -34,7 +36,6 @@ use blaze_cad_picture::{MaterialMaps, TextureMap};
 use blaze_deflate::Level;
 use blaze_math::{Aabb3, Vec2, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use crate::VecGuard;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_units::{Angle, Length};
 
@@ -87,7 +88,9 @@ pub(super) fn to_v3(p: [f32; 3]) -> Vec3 {
 #[inline]
 pub(super) fn triangle_values<T: Copy>(values: &[T], tri: [u32; 3]) -> Result<[T; 3], ModelError> {
     let invalid = ModelError::Argument {
-        function: "triangle_values", arg: "mesh", accepted: "vertex data for each triangle corner",
+        function: "triangle_values",
+        arg: "mesh",
+        accepted: "vertex data for each triangle corner",
     };
     let [a, b, c] = tri.map(|i| {
         let index = usize::try_from(i).map_err(crate::out_of_range(invalid))?;
@@ -134,11 +137,7 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 #[inline]
 fn linear_to_srgb(c: f64) -> f64 {
     let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * blaze_math::pow(c, 1.0 / 2.4) - 0.055
-    }
+    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * blaze_math::pow(c, 1.0 / 2.4) - 0.055 }
 }
 
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.
@@ -379,7 +378,8 @@ const G_G: GlyphSegs = &[
 ];
 const G_H: GlyphSegs = &[[X0, Y0, X0, Y5], [X3, Y0, X3, Y5], [X0, YM, X3, YM]];
 const G_I: GlyphSegs = &[[0.14, Y5, 0.51, Y5], [XC, Y5, XC, Y0], [0.14, Y0, 0.51, Y0]];
-const G_J: GlyphSegs = &[[0.18, Y5, X3, Y5], [0.54, Y5, 0.54, Y1], [0.54, Y1, 0.42, Y0], [0.42, Y0, X1, Y0], [X1, Y0, X0, Y1]];
+const G_J: GlyphSegs =
+    &[[0.18, Y5, X3, Y5], [0.54, Y5, 0.54, Y1], [0.54, Y1, 0.42, Y0], [0.42, Y0, X1, Y0], [X1, Y0, X0, Y1]];
 const G_K: GlyphSegs = &[[X0, Y0, X0, Y5], [X3, Y5, X0, 0.42], [0.18, 0.58, X3, Y0]];
 const G_L: GlyphSegs = &[[X0, Y5, X0, Y0], [X0, Y0, X3, Y0]];
 const G_M: GlyphSegs = &[[X0, Y0, X0, Y5], [X0, Y5, XC, 0.24], [XC, 0.24, X3, Y5], [X3, Y5, X3, Y0]];
@@ -427,13 +427,7 @@ const G_S: GlyphSegs = &[
     [X1, Y0, X0, Y1],
 ];
 const G_T: GlyphSegs = &[[X0, Y5, X3, Y5], [XC, Y5, XC, Y0]];
-const G_U: GlyphSegs = &[
-    [X0, Y5, X0, Y1],
-    [X0, Y1, X1, Y0],
-    [X1, Y0, X2, Y0],
-    [X2, Y0, X3, Y1],
-    [X3, Y1, X3, Y5],
-];
+const G_U: GlyphSegs = &[[X0, Y5, X0, Y1], [X0, Y1, X1, Y0], [X1, Y0, X2, Y0], [X2, Y0, X3, Y1], [X3, Y1, X3, Y5]];
 const G_V: GlyphSegs = &[[X0, Y5, XC, Y0], [XC, Y0, X3, Y5]];
 const G_W: GlyphSegs = &[[X0, Y5, 0.14, Y0], [0.14, Y0, XC, 0.56], [XC, 0.56, 0.51, Y0], [0.51, Y0, X3, Y5]];
 const G_X: GlyphSegs = &[[X0, Y5, X3, Y0], [X3, Y5, X0, Y0]];
@@ -524,16 +518,8 @@ fn text_bounds_m(text: &str, height_m: f64, tracking: f64) -> (f64, f64) {
     if cur_line_chars > max_line_chars {
         max_line_chars = cur_line_chars;
     }
-    let w = if max_line_chars == 0 {
-        0.0
-    } else {
-        glyph_w + f64::from(max_line_chars - 1) * advance
-    };
-    let h = if lines <= 1 {
-        height_m
-    } else {
-        height_m + f64::from(lines - 1) * (TEXT_LINE_PITCH * height_m)
-    };
+    let w = if max_line_chars == 0 { 0.0 } else { glyph_w + f64::from(max_line_chars - 1) * advance };
+    let h = if lines <= 1 { height_m } else { height_m + f64::from(lines - 1) * (TEXT_LINE_PITCH * height_m) };
     (w, h)
 }
 
@@ -616,11 +602,7 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
         }
     }
 
-    if best_d2.is_finite() {
-        blaze_math::sqrt(best_d2) - half_stroke
-    } else {
-        1e6
-    }
+    if best_d2.is_finite() { blaze_math::sqrt(best_d2) - half_stroke } else { 1e6 }
 }
 
 // ==========================================================================================
@@ -656,21 +638,13 @@ impl SvgPath2D {
     /// Center of the SVG path's 2D bounding box in SVG user units.
     #[inline]
     pub fn center(&self) -> Vec2 {
-        if self.segments.is_empty() {
-            Vec2::new(0.0, 0.0)
-        } else {
-            self.min * 0.5 + self.max * 0.5
-        }
+        if self.segments.is_empty() { Vec2::new(0.0, 0.0) } else { self.min * 0.5 + self.max * 0.5 }
     }
 
     /// Size `(width, height)` of the SVG path's 2D bounding box in SVG user units.
     #[inline]
     pub fn extent(&self) -> Vec2 {
-        if self.segments.is_empty() {
-            Vec2::new(0.0, 0.0)
-        } else {
-            self.max - self.min
-        }
+        if self.segments.is_empty() { Vec2::new(0.0, 0.0) } else { self.max - self.min }
     }
 }
 
@@ -748,7 +722,9 @@ where
     let mut push_seg = |a: Vec2, b: Vec2, sp: u16, closed: bool| -> Result<(), ModelError> {
         if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
             return Err(ModelError::Argument {
-                function: "parse_svg_path", arg: "d", accepted: "finite flattened SVG coordinates",
+                function: "parse_svg_path",
+                arg: "d",
+                accepted: "finite flattened SVG coordinates",
             });
         }
         if seg_count >= MAX_SVG_SEGMENTS {
@@ -773,7 +749,9 @@ where
             // previous start point, even without an explicit moveto.
             if has_subpath && (cmd == 0 || matches!(b, b'M' | b'm')) {
                 subpath = subpath.checked_add(1).ok_or(ModelError::Argument {
-                    function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths",
+                    function: "parse_svg_path",
+                    arg: "d",
+                    accepted: "at most 65536 subpaths",
                 })?;
             }
             has_subpath = true;
@@ -825,21 +803,15 @@ where
             b'C' | b'c' | b'S' | b's' => {
                 let smooth = matches!(cmd, b'S' | b's');
                 let arg = if smooth { "four coordinates after S/s" } else { "six coordinates after C/c" };
-                let p1 = if smooth {
-                    prev_cubic_ctrl.map_or(p0, |c| p0 * 2.0 - c)
-                } else {
-                    point(&mut pos, arg, arg)?
-                };
+                let p1 = if smooth { prev_cubic_ctrl.map_or(p0, |c| p0 * 2.0 - c) } else { point(&mut pos, arg, arg)? };
                 let p2 = point(&mut pos, arg, arg)?;
                 let p3 = point(&mut pos, arg, arg)?;
                 let mut prev = p0;
                 for i in 1..=CUBIC_CHORDS {
                     let t = f64::from(i) / f64::from(CUBIC_CHORDS);
                     let mt = 1.0 - t;
-                    let pt = p0 * (mt * mt * mt)
-                        + p1 * (3.0 * mt * mt * t)
-                        + p2 * (3.0 * mt * t * t)
-                        + p3 * (t * t * t);
+                    let pt =
+                        p0 * (mt * mt * mt) + p1 * (3.0 * mt * mt * t) + p2 * (3.0 * mt * t * t) + p3 * (t * t * t);
                     push_seg(prev, pt, subpath, false)?;
                     prev = pt;
                 }
@@ -850,11 +822,7 @@ where
             b'Q' | b'q' | b'T' | b't' => {
                 let smooth = matches!(cmd, b'T' | b't');
                 let arg = if smooth { "two coordinates after T/t" } else { "four coordinates after Q/q" };
-                let p1 = if smooth {
-                    prev_quad_ctrl.map_or(p0, |c| p0 * 2.0 - c)
-                } else {
-                    point(&mut pos, arg, arg)?
-                };
+                let p1 = if smooth { prev_quad_ctrl.map_or(p0, |c| p0 * 2.0 - c) } else { point(&mut pos, arg, arg)? };
                 let p2 = point(&mut pos, arg, arg)?;
                 let mut prev = p0;
                 for i in 1..=QUAD_CHORDS {
@@ -901,9 +869,8 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelE
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
 
-    let invalid_subpath = ModelError::Argument {
-        function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths",
-    };
+    let invalid_subpath =
+        ModelError::Argument { function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths" };
     let mut closed_subpaths = [0u64; 1024]; // one bit per possible u16 subpath
     if let Err(error) = walk_svg_path(
         d,
@@ -943,11 +910,7 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelE
         max_y = 0.0;
     }
 
-    Ok(SvgPath2D {
-        segments,
-        min: Vec2::new(min_x, min_y),
-        max: Vec2::new(max_x, max_y),
-    })
+    Ok(SvgPath2D { segments, min: Vec2::new(min_x, min_y), max: Vec2::new(max_x, max_y) })
 }
 
 fn crosses_svg_ray(a: Vec2, b: Vec2, q: Vec2) -> bool {
@@ -971,11 +934,7 @@ fn svg_distance(min_d2: f64, scale_m: f64, filled: bool, inside: bool, stroke_m:
     if !dist_m.is_finite() || (!filled && !stroke_m.is_finite()) {
         return 1e6;
     }
-    if filled {
-        if inside { -dist_m } else { dist_m }
-    } else {
-        dist_m - (0.5 * stroke_m).max(1e-6)
-    }
+    if filled { if inside { -dist_m } else { dist_m } } else { dist_m - (0.5 * stroke_m).max(1e-6) }
 }
 
 /// Evaluate exact 2D signed distance (metres) to a pre-parsed [`SvgPath2D`], centered at local
@@ -1051,7 +1010,9 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
             Ok(())
         },
         |_| Ok(()),
-    ).is_err() {
+    )
+    .is_err()
+    {
         return 1e6;
     }
 
@@ -1477,7 +1438,9 @@ fn evaluate_decal_inner(
     let (u, v, n_dist, tangent_u, tangent_v) =
         project_onto_frame(&decal.frame, decal.projection, p, n_unit, max_depth_m, tape, sc)?;
     if ![u, v, n_dist, aa_width_m, tangent_u.x, tangent_u.y, tangent_u.z, tangent_v.x, tangent_v.y, tangent_v.z]
-        .iter().all(|x| x.is_finite()) || n_dist > max_depth_m
+        .iter()
+        .all(|x| x.is_finite())
+        || n_dist > max_depth_m
     {
         return Ok(None);
     }
@@ -1657,12 +1620,7 @@ pub enum MaterialRule {
     CurvatureRim { min_curvature: f64, max_normal_angle_from: Option<(Vec3, Angle)> },
     /// Named surface patch centered on an [`AttachmentFrame`] within `±half_size`, `max_angle`,
     /// and `max_depth`.
-    SurfacePatch {
-        frame: AttachmentFrame,
-        half_size: [Length; 2],
-        max_angle: Angle,
-        max_depth: Length,
-    },
+    SurfacePatch { frame: AttachmentFrame, half_size: [Length; 2], max_angle: Angle, max_depth: Length },
 }
 
 /// One painter's-order material assignment rule for [`assign_material_regions`].
@@ -1689,9 +1647,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
 ) -> Result<Mesh<'a>, ModelError> {
     // Pre-compile tapes for any SolidMask or RecessDepth rules once in `scratch`.
     let mut rule_tapes: VecGuard<'_, Option<Tape<'_>>> = VecGuard::new(scratch);
-    rule_tapes
-        .try_reserve(regions.len())
-        .map_err(crate::allocation("material region tapes"))?;
+    rule_tapes.try_reserve(regions.len()).map_err(crate::allocation("material region tapes"))?;
     for reg in regions {
         let compiled = match reg.rule {
             MaterialRule::SolidMask { solid, .. } => {
@@ -1700,12 +1656,12 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
             MaterialRule::RecessDepth { outer_shell, .. } => {
                 Some(compile(g, outer_shell.id(), CompileOpts { alloc: scratch, detail: Detail::Full, .. })?)
             }
-            MaterialRule::Region(_) | MaterialRule::NormalCone { .. }
-            | MaterialRule::CurvatureRim { .. } | MaterialRule::SurfacePatch { .. } => None,
+            MaterialRule::Region(_)
+            | MaterialRule::NormalCone { .. }
+            | MaterialRule::CurvatureRim { .. }
+            | MaterialRule::SurfacePatch { .. } => None,
         };
-        rule_tapes
-            .try_push(compiled)
-            .map_err(crate::push_failure("material region tapes"))?;
+        rule_tapes.try_push(compiled).map_err(crate::push_failure("material region tapes"))?;
     }
 
     // Only finite local regions admit spatial pruning. A field value need not be an
@@ -1715,7 +1671,8 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
     for (ri, reg) in regions.iter().enumerate() {
         if let MaterialRule::Region(fr) = reg.rule {
             let b = fr.aabb();
-            if !b.is_empty() && b.lo.to_array().iter().all(|v| v.is_finite())
+            if !b.is_empty()
+                && b.lo.to_array().iter().all(|v| v.is_finite())
                 && b.hi.to_array().iter().all(|v| v.is_finite())
             {
                 local.try_push((ri, b)).map_err(crate::push_failure("local material regions"))?;
@@ -1727,17 +1684,20 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
     let tree = crate::check::spatial_index(local.as_slice().iter().map(|entry| entry.1), scratch)?;
     let c = mesh.columns();
     let n_tris = c.triangles.len();
-    let most = u64::try_from(n_tris).unwrap_or(u64::MAX)
+    let most = u64::try_from(n_tris)
+        .unwrap_or(u64::MAX)
         .saturating_add(u64::try_from(regions.len()).unwrap_or(u64::MAX))
         .saturating_mul(256);
     let invalid_region = ModelError::Argument {
-        function: "assign_material_regions", arg: "regions", accepted: "a rule for every region index",
+        function: "assign_material_regions",
+        arg: "regions",
+        accepted: "a rule for every region index",
     };
     let mut remaining = most;
     let mut charge = || -> Result<(), ModelError> {
-        remaining = remaining.checked_sub(1).ok_or(ModelError::Inspect(InspectError::Budget {
-            what: "material region predicate evaluations", most,
-        }))?;
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or(ModelError::Inspect(InspectError::Budget { what: "material region predicate evaluations", most }))?;
         Ok(())
     };
     let mut vecs = MeshVecs::copy_from(c, alloc).map_err(crate::allocation("material region mesh"))?;
@@ -1795,14 +1755,20 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                         false
                     }
                 }
-                MaterialRule::RecessDepth { min_depth, .. } => match rule_tapes.as_slice().get(ri).ok_or(invalid_region)? {
+                MaterialRule::RecessDepth { min_depth, .. } => match rule_tapes
+                    .as_slice()
+                    .get(ri)
+                    .ok_or(invalid_region)?
+                {
                     Some(t) => eval_point(t, centroid, &mut sc)? <= -min_depth.as_m(),
                     None => false,
                 },
                 MaterialRule::CurvatureRim { min_curvature, max_normal_angle_from } => {
                     let normal_ok = match max_normal_angle_from {
                         Some((dir, ang)) => match dir.normalized() {
-                            Some(d_u) => tri_n.dot(d_u) >= blaze_math::cos(ang.as_radians().clamp(0.0, core::f64::consts::PI)),
+                            Some(d_u) => {
+                                tri_n.dot(d_u) >= blaze_math::cos(ang.as_radians().clamp(0.0, core::f64::consts::PI))
+                            }
                             None => false,
                         },
                         None => true,
@@ -1814,8 +1780,8 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                         let n_c = g_c.normalized().unwrap_or(tri_n);
                         estimate_cad_curvature(bt, centroid, n_c, &mut sc)?.abs() >= min_curvature
                     } else if has_vtx_normals {
-                        let [n0, n1, n2] = triangle_values(c.normals, tri)?
-                            .map(|v| to_v3(v).normalized().unwrap_or(tri_n));
+                        let [n0, n1, n2] =
+                            triangle_values(c.normals, tri)?.map(|v| to_v3(v).normalized().unwrap_or(tri_n));
                         estimate_mesh_tri_curvature(p0, p1, p2, n0, n1, n2).abs() >= min_curvature
                     } else {
                         false
@@ -1831,11 +1797,16 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                         } else {
                             DecalProjection::Orthographic
                         };
-                        let (u, v, n_dist, _, _) =
-                            project_onto_frame(&frame, proj, centroid, tri_n, max_depth.as_m().max(1e-6), base_tape, Some(&mut sc))?;
-                        u.abs() <= hu.as_m().abs()
-                            && v.abs() <= hv.as_m().abs()
-                            && n_dist <= max_depth.as_m().abs()
+                        let (u, v, n_dist, _, _) = project_onto_frame(
+                            &frame,
+                            proj,
+                            centroid,
+                            tri_n,
+                            max_depth.as_m().max(1e-6),
+                            base_tape,
+                            Some(&mut sc),
+                        )?;
+                        u.abs() <= hu.as_m().abs() && v.abs() <= hv.as_m().abs() && n_dist <= max_depth.as_m().abs()
                     }
                 }
             };
@@ -1858,26 +1829,11 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
 pub enum SurfaceFinish {
     /// Anisotropic brushed-metal micro-grooves along `direction` (e.g. `pitch = 0.4 mm`,
     /// `depth = 0.025 mm`).
-    BrushedMetal {
-        direction: [f64; 3],
-        pitch: Length,
-        depth: Length,
-        roughness_variation: f64,
-    },
+    BrushedMetal { direction: [f64; 3], pitch: Length, depth: Length, roughness_variation: f64 },
     /// Isotropic 3D micro-stipple grain in physical `grain_size` (injection-molded / powder-coat).
-    MoldedGrain {
-        grain_size: Length,
-        depth: Length,
-        roughness_variation: f64,
-    },
+    MoldedGrain { grain_size: Length, depth: Length, roughness_variation: f64 },
     /// Concentric CNC / lathe-turned machining grooves around `axis` through `origin`.
-    MachinedTurned {
-        axis: [f64; 3],
-        origin: [Length; 3],
-        pitch: Length,
-        depth: Length,
-        roughness_variation: f64,
-    },
+    MachinedTurned { axis: [f64; 3], origin: [Length; 3], pitch: Length, depth: Length, roughness_variation: f64 },
 }
 
 /// Curvature-driven metallic/substrate edge wear modulated by physical-unit 3D wear noise.
@@ -2002,7 +1958,9 @@ fn fbm2_3d_grad(p: Vec3) -> Option<(f64, Vec3)> {
 /// reports such a sample as an argument error.
 pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvature: f64) -> FinishSample {
     checked_finish(assignment, p, n, convex_curvature).unwrap_or(FinishSample {
-        height_grad_world: Vec3::ZERO, roughness_delta: 0.0, wear_factor: 0.0,
+        height_grad_world: Vec3::ZERO,
+        roughness_delta: 0.0,
+        wear_factor: 0.0,
     })
 }
 
@@ -2202,7 +2160,12 @@ pub fn baked_material(name: &str) -> Material<'_> {
 }
 
 /// Allocate an RGBA8 buffer filled with a constant 4-byte pattern.
-fn filled_rgba<'a>(pixels: usize, fill: [u8; 4], alloc: Alloc<'a>, what: &'static str) -> Result<VecGuard<'a, u8>, ModelError> {
+fn filled_rgba<'a>(
+    pixels: usize,
+    fill: [u8; 4],
+    alloc: Alloc<'a>,
+    what: &'static str,
+) -> Result<VecGuard<'a, u8>, ModelError> {
     let total = pixels.checked_mul(4).ok_or(ModelError::Alloc { what })?;
     let mut v = VecGuard::new(alloc);
     v.try_reserve(total).map_err(crate::allocation(what))?;
@@ -2222,9 +2185,8 @@ fn filled_u8<'a>(len: usize, alloc: Alloc<'a>, what: &'static str) -> Result<Vec
     Ok(v)
 }
 
-const INVALID_TEXEL: ModelError = ModelError::Argument {
-    function: "bake_surface_maps", arg: "size", accepted: "a texel inside each texture buffer",
-};
+const INVALID_TEXEL: ModelError =
+    ModelError::Argument { function: "bake_surface_maps", arg: "size", accepted: "a texel inside each texture buffer" };
 
 #[inline]
 fn rgba_mut(bytes: &mut [u8], index: usize) -> Result<&mut [u8; 4], ModelError> {
@@ -2257,7 +2219,9 @@ fn dilate_gutter(
         return Ok(());
     }
     let invalid = ModelError::Argument {
-        function: "bake_surface_maps", arg: "gutter", accepted: "square coverage and matching RGBA buffers",
+        function: "bake_surface_maps",
+        arg: "gutter",
+        accepted: "square coverage and matching RGBA buffers",
     };
     let s = usize::try_from(size).map_err(crate::out_of_range(invalid))?;
     let total_px = s.checked_mul(s).ok_or(invalid)?;
@@ -2321,14 +2285,16 @@ fn dilate_gutter(
                     changed = true;
                     *next_cov.as_mut_slice().get_mut(idx).ok_or(invalid)? = 1;
                     let half = count / 2;
-                    for (dst, sums) in [(rgba_mut(next_base.as_mut_slice(), idx)?, sum_b), (rgba_mut(next_mr.as_mut_slice(), idx)?, sum_m)] {
+                    for (dst, sums) in [
+                        (rgba_mut(next_base.as_mut_slice(), idx)?, sum_b),
+                        (rgba_mut(next_mr.as_mut_slice(), idx)?, sum_m),
+                    ] {
                         for (channel, sum) in dst.iter_mut().zip(sums) {
                             *channel = u8::try_from((sum + half) / count).map_err(crate::out_of_range(invalid))?;
                         }
                     }
-                    let nv = Vec3::new(sum_n.x, sum_n.y, sum_n.z.max(0.05))
-                        .normalized()
-                        .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                    let nv =
+                        Vec3::new(sum_n.x, sum_n.y, sum_n.z.max(0.05)).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
                     *rgba_mut(next_norm.as_mut_slice(), idx)? = encode_normal(nv);
                 }
             }
@@ -2405,7 +2371,9 @@ pub fn bake_surface_maps<'a>(
         || decals.iter().any(|d| !valid_factors(d.material.base_colour, d.material.roughness, d.material.metallic))
     {
         return Err(ModelError::Argument {
-            function: "bake_surface_maps", arg: "materials/decals", accepted: "finite RGBA, roughness and metallic in [0, 1]",
+            function: "bake_surface_maps",
+            arg: "materials/decals",
+            accepted: "finite RGBA, roughness and metallic in [0, 1]",
         });
     }
 
@@ -2415,18 +2383,18 @@ pub fn bake_surface_maps<'a>(
 
     // Pre-parse any SVG decals once in scratch + precompute conservative world AABBs for culling.
     let mut parsed_svgs = VecGuard::new(s);
-    parsed_svgs
-        .try_reserve(decals.len())
-        .map_err(crate::allocation("baked decal SVG paths"))?;
+    parsed_svgs.try_reserve(decals.len()).map_err(crate::allocation("baked decal SVG paths"))?;
     for dec in decals {
         let parsed = match dec.shape {
             DecalShape::SvgPath { d, .. } => Some(LinearGuard::new(parse_svg_path(d, s)?, |path| path.drop_with(s))),
-            DecalShape::Text { .. } | DecalShape::Stripe { .. } | DecalShape::Chevron { .. }
-            | DecalShape::Ring { .. } | DecalShape::Rect { .. } | DecalShape::Circle { .. } => None,
+            DecalShape::Text { .. }
+            | DecalShape::Stripe { .. }
+            | DecalShape::Chevron { .. }
+            | DecalShape::Ring { .. }
+            | DecalShape::Rect { .. }
+            | DecalShape::Circle { .. } => None,
         };
-        parsed_svgs
-            .try_push(parsed)
-            .map_err(crate::push_failure("baked decal SVG paths"))?;
+        parsed_svgs.try_push(parsed).map_err(crate::push_failure("baked decal SVG paths"))?;
     }
 
     let decal_aabbs = crate::check::spatial_index(
@@ -2435,8 +2403,7 @@ pub fn bake_surface_maps<'a>(
     )?;
     let mut finish_order = VecGuard::new(s);
     for (index, finish) in finishes.iter().enumerate() {
-        finish_order.try_push((finish.role.0, index))
-            .map_err(crate::push_failure("baked finish index"))?;
+        finish_order.try_push((finish.role.0, index)).map_err(crate::push_failure("baked finish index"))?;
     }
     finish_order.as_mut_slice().sort_unstable();
 
@@ -2447,9 +2414,7 @@ pub fn bake_surface_maps<'a>(
     let mut decal_mask = filled_u8(total_px, s, "baked decal mask")?;
 
     let mut active_decals: VecGuard<'_, usize> = VecGuard::new(s);
-    active_decals
-        .try_reserve(decals.len())
-        .map_err(crate::allocation("baked active decals"))?;
+    active_decals.try_reserve(decals.len()).map_err(crate::allocation("baked active decals"))?;
 
     let positions = mesh.positions();
     let normals = mesh.normals();
@@ -2458,15 +2423,18 @@ pub fn bake_surface_maps<'a>(
     let size_f = f64::from(o.size);
 
     let invalid_mesh = ModelError::Argument {
-        function: "bake_surface_maps", arg: "mesh", accepted: "a material role for every triangle",
+        function: "bake_surface_maps",
+        arg: "mesh",
+        accepted: "a material role for every triangle",
     };
     let invalid_decal = ModelError::Argument {
-        function: "bake_surface_maps", arg: "decals", accepted: "a decal for every spatial index entry",
+        function: "bake_surface_maps",
+        arg: "decals",
+        accepted: "a decal for every spatial index entry",
     };
     for (ti, &tri) in mesh.triangles().iter().enumerate() {
         let [p0, p1, p2] = triangle_values(positions, tri)?.map(to_v3);
-        let [[x0, y0], [x1, y1], [x2, y2]] = triangle_values(uvs, tri)?
-            .map(|uv| uv.map(|v| f64::from(v) * size_f));
+        let [[x0, y0], [x1, y1], [x2, y2]] = triangle_values(uvs, tri)?.map(|uv| uv.map(|v| f64::from(v) * size_f));
 
         let area2 = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
         if !(area2.abs() > 1e-12 && area2.is_finite()) {
@@ -2487,20 +2455,23 @@ pub fn bake_surface_maps<'a>(
             1e-4
         };
 
-        let [n0, n1, n2] = triangle_values(normals, tri)?
-            .map(|n| to_v3(n).normalized().unwrap_or(tri_geo_n));
-        let [(t0, w0_tan), (t1, w1_tan), (t2, w2_tan)] = triangle_values(tangents, tri)?
-            .map(|[x, y, z, w]| (to_v3([x, y, z]), f64::from(w)));
+        let [n0, n1, n2] = triangle_values(normals, tri)?.map(|n| to_v3(n).normalized().unwrap_or(tri_geo_n));
+        let [(t0, w0_tan), (t1, w1_tan), (t2, w2_tan)] =
+            triangle_values(tangents, tri)?.map(|[x, y, z, w]| (to_v3([x, y, z]), f64::from(w)));
 
         let role = *roles.get(ti).ok_or(invalid_mesh)?;
         let material_index = usize::try_from(role.0).map_err(crate::out_of_range(invalid_mesh))?;
         let mat = materials.get(material_index).ok_or(ModelError::Argument {
-            function: "bake_surface_maps", arg: "materials", accepted: "a material for every rasterized role",
+            function: "bake_surface_maps",
+            arg: "materials",
+            accepted: "a material for every rasterized role",
         })?;
 
         // Last matching FinishAssignment for this role wins (painter's order).
         let end = finish_order.as_slice().partition_point(|&(key, _)| key <= role.0);
-        let finish_opt = end.checked_sub(1).and_then(|i| finish_order.as_slice().get(i))
+        let finish_opt = end
+            .checked_sub(1)
+            .and_then(|i| finish_order.as_slice().get(i))
             .filter(|entry| entry.0 == role.0)
             .and_then(|entry| finishes.get(entry.1));
         let mesh_tri_curv = if finish_opt.is_some_and(|fa| fa.wear.is_some()) && hi_res_tape.is_none() {
@@ -2589,7 +2560,9 @@ pub fn bake_surface_maps<'a>(
                         0.0
                     };
                     let fs = checked_finish(fa, p, n_world, convex_curv).ok_or(ModelError::Argument {
-                        function: "bake_surface_maps", arg: "finishes", accepted: "finite surface finish samples",
+                        function: "bake_surface_maps",
+                        arg: "finishes",
+                        accepted: "finite surface finish samples",
                     })?;
                     let g_t = fs.height_grad_world - n_world * fs.height_grad_world.dot(n_world);
                     n_world = (n_world - g_t).normalized().unwrap_or(n_world);
@@ -2688,7 +2661,15 @@ pub fn bake_surface_maps<'a>(
     }
 
     // Iterative gutter dilation prevents dark UV seam halos under bilinear/mipmap sampling.
-    dilate_gutter(o.size, o.gutter_px, base_rgba.as_mut_slice(), mr_rgba.as_mut_slice(), norm_rgba.as_mut_slice(), covered.as_mut_slice(), s)?;
+    dilate_gutter(
+        o.size,
+        o.gutter_px,
+        base_rgba.as_mut_slice(),
+        mr_rgba.as_mut_slice(),
+        norm_rgba.as_mut_slice(),
+        covered.as_mut_slice(),
+        s,
+    )?;
 
     // Encode all three textures to deterministic PNG bytes.
     let png_opts = PngOpts { level: Level::Fast, limits: o.limits, alloc: o.alloc, scratch: s };

@@ -405,10 +405,7 @@ mod tests {
 
         assert_eq!(size_of::<GhostCell<'_, Node<'_, '_>>>(), size_of::<Node<'_, '_>>());
 
-        fn walk_fwd<'a, 'id>(
-            head: &'a GhostCell<'id, Node<'a, 'id>>,
-            token: &GhostToken<'id>,
-        ) -> [u32; 4] {
+        fn walk_fwd<'a, 'id>(head: &'a GhostCell<'id, Node<'a, 'id>>, token: &GhostToken<'id>) -> [u32; 4] {
             let mut out = [0u32; 4];
             let mut cur = Some(head);
             let mut i = 0;
@@ -422,10 +419,7 @@ mod tests {
             out
         }
 
-        fn walk_bwd<'a, 'id>(
-            tail: &'a GhostCell<'id, Node<'a, 'id>>,
-            token: &GhostToken<'id>,
-        ) -> [u32; 4] {
+        fn walk_bwd<'a, 'id>(tail: &'a GhostCell<'id, Node<'a, 'id>>, token: &GhostToken<'id>) -> [u32; 4] {
             let mut out = [0u32; 4];
             let mut cur = Some(tail);
             let mut i = 0;

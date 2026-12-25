@@ -7,10 +7,7 @@ fn tx(changes: &[super::Change], text: super::Digest) -> super::Transaction<'_> 
 #[test]
 fn rename_move_and_check_the_new_caller() {
     let def = super::Value::Definition { name: [1; 32], owner: [2; 32], place: 1, syntax: [3; 32], mode: 0o100644 };
-    let rows = [
-        super::Row { id: 4, value: Some(def) },
-        super::Row { id: 7, value: Some(def) },
-    ];
+    let rows = [super::Row { id: 4, value: Some(def) }, super::Row { id: 7, value: Some(def) }];
     let state = super::Snapshot { head: Some([9; 32]), read: Some([8; 32]), rows: &rows, concurrent: 1 };
     let changes = [
         super::Change { id: 7, edit: super::Edit::Rename([5; 32]) },
@@ -27,9 +24,10 @@ fn rename_move_and_check_the_new_caller() {
     let mut ids = [0; 3];
     let p = state.propose(&transaction, &edges, &mut delta, &mut ids, &mut [0; 2]).unwrap();
     assert_eq!(p.check, &[4, 10]);
-    assert_eq!(p.delta[0].value, Some(super::Value::Definition {
-        name: [5; 32], owner: [6; 32], place: 8, syntax: [3; 32], mode: 0o100644,
-    }));
+    assert_eq!(
+        p.delta[0].value,
+        Some(super::Value::Definition { name: [5; 32], owner: [6; 32], place: 8, syntax: [3; 32], mode: 0o100644 })
+    );
     assert!(p.verdict(super::Verdict::Reject).is_none());
     assert!(p.verdict(super::Verdict::Open).unwrap().open);
 }
@@ -79,15 +77,22 @@ fn two_hundred_writers_read_the_same_empty_branch() {
                 head = Some(next);
             }
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     }
 }
 
 fn put_pair(cx: &blaze_runtime::Cx, store: &blaze_store::Store<'_>) -> Result<(), blaze_store::Error> {
     let text = store.put(b"contents")?;
     let changes = [
-        super::Change { id: 1, edit: super::Edit::Put(super::Value::File { path: store.put(b"a")?, bytes: text, mode: 0o100644 }) },
-        super::Change { id: 2, edit: super::Edit::Put(super::Value::File { path: store.put(b"b")?, bytes: text, mode: 0o100644 }) },
+        super::Change {
+            id: 1,
+            edit: super::Edit::Put(super::Value::File { path: store.put(b"a")?, bytes: text, mode: 0o100644 }),
+        },
+        super::Change {
+            id: 2,
+            edit: super::Edit::Put(super::Value::File { path: store.put(b"b")?, bytes: text, mode: 0o100644 }),
+        },
     ];
     let state = super::Snapshot { head: None, read: None, rows: &[], concurrent: 0 };
     let transaction = tx(&changes, text);
@@ -126,7 +131,8 @@ fn exhaust_each_write_then_cut_power_and_reopen() {
                 assert!(matches!(super::disk::record(&cx, store, id), Err(blaze_store::Error::Corrupt)));
             }
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         if landed {
             assert!(room > 0);
             return;
@@ -146,19 +152,19 @@ fn reader_keeps_the_previous_pair_across_a_publication() {
         let old = store.root("main")?.ok_or(blaze_store::Error::Corrupt)?;
         assert_eq!(super::disk::branch(store, "fork", old)?, super::Landing::Published(old));
         Ok(old)
-    }).unwrap();
+    })
+    .unwrap();
     let mut reader = [EMPTY; 2];
     let mut writer = [EMPTY; 2];
     let (opened, text) = blaze_store::with_store(&cx, &parent, &folder, |store| {
         let opened = super::disk::open(&cx, store, Some(old), Some(old), &mut reader)?;
         let text = store.put(b"delete")?;
         Ok((opened, text))
-    }).unwrap();
+    })
+    .unwrap();
     let super::disk::Open::Ready(before) = opened else { panic!("published root must reopen") };
-    let changes = [
-        super::Change { id: 1, edit: super::Edit::Remove },
-        super::Change { id: 2, edit: super::Edit::Remove },
-    ];
+    let changes =
+        [super::Change { id: 1, edit: super::Edit::Remove }, super::Change { id: 2, edit: super::Edit::Remove }];
     let mut transaction = tx(&changes, text);
     transaction.read = Some(old);
     let mut ids = [];
@@ -190,24 +196,30 @@ fn reader_keeps_the_previous_pair_across_a_publication() {
             };
             let mut ordered = [EMPTY];
             let file = before.file(path, &mut ordered).unwrap();
-            super::disk::render(&cx, store, file, |_, _, _| Err(blaze_store::Error::Corrupt), |bytes| {
-                assert_eq!(bytes, b"contents");
-                copies += 1;
-                Ok(())
-            })?;
+            super::disk::render(
+                &cx,
+                store,
+                file,
+                |_, _, _| Err(blaze_store::Error::Corrupt),
+                |bytes| {
+                    assert_eq!(bytes, b"contents");
+                    copies += 1;
+                    Ok(())
+                },
+            )?;
         }
         assert_eq!(copies, 2);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
 fn a_file_orders_equal_positions_by_identity_and_skips_tombstones() {
     let path = [1; 32];
     let item = |id, place| super::Row {
-        id, value: Some(super::Value::Definition {
-            name: [2; 32], owner: path, place, syntax: [3; 32], mode: 0o100644,
-        }),
+        id,
+        value: Some(super::Value::Definition { name: [2; 32], owner: path, place, syntax: [3; 32], mode: 0o100644 }),
     };
     let rows = [item(8, 1), EMPTY, item(5, 1), item(9, 0)];
     let state = super::Snapshot { head: None, read: None, rows: &rows, concurrent: 0 };
@@ -217,9 +229,7 @@ fn a_file_orders_equal_positions_by_identity_and_skips_tombstones() {
         super::Change { id: 5, edit: super::Edit::Remove },
         super::Change { id: 8, edit: super::Edit::Remove },
         super::Change { id: 9, edit: super::Edit::Remove },
-        super::Change { id: 5, edit: super::Edit::Put(super::Value::File {
-            path, bytes: [4; 32], mode: 0o100644,
-        }) },
+        super::Change { id: 5, edit: super::Edit::Put(super::Value::File { path, bytes: [4; 32], mode: 0o100644 }) },
     ];
     let next = state.prepare(&tx(&changes, [0; 32]), &mut scratch).unwrap();
     let raw = super::Snapshot { head: None, read: None, rows: next, concurrent: 0 };
@@ -268,9 +278,13 @@ fn inverse_keeps_unrelated_edits_and_checkpoint_expires_only_its_hold() {
         let proposal = state.propose(&transaction, &[], mut buf, mut ids, &mut []).unwrap();
         let request = proposal.verdict(super::Verdict::Open).unwrap();
         let landed = super::disk::land(&cx, store, "main", &request)?;
-        let super::Landing::Published(second) = landed else { return Err(blaze_store::Error::Corrupt); };
+        let super::Landing::Published(second) = landed else {
+            return Err(blaze_store::Error::Corrupt);
+        };
         let opened = super::disk::open(&cx, store, Some(second), Some(first), mut buf)?;
-        let super::disk::Open::Ready(now) = opened else { return Err(blaze_store::Error::Corrupt); };
+        let super::disk::Open::Ready(now) = opened else {
+            return Err(blaze_store::Error::Corrupt);
+        };
         let undo = super::Transaction { read: Some(first), changes: inverse, author: text, message: text };
         let mut delta = [EMPTY; 2];
         let reverted = now.prepare(&undo, mut delta).unwrap();
@@ -289,7 +303,8 @@ fn inverse_keeps_unrelated_edits_and_checkpoint_expires_only_its_hold() {
         let current = super::disk::index(&cx, store, store.root("main")?)?;
         assert_eq!(current.get(&cx, store, 3)?, Some(value));
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]

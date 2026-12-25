@@ -84,17 +84,7 @@ pub type TokKind<'t> {
 
 /// Which argument an error is about.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub type Arg {
-    Mod |
-    Header |
-    Include |
-    Define |
-    Allow |
-    Block |
-    Link |
-    InlineBodies |
-    MacroFn
-}
+pub type Arg { Mod | Header | Include | Define | Allow | Block | Link | InlineBodies | MacroFn }
 
 /// What a token was expected to be.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,12 +134,7 @@ pub type GrammarFault {
 /// Why a call's arguments are not a request: the argument (`None` before one is named), the
 /// byte range of the token at fault, and the fault (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type GrammarError(
-    pub arg: Option<Arg>,
-    pub at: u32,
-    pub len: u32,
-    pub fault: GrammarFault,
-)
+pub type GrammarError(pub arg: Option<Arg>, pub at: u32, pub len: u32, pub fault: GrammarFault)
 
 /// The most arguments a call takes (rule 18).
 pub const MOST_ARGUMENTS: usize = 4096;
@@ -172,10 +157,7 @@ pub type Define<'r>(
 
 /// A selection pattern: a name, or a prefix when `prefix`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type Pattern<'r>(
-    pub text: &'r str,
-    pub prefix: bool,
-)
+pub type Pattern<'r>(pub text: &'r str, pub prefix: bool)
 
 impl Pattern<'_> {
     pub fn matches(self, name: &str) -> bool {
@@ -198,11 +180,7 @@ pub const C_SCALARS: &[&str] = &[
 /// A `macro_fn` type: `depth` pointers (bit `j` of `muts` set when the `j`-th from the outside
 /// is `*mut`) to `name`, a [`C_SCALARS`] name or a type of the header.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type MacroType<'r>(
-    pub name: &'r str,
-    pub depth: u8,
-    pub muts: u8,
-)
+pub type MacroType<'r>(pub name: &'r str, pub depth: u8, pub muts: u8)
 
 impl MacroType<'_> {
     /// Whether the name is a `core::ffi` scalar (else a type of the header).
@@ -212,20 +190,12 @@ impl MacroType<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type MacroParam<'r>(
-    pub name: &'r str,
-    pub ty: MacroType<'r>,
-)
+pub type MacroParam<'r>(pub name: &'r str, pub ty: MacroType<'r>)
 
 /// `macro_fn NAME(..) -> T;`: its parameters are `params_len` of [`Request::macro_params`] from
 /// `params_start`; `result` `None` is `void`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type MacroFn<'r>(
-    pub name: &'r str,
-    pub params_start: u32,
-    pub params_len: u32,
-    pub result: Option<MacroType<'r>>,
-)
+pub type MacroFn<'r>(pub name: &'r str, pub params_start: u32, pub params_len: u32, pub result: Option<MacroType<'r>>)
 
 /// A call's request, normalized: two calls that mean the same thing are equal requests (and so
 /// one request key). Headers keep their order; include folders keep theirs with later repeats
@@ -281,11 +251,8 @@ impl<'r> Request<'r> {
     }
 
     /// Build a request directly from a binding and one or more ordered header arguments.
-    pub fn from_headers(
-        module: &'r str,
-        first: &'r str,
-        rest: &[&'r str],
-    ) -> Result<Self, PlaceError> using alloc: Alloc<'r> {
+    pub fn from_headers(module: &'r str, first: &'r str, rest: &[&'r str]) -> Result<Self, PlaceError>
+    using alloc: Alloc<'r> {
         let mut request = Self::new(module, alloc);
         request.headers.push(RelPath::new(first)?);
         for &name in rest {
@@ -359,9 +326,11 @@ impl<'k, 't> Cursor<'k, 't> {
     fn semi(mut self, move arg: Arg) -> Result<(), GrammarError> {
         match self.take() {
             Some(Tok { kind: TokKind::Punct(';'), .. }) => Ok(()),
-            other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
-                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Semi)))
-            }
+            other @ (Some(Tok {
+                kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_),
+                ..
+            })
+            | None) => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Semi))),
         }
     }
 
@@ -390,9 +359,11 @@ impl<'k, 't> Cursor<'k, 't> {
     fn punct(mut self, move arg: Arg, want: char) -> Result<(), GrammarError> {
         match self.take() {
             Some(Tok { kind: TokKind::Punct(p), .. }) if p == want => Ok(()),
-            other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
-                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Punct(want))))
-            }
+            other @ (Some(Tok {
+                kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_),
+                ..
+            })
+            | None) => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Punct(want)))),
         }
     }
 
@@ -423,9 +394,16 @@ impl<'k, 't> Cursor<'k, 't> {
             }
             match self.take() {
                 Some(Tok { kind: TokKind::Ident("const"), .. }) => {}
-                Some(Tok { kind: TokKind::Ident("mut"), .. }) => muts |= 1u8.checked_shl(u32::from(depth))
-                    .ok_or_else(|| self.error(Some(arg), star, GrammarFault::Type))?,
-                other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Some(Tok { kind: TokKind::Ident("mut"), .. }) => {
+                    muts |= 1u8
+                        .checked_shl(u32::from(depth))
+                        .ok_or_else(|| self.error(Some(arg), star, GrammarFault::Type))?
+                }
+                other @ (Some(Tok {
+                    kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_),
+                    ..
+                })
+                | None) => {
                     return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type)));
                 }
             }
@@ -521,7 +499,10 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                             }
                         }
                     }
-                    Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. })
+                    Some(Tok {
+                        kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_),
+                        ..
+                    })
                     | None => None,
                 };
                 if !seen.insert((arg, name)) {
@@ -545,7 +526,11 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                 let on = match c.take() {
                     Some(Tok { kind: TokKind::Ident("on"), .. }) => true,
                     Some(Tok { kind: TokKind::Ident("off"), .. }) => false,
-                    other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                    other @ (Some(Tok {
+                        kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_),
+                        ..
+                    })
+                    | None) => {
                         return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Switch)));
                     }
                 };
@@ -611,7 +596,8 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
     for (f, tok) in macro_fns.iter() {
         let start = narrow_count(result.macro_params.len(), &c, Arg::MacroFn, Some(*tok))?;
         let first = crate::at(f.params_start);
-        let params = first.checked_add(crate::at(f.params_len))
+        let params = first
+            .checked_add(crate::at(f.params_len))
             .and_then(|end| written_params.as_slice().get(first..end))
             .ok_or_else(|| c.error(Some(Arg::MacroFn), Some(*tok), GrammarFault::TooMany))?;
         result.macro_params.extend_from_slice(params);
@@ -624,6 +610,11 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
 }
 
 /// `n` as a row number of the request, or the fault at `tok`.
-fn narrow_count<'t>(n: usize, c: &Cursor<'_, 't>, move arg: Arg, move tok: Option<Tok<'t>>) -> Result<u32, GrammarError> {
+fn narrow_count<'t>(
+    n: usize,
+    c: &Cursor<'_, 't>,
+    move arg: Arg,
+    move tok: Option<Tok<'t>>,
+) -> Result<u32, GrammarError> {
     crate::narrow(n).ok_or_else(|| c.error(Some(arg), tok, GrammarFault::TooMany))
 }

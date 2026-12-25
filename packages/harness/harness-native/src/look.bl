@@ -6,8 +6,8 @@
 use harness_native_api::spring::{Spring, Tune};
 use harness_native_api::{APP, Fold, HoverAmt, moving, settle};
 use harness_native_flecs::prelude::*;
-use harness_native_ui_layout_api::{Padding, Size};
 use harness_native_ui_input_api::Pressed;
+use harness_native_ui_layout_api::{Padding, Size};
 use harness_native_ui_look_api::{Fill, HoverLook, Inks, PressGive, Rgba};
 use harness_native_ui_motion_api::{Motion, Pace, Pose};
 use harness_native_ui_text_api::{Icon, Mark};
@@ -240,7 +240,8 @@ pub fn install(w: WorldRef<'_>) {
     // Its glyph's ink: `rest`, eased to `hover` as the pointer comes on (written only on change).
     w.system_named::<(&Inks, &HoverAmt)>("InkHover").each_iter(|it, row, (inks, h)| {
         let k = h.spring.x.clamp(0.0, 1.0);
-        let f = Fill { dark: mix(inks.rest.dark, inks.hover.dark, k), light: mix(inks.rest.light, inks.hover.light, k) };
+        let f =
+            Fill { dark: mix(inks.rest.dark, inks.hover.dark, k), light: mix(inks.rest.light, inks.hover.light, k) };
         it.entity(row).each_child(|c| {
             if (c.has(Icon::id()) || c.has(Mark::id())) && c.try_cloned::<&Fill>() != Some(f) {
                 c.set(f);
@@ -256,7 +257,11 @@ pub fn install(w: WorldRef<'_>) {
             moving(&w);
         }
         let x = p.spring.x;
-        let pose = Pose { shrink: (1.0 - g.scale) * x, fade: (1.0 - g.dim) * x, ..e.try_cloned::<&Pose>().unwrap_or_default() };
+        let pose = Pose {
+            shrink: (1.0 - g.scale) * x,
+            fade: (1.0 - g.dim) * x,
+            ..e.try_cloned::<&Pose>().unwrap_or_default()
+        };
         if e.try_cloned::<&Pose>() != Some(pose) {
             e.set(pose);
         }
@@ -312,8 +317,7 @@ pub fn alpha(w: WorldRef<'_>, e: EntityView<'_>) -> f32 {
 
 /// A disclosure chevron's turn in radians (a quarter turn open), when `e` is one.
 pub fn turn(e: EntityView<'_>) -> Option<f32> {
-    e.has(Disclose::id())
-        .then(|| e.try_cloned::<&Fold>().map_or(0.0, |f| f.0.x) * core::f32::consts::FRAC_PI_2)
+    e.has(Disclose::id()).then(|| e.try_cloned::<&Fold>().map_or(0.0, |f| f.0.x) * core::f32::consts::FRAC_PI_2)
 }
 
 /// Mark `part` shown only while `row` is hovered, unless `keep`.
@@ -363,8 +367,7 @@ pub fn kind_mark(w: WorldRef<'_>, part: EntityView<'_>, kind: &str) {
     match pre.and_then(|p| p.try_cloned::<&Mark>()) {
         Some(m) => show_mark(part, m),
         None => {
-            let icon =
-                pre.and_then(|p| p.try_cloned::<&Icon>()).filter(|i| !i.glyph.as_str().is_empty());
+            let icon = pre.and_then(|p| p.try_cloned::<&Icon>()).filter(|i| !i.glyph.as_str().is_empty());
             show_glyph(part, icon.as_ref().map_or(kind_icon(kind), |i| i.glyph.as_str()));
         }
     }

@@ -14,15 +14,13 @@
 //!
 //! Zero `unsafe`, zero `<A: Allocator>`, zero ambient I/O.
 
-use blaze_own::cap::{self, BTreeMap, BTreeSet};
 use blaze_own::Alloc;
+use blaze_own::cap::{self, BTreeMap, BTreeSet};
 
 use super::column::scalar_bytes;
 use super::error::EcsError;
 use super::guarded::{dismiss, guard};
-use super::id::{
-    Builtins, ComponentId, Entity, Id, OnInstantiate, Parent, u32_to_usize, usize_to_u32,
-};
+use super::id::{Builtins, ComponentId, Entity, Id, OnInstantiate, Parent, u32_to_usize, usize_to_u32};
 use super::world::World;
 
 /// Binary snapshot format magic header (`BECS0001`).
@@ -35,33 +33,10 @@ const BUILTIN_FLAG: u32 = 0x8000_0000;
 
 fn builtin_list(b: Builtins) -> [Entity; 27] {
     [
-        b.child_of,
-        b.is_a,
-        b.prefab,
-        b.wildcard,
-        b.any,
-        b.exclusive,
-        b.transitive,
-        b.symmetric,
-        b.on_delete_cascade,
-        b.dont_fragment,
-        b.ordered_children,
-        b.traversable,
-        b.acyclic,
-        b.slot_of,
-        b.sparse,
-        b.can_toggle,
-        b.one_of,
-        b.union_rel,
-        b.with_trait,
-        b.on_delete_target,
-        b.remove_policy,
-        b.delete_policy,
-        b.panic_policy,
-        b.on_instantiate,
-        b.inst_copy,
-        b.inst_inherit,
-        b.inst_dont_inherit,
+        b.child_of, b.is_a, b.prefab, b.wildcard, b.any, b.exclusive, b.transitive, b.symmetric, b.on_delete_cascade,
+        b.dont_fragment, b.ordered_children, b.traversable, b.acyclic, b.slot_of, b.sparse, b.can_toggle, b.one_of,
+        b.union_rel, b.with_trait, b.on_delete_target, b.remove_policy, b.delete_policy, b.panic_policy,
+        b.on_instantiate, b.inst_copy, b.inst_inherit, b.inst_dont_inherit,
     ]
 }
 
@@ -78,26 +53,16 @@ fn encode_entity_ref(
     user_map.get(&entity).copied().ok_or(EcsError::InvalidSnapshot { reason: "unmapped entity reference" })
 }
 
-fn decode_entity_ref(
-    code: u32,
-    builtins: &[Entity; 27],
-    user_entities: &[Entity],
-) -> Result<Entity, EcsError> {
+fn decode_entity_ref(code: u32, builtins: &[Entity; 27], user_entities: &[Entity]) -> Result<Entity, EcsError> {
     if code == 0 {
         return Err(EcsError::InvalidSnapshot { reason: "null entity reference" });
     }
     if (code & BUILTIN_FLAG) != 0 {
         let idx = u32_to_usize(code & !BUILTIN_FLAG);
-        return builtins
-            .get(idx)
-            .copied()
-            .ok_or(EcsError::InvalidSnapshot { reason: "unknown builtin entity index" });
+        return builtins.get(idx).copied().ok_or(EcsError::InvalidSnapshot { reason: "unknown builtin entity index" });
     }
     let idx = u32_to_usize(code.saturating_sub(1));
-    user_entities
-        .get(idx)
-        .copied()
-        .ok_or(EcsError::InvalidSnapshot { reason: "entity index out of bounds" })
+    user_entities.get(idx).copied().ok_or(EcsError::InvalidSnapshot { reason: "entity index out of bounds" })
 }
 
 // Entity reference, component, tick, enabled flag, and bounds in the section's payload blob.
@@ -124,12 +89,7 @@ impl BinWriter<'_> {
         self.u32(usize_to_u32(len).ok_or(EcsError::EntityCapacityExceeded)?)
     }
 
-    fn components(
-        &mut self,
-        world: &World<'_>,
-        records: &[ComponentRecord],
-        blob: &[u8],
-    ) -> Result<(), EcsError>
+    fn components(&mut self, world: &World<'_>, records: &[ComponentRecord], blob: &[u8]) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
         self.count(records.len())?;
         for &(ent_code, cid, tick, enabled, start, end) in records {
@@ -137,14 +97,15 @@ impl BinWriter<'_> {
             self.str(world.component_meta(cid).ok_or(EcsError::UnknownComponent(cid))?.name())?;
             self.u64(tick)?;
             self.u8(u8::from(enabled))?;
-            self.bytes(blob.get(start..end).ok_or(EcsError::InvalidSnapshot { reason: "payload range out of bounds" })?)?;
+            self.bytes(
+                blob.get(start..end).ok_or(EcsError::InvalidSnapshot { reason: "payload range out of bounds" })?,
+            )?;
         }
         Ok(())
     }
 
     fn bytes(&mut self, data: &[u8]) -> Result<(), EcsError> using alloc: Alloc<'_> {
-        let len = usize_to_u32(data.len())
-            .ok_or(EcsError::InvalidSnapshot { reason: "byte slice exceeds u32" })?;
+        let len = usize_to_u32(data.len()).ok_or(EcsError::InvalidSnapshot { reason: "byte slice exceeds u32" })?;
         self.u32(len)?;
         self.out.try_extend_from_slice(data).map_err(EcsError::Alloc)
     }
@@ -165,14 +126,9 @@ impl<'b> BinReader<'b> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'b [u8], EcsError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(EcsError::InvalidSnapshot { reason: "snapshot offset overflow" })?;
-        let slice = self
-            .buf
-            .get(self.pos..end)
-            .ok_or(EcsError::InvalidSnapshot { reason: "unexpected EOF in snapshot" })?;
+        let end = self.pos.checked_add(n).ok_or(EcsError::InvalidSnapshot { reason: "snapshot offset overflow" })?;
+        let slice =
+            self.buf.get(self.pos..end).ok_or(EcsError::InvalidSnapshot { reason: "unexpected EOF in snapshot" })?;
         self.pos = end;
         Ok(slice)
     }
@@ -215,8 +171,7 @@ impl<'b> BinReader<'b> {
 }
 
 /// Serialize `world` into a deterministic self-contained binary snapshot.
-pub(crate) fn save_world_snapshot(world: &World<'_>) -> Result<cap::Vec<u8>, EcsError>
-using alloc: Alloc<'_> {
+pub(crate) fn save_world_snapshot(world: &World<'_>) -> Result<cap::Vec<u8>, EcsError> using alloc: Alloc<'_> {
     let builtins = builtin_list(world.builtins());
     let mut user_entities = guard(cap::Vec::<Entity>::new(), alloc);
     let mut user_map = guard(BTreeMap::<Entity, u32>::new(), alloc);
@@ -294,7 +249,9 @@ using alloc: Alloc<'_> {
                     }
                     payload.0.clear();
                     if !col_entry.col.encode_row(table.id(), row, col_entry.id, &mut payload.0)? {
-                        return Err(EcsError::InvalidSnapshot { reason: "component lacks a snapshot codec or reflection" });
+                        return Err(EcsError::InvalidSnapshot {
+                            reason: "component lacks a snapshot codec or reflection",
+                        });
                     }
                     let start = dense_blob.0.len();
                     dense_blob.0.try_extend_from_slice(payload.0.as_slice())?;
@@ -337,14 +294,7 @@ using alloc: Alloc<'_> {
                 let end = sparse_blob.0.len();
                 sparse_records
                     .0
-                    .try_push((
-                        ent_code,
-                        cid,
-                        col.entity_changed_tick(ent),
-                        col.is_entity_enabled(ent),
-                        start,
-                        end,
-                    ))
+                    .try_push((ent_code, cid, col.entity_changed_tick(ent), col.is_entity_enabled(ent), start, end))
                     .map_err(|r| EcsError::Alloc(r.why))?;
             }
         }
@@ -361,10 +311,7 @@ using alloc: Alloc<'_> {
                 for &id in table.archetype() {
                     if let Id::Tag(tag) = id {
                         let tag_code = encode_entity_ref(tag, &builtins, &user_map.0)?;
-                        tag_records
-                            .0
-                            .try_push((ent_code, tag_code))
-                            .map_err(|r| EcsError::Alloc(r.why))?;
+                        tag_records.0.try_push((ent_code, tag_code)).map_err(|r| EcsError::Alloc(r.why))?;
                     }
                 }
             }
@@ -373,10 +320,7 @@ using alloc: Alloc<'_> {
             let tag_code = encode_entity_ref(tag, &builtins, &user_map.0)?;
             for &ent in set.as_slice() {
                 let ent_code = encode_entity_ref(ent, &builtins, &user_map.0)?;
-                tag_records
-                    .0
-                    .try_push((ent_code, tag_code))
-                    .map_err(|r| EcsError::Alloc(r.why))?;
+                tag_records.0.try_push((ent_code, tag_code)).map_err(|r| EcsError::Alloc(r.why))?;
             }
         }
         w.count(tag_records.0.len())?;
@@ -397,10 +341,7 @@ using alloc: Alloc<'_> {
                     if let Id::Pair(rel, tgt) = id {
                         let r_code = encode_entity_ref(rel, &builtins, &user_map.0)?;
                         let t_code = encode_entity_ref(tgt, &builtins, &user_map.0)?;
-                        pair_records
-                            .0
-                            .try_push((ent_code, r_code, t_code))
-                            .map_err(|r| EcsError::Alloc(r.why))?;
+                        pair_records.0.try_push((ent_code, r_code, t_code)).map_err(|r| EcsError::Alloc(r.why))?;
                     }
                 }
             }
@@ -414,18 +355,12 @@ using alloc: Alloc<'_> {
             let r_code = encode_entity_ref(rel, &builtins, &user_map.0)?;
             for &tgt in targets.as_slice() {
                 let t_code = encode_entity_ref(tgt, &builtins, &user_map.0)?;
-                pair_records
-                    .0
-                    .try_push((ent_code, r_code, t_code))
-                    .map_err(|r| EcsError::Alloc(r.why))?;
+                pair_records.0.try_push((ent_code, r_code, t_code)).map_err(|r| EcsError::Alloc(r.why))?;
             }
         }
         // Sort `ChildOf` pairs first so `OneOf` target-parent constraints validate cleanly on restore!
         let child_of_code = encode_entity_ref(world.child_of(), &builtins, &user_map.0)?;
-        pair_records
-            .0
-            .as_mut_slice()
-            .sort_unstable_by_key(|&(e, r, t)| (r != child_of_code, r, e, t));
+        pair_records.0.as_mut_slice().sort_unstable_by_key(|&(e, r, t)| (r != child_of_code, r, e, t));
         w.count(pair_records.0.len())?;
         for &(e_code, r_code, t_code) in pair_records.0.as_slice() {
             w.u32(e_code)?;
@@ -440,10 +375,7 @@ using alloc: Alloc<'_> {
                 let c_code = encode_entity_ref(ent, &builtins, &user_map.0)?;
                 let p_code = encode_entity_ref(parent, &builtins, &user_map.0)?;
                 let depth = world.parent_depth_of(ent)?;
-                parent_links
-                    .0
-                    .try_push((depth, c_code, p_code))
-                    .map_err(|r| EcsError::Alloc(r.why))?;
+                parent_links.0.try_push((depth, c_code, p_code)).map_err(|r| EcsError::Alloc(r.why))?;
             }
         }
         parent_links.0.as_mut_slice().sort_unstable_by_key(|&(d, c, _)| (d, c));
@@ -454,8 +386,7 @@ using alloc: Alloc<'_> {
         }
 
         // Section 8: Data-bearing `(Component, Target)` pairs.
-        let mut dp_records =
-            guard(cap::Vec::<(u32, ComponentId, u32, u64, bool, usize, usize)>::new(), alloc);
+        let mut dp_records = guard(cap::Vec::<(u32, ComponentId, u32, u64, bool, usize, usize)>::new(), alloc);
         let mut dp_blob = guard(cap::Vec::<u8>::new(), alloc);
         for (&(cid, tgt), col) in world.pair_data_entries() {
             let tgt_code = encode_entity_ref(tgt, &builtins, &user_map.0)?;
@@ -493,7 +424,13 @@ using alloc: Alloc<'_> {
             w.u32(t_code)?;
             w.u64(tick)?;
             w.u8(u8::from(enabled))?;
-            w.bytes(dp_blob.0.as_slice().get(start..end).ok_or(EcsError::InvalidSnapshot { reason: "payload range out of bounds" })?)?;
+            w.bytes(
+                dp_blob
+                    .0
+                    .as_slice()
+                    .get(start..end)
+                    .ok_or(EcsError::InvalidSnapshot { reason: "payload range out of bounds" })?,
+            )?;
         }
         if scoped {
             w.count(world.one_of_scopes().count())?;
@@ -509,10 +446,7 @@ using alloc: Alloc<'_> {
 
 /// Restore snapshot bytes into `world` (which must already have the serialized component types
 /// registered with codecs or reflection). The caller owns the unpublished staging world.
-pub(crate) fn restore_world_snapshot<'a>(
-    world: &mut World<'a>,
-    bytes: &[u8],
-) -> Result<(), EcsError>
+pub(crate) fn restore_world_snapshot<'a>(world: &mut World<'a>, bytes: &[u8]) -> Result<(), EcsError>
 using alloc: Alloc<'a> {
     let mut r = BinReader::new(bytes);
     let magic = r.take(8)?;
@@ -554,8 +488,7 @@ using alloc: Alloc<'a> {
                 return Err(EcsError::InvalidSnapshot { reason: "incompatible component traits" });
             }
         }
-        let old = traits.0.try_insert(name, (cid, policy, sparse, toggle))
-            .map_err(|e| EcsError::Alloc(e.why))?;
+        let old = traits.0.try_insert(name, (cid, policy, sparse, toggle)).map_err(|e| EcsError::Alloc(e.why))?;
         if old.is_some() {
             return Err(EcsError::InvalidSnapshot { reason: "duplicate component metadata" });
         }
@@ -563,9 +496,7 @@ using alloc: Alloc<'a> {
 
     // Each entity consumes at least a name flag. Never reserve from an unchecked count.
     let count = r.u32()?;
-    if count >= BUILTIN_FLAG
-        || bytes.get(r.pos..).is_none_or(|rest| u32_to_usize(count) > rest.len())
-    {
+    if count >= BUILTIN_FLAG || bytes.get(r.pos..).is_none_or(|rest| u32_to_usize(count) > rest.len()) {
         return Err(EcsError::InvalidSnapshot { reason: "invalid entity count" });
     }
     let mut names = guard(cap::Vec::new(), alloc);
@@ -612,9 +543,10 @@ using alloc: Alloc<'a> {
                         return Err(EcsError::InvalidSnapshot { reason: "unknown snapshot component" });
                     };
                     let target = if section == 8 { Some(check(r.u32()?, true)?) } else { None };
-                    if target.is_none() && (sparse != (section == 4)
-                        || Some(cid) == world.component_id::<Parent>()
-                        || Some(cid) == world.component_id::<super::id::ParentDepth>())
+                    if target.is_none()
+                        && (sparse != (section == 4)
+                            || Some(cid) == world.component_id::<Parent>()
+                            || Some(cid) == world.component_id::<super::id::ParentDepth>())
                     {
                         return Err(EcsError::InvalidSnapshot { reason: "wrong component section" });
                     }
@@ -638,7 +570,8 @@ using alloc: Alloc<'a> {
                     let p = check(r.u32()?, false)?;
                     // A parent must precede all its children in section 7. A node
                     // already seen as a parent cannot acquire a parent later.
-                    if e == p || has_children.0.contains(&e)
+                    if e == p
+                        || has_children.0.contains(&e)
                         || !parents.0.try_insert(e).map_err(|err| EcsError::Alloc(err.why))?
                     {
                         return Err(EcsError::InvalidSnapshot { reason: "invalid parent order or cycle" });
@@ -715,8 +648,7 @@ fn replay_relations<'a>(
     users: &[Entity],
     records: &[Record<'_>],
     scopes: &BTreeMap<u32, u32>,
-) -> Result<(), EcsError>
-using alloc: Alloc<'a> {
+) -> Result<(), EcsError> using alloc: Alloc<'a> {
     let ids = builtin_list(dst.builtins());
     let decode = |code| decode_entity_ref(code, &ids, users);
     for record in records {

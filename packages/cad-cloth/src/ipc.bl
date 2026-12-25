@@ -126,7 +126,13 @@ pub(crate) fn triangle_hit(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestTriangl
                     1 => [0.0, 1.0 - t, t],
                     _ => [t, 0.0, 1.0 - t],
                 };
-                let region = if t == 0.0 { from } else if t == 1.0 { to } else { region };
+                let region = if t == 0.0 {
+                    from
+                } else if t == 1.0 {
+                    to
+                } else {
+                    region
+                };
                 best = ClosestTrianglePoint { point, bary, region };
                 best_d2 = d2;
             }
@@ -212,9 +218,7 @@ fn point_tri_dist2_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> f64 {
     if (b - a).cross(c - a) != 0.0 && ((e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)) {
         return 0.0;
     }
-    point_seg_dist2_2d(p, a, b)
-        .min(point_seg_dist2_2d(p, b, c))
-        .min(point_seg_dist2_2d(p, c, a))
+    point_seg_dist2_2d(p, a, b).min(point_seg_dist2_2d(p, b, c)).min(point_seg_dist2_2d(p, c, a))
 }
 
 /// Minimum squared distance between two 2D segments `(a0, b0)` and `(a1, b1)` (approximate check
@@ -296,16 +300,20 @@ pub fn project_ipc_barriers(
     if n_verts > crate::MAX_ELEMENTS || !adjacency.is_some_and(|n| n <= crate::MAX_ELEMENTS) {
         return Err(Mesh2DError::SizeOverflow);
     }
-    if mesh.weld_rep.len() != n_verts || mesh.inv_mass.len() != n_verts
-        || mesh.vert_panel.len() != n_verts || mesh.rest_uv_m.len() != n_verts
-        || mesh.tri_panel.len() != n_tris || (!prev_pos.is_empty() && prev_pos.len() != n_verts)
+    if mesh.weld_rep.len() != n_verts
+        || mesh.inv_mass.len() != n_verts
+        || mesh.vert_panel.len() != n_verts
+        || mesh.rest_uv_m.len() != n_verts
+        || mesh.tri_panel.len() != n_tris
+        || (!prev_pos.is_empty() && prev_pos.len() != n_verts)
         || mesh.triangles.iter().any(|tri| tri.iter().any(|&i| idx(i) >= n_verts))
         || mesh.internal_stitches.iter().any(|s| idx(s.host_vert) >= n_verts || idx(s.sub_vert) >= n_verts)
         || mesh.weld_rep.iter().any(|&r| mesh.weld_rep.get(idx(r)) != Some(&r))
     {
         return Err(Mesh2DError::InvalidInput { what: "IPC mesh topology" });
     }
-    if !opts.stiffness.is_finite() || !opts.max_step_fraction.is_finite()
+    if !opts.stiffness.is_finite()
+        || !opts.max_step_fraction.is_finite()
         || !mesh.pos.iter().chain(prev_pos.iter()).copied().all(contact_point_valid)
         || !mesh.rest_uv_m.iter().all(|p| p.x.abs() <= 1e60 && p.y.abs() <= 1e60)
         || !mesh.inv_mass.iter().all(|&w| (0.0..=1e60).contains(&w))
@@ -423,11 +431,10 @@ pub fn project_ipc_barriers(
                         if cell != key {
                             break;
                         }
-                        pair_budget = pair_budget.checked_sub(1)
+                        pair_budget = pair_budget
+                            .checked_sub(1)
                             .ok_or(Mesh2DError::InvalidInput { what: "IPC vertex pair budget" })?;
-                        if v != ra && v != rb && v != rc
-                            && !is_adj(v, ra) && !is_adj(v, rb) && !is_adj(v, rc)
-                        {
+                        if v != ra && v != rb && v != rc && !is_adj(v, ra) && !is_adj(v, rb) && !is_adj(v, rc) {
                             if vt_candidates.len() >= crate::MAX_ELEMENTS {
                                 return Err(Mesh2DError::SizeOverflow);
                             }
@@ -503,10 +510,7 @@ pub fn project_ipc_barriers(
             // of the initial separation (which also catches full sign-flip tunneling!).
             if signed_curr < min_allowed {
                 let delta = (min_allowed - signed_curr).min(d_hat * 0.45);
-                let w_denom = wv
-                    + wa * prev_a * prev_a
-                    + wb * prev_b * prev_b
-                    + wc * prev_c * prev_c;
+                let w_denom = wv + wa * prev_a * prev_a + wb * prev_b * prev_b + wc * prev_c * prev_c;
                 if w_denom > 1e-12 {
                     let s = delta / w_denom;
                     pv = pv + n_prev * (s * wv);
@@ -532,10 +536,7 @@ pub fn project_ipc_barriers(
             let newton_step = if h > 1e-12 { (-g) / h } else { d_hat - d_after };
             let push_dist = (newton_step * stiffness).min((d_hat - d_after) * 0.40).max(0.0);
             if push_dist > 1e-12 {
-                let w_denom = wv
-                    + wa * after_a * after_a
-                    + wb * after_b * after_b
-                    + wc * after_c * after_c;
+                let w_denom = wv + wa * after_a * after_a + wb * after_b * after_b + wc * after_c * after_c;
                 if w_denom > 1e-12 {
                     let s = push_dist / w_denom;
                     pv = pv + sep_dir * (s * wv);
@@ -587,11 +588,7 @@ pub fn project_ipc_barriers(
             continue;
         }
         let panel = at(&mesh.tri_panel, ti)?;
-        for ((r0, raw0), (r1, raw1)) in [
-            ((ra, ia), (rb, ib)),
-            ((rb, ib), (rc, ic)),
-            ((rc, ic), (ra, ia)),
-        ] {
+        for ((r0, raw0), (r1, raw1)) in [((ra, ia), (rb, ib)), ((rb, ib), (rc, ic)), ((rc, ic), (ra, ia))] {
             let (a, b, raw_a, raw_b) = if r0 < r1 { (r0, r1, raw0, raw1) } else { (r1, r0, raw1, raw0) };
             push(&mut raw_edges, WeldedEdge { a, b, raw_a, raw_b, panel })?;
         }
@@ -650,18 +647,24 @@ pub fn project_ipc_barriers(
         let cap = remaining.partition_point(|&(cell, _)| cell == key);
         let group = remaining.get(..cap).ok_or(Mesh2DError::InvalidTopology)?;
         remaining = remaining.get(cap..).ok_or(Mesh2DError::InvalidTopology)?;
-        let pairs = cap.checked_mul(cap.checked_sub(1).ok_or(Mesh2DError::InvalidTopology)?).map(|n| n / 2)
+        let pairs = cap
+            .checked_mul(cap.checked_sub(1).ok_or(Mesh2DError::InvalidTopology)?)
+            .map(|n| n / 2)
             .ok_or(Mesh2DError::InvalidInput { what: "IPC edge pair count" })?;
-        pair_budget = pair_budget.checked_sub(pairs)
-            .ok_or(Mesh2DError::InvalidInput { what: "IPC edge pair budget" })?;
+        pair_budget = pair_budget.checked_sub(pairs).ok_or(Mesh2DError::InvalidInput { what: "IPC edge pair budget" })?;
         let mut cells = group.iter();
         while let Some(&(_, e0)) = cells.next() {
             let ed0 = at(edges.as_slice(), idx(e0))?;
             for &(_, e1) in cells.clone() {
                 let ed1 = at(edges.as_slice(), idx(e1))?;
-                if ed0.a == ed1.a || ed0.a == ed1.b || ed0.b == ed1.a || ed0.b == ed1.b
-                    || is_adj(ed0.a, ed1.a) || is_adj(ed0.a, ed1.b)
-                    || is_adj(ed0.b, ed1.a) || is_adj(ed0.b, ed1.b)
+                if ed0.a == ed1.a
+                    || ed0.a == ed1.b
+                    || ed0.b == ed1.a
+                    || ed0.b == ed1.b
+                    || is_adj(ed0.a, ed1.a)
+                    || is_adj(ed0.a, ed1.b)
+                    || is_adj(ed0.b, ed1.a)
+                    || is_adj(ed0.b, ed1.b)
                 {
                     continue;
                 }
@@ -809,9 +812,5 @@ pub fn project_ipc_barriers(
         *at_mut(&mut mesh.pos, i)? = position;
     }
 
-    Ok(IpcStats {
-        vt_contacts,
-        ee_contacts,
-        min_dist_m: if min_dist.is_finite() { min_dist } else { d_hat },
-    })
+    Ok(IpcStats { vt_contacts, ee_contacts, min_dist_m: if min_dist.is_finite() { min_dist } else { d_hat } })
 }

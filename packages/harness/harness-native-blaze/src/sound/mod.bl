@@ -14,15 +14,8 @@ use crate::numeric::{to_f32, to_i16, to_u32, to_usize};
 
 /// Risset's bell: partial ratios, loudness and how long each rings.
 const BELL: [(f32, f32, f32); 9] = [
-    (0.56, 1.0, 1.0),
-    (0.92, 0.67, 0.9),
-    (1.19, 1.0, 0.65),
-    (1.71, 1.8, 0.55),
-    (2.0, 2.67, 0.33),
-    (2.74, 1.67, 0.35),
-    (3.0, 1.46, 0.25),
-    (3.76, 1.33, 0.2),
-    (4.07, 1.33, 0.15),
+    (0.56, 1.0, 1.0), (0.92, 0.67, 0.9), (1.19, 1.0, 0.65), (1.71, 1.8, 0.55), (2.0, 2.67, 0.33), (2.74, 1.67, 0.35),
+    (3.0, 1.46, 0.25), (3.76, 1.33, 0.2), (4.07, 1.33, 0.15),
 ];
 
 /// Level of the fire against the rest of the soundtrack.
@@ -100,14 +93,7 @@ impl Track {
 
     /// Adds `f(seconds since start)` for `dur` seconds from `t0`, placed by ear ([`binaural`]): it moves from `pan.0` to
     /// `pan.1` (-1 the frame's left edge, 1 its right) and sends `send` of itself to the reverb.
-    fn add(
-        &mut self,
-        t0: f32,
-        dur: f32,
-        pan: (f32, f32),
-        send: f32,
-        mut f: impl FnMut(f32, &mut Rng) -> f32,
-    ) {
+    fn add(&mut self, t0: f32, dur: f32, pan: (f32, f32), send: f32, mut f: impl FnMut(f32, &mut Rng) -> f32) {
         let (a, n) = (self.at(t0), self.at(dur));
         let n = n.min(self.dry.len().saturating_sub(a));
         let Some(feed) = self.send.get_mut(a..) else { return };
@@ -149,14 +135,7 @@ impl Track {
     }
 
     /// Filtered noise whose brightness follows `cutoff(progress)`.
-    fn whoosh(
-        &mut self,
-        t0: f32,
-        dur: f32,
-        amp: f32,
-        pan: (f32, f32),
-        cutoff: impl Fn(f32) -> f32,
-    ) {
+    fn whoosh(&mut self, t0: f32, dur: f32, amp: f32, pan: (f32, f32), cutoff: impl Fn(f32) -> f32) {
         let sr = self.sr;
         let mut low = 0.0f32;
         self.add(t0, dur, pan, 0.25, |t, rng| {
@@ -274,9 +253,8 @@ impl Track {
         let (catch, dur) = (f64::from(catch), f64::from(dur));
         let seed = to_u32(self.rng.next() * to_f32(u32::MAX));
         let taper = move |t: f64| 0.3 + 0.7 * (-(t - catch).max(0.0) / 0.8).exp();
-        let intensity = move |t: f64| {
-            (0.15 + 0.85 * (t / catch).min(1.0)) * taper(t) * ((dur - t) / 1.5).clamp(0.0, 1.0)
-        };
+        let intensity =
+            move |t: f64| (0.15 + 0.85 * (t / catch).min(1.0)) * taper(t) * ((dur - t) / 1.5).clamp(0.0, 1.0);
         let mut fire = fire::Fire::new(f64::from(self.sr), seed, catch, intensity);
         fire.flare(0.6);
         fire.gust(0.0, 0.5, 1.2);
@@ -308,9 +286,7 @@ impl Track {
             self.add(t0, 4.5, (pan, pan), 0.45, move |t, _| {
                 let env = (t / bloom).min(1.0).powi(2) * (-t * 0.75).exp();
                 a * env
-                    * ((TAU * f * t).sin()
-                        + 0.5 * (TAU * (f + detune) * t).sin()
-                        + 0.12 * (TAU * 2.0 * f * t).sin())
+                    * ((TAU * f * t).sin() + 0.5 * (TAU * (f + detune) * t).sin() + 0.12 * (TAU * 2.0 * f * t).sin())
             });
         }
         self.mallet(t0, 880.0, 0.09, 3.5, 0.0);
@@ -437,8 +413,7 @@ fn reverb(input: &[f32], sr: f32) -> Vec<[f32; 2]> {
     for (ch, spread) in [0, 23].into_iter().enumerate() {
         let mut combs: Vec<(Vec<f32>, usize, f32)> =
             COMBS.iter().map(|&n| (vec![0.0; len(n + spread)], 0, 0.0)).collect();
-        let mut passes: Vec<(Vec<f32>, usize)> =
-            ALLPASSES.iter().map(|&n| (vec![0.0; len(n + spread)], 0)).collect();
+        let mut passes: Vec<(Vec<f32>, usize)> = ALLPASSES.iter().map(|&n| (vec![0.0; len(n + spread)], 0)).collect();
         for (frame, &x) in out.iter_mut().zip(input) {
             let x = x * 0.015;
             let mut y = 0.0;
@@ -537,8 +512,7 @@ pub fn soundtrack(
     if !(1..=384_000).contains(&sr) || !seconds.is_finite() || len == 0 || len > MAX_MIX_FRAMES {
         return Vec::new();
     }
-    let mut tr =
-        Track { sr: rate, dry: vec![[0.0; 2]; len], send: vec![0.0; len], rng: rng.fork() };
+    let mut tr = Track { sr: rate, dry: vec![[0.0; 2]; len], send: vec![0.0; len], rng: rng.fork() };
     let exit = mark.and_then(|(_, e)| e);
     if let Some((start, _)) = mark {
         score(&mut tr, seconds, start, exit, glints);
@@ -550,8 +524,7 @@ pub fn soundtrack(
     if let Some(at) = exit {
         // The exit as anim plays it: its own track through the same room, at the soundtrack's scale.
         let n = to_usize(END * rate);
-        let mut ex =
-            Track { sr: rate, dry: vec![[0.0; 2]; n], send: vec![0.0; n], rng: rng.fork() };
+        let mut ex = Track { sr: rate, dry: vec![[0.0; 2]; n], send: vec![0.0; n], rng: rng.fork() };
         ex.burn_out(3.2);
         let wet = reverb(&ex.send, rate);
         let from = to_usize(at * rate);

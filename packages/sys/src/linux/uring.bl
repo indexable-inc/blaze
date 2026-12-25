@@ -12,9 +12,9 @@ use super::{
 use crate::{Errno, Fd, Timespec};
 
 pub use crate::linux_net_abi::{
-    IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, IORING_ZCRX_AREA_DMABUF,
-    OP_RECVMSG, OP_RECVMSG_MULTISHOT, OP_SENDMSG_ZC, OP_SEND_ZC, SOL_UDP, UDP_GRO, UDP_SEGMENT,
-    ZcrxAreaReg, ZcrxCqe, ZcrxIfqReg, ZcrxOffsets, ZcrxRqe,
+    IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, IORING_ZCRX_AREA_DMABUF, OP_RECVMSG,
+    OP_RECVMSG_MULTISHOT, OP_SEND_ZC, OP_SENDMSG_ZC, SOL_UDP, UDP_GRO, UDP_SEGMENT, ZcrxAreaReg, ZcrxCqe, ZcrxIfqReg,
+    ZcrxOffsets, ZcrxRqe,
 };
 
 #[doc(hidden)]
@@ -569,9 +569,7 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
         Register::UnregisterBuffers => (1, 0, 0),
         Register::Files(files) => (2, files.as_ptr().expose_provenance(), files.len()),
         Register::UnregisterFiles => (3, 0, 0),
-        Register::Files2(table) => {
-            (13, core::ptr::from_ref(table).expose_provenance(), size_of::<RsrcRegister>())
-        }
+        Register::Files2(table) => (13, core::ptr::from_ref(table).expose_provenance(), size_of::<RsrcRegister>()),
         Register::FilesUpdate2(update) => {
             expected_update = Some(raw::unsigned(update.nr));
             (14, core::ptr::from_ref(update).expose_provenance(), size_of::<RsrcUpdate2>())
@@ -592,9 +590,7 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
     // SAFETY: the matched opcode receives null, an exact live slice or a live ABI struct.
     // ZcrxIfq has an exclusive borrow for writeback. The caller guarantees validity and
     // synchronization of nested pointers and registered pages after this call.
-    let result = raw::check(unsafe {
-        raw::syscall4(nr::IO_URING_REGISTER, arg(ring), opcode, pointer, count)
-    })?;
+    let result = raw::check(unsafe { raw::syscall4(nr::IO_URING_REGISTER, arg(ring), opcode, pointer, count) })?;
     if let Some(expected) = expected_update {
         if result != expected {
             return Err(Errno::Io);
@@ -609,10 +605,9 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::{
-        BufReg, ETIME, EnterFlags, Errno, FileIndexRange, MEM_REGION_REG_WAIT_ARG, MEM_REGION_TYPE_USER,
-        MemRegionReg, REG_WAIT_TS, RSRC_REGISTER_SPARSE, RegWait, RegionDesc, Register, RsrcRegister,
-        RsrcUpdate2, SetupFlags, UringParams, io_uring_enter_reg_wait, io_uring_register,
-        io_uring_setup, probe_setup_null, raw,
+        BufReg, ETIME, EnterFlags, Errno, FileIndexRange, MEM_REGION_REG_WAIT_ARG, MEM_REGION_TYPE_USER, MemRegionReg,
+        REG_WAIT_TS, RSRC_REGISTER_SPARSE, RegWait, RegionDesc, Register, RsrcRegister, RsrcUpdate2, SetupFlags,
+        UringParams, io_uring_enter_reg_wait, io_uring_register, io_uring_setup, probe_setup_null, raw,
     };
 
     #[test]
@@ -664,10 +659,24 @@ mod tests {
                 Err(other) => panic!("FILE_ALLOC_RANGE: {other}"),
             }
             let fds = [ring.fd().raw()];
-            let set = RsrcUpdate2 { offset: 0, data: raw::wide(fds.as_ptr().expose_provenance()), nr: 1, ..RsrcUpdate2::default() };
-            assert_eq!(io_uring_register(ring.fd(), Register::FilesUpdate2(&set)), Err(Errno::BadF), "a ring's own file is refused");
+            let set = RsrcUpdate2 {
+                offset: 0,
+                data: raw::wide(fds.as_ptr().expose_provenance()),
+                nr: 1,
+                ..RsrcUpdate2::default()
+            };
+            assert_eq!(
+                io_uring_register(ring.fd(), Register::FilesUpdate2(&set)),
+                Err(Errno::BadF),
+                "a ring's own file is refused"
+            );
             let empty = [-1i32];
-            let clear = RsrcUpdate2 { offset: 0, data: raw::wide(empty.as_ptr().expose_provenance()), nr: 1, ..RsrcUpdate2::default() };
+            let clear = RsrcUpdate2 {
+                offset: 0,
+                data: raw::wide(empty.as_ptr().expose_provenance()),
+                nr: 1,
+                ..RsrcUpdate2::default()
+            };
             assert_eq!(io_uring_register(ring.fd(), Register::FilesUpdate2(&clear)), Ok(()));
             // Linux reports a positive prefix count when the second slot fails.
             let partial = [-1, ring.fd().raw()];
@@ -685,8 +694,8 @@ mod tests {
     #[blaze::may(panic, alloc)]
     fn a_registered_wait_region_ends_a_wait_at_its_time() {
         use super::super::mem::{MapFlags, Prot, mmap, munmap};
-        use crate::test_support::ok;
         use super::super::wait::{ClockId, clock_gettime};
+        use crate::test_support::ok;
         let flags = SetupFlags::R_DISABLED | SetupFlags::SINGLE_ISSUER | SetupFlags::DEFER_TASKRUN;
         let mut params = UringParams { flags: flags.bits(), ..UringParams::default() };
         let ring = match io_uring_setup(4, &mut params) {
@@ -699,12 +708,20 @@ mod tests {
         };
         const PAGE: usize = 1 << 16; // a whole number of pages on 4 KiB, 16 KiB and 64 KiB kernels
         // SAFETY: a new anonymous mapping the kernel places; nothing else uses it.
-        let region = ok(unsafe {
-            mmap(None, PAGE, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
-        });
+        let region =
+            ok(unsafe { mmap(None, PAGE, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) });
         // The kernel writes the descriptor back (its `mmap_offset`): a writable local.
-        let mut desc = RegionDesc { user_addr: raw::wide(region.as_ptr().expose_provenance()), size: raw::wide(PAGE), flags: MEM_REGION_TYPE_USER, ..RegionDesc::default() };
-        let reg = MemRegionReg { region_uptr: raw::wide(core::ptr::from_mut(&mut desc).expose_provenance()), flags: MEM_REGION_REG_WAIT_ARG, resv: [0; 2] };
+        let mut desc = RegionDesc {
+            user_addr: raw::wide(region.as_ptr().expose_provenance()),
+            size: raw::wide(PAGE),
+            flags: MEM_REGION_TYPE_USER,
+            ..RegionDesc::default()
+        };
+        let reg = MemRegionReg {
+            region_uptr: raw::wide(core::ptr::from_mut(&mut desc).expose_provenance()),
+            flags: MEM_REGION_REG_WAIT_ARG,
+            resv: [0; 2],
+        };
         // SAFETY: desc is an exclusive writable local. Its aligned whole-page region
         // stays mapped until after the ring is closed, below.
         match unsafe { io_uring_register(ring.fd(), Register::MemRegion(&reg)) } {
@@ -724,9 +741,8 @@ mod tests {
         // SAFETY: offset 0 of the registered region, a live, aligned, writable page.
         unsafe { region.cast::<RegWait>().write(RegWait { ts: past, flags: REG_WAIT_TS, ..RegWait::ZERO }) };
         // SAFETY: no submissions; the region's entry at 0 was written above.
-        let entered = unsafe {
-            io_uring_enter_reg_wait(ring.fd(), 0, 1, EnterFlags::GET_EVENTS | EnterFlags::ABS_TIMER, 0)
-        };
+        let entered =
+            unsafe { io_uring_enter_reg_wait(ring.fd(), 0, 1, EnterFlags::GET_EVENTS | EnterFlags::ABS_TIMER, 0) };
         assert_eq!(entered, Err(ETIME));
         drop(ring);
         // SAFETY: the ring that registered the region is closed; nothing uses the page.

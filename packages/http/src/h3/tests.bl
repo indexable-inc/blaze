@@ -13,13 +13,13 @@ use core::{
 };
 use std::time::Instant;
 
+use crate::{Scratch, must_err, must_ok, must_some};
 use blaze_own::{FixedVec, SharedAlloc, String, testing::heap};
 use blaze_quic::{DatagramEvent, EndpointConfig};
-use crate::{Scratch, must_err, must_ok, must_some};
 
 use super::{
-    ClientConfig, Closed, Direction, Endpoint, Event, Identity, SETTINGS_WAIT, ServerConfig,
-    SessionId, Step, StreamRef, Transport, Trust, config, frame,
+    ClientConfig, Closed, Direction, Endpoint, Event, Identity, SETTINGS_WAIT, ServerConfig, SessionId, Step,
+    StreamRef, Transport, Trust, config, frame,
 };
 
 mod requests;
@@ -120,14 +120,11 @@ struct Mute {
 impl Mute {
     fn new(_epoch: Instant, pin: [u8; 32]) -> Mute {
         let client = must_ok(
-            config::client(
-                &ClientConfig { trust: pinned(pin), transport: Transport::default() },
-                alloc(),
-            ),
+            config::client(&ClientConfig { trust: pinned(pin), transport: Transport::default() }, alloc()),
             "configure QUIC client",
-        ).quic;
-        let mut endpoint =
-            blaze_quic::Endpoint::new(EndpointConfig::default(), None, [0x42; 32], alloc());
+        )
+        .quic;
+        let mut endpoint = blaze_quic::Endpoint::new(EndpointConfig::default(), None, [0x42; 32], alloc());
         let now_unix_s = must_ok(crate::roots::wall_clock_unix_secs(), "read wall clock");
         let (handle, conn) = must_ok(
             endpoint.connect(Duration::ZERO, client, SERVER, "localhost", None, [0x43; 64], now_unix_s),
@@ -161,18 +158,13 @@ impl Peer for Mute {
     fn transmit_to(&mut self, server: &mut Endpoint<'_>) -> bool {
         let mut buf = blaze_quic::Buffer::new(alloc());
         let Some(transmit) = self.conn.poll_transmit(self.now, 1, &mut buf) else { return false };
-        let bytes = must_some(
-            buf.as_slice().get(..transmit.size),
-            "QUIC reported a datagram larger than its buffer",
-        );
+        let bytes = must_some(buf.as_slice().get(..transmit.size), "QUIC reported a datagram larger than its buffer");
         server.received(CLIENT, bytes);
         true
     }
 
     fn take(&mut self, from: SocketAddr, bytes: &[u8]) {
-        if let Some(DatagramEvent::ConnectionEvent(_, event)) =
-            self.endpoint.handle(self.now, from, bytes)
-        {
+        if let Some(DatagramEvent::ConnectionEvent(_, event)) = self.endpoint.handle(self.now, from, bytes) {
             self.conn.handle_event(event);
         }
         while let Some(event) = self.conn.poll_endpoint_events() {
@@ -243,8 +235,7 @@ impl<C: Peer> Pair<C> {
     fn run_until(&mut self, until: Duration) {
         self.pump();
         for _ in 0..MOST_STEPS {
-            let next =
-                [self.server.next_deadline(), self.client.deadline()].into_iter().flatten().min();
+            let next = [self.server.next_deadline(), self.client.deadline()].into_iter().flatten().min();
             match next {
                 Some(at) if at <= until => self.set(at.max(self.now)),
                 Some(_) | None => return self.set(until),
@@ -280,21 +271,18 @@ impl Pair<Endpoint<'static>> {
 
     /// A session the server accepted: its ID on each side.
     fn open(&mut self) -> (SessionId, SessionId) {
-        let client = must_ok(
-            self.client.connect(SERVER, URL, &[("origin", "https://ix.dev")]),
-            "connect session",
-        );
+        let client = must_ok(self.client.connect(SERVER, URL, &[("origin", "https://ix.dev")]), "connect session");
         self.settle();
         let server = self.server_events.as_slice().iter().find_map(|it| {
             let Event::SessionRequest { session, .. } = it else { return None };
             Some(*session)
         });
-        let server =
-            server.unwrap_or_else(|| panic!("no SessionRequest: {:?}", self.server_events));
+        let server = server.unwrap_or_else(|| panic!("no SessionRequest: {:?}", self.server_events));
         must_ok(self.server.accept(server), "accept session");
         self.settle();
         assert!(
-            self.client_events.as_slice()
+            self.client_events
+                .as_slice()
                 .iter()
                 .any(|it| matches!(it, Event::SessionOpened { session } if *session == client)),
             "{:?}",
@@ -364,9 +352,7 @@ fn settings_are_exchanged_and_the_connect_is_accepted() {
     // Each side read the other's SETTINGS: the ones wtransport sent, which Chrome takes.
     for (side, conn) in [("server", 0), ("client", 0)] {
         let endpoint = if side == "server" { &pair.server } else { &pair.client };
-        let settings = endpoint
-            .peer_settings(super::ConnId(conn))
-            .unwrap_or_else(|| panic!("{side} has no SETTINGS"));
+        let settings = endpoint.peer_settings(super::ConnId(conn)).unwrap_or_else(|| panic!("{side} has no SETTINGS"));
         assert_eq!(settings.serves_webtransport(), Ok(()), "{side}");
         assert_eq!(settings.webtransport_max_sessions, 1, "{side}");
         assert_eq!(settings.qpack_max_table_capacity, 0, "{side}");
@@ -380,32 +366,25 @@ fn settings_are_exchanged_and_the_connect_is_accepted() {
     must_ok(pair.server.accept(session), "accept session");
     pair.settle();
     assert!(
-        pair.client_events.as_slice()
+        pair.client_events
+            .as_slice()
             .iter()
             .any(|it| matches!(it, Event::SessionOpened { session } if *session == client))
     );
-    assert_eq!(
-        session.stream,
-        0,
-        "the session is the connection's first bidirectional stream"
-    );
+    assert_eq!(session.stream, 0, "the session is the connection's first bidirectional stream");
 }
 
 #[test]
 fn a_bidirectional_stream_is_echoed() {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
-    let stream = must_some(
-        must_ok(pair.client.open(client, Direction::Bi), "open stream"),
-        "the server allows streams",
-    );
+    let stream =
+        must_some(must_ok(pair.client.open(client, Direction::Bi), "open stream"), "the server allows streams");
     must_ok(pair.client.send(stream, b"ping"), "send stream data");
     must_ok(pair.client.finish(stream), "finish stream");
     pair.settle();
     assert!(
-        pair.client_events.as_slice()
-            .iter()
-            .any(|it| matches!(it, Event::StreamSent { stream: at } if *at == stream))
+        pair.client_events.as_slice().iter().any(|it| matches!(it, Event::StreamSent { stream: at } if *at == stream))
     );
 
     let at = opened(pair.server_events.as_slice(), server, Direction::Bi)
@@ -426,10 +405,8 @@ fn a_bidirectional_stream_is_echoed() {
 fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
-    let stream = must_some(
-        must_ok(pair.client.open(client, Direction::Uni), "open stream"),
-        "the server allows streams",
-    );
+    let stream =
+        must_some(must_ok(pair.client.open(client, Direction::Uni), "open stream"), "the server allows streams");
     must_ok(pair.client.send(stream, b"one way"), "send stream data");
     must_ok(pair.client.finish(stream), "finish stream");
     pair.settle();
@@ -442,10 +419,7 @@ fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
         "the peer's unidirectional stream takes no bytes"
     );
 
-    let back = must_some(
-        must_ok(pair.server.open(server, Direction::Uni), "open stream"),
-        "the client allows streams",
-    );
+    let back = must_some(must_ok(pair.server.open(server, Direction::Uni), "open stream"), "the client allows streams");
     must_ok(pair.server.send(back, b"one way"), "send stream data");
     must_ok(pair.server.finish(back), "finish stream");
     pair.settle();
@@ -459,10 +433,8 @@ fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
 fn writes_queue_behind_a_blocked_webtransport_send() {
     let mut pair = Pair::new();
     let (_, client) = pair.open();
-    let stream = must_some(
-        must_ok(pair.client.open(client, Direction::Uni), "open stream"),
-        "the server allows streams",
-    );
+    let stream =
+        must_some(must_ok(pair.client.open(client, Direction::Uni), "open stream"), "the server allows streams");
     // Exceed QUIC's 512 KiB send buffer without pumping the peer.
     let bytes = Scratch::from_iter_in(core::iter::repeat(0u8).take(513 << 10), alloc());
     must_ok(pair.client.send(stream, bytes.as_slice()), "send stream data");
@@ -492,11 +464,15 @@ fn clean_connection_close_before_connect_answer_fails_the_session() {
     pair.server.close_all(0, "");
     pair.set(pair.now);
     pair.settle();
-    assert!(pair.client_events.as_slice().iter().any(|it| matches!(
-        it,
-        Event::SessionClosed { session, closed: Closed::Failed(error) }
-            if *session == client && error.step == Step::Connect
-    )), "{:?}", pair.client_events);
+    assert!(
+        pair.client_events.as_slice().iter().any(|it| matches!(
+            it,
+            Event::SessionClosed { session, closed: Closed::Failed(error) }
+                if *session == client && error.step == Step::Connect
+        )),
+        "{:?}",
+        pair.client_events
+    );
 }
 
 #[test]
@@ -548,7 +524,8 @@ fn a_certificate_not_pinned_fails_the_handshake_naming_the_server() {
     let error = closed.unwrap_or_else(|| panic!("{:?}", pair.client_events));
     assert_eq!((error.peer, error.step), (Some(SERVER), Step::Handshake), "{error}");
     assert!(
-        blaze_own::text::format(alloc(), format_args!("{error}")).starts_with("the QUIC handshake with 127.0.0.1:4433: "),
+        blaze_own::text::format(alloc(), format_args!("{error}"))
+            .starts_with("the QUIC handshake with 127.0.0.1:4433: "),
         "{error}"
     );
 }
@@ -566,10 +543,7 @@ fn a_closed_session_tells_the_peer_its_code_and_reason() {
         })
     };
     let bye = String::from_str_in("bye", alloc());
-    assert_eq!(
-        closed(pair.client_events.as_slice(), client),
-        Some(Closed::ByPeer { code: 7, reason: bye.clone() })
-    );
+    assert_eq!(closed(pair.client_events.as_slice(), client), Some(Closed::ByPeer { code: 7, reason: bye.clone() }));
     assert_eq!(closed(pair.server_events.as_slice(), server), Some(Closed::Local { code: 7, reason: bye }));
     assert!(pair.client.open(client, Direction::Bi).is_err(), "a closed session opens no stream");
 
@@ -693,10 +667,8 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
     pair.server.plant(server.conn, plant);
-    let stream = must_some(
-        must_ok(pair.client.open(client, Direction::Bi), "open stream"),
-        "the server allows streams",
-    );
+    let stream =
+        must_some(must_ok(pair.client.open(client, Direction::Bi), "open stream"), "the server allows streams");
     must_ok(pair.client.send(stream, b"ask"), "send stream data");
     must_ok(pair.client.finish(stream), "finish stream");
     pair.settle();
@@ -706,10 +678,13 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
     pair.server_events.clear();
     pair.client_events.clear();
     // More than one packet's worth, so the FIN rides behind data that must come first.
-    let answer = Scratch::from_iter_in((0..5_000u32).map(|it| {
-        let [byte, ..] = it.to_le_bytes();
-        byte
-    }), alloc());
+    let answer = Scratch::from_iter_in(
+        (0..5_000u32).map(|it| {
+            let [byte, ..] = it.to_le_bytes();
+            byte
+        }),
+        alloc(),
+    );
     must_ok(pair.server.send(at, answer.as_slice()), "send stream data");
     must_ok(pair.server.finish(at), "finish stream");
     pair.drain();
@@ -725,19 +700,13 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
     for bytes in held.as_slice() {
         pair.client.received(SERVER, bytes);
     }
-    pair.client_events.try_extend_from_iter(core::iter::from_fn(|| pair.client.next_event()))
-        .map_err(shown)?;
+    pair.client_events.try_extend_from_iter(core::iter::from_fn(|| pair.client.next_event())).map_err(shown)?;
     if data_of(pair.client_events.as_slice(), stream) != answer || !finished(pair.client_events.as_slice(), stream) {
-        return Err(why(format_args!(
-            "the client did not read the whole answer and its FIN: {:?}",
-            pair.client_events
-        )));
+        return Err(why(format_args!("the client did not read the whole answer and its FIN: {:?}", pair.client_events)));
     }
     pair.drain();
     if acks_of(pair.server_events.as_slice(), at) > 0 {
-        return Err(why(format_args!(
-            "acknowledged before the client's acknowledgement reached the server"
-        )));
+        return Err(why(format_args!("acknowledged before the client's acknowledgement reached the server")));
     }
     // The client's packets go; the clock runs past its acknowledgement delay.
     let until = pair.now + Duration::from_secs(1);
@@ -750,13 +719,12 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
             pair.server_events
         )));
     }
-    let sent = pair.server_events.as_slice().iter().position(|it| matches!(it, Event::StreamSent { stream: s } if *s == at));
-    let acked = pair.server_events.as_slice().iter().position(|it| matches!(it, Event::StreamAcked { stream: s } if *s == at));
+    let sent =
+        pair.server_events.as_slice().iter().position(|it| matches!(it, Event::StreamSent { stream: s } if *s == at));
+    let acked =
+        pair.server_events.as_slice().iter().position(|it| matches!(it, Event::StreamAcked { stream: s } if *s == at));
     if sent.map_or(true, |sent| acked.is_some_and(|acked| acked < sent)) {
-        return Err(why(format_args!(
-            "StreamAcked came before StreamSent: {:?}",
-            pair.server_events
-        )));
+        return Err(why(format_args!("StreamAcked came before StreamSent: {:?}", pair.server_events)));
     }
     Ok(())
 }
@@ -774,9 +742,6 @@ fn a_stream_is_acknowledged_once_the_peer_has_its_fin_and_never_before() {
 /// `StreamSent`), the test above fails.
 #[test]
 fn the_oracle_catches_an_ack_told_at_sent() {
-    let failed = must_err(
-        an_answer_acknowledged(super::endpoint::Plant::AckedAtSent),
-        "premature ack must fail",
-    );
+    let failed = must_err(an_answer_acknowledged(super::endpoint::Plant::AckedAtSent), "premature ack must fail");
     assert!(failed.contains("before any byte of it left"), "{failed}");
 }

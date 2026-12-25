@@ -23,8 +23,8 @@
 mod publication;
 mod slot;
 mod snapshot;
-pub use snapshot::{Snapshot, WriteRefused};
 pub use slot::Slot;
+pub use snapshot::{Snapshot, WriteRefused};
 #[cfg(test)]
 mod tests;
 

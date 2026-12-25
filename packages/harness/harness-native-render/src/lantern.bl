@@ -8,7 +8,7 @@
 //! first message), its flame sinks and it fades: never there or gone in a frame. The host draws it at its calm rate while it is
 //! in view. In the light appearance it draws nothing: a lit lantern on paper is no light at all.
 use crate::draw::Draw;
-use crate::numeric::{to_f32, to_u32, to_u8, to_usize};
+use crate::numeric::{to_f32, to_u8, to_u32, to_usize};
 use crate::pack::ImageInst;
 use std::rc::Rc;
 
@@ -43,7 +43,8 @@ fn flame(step: u32) -> f32 {
 
 /// The lantern at flame level `f`: straight RGBA, clear where there is neither lantern nor light.
 fn render(f: f32) -> Vec<u8> {
-    const BAYER: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
+    const BAYER: [[f32; 4]; 4] =
+        [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
     let mut px = vec![0u8; W * H * 4]; // alloc: one small picture a step of the flame
     let (top, foot) = (to_usize(CY - RY), to_usize(CY + RY));
     for (y, (row, pattern)) in px.chunks_exact_mut(W * 4).zip(BAYER.iter().cycle()).enumerate() {
@@ -61,7 +62,14 @@ fn render(f: f32) -> Vec<u8> {
             if cord {
                 put([58.0, 52.0, 48.0], 1.0);
             } else if cap {
-                put(if dx.abs() > 5.0 || y + 3 == top || y == foot + 3 { [34.0, 28.0, 26.0] } else { [58.0, 46.0, 40.0] }, 1.0);
+                put(
+                    if dx.abs() > 5.0 || y + 3 == top || y == foot + 3 {
+                        [34.0, 28.0, 26.0]
+                    } else {
+                        [58.0, 46.0, 40.0]
+                    },
+                    1.0,
+                );
             } else if tassel {
                 put(if y > foot + 8 { [150.0, 44.0, 40.0] } else { [186.0, 60.0, 50.0] }, 1.0);
             } else if body <= 1.0 {
@@ -75,7 +83,8 @@ fn render(f: f32) -> Vec<u8> {
                 let d = ((dx / (RX + 20.0)).powi(2) + (dy / (RY + 20.0)).powi(2)).sqrt();
                 let halo = ((1.0 - d).max(0.0).powf(1.6) * f * 4.6 + dither - 0.25).floor().clamp(0.0, 4.0) / 4.0 * 0.3;
                 let (gx, gy) = (dx / 27.0, (to_f32(y) + 0.5 - (to_f32(H) - 6.0)) / 4.6);
-                let pool = ((1.0 - (gx * gx + gy * gy)).max(0.0) * f * 3.4 + dither - 0.3).floor().clamp(0.0, 3.0) / 3.0 * 0.3;
+                let pool =
+                    ((1.0 - (gx * gx + gy * gy)).max(0.0) * f * 3.4 + dither - 0.3).floor().clamp(0.0, 3.0) / 3.0 * 0.3;
                 let a = halo.max(pool);
                 if a > 0.0 {
                     put([255.0, 176.0, 92.0], a);
@@ -134,7 +143,11 @@ impl Lanterns {
         // How high the flame stands (1: lit) and how much of the lantern shows.
         // Lighting, the flame catches: up past full (a flare) two thirds of the way in, then down to steady.
         let catching = |k: f32| if k < 0.66 { k / 0.66 * 1.3 } else { 1.3 - 0.3 * ((k - 0.66) / 0.34).min(1.0) };
-        let (stand, show) = if on { (catching((since / LIGHT).min(1.0)), (since / (LIGHT * 0.5)).min(1.0)) } else { ((1.0 - since / (OUT - GONE)).max(0.0), ((OUT - since) / GONE).clamp(0.0, 1.0)) };
+        let (stand, show) = if on {
+            (catching((since / LIGHT).min(1.0)), (since / (LIGHT * 0.5)).min(1.0))
+        } else {
+            ((1.0 - since / (OUT - GONE)).max(0.0), ((OUT - since) / GONE).clamp(0.0, 1.0))
+        };
         if show <= 0.0 {
             return;
         }
@@ -152,7 +165,17 @@ impl Lanterns {
         self.live = true;
         let snap = |v: f32| (v * sc).round() / sc;
         let at = [snap(x + (width - w) * 0.5), snap(y + (height - h) * 0.42), w, h];
-        d.image(ImageInst { rect: at, size: [to_f32(W), to_f32(H), alpha * show, 0.0], clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr: [0.0; 4] }, texels);
+        d.image(
+            ImageInst {
+                rect: at,
+                size: [to_f32(W), to_f32(H), alpha * show, 0.0],
+                clip: [0.0; 4],
+                clipx: [0.0; 4],
+                light: [0.0; 4],
+                hdr: [0.0; 4],
+            },
+            texels,
+        );
     }
 
     /// After a frame: whether a lantern was painted in it (the host keeps drawing, at its calm rate). With none
@@ -175,7 +198,9 @@ mod tests {
     #[test]
     fn the_lantern_is_lit_and_flickers() {
         let (full, low) = (render(1.0), render(0.75));
-        let at = |p: &[u8], x: usize, y: usize| [p[(y * W + x) * 4], p[(y * W + x) * 4 + 1], p[(y * W + x) * 4 + 2], p[(y * W + x) * 4 + 3]];
+        let at = |p: &[u8], x: usize, y: usize| {
+            [p[(y * W + x) * 4], p[(y * W + x) * 4 + 1], p[(y * W + x) * 4 + 2], p[(y * W + x) * 4 + 3]]
+        };
         assert_eq!(at(&full, 0, 0)[3], 0, "the corner is not clear");
         let mid = at(&full, to_usize(CX), to_usize(CY));
         assert!(mid[3] == 255 && mid[0] > 230 && mid[0] > mid[2], "the paper's middle is {mid:?}");
@@ -185,7 +210,10 @@ mod tests {
         assert!([0, 1, 2, 50].map(flame).iter().all(|f| (0.7..=1.0).contains(f)));
         // Put out, the flame is gone: no light round it, the paper dark.
         let out = render(0.0);
-        assert!(out.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count() < 40, "light round a lantern that is out");
+        assert!(
+            out.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count() < 40,
+            "light round a lantern that is out"
+        );
         assert!(at(&out, to_usize(CX), to_usize(CY))[0] < 200);
     }
 }

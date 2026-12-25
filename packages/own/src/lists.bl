@@ -27,7 +27,9 @@ impl<'a, T> Iterator for Iter<'a, T> {
     fn next(&mut self) -> Option<&'a [T]> {
         let (&end, rest) = self.ends.split_first()?;
         let end_usize = end.widen_to::<usize>();
-        let row = self.items.get(self.start..end_usize)
+        let row = self
+            .items
+            .get(self.start..end_usize)
             .unwrap_or_else(|| crate::vec::out_of_bounds("Lists row", end_usize, self.items.len()));
         self.ends = rest;
         self.start = end_usize;
@@ -45,8 +47,8 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
         let (&end, rest) = self.ends.split_last()?;
         let start = rest.last().map_or(self.start, |prev| prev.widen_to::<usize>());
         let end = end.widen_to::<usize>();
-        let row = self.items.get(start..end)
-            .unwrap_or_else(|| crate::vec::out_of_bounds("Lists row", end, self.items.len()));
+        let row =
+            self.items.get(start..end).unwrap_or_else(|| crate::vec::out_of_bounds("Lists row", end, self.items.len()));
         self.ends = rest;
         Some(row)
     }

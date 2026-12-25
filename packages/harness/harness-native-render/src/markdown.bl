@@ -60,7 +60,14 @@ impl InlineMath {
         let em = self.em(size, look);
         let s = &self.set;
         let pad = if self.display { look.display_pad } else { look.inline_pad };
-        Hole { start: self.at, end: self.at.saturating_add(1), width: s.width * em, ascent: s.height * em, descent: s.depth * em, pad }
+        Hole {
+            start: self.at,
+            end: self.at.saturating_add(1),
+            width: s.width * em,
+            ascent: s.height * em,
+            descent: s.depth * em,
+            pad,
+        }
     }
 }
 
@@ -160,11 +167,21 @@ impl Inline {
     /// ([`InlineMath::hole`]).
     #[must_use]
     pub fn holes(&self, size: f32, look: &MathLook) -> Vec<Hole> {
-        let hole = |at: usize, em: f32| Hole { start: at, end: at.saturating_add(1), width: size * em, ascent: 0.0, descent: 0.0, pad: 0.0 };
+        let hole = |at: usize, em: f32| Hole {
+            start: at,
+            end: at.saturating_add(1),
+            width: size * em,
+            ascent: 0.0,
+            descent: 0.0,
+            pad: 0.0,
+        };
         let mut out: Vec<Hole> = self
             .tags
             .iter()
-            .flat_map(|t| core::iter::once(hole(t.start, if t.tag.plain { 0.0 } else { REF_ICON_EM })).chain(t.mark().map(|m| hole(m, MARK_EM))))
+            .flat_map(|t| {
+                core::iter::once(hole(t.start, if t.tag.plain { 0.0 } else { REF_ICON_EM }))
+                    .chain(t.mark().map(|m| hole(m, MARK_EM)))
+            })
             .chain(self.math.iter().map(|f| f.hole(size, look)))
             .collect();
         out.sort_by_key(|h| h.start);
@@ -237,7 +254,10 @@ fn dollar_close(chars: &[char], i: usize) -> Option<usize> {
             }
             '\n' if blank_after(chars, j) => return None,
             '`' if code_span(chars, j).is_some() => return None,
-            '$' => return (!chars.get(j - 1)?.is_whitespace() && !chars.get(j + 1).is_some_and(char::is_ascii_digit)).then_some(j),
+            '$' => {
+                return (!chars.get(j - 1)?.is_whitespace() && !chars.get(j + 1).is_some_and(char::is_ascii_digit))
+                    .then_some(j)
+            }
             _ => {}
         }
         bytes += chars.get(j).map_or(0, |c| c.len_utf8());
@@ -416,7 +436,11 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
                 let opens = !space(after) && (c == '*' || !word(before));
                 let closes = !space(before) && (c == '*' || !word(after));
                 let mut used = 0;
-                let take = |want: usize, slot: &mut Option<usize>, kind: u8, spans: &mut Vec<(usize, usize, u8)>, used: &mut usize| {
+                let take = |want: usize,
+                            slot: &mut Option<usize>,
+                            kind: u8,
+                            spans: &mut Vec<(usize, usize, u8)>,
+                            used: &mut usize| {
                     if n - *used < want {
                         return;
                     }
@@ -523,7 +547,8 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
     // Each face has only one open slot. Toggle its bit at each edge, including coincident edges.
     let mut edges: Vec<(usize, u8)> = spans.iter().flat_map(|&(a, b, k)| [(a, k), (b, k)]).collect();
     edges.sort_unstable();
-    let mut chips: Vec<(usize, usize)> = out.code.iter().copied().chain(out.tags.iter().map(|t| (t.start, t.end))).collect();
+    let mut chips: Vec<(usize, usize)> =
+        out.code.iter().copied().chain(out.tags.iter().map(|t| (t.start, t.end))).collect();
     chips.sort_unstable();
     let mut first = 0usize;
     let mut k = 0u8;
@@ -671,7 +696,8 @@ fn link(chars: &[char], i: usize) -> Option<(&[char], &[char], usize)> {
 /// letter; no space, `<` or `>` in it), a link to itself, or `<someone@host>`, a `mailto:` link. Its words (the address,
 /// without the brackets), where it goes and where it ends.
 fn autolink(chars: &[char], i: usize) -> Option<(&[char], String, usize)> {
-    let end = i + 1 + chars.get(i + 1..)?.iter().position(|&t| t == '>' || t == '<' || t.is_whitespace() || t.is_control())?;
+    let end =
+        i + 1 + chars.get(i + 1..)?.iter().position(|&t| t == '>' || t == '<' || t.is_whitespace() || t.is_control())?;
     if chars.get(end) != Some(&'>') || end == i + 1 {
         return None;
     }
@@ -687,10 +713,13 @@ fn autolink(chars: &[char], i: usize) -> Option<(&[char], String, usize)> {
     }
     let at = inner.iter().position(|&t| t == '@')?;
     let (local, host) = (inner.get(..at)?, inner.get(at + 1..)?);
-    let local_ok = !local.is_empty() && local.iter().all(|&t| t.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_`{|}~-".contains(t));
+    let local_ok =
+        !local.is_empty() && local.iter().all(|&t| t.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_`{|}~-".contains(t));
     let label_ok = |l: &[char]| {
-        (1..=63).contains(&l.len()) && l.iter().all(|&t| t.is_ascii_alphanumeric() || t == '-')
-            && l.first() != Some(&'-') && l.last() != Some(&'-')
+        (1..=63).contains(&l.len())
+            && l.iter().all(|&t| t.is_ascii_alphanumeric() || t == '-')
+            && l.first() != Some(&'-')
+            && l.last() != Some(&'-')
     };
     let host_ok = !host.is_empty() && host.split(|&t| t == '.').all(label_ok);
     (local_ok && host_ok).then(|| (inner, format!("mailto:{address}"), end + 1))
@@ -701,7 +730,10 @@ fn autolink(chars: &[char], i: usize) -> Option<(&[char], String, usize)> {
 /// it, and no `_` in its last two labels), then anything up to white space or `<`, less trailing punctuation (`?!.,:*_~'"`,
 /// a `)` it does not balance, an entity's `&name;`). Returns the visible text and target (`http://` before a `www.`).
 fn bare_url(chars: &[char], i: usize) -> Option<(&[char], String)> {
-    if i.checked_sub(1).and_then(|k| chars.get(k)).is_some_and(|&c| !c.is_whitespace() && !matches!(c, '*' | '_' | '~' | '(')) {
+    if i.checked_sub(1)
+        .and_then(|k| chars.get(k))
+        .is_some_and(|&c| !c.is_whitespace() && !matches!(c, '*' | '_' | '~' | '('))
+    {
         return None;
     }
     let starts = |s: &str| s.chars().enumerate().all(|(k, c)| chars.get(i + k) == Some(&c));
@@ -714,7 +746,8 @@ fn bare_url(chars: &[char], i: usize) -> Option<(&[char], String)> {
     } else {
         return None;
     };
-    let domain_end = domain_at + chars.get(domain_at..)?.iter().take_while(|&&t| t.is_alphanumeric() || matches!(t, '-' | '_' | '.')).count();
+    let domain_end = domain_at
+        + chars.get(domain_at..)?.iter().take_while(|&&t| t.is_alphanumeric() || matches!(t, '-' | '_' | '.')).count();
     let domain = chars.get(domain_at..domain_end)?;
     let labels: Vec<&[char]> = domain.split(|&t| t == '.').filter(|l| !l.is_empty()).collect();
     // `www.` and at least one label after it; a scheme's domain may be one label (localhost).
@@ -915,7 +948,8 @@ mod tests {
         let m = inline("$a_1*b_2$ and **bold**");
         assert_eq!(maths(&m), [("$a_1*b_2$", false)]);
         let units: Vec<u16> = m.text.encode_utf16().collect();
-        let faces: Vec<(String, Face)> = m.runs.iter().map(|r| (String::from_utf16_lossy(&units[r.start..r.end]), r.face)).collect();
+        let faces: Vec<(String, Face)> =
+            m.runs.iter().map(|r| (String::from_utf16_lossy(&units[r.start..r.end]), r.face)).collect();
         assert_eq!(faces, [("bold".to_owned(), Face::Bold)], "no emphasis was made of it");
         let m = inline("`$x$` then");
         assert!(m.math.is_empty() && m.text == "$x$ then", "{m:?}");
@@ -929,11 +963,24 @@ mod tests {
     /// and a backslash escapes either.
     #[test]
     fn currency_is_not_math() {
-        for text in ["It costs $5 and $10 today.", "From $5 to $10.", "$ 5 and 6 $", "a $x$5 b", "It was \\$5 and \\$6", "just a $ sign", "$$ never closed", "\\( never closed"] {
+        for text in [
+            "It costs $5 and $10 today.",
+            "From $5 to $10.",
+            "$ 5 and 6 $",
+            "a $x$5 b",
+            "It was \\$5 and \\$6",
+            "just a $ sign",
+            "$$ never closed",
+            "\\( never closed",
+        ] {
             assert!(inline(text).math.is_empty(), "{text:?} is not math: {:?}", inline(text).math);
         }
         assert_eq!(inline("It was \\$5 and \\$6").text, "It was $5 and $6", "an escaped dollar is a dollar");
-        assert_eq!(maths(&inline("costs $5 and $10, so $x+1$ more")), [("$x+1$", false)], "a price before real math does not swallow it");
+        assert_eq!(
+            maths(&inline("costs $5 and $10, so $x+1$ more")),
+            [("$x+1$", false)],
+            "a price before real math does not swallow it"
+        );
         assert_eq!(maths(&inline("$5 or $x$")), [("$x$", false)]);
         let long = format!("${}$", "x".repeat(MATH_MAX + 1));
         assert!(inline(&long).math.is_empty(), "past the cap it is words");
@@ -952,7 +999,8 @@ mod tests {
     /// displayed one at the display scale; the holes come in order with the components'.
     #[test]
     fn a_formulas_hole_is_its_typeset_size() {
-        let look = MathLook { inline_scale: 1.1, display_scale: 1.25, inline_pad: 2.0, display_pad: 10.0, stroke: 0.0375 };
+        let look =
+            MathLook { inline_scale: 1.1, display_scale: 1.25, inline_pad: 2.0, display_pad: 10.0, stroke: 0.0375 };
         let m = inline("a $x^2$ b $$\\sum_i i$$");
         let holes = m.holes(14.0, &look);
         assert_eq!(holes.len(), 2);
@@ -963,7 +1011,10 @@ mod tests {
             assert!((h.ascent - f.set.height * em).abs() < 1e-4 && (h.descent - f.set.depth * em).abs() < 1e-4);
             assert_eq!(h.pad, if f.display { 10.0 } else { 2.0 });
         }
-        assert!(holes[1].ascent + holes[1].descent > holes[0].ascent + holes[0].descent, "the displayed sum stands taller");
+        assert!(
+            holes[1].ascent + holes[1].descent > holes[0].ascent + holes[0].descent,
+            "the displayed sum stands taller"
+        );
     }
 
     #[test]
@@ -978,7 +1029,13 @@ mod tests {
     #[test]
     fn links_to_pull_requests_are_chips() {
         use harness_native_ui_inline::Form;
-        let pr = Form { label: "#{n}".to_owned(), mark: true, href: "https://github.com/{repo}/pull/{n}".to_owned(), url: String::new(), plain: false };
+        let pr = Form {
+            label: "#{n}".to_owned(),
+            mark: true,
+            href: "https://github.com/{repo}/pull/{n}".to_owned(),
+            url: String::new(),
+            plain: false,
+        };
         let link = Form { url: "href".to_owned(), ..Form::default() };
         let forms = Forms::new(std::collections::BTreeMap::from([("PR".to_owned(), pr), ("Link".to_owned(), link)]));
         let inline = |src: &str| read(src, &forms);
@@ -991,7 +1048,10 @@ mod tests {
         assert_eq!(m.links.len(), 2);
         let m = inline(r#"<Link href="https://www.x.dev/a">the doc</Link>"#);
         let t = &m.tags[0];
-        assert_eq!(t.meta.map(|(a, b)| m.text.encode_utf16().collect::<Vec<_>>()[a..b].to_vec()), Some("x.dev".encode_utf16().collect()));
+        assert_eq!(
+            t.meta.map(|(a, b)| m.text.encode_utf16().collect::<Vec<_>>()[a..b].to_vec()),
+            Some("x.dev".encode_utf16().collect())
+        );
         assert_eq!(t.label(), (1, 8));
     }
 
@@ -1004,7 +1064,10 @@ mod tests {
         assert_eq!(cells(r"| `a\|b` | ``c ` | d`` |"), ["`a|b`", "``c ` | d``"]);
         assert_eq!(cells("| unclosed `tick | x |"), ["unclosed `tick", "x"]);
         assert_eq!(cells("| a | |"), ["a", ""]);
-        assert_eq!(delimiter("| :--- | :-: | --: | --- |"), Some(vec![Align::Left, Align::Center, Align::Right, Align::None]));
+        assert_eq!(
+            delimiter("| :--- | :-: | --: | --- |"),
+            Some(vec![Align::Left, Align::Center, Align::Right, Align::None])
+        );
         assert_eq!(delimiter("|---|---|"), Some(vec![Align::None, Align::None]));
         assert_eq!(delimiter("| a | --- |"), None);
         assert_eq!(delimiter("- item"), None);
@@ -1104,7 +1167,9 @@ mod tests {
     /// Bare `https://`, `http://` and `www.` addresses are links, less the punctuation that ends their sentence.
     #[test]
     fn bare_urls() {
-        let m = inline("go to https://x.dev/a_b. (see https://y.dev/(p)) www.z.dev, http://localhost:3000/x! a&amp; https://q.io/?a=1&amp;");
+        let m = inline(
+            "go to https://x.dev/a_b. (see https://y.dev/(p)) www.z.dev, http://localhost:3000/x! a&amp; https://q.io/?a=1&amp;",
+        );
         assert_eq!(
             links(&m),
             [
@@ -1115,7 +1180,10 @@ mod tests {
                 ("https://q.io/?a=1", "https://q.io/?a=1"),
             ]
         );
-        assert_eq!(m.text, "go to https://x.dev/a_b. (see https://y.dev/(p)) www.z.dev, http://localhost:3000/x! a&amp; https://q.io/?a=1&amp;");
+        assert_eq!(
+            m.text,
+            "go to https://x.dev/a_b. (see https://y.dev/(p)) www.z.dev, http://localhost:3000/x! a&amp; https://q.io/?a=1&amp;"
+        );
         // Only where a word starts, never mid-word; `www.` needs a domain; emphasis around one still holds.
         for src in ["xhttps://a.dev", "www.", "https://", "www.a_b.c_d"] {
             assert!(inline(src).links.is_empty(), "{src}");

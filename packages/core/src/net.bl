@@ -25,7 +25,10 @@ use std::{
 
 use blaze_sys::{
     Errno, Fd,
-    posix::{net as sys, types::{sa_family_t, socklen_t}},
+    posix::{
+        net as sys,
+        types::{sa_family_t, socklen_t},
+    },
 };
 
 use crate::{Address, RECV_MOST};
@@ -34,11 +37,7 @@ pub(crate) enum Listener {
     /// `path` is the file it made and its identity, removed when it is dropped while the name
     /// is still that file; `None` for an inherited one. `user`: the one user whose connections
     /// it accepts ([`peer_is`]), this process's effective uid when it was made.
-    Unix {
-        listener: UnixListener,
-        path: Option<(PathBuf, Made)>,
-        user: u32,
-    },
+    Unix { listener: UnixListener, path: Option<(PathBuf, Made)>, user: u32 },
     /// With its options, set again on each connection it accepts.
     Tcp(TcpListener, crate::sockopt::Tcp),
 }
@@ -141,7 +140,9 @@ fn peer_judged(peer: Result<u32, blaze_sys::Errno>, user: u32) -> io::Result<()>
         Ok(uid) => Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             // alloc: an error path.
-            format!("a connection of uid {uid} refused unread: this socket answers uid {user} alone (blaze-core net.rs `peer_is`)"),
+            format!(
+                "a connection of uid {uid} refused unread: this socket answers uid {user} alone (blaze-core net.rs `peer_is`)"
+            ),
         )),
         Err(error) => Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
@@ -197,11 +198,13 @@ pub(crate) fn listen(root: &Path, at: &Address, options: &crate::sockopt::Tcp) -
             crate::fs::make_parent_unsynced(&path)?;
             if path.try_exists()? {
                 match crate::raw::retry_io(|| UnixStream::connect(&path)) {
-                    Ok(_) => return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        // alloc: an error path.
-                        format!("{}: another process listens on it", path.display()),
-                    )),
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            // alloc: an error path.
+                            format!("{}: another process listens on it", path.display()),
+                        ))
+                    }
                     Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                         std::fs::remove_file(&path)?;
                     }
@@ -217,10 +220,9 @@ pub(crate) fn listen(root: &Path, at: &Address, options: &crate::sockopt::Tcp) -
             }
             let temporary = crate::fs::temporary_next_to(&path);
             let listener = bind(&temporary)?;
-            let placed =
-                std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-                    .and_then(|()| Made::of(&temporary))
-                    .and_then(|made| std::fs::rename(&temporary, &path).map(|()| made));
+            let placed = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+                .and_then(|()| Made::of(&temporary))
+                .and_then(|made| std::fs::rename(&temporary, &path).map(|()| made));
             let made = match placed {
                 Ok(made) => made,
                 Err(error) => {
@@ -263,13 +265,8 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
         // in, which nobody else may replace entries of.
         let is = std::fs::metadata(tmp)?;
         let user = blaze_sys::posix::thread::geteuid();
-        if (is.uid() != user && is.uid() != 0)
-            || (is.mode() & 0o002 != 0 && is.mode() & 0o1000 == 0)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "another user can replace what is in it",
-            ));
+        if (is.uid() != user && is.uid() != 0) || (is.mode() & 0o002 != 0 && is.mode() & 0o1000 == 0) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "another user can replace what is in it"));
         }
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no directory to bind in"));
@@ -277,8 +274,7 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
         let dir = std::path::absolute(dir)?;
         std::fs::DirBuilder::new().mode(0o700).create(&short)?;
         let alias = short.join("d");
-        let bound = std::os::unix::fs::symlink(&dir, &alias)
-            .and_then(|()| UnixListener::bind(alias.join(name)));
+        let bound = std::os::unix::fs::symlink(&dir, &alias).and_then(|()| UnixListener::bind(alias.join(name)));
         _ = std::fs::remove_dir_all(&short);
         bound
     };
@@ -347,11 +343,12 @@ fn inherited(root: &Path, fd: RawFd, at: &crate::FileName) -> io::Result<Listene
     }
     // SAFETY: the system wrote a `sockaddr_un` (its family is AF_UNIX), which `storage` holds.
     let un = unsafe { &*(&raw const storage).cast::<sys::sockaddr_un>() };
-    let named = usize::try_from(len).map_err(|error| refused(error.to_string()))?
+    let named = usize::try_from(len)
+        .map_err(|error| refused(error.to_string()))?
         .saturating_sub(sun_path_offset())
         .min(un.sun_path.len());
-    let bound = un.sun_path.iter().take(named).take_while(|&&it| it != 0)
-        .map(|&it| u8::from_ne_bytes(it.to_ne_bytes()));
+    let bound =
+        un.sun_path.iter().take(named).take_while(|&&it| it != 0).map(|&it| u8::from_ne_bytes(it.to_ne_bytes()));
     if !bound.clone().eq(path.as_os_str().as_bytes().iter().copied()) {
         // alloc: an error path.
         let bound: Vec<u8> = bound.collect();
@@ -363,10 +360,7 @@ fn inherited(root: &Path, fd: RawFd, at: &crate::FileName) -> io::Result<Listene
 
 /// Whether the stream socket `fd` listens, by `SO_ACCEPTCONN` (`option` reads a socket option).
 #[cfg(not(target_os = "macos"))]
-fn accepting(
-    _fd: &OwnedFd,
-    option: impl Fn(c_int) -> io::Result<c_int>,
-) -> io::Result<bool> {
+fn accepting(_fd: &OwnedFd, option: impl Fn(c_int) -> io::Result<c_int>) -> io::Result<bool> {
     Ok(option(sys::SO_ACCEPTCONN)? != 0)
 }
 
@@ -376,10 +370,7 @@ fn accepting(
 /// `socket_fdinfo`; its type and family, read from the same description, are checked against
 /// what `getsockopt` says so a layout other than this one is an error, never a wrong answer.
 #[cfg(target_os = "macos")]
-fn accepting(
-    fd: &OwnedFd,
-    option: impl Fn(c_int) -> io::Result<c_int>,
-) -> io::Result<bool> {
+fn accepting(fd: &OwnedFd, option: impl Fn(c_int) -> io::Result<c_int>) -> io::Result<bool> {
     const PROC_PIDFDSOCKETINFO: c_int = 3;
     // `socket_fdinfo` is a 24-byte `proc_fileinfo`, then `socket_info`: a 136-byte
     // `vinfo_stat`, `soi_so` and `soi_pcb` (8 bytes each), then `soi_type`, `soi_protocol`,
@@ -404,18 +395,14 @@ fn accepting(
     if got <= 0 {
         return Err(io::Error::last_os_error());
     }
-    let layout = || io::Error::other(
-        "the kernel's description of the socket is not laid out as <sys/proc_info.h> says",
-    );
-    let bytes = crate::pod::bytes_of(&info).get(..usize::try_from(got).map_err(|_| layout())?)
-        .ok_or_else(layout)?;
+    let layout =
+        || io::Error::other("the kernel's description of the socket is not laid out as <sys/proc_info.h> says");
+    let bytes = crate::pod::bytes_of(&info).get(..usize::try_from(got).map_err(|_| layout())?).ok_or_else(layout)?;
     let int = |at: usize| -> io::Result<c_int> {
         let field = bytes.get(at..at + 4).ok_or_else(layout)?;
         Ok(c_int::from_ne_bytes(field.try_into().map_err(|_| layout())?))
     };
-    if int(TYPE)? != option(sys::SO_TYPE)?
-        || !matches!(int(FAMILY)?, sys::AF_UNIX | sys::AF_INET | sys::AF_INET6)
-    {
+    if int(TYPE)? != option(sys::SO_TYPE)? || !matches!(int(FAMILY)?, sys::AF_UNIX | sys::AF_INET | sys::AF_INET6) {
         return Err(layout());
     }
     let field = bytes.get(OPTIONS..OPTIONS + 2).ok_or_else(layout)?;
@@ -427,9 +414,7 @@ fn not_connectable(at: &Address) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         // alloc: an error path.
-        format!(
-            "{at:?}: an inherited socket is listened on, never connected to; connect to its name"
-        ),
+        format!("{at:?}: an inherited socket is listened on, never connected to; connect to its name"),
     )
 }
 
@@ -633,8 +618,8 @@ pub(crate) fn stream_socket(domain: c_int) -> io::Result<OwnedFd> {
 pub(crate) fn socket(domain: c_int, kind: c_int) -> Result<OwnedFd, (&'static str, io::Error)> {
     #[cfg(target_os = "linux")]
     let kind = kind | sys::SOCK_CLOEXEC;
-    let fd = sys::socket(domain, kind, 0)
-        .map_err(|error| ("socket", io::Error::from_raw_os_error(i32::from(error.raw()))))?;
+    let fd =
+        sys::socket(domain, kind, 0).map_err(|error| ("socket", io::Error::from_raw_os_error(i32::from(error.raw()))))?;
     // SAFETY: the call returned a descriptor of its own.
     let fd = unsafe { OwnedFd::from_raw_fd(fd.raw()) };
     #[cfg(not(target_os = "linux"))]

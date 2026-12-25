@@ -28,7 +28,9 @@ pub(super) fn answer_listing<'f>(layout: &mut Layout<'_>, files: &[(&'f str, &st
             None => (rest, false),
         };
         if !out.iter().any(|entry| entry.name == name) {
-            with alloc = alloc { out.push(Entry { name, is_dir }); }
+            with alloc = alloc {
+                out.push(Entry { name, is_dir });
+            }
         }
     }
     layout.listing(dir, if out.is_empty() { None } else { Some(out.as_slice()) });
@@ -42,7 +44,11 @@ fn layout_releases_replaced_and_pending_answers() -> Result<(), String> {
         let mut layout = Layout::new("", erased.handle()).map_err(|error| format!("{error}"))?;
         let manifest = "[workspace]\nmembers = ['crates/*']\nexclude = ['vendor/*']\n[package]\nname = 'app'\n[dependencies]\ndep = '1'\n[features]\ndefault = []";
         layout.manifest("Cargo.toml", Some(manifest)).map_err(|error| format!("{error}"))?;
-        assert!(layout.manifest("bad/Cargo.toml", Some("[package]\nname='bad'\n[[bin]]\nname='x'\n[[bin]]\nname=1")).is_err());
+        assert!(
+            layout
+                .manifest("bad/Cargo.toml", Some("[package]\nname='bad'\n[[bin]]\nname='x'\n[[bin]]\nname=1"))
+                .is_err()
+        );
         let rows = [Entry { name: "lib.rs", is_dir: false }, Entry { name: "lib.rs", is_dir: false }];
         layout.listing("src", Some(&rows));
         assert!(!layout.invalid_listing);
@@ -74,7 +80,12 @@ impl<'f> Tree<'f> {
         self.read_opts(start, test_targets, false)
     }
 
-    fn read_opts(&self, start: &str, test_targets: bool, path_packages: bool) -> Result<(Units<'static>, usize), LayoutError<'static>> {
+    fn read_opts(
+        &self,
+        start: &str,
+        test_targets: bool,
+        path_packages: bool,
+    ) -> Result<(Units<'static>, usize), LayoutError<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut layout = Layout::new(start, alloc)?;
         if test_targets {
@@ -103,7 +114,8 @@ impl<'f> Tree<'f> {
 
 const ROOT: &str = "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/skip\"]\n\n[workspace.dependencies]\nshared = { package = \"shared-lib\", path = \"libs/shared\" }\nserde = { version = \"1\", default-features = false }\n";
 const APP: &str = "[package]\nname = \"app\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nshared.workspace = true\nserde = { workspace = true, features = [\"derive\"] }\nother = { path = \"../other\" }\n\n[dev-dependencies]\nrand = \"0.8\"\n\n[features]\nfast = [\"serde/std\"]\n";
-const OTHER: &str = "[package]\nname = \"other\"\nedition = \"2021\"\n\n[[bin]]\nname = \"run\"\npath = \"src/run.rs\"\n";
+const OTHER: &str =
+    "[package]\nname = \"other\"\nedition = \"2021\"\n\n[[bin]]\nname = \"run\"\npath = \"src/run.rs\"\n";
 const SHARED: &str = "[package]\nname = \"shared-lib\"\n";
 const SKIP: &str = "[package]\nname = \"skip\"\n";
 
@@ -210,12 +222,7 @@ fn build_scripts_and_proc_macros_are_refused_only_in_blaze_editions() -> Result<
         for edition in EDITIONS {
             let manifest = format!("[package]\nname = \"pkg\"\nedition = \"{edition}\"\n{tail}");
             let tree = Tree {
-                files: &[
-                    ("Cargo.toml", manifest.as_str()),
-                    ("src/lib.rs", ""),
-                    ("build.rs", ""),
-                    ("gen.rs", ""),
-                ],
+                files: &[("Cargo.toml", manifest.as_str()), ("src/lib.rs", ""), ("build.rs", ""), ("gen.rs", "")],
             };
             let result = tree.read("");
             if edition.starts_with("blaze-") && (script.is_some() || proc_macro) {
@@ -293,7 +300,8 @@ fn build_declarations_without_a_script_file() -> Result<(), LayoutError<'static>
             ("build = \"build.rs\"", Some("build.rs"), Some("build.rs")),
             ("build = \"gen.rs\"", Some("gen.rs"), Some("gen.rs")),
         ] {
-            let manifest = format!("[package]\nname = \"app\"\nedition = \"{edition}\"\n{build}\n[lib]\nproc-macro = false\n");
+            let manifest =
+                format!("[package]\nname = \"app\"\nedition = \"{edition}\"\n{build}\n[lib]\nproc-macro = false\n");
             let tree = Tree { files: &[("Cargo.toml", &manifest), ("src/lib.rs", "")] };
             if let (true, Some(path)) = (edition.starts_with("blaze-"), explicit) {
                 let Err(LayoutError::BlazeEditionBuildScript { at, root, .. }) = tree.read("") else {
@@ -310,7 +318,10 @@ fn build_declarations_without_a_script_file() -> Result<(), LayoutError<'static>
         }
         let manifest = format!("[package]\nname = \"app\"\nedition = \"{edition}\"\nbuild = 42\n");
         let tree = Tree { files: &[("Cargo.toml", &manifest)] };
-        assert!(matches!(tree.read(""), Err(LayoutError::Expected { key: "package.build", kind: "a path or a bool", .. })));
+        assert!(matches!(
+            tree.read(""),
+            Err(LayoutError::Expected { key: "package.build", kind: "a path or a bool", .. })
+        ));
     }
     Ok(())
 }
@@ -322,7 +333,12 @@ fn inherited_blaze_editions_refuse_scripts_and_proc_macros_in_members() {
         for edition in ["blaze-2026.11", "blaze-2027"] {
             let root = format!("[workspace]\nmembers = [\"app\"]\n[workspace.package]\nedition = \"{edition}\"\n");
             let tree = Tree {
-                files: &[("Cargo.toml", &root), ("app/Cargo.toml", &manifest), ("app/src/lib.rs", ""), ("app/build.rs", "")],
+                files: &[
+                    ("Cargo.toml", &root),
+                    ("app/Cargo.toml", &manifest),
+                    ("app/src/lib.rs", ""),
+                    ("app/build.rs", ""),
+                ],
             };
             match tree.read("app") {
                 Err(LayoutError::BlazeEditionBuildScript { package, root, .. }) if tail.is_empty() => {
@@ -373,9 +389,12 @@ fn a_workspace_from_a_member() -> Result<(), LayoutError<'static>> {
     assert_eq!(spanned(&units, &tree, app.span), Some("[package]"));
     let Some(lib) = &app.lib else { panic!("missing app library") };
     assert_eq!((lib.name.as_str(), lib.root.as_str(), lib.found), ("app", "ws/crates/app/src/lib.rs", true));
-    assert!(app.bins.iter().map(|b| (b.name.as_str(), b.root.as_str())).eq([
-        ("app", "ws/crates/app/src/main.rs"), ("two", "ws/crates/app/src/bin/two.rs"),
-    ]));
+    assert!(
+        app.bins
+            .iter()
+            .map(|b| (b.name.as_str(), b.root.as_str()))
+            .eq([("app", "ws/crates/app/src/main.rs"), ("two", "ws/crates/app/src/bin/two.rs"),])
+    );
 
     let deps = &app.dependencies;
     assert_eq!(deps.len(), 4);
@@ -384,7 +403,12 @@ fn a_workspace_from_a_member() -> Result<(), LayoutError<'static>> {
     assert_eq!(spanned(&units, &tree, deps[0].span), Some("shared.workspace = true"));
     match &deps[1].source {
         Source::Registry { req: Some(req), registry: None } => assert_eq!(req.as_str(), "1"),
-        Source::Member(_) | Source::Path(_) | Source::Registry { req: None, .. } | Source::Registry { req: Some(_), registry: Some(_) } | Source::Git { .. } | Source::Outside(_) => panic!("serde is from the registry"),
+        Source::Member(_)
+        | Source::Path(_)
+        | Source::Registry { req: None, .. }
+        | Source::Registry { req: Some(_), registry: Some(_) }
+        | Source::Git { .. }
+        | Source::Outside(_) => panic!("serde is from the registry"),
     }
     assert!(!deps[1].default_features);
     assert!(deps[1].features.iter().map(|f| f.as_str()).eq(["derive"]));
@@ -427,8 +451,10 @@ fn git_revisions_fold_only_full_object_names() -> Result<(), LayoutError<'static
         ("Release".to_owned(), "Release".to_owned()),
     ] {
         let (units, _) = read(url, &rev)?;
-        assert!(matches!(&units.members[0].dependencies[0].source, Source::Git { reference: super::GitRef::Rev(value), .. }
-            if value.as_str() == expected.as_str()));
+        assert!(
+            matches!(&units.members[0].dependencies[0].source, Source::Git { reference: super::GitRef::Rev(value), .. }
+            if value.as_str() == expected.as_str())
+        );
     }
     assert!(read(url, "").is_err());
     Ok(())
@@ -441,10 +467,20 @@ fn git_dependency_urls_check_hosts_and_normalize_local_paths() -> Result<(), Lay
         Tree { files: &[("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")] }.read("")
     };
     for bad in [
-        "https://host/repo#fragment", "https://host/repo?tag=latest",
-        "https://%2F/repo", "https://%00/repo", "https://%20/repo",
-        "file:/", "file:///", "file://host", "file://host/", "file:/tmp/%", "file:/tmp/ repo",
-        "https://ho%2Fst/repo", "ssh://git@ho%00st/repo", "file://ho%20st/repo",
+        "https://host/repo#fragment",
+        "https://host/repo?tag=latest",
+        "https://%2F/repo",
+        "https://%00/repo",
+        "https://%20/repo",
+        "file:/",
+        "file:///",
+        "file://host",
+        "file://host/",
+        "file:/tmp/%",
+        "file:/tmp/ repo",
+        "https://ho%2Fst/repo",
+        "ssh://git@ho%00st/repo",
+        "file://ho%20st/repo",
     ] {
         assert!(read(bad).is_err(), "{bad}");
     }
@@ -456,7 +492,9 @@ fn git_dependency_urls_check_hosts_and_normalize_local_paths() -> Result<(), Lay
         ("ssh://a%40b@host/a%20b", "ssh://a%40b@host/a%20b"),
     ] {
         let (units, _) = read(input)?;
-        assert!(matches!(&units.members[0].dependencies[0].source, Source::Git { url, .. } if url.as_str() == expected));
+        assert!(
+            matches!(&units.members[0].dependencies[0].source, Source::Git { url, .. } if url.as_str() == expected)
+        );
     }
     Ok(())
 }
@@ -465,7 +503,10 @@ fn git_dependency_urls_check_hosts_and_normalize_local_paths() -> Result<(), Lay
 fn a_path_dependency_out_of_the_anchor_is_outside() -> Result<(), LayoutError<'static>> {
     let tree = Tree {
         files: &[
-            ("Cargo.toml", "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\nbstd = { package = \"blaze-std\", path = \"/abs/blaze-std\" }\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\nbstd = { package = \"blaze-std\", path = \"/abs/blaze-std\" }\n",
+            ),
             ("src/lib.rs", ""),
         ],
     };
@@ -476,18 +517,24 @@ fn a_path_dependency_out_of_the_anchor_is_outside() -> Result<(), LayoutError<'s
         .iter()
         .map(|dep| match &dep.source {
             Source::Outside(path) => path.as_str(),
-            Source::Member(_) | Source::Path(_) | Source::Registry { .. } | Source::Git { .. } => panic!("a path out of the anchor is outside"),
+            Source::Member(_) | Source::Path(_) | Source::Registry { .. } | Source::Git { .. } => {
+                panic!("a path out of the anchor is outside")
+            }
         })
         .collect();
     assert_eq!(outside, ["../b", "/abs/blaze-std"]);
     assert_eq!(deps[1].package.as_str(), "blaze-std");
-    assert_eq!(spanned(&units, &tree, deps[1].span), Some("bstd = { package = \"blaze-std\", path = \"/abs/blaze-std\" }"));
+    assert_eq!(
+        spanned(&units, &tree, deps[1].span),
+        Some("bstd = { package = \"blaze-std\", path = \"/abs/blaze-std\" }")
+    );
     Ok(())
 }
 
 #[test]
 fn a_target_path_out_of_the_anchor_is_refused() {
-    let tree = Tree { files: &[("Cargo.toml", "[package]\nname = \"a\"\n[lib]\npath = \"../x.rs\"\n"), ("src/lib.rs", "")] };
+    let tree =
+        Tree { files: &[("Cargo.toml", "[package]\nname = \"a\"\n[lib]\npath = \"../x.rs\"\n"), ("src/lib.rs", "")] };
     assert!(matches!(tree.read(""), Err(LayoutError::OutsideAnchor { .. })));
 }
 
@@ -544,7 +591,10 @@ fn tests_examples_and_benches_are_targets() -> Result<(), LayoutError<'static>> 
         "test a pkg/tests/a.rs harness found | test b pkg/tests/b/main.rs harness found | test c pkg/other/c.rs no-harness written | example e pkg/examples/e.rs harness found | bench x pkg/benches/x.rs harness found"
     );
     let no_auto = rows(NO_AUTO)?;
-    assert_eq!(no_auto, "test c pkg/other/c.rs no-harness written | example e pkg/examples/e.rs harness found | bench x pkg/benches/x.rs harness found");
+    assert_eq!(
+        no_auto,
+        "test c pkg/other/c.rs no-harness written | example e pkg/examples/e.rs harness found | bench x pkg/benches/x.rs harness found"
+    );
 
     // A dependency (read without `with_test_targets`): no test, example or bench target, and a
     // `[[test]]` whose file its archive left out is no error (cookie-factory 0.3.3's `http`).
@@ -568,18 +618,29 @@ fn tests_examples_and_benches_are_targets() -> Result<(), LayoutError<'static>> 
             member.refused_targets.iter().map(|r| (r.target.as_str().to_owned(), r.why.clone())).collect();
         Ok((member.name.as_str().to_owned(), good, found))
     };
-    let (package, good, found) = refused(&[("pkg/Cargo.toml", HTTP), ("pkg/src/lib.rs", ""), ("pkg/examples/e.rs", "")])?;
+    let (package, good, found) =
+        refused(&[("pkg/Cargo.toml", HTTP), ("pkg/src/lib.rs", ""), ("pkg/examples/e.rs", "")])?;
     assert_eq!(good, ["e"], "the good example was dropped with the bad test");
     assert_eq!(found.len(), 1);
     let (target, why) = &found[0];
     assert_eq!((package.as_str(), target.as_str()), ("cookie-factory", "http"));
     assert!(matches!(why, super::TargetRefused::NoFile { .. }));
-    let (_, _, found) = refused(&[("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n[[test]]\nname = \"out\"\npath = \"../x.rs\"\n"), ("pkg/src/lib.rs", ""), ("x.rs", "")])?;
+    let (_, _, found) = refused(&[
+        ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n[[test]]\nname = \"out\"\npath = \"../x.rs\"\n"),
+        ("pkg/src/lib.rs", ""),
+        ("x.rs", ""),
+    ])?;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0.as_str(), "out");
     assert!(matches!(found[0].1, super::TargetRefused::OutsidePackage { .. }));
     // Two tables of one kind and name: the first stays, the second is the finding.
-    let (_, good, found) = refused(&[("pkg/Cargo.toml", "[package]\nname = \"pkg\"\nedition = \"2021\"\n[[test]]\nname = \"d\"\npath = \"src/lib.rs\"\n[[test]]\nname = \"d\"\npath = \"src/lib.rs\"\n"), ("pkg/src/lib.rs", "")])?;
+    let (_, good, found) = refused(&[
+        (
+            "pkg/Cargo.toml",
+            "[package]\nname = \"pkg\"\nedition = \"2021\"\n[[test]]\nname = \"d\"\npath = \"src/lib.rs\"\n[[test]]\nname = \"d\"\npath = \"src/lib.rs\"\n",
+        ),
+        ("pkg/src/lib.rs", ""),
+    ])?;
     assert_eq!(good, ["d"]);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0.as_str(), "d");
@@ -665,15 +726,15 @@ missing-dev = { path = \"../../../does-not-exist\" }
     };
     let (units, _) = tree.read_opts("", true, true)?;
     assert!(units.members.iter().map(|m| m.name.as_str()).eq(["app"]));
-    assert!(units.path_packages.iter().map(|p| (p.dir.as_str(), p.name.as_str())).eq(
-        [
-            ("vendor/excluded", "excluded"),
-            ("vendor/helper", "helper"),
-            ("vendor/sub/crates/patched", "patched"),
-            ("vendor/unused", "unused-patch"),
-        ]
-    ));
-    let Some(patched) = units.path_packages.iter().find(|p| p.name.as_str() == "patched") else { panic!("missing patched package") };
+    assert!(units.path_packages.iter().map(|p| (p.dir.as_str(), p.name.as_str())).eq([
+        ("vendor/excluded", "excluded"),
+        ("vendor/helper", "helper"),
+        ("vendor/sub/crates/patched", "patched"),
+        ("vendor/unused", "unused-patch"),
+    ]));
+    let Some(patched) = units.path_packages.iter().find(|p| p.name.as_str() == "patched") else {
+        panic!("missing patched package")
+    };
     assert_eq!(patched.version.as_ref().map(|v| v.as_str()), Some("1.2.3"), "inherited from vendor/sub workspace");
     assert_eq!(patched.edition.syntax, edition::Edition::Edition2021, "inherited edition from vendor/sub, not root");
     assert!(patched.extras.is_empty(), "non-member path package skips test targets");
@@ -743,11 +804,20 @@ b64.workspace = true
         ],
     };
     let (units, _) = tree.read_opts("crates/shell", true, true)?;
-    assert_eq!(manifest_path(&units, units.root), Some("crates/shell/Cargo.toml"), "the nested workspace is its own root");
-    assert!(units.members.iter().map(|m| m.name.as_str()).eq(["shell"]), "a path package outside the root's folder is no member");
+    assert_eq!(
+        manifest_path(&units, units.root),
+        Some("crates/shell/Cargo.toml"),
+        "the nested workspace is its own root"
+    );
+    assert!(
+        units.members.iter().map(|m| m.name.as_str()).eq(["shell"]),
+        "a path package outside the root's folder is no member"
+    );
     match &units.members[0].dependencies[0].source {
         Source::Path(dir) => assert_eq!(dir.as_str(), "packages/bgit"),
-        Source::Member(_) | Source::Outside(_) | Source::Registry { .. } | Source::Git { .. } => panic!("`../bgit` from crates/shell is the path package at packages/bgit"),
+        Source::Member(_) | Source::Outside(_) | Source::Registry { .. } | Source::Git { .. } => {
+            panic!("`../bgit` from crates/shell is the path package at packages/bgit")
+        }
     }
     assert!(
         units
@@ -758,10 +828,18 @@ b64.workspace = true
         "bgit by shell's manifest, b64 through bgit's"
     );
     let Some(bgit) = units.path_packages.iter().find(|p| p.name.as_str() == "bgit") else { panic!("missing bgit") };
-    assert_eq!(bgit.lib.as_ref().map(|lib| lib.root.as_str()), Some("packages/bgit/src/lib.rs"), "anchor-relative, like a member's");
+    assert_eq!(
+        bgit.lib.as_ref().map(|lib| lib.root.as_str()),
+        Some("packages/bgit/src/lib.rs"),
+        "anchor-relative, like a member's"
+    );
     match &bgit.dependencies[0].source {
-        Source::Path(dir) => assert_eq!(dir.as_str(), "crates/b64", "inherited from bgit's own workspace root, not shell's"),
-        Source::Member(_) | Source::Outside(_) | Source::Registry { .. } | Source::Git { .. } => panic!("bgit's `b64.workspace = true` is the outer root's path package"),
+        Source::Path(dir) => {
+            assert_eq!(dir.as_str(), "crates/b64", "inherited from bgit's own workspace root, not shell's")
+        }
+        Source::Member(_) | Source::Outside(_) | Source::Registry { .. } | Source::Git { .. } => {
+            panic!("bgit's `b64.workspace = true` is the outer root's path package")
+        }
     }
 
     // CONTROL: the anchor at the nested workspace's own folder.
@@ -769,7 +847,9 @@ b64.workspace = true
     let (units, _) = own.read_opts("", true, true)?;
     match &units.members[0].dependencies[0].source {
         Source::Outside(path) => assert_eq!(path.as_str(), "../bgit"),
-        Source::Member(_) | Source::Path(_) | Source::Registry { .. } | Source::Git { .. } => panic!("`../bgit` leaves an anchor at crates/shell"),
+        Source::Member(_) | Source::Path(_) | Source::Registry { .. } | Source::Git { .. } => {
+            panic!("`../bgit` leaves an anchor at crates/shell")
+        }
     }
     assert!(units.path_packages.is_empty(), "a path package was found outside the anchor");
     Ok(())
@@ -873,25 +953,29 @@ cfg-if = "1"
 cfg-if = { path = "../vendor/cfg-if" }
 aliased = { package = "real-crate", path = "/abs/real-crate" }
 "#;
-    let outside_tree = Tree {
-        files: &[("Cargo.toml", OUTSIDE_PATCH_ROOT), ("src/main.rs", "fn main() {}\n")],
-    };
+    let outside_tree = Tree { files: &[("Cargo.toml", OUTSIDE_PATCH_ROOT), ("src/main.rs", "fn main() {}\n")] };
     let (units, _) = outside_tree.read_opts("", true, true)?;
     assert!(units.path_packages.is_empty());
     assert_eq!(units.outside_patches.len(), 2);
     assert_eq!(
-        (units.outside_patches[0].source.as_str(), units.outside_patches[0].package.as_str(), units.outside_patches[0].path.as_str()),
+        (
+            units.outside_patches[0].source.as_str(),
+            units.outside_patches[0].package.as_str(),
+            units.outside_patches[0].path.as_str()
+        ),
         ("crates-io", "cfg-if", "../vendor/cfg-if")
     );
     assert_eq!(
-        (units.outside_patches[1].source.as_str(), units.outside_patches[1].package.as_str(), units.outside_patches[1].path.as_str()),
+        (
+            units.outside_patches[1].source.as_str(),
+            units.outside_patches[1].package.as_str(),
+            units.outside_patches[1].path.as_str()
+        ),
         ("crates-io", "real-crate", "/abs/real-crate")
     );
 
     // Security / negative: a missing `[patch.crates-io]` path fails cleanly with `LayoutError::NoManifest`.
-    let missing_tree = Tree {
-        files: &[("Cargo.toml", ROOT_TOML), ("src/main.rs", "fn main() {}\n")],
-    };
+    let missing_tree = Tree { files: &[("Cargo.toml", ROOT_TOML), ("src/main.rs", "fn main() {}\n")] };
     assert!(
         matches!(missing_tree.read_opts("", true, true), Err(LayoutError::NoManifest { ref path }) if path.as_str() == "vendor/cfg-if/Cargo.toml"),
         "missing patch manifest must return NoManifest"
@@ -951,10 +1035,7 @@ cfg-if = "1"
     for pkg in units.path_packages.iter() {
         path_pkgs.push((pkg.dir.as_str(), pkg.name.as_str(), pkg.version.as_ref().map(|v| v.as_str())));
     }
-    assert_eq!(
-        path_pkgs,
-        [("libs/inner", "inner", Some("0.2.0")), ("vendor/cfg-if", "cfg-if", Some("1.0.4"))]
-    );
+    assert_eq!(path_pkgs, [("libs/inner", "inner", Some("0.2.0")), ("vendor/cfg-if", "cfg-if", Some("1.0.4"))]);
     Ok(())
 }
 
@@ -1059,10 +1140,8 @@ plain-tool = { workspace = true, artifact = "cdylib", lib = false }
         ("lib non-bool", "tool = { path = \"../tool\", artifact = \"bin\", lib = \"yes\" }"),
     ];
     for &(label, dep_line) in invalid_cases {
-        let mut bad_manifest = blaze_own::String::from_str_in(
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
-            alloc,
-        );
+        let mut bad_manifest =
+            blaze_own::String::from_str_in("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n", alloc);
         bad_manifest.push_str(dep_line);
         bad_manifest.push('\n');
         let bad_tree = Tree {
@@ -1081,7 +1160,10 @@ plain-tool = { workspace = true, artifact = "cdylib", lib = false }
     let bad_inherit_tree = Tree {
         files: &[
             ("Cargo.toml", ROOT_TOML),
-            ("app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\nplain-tool = { workspace = true, lib = true }\n"),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\n[dependencies]\nplain-tool = { workspace = true, lib = true }\n",
+            ),
             ("app/src/lib.rs", ""),
             ("tool/Cargo.toml", TOOL_TOML),
             ("tool/src/main.rs", ""),
@@ -1098,9 +1180,9 @@ plain-tool = { workspace = true, artifact = "cdylib", lib = false }
 
 #[test]
 fn profile_opt_level_settings_overrides_and_inherits() {
-    use core::num::NonZeroU32;
     use super::ManifestId;
     use super::profile::{DebugInfo, Lto, OptLevel, PackageScope, ProfileError, Profiles, UnknownProfileError};
+    use core::num::NonZeroU32;
 
     let alloc = blaze_own::testing::heap().alloc();
     let parse = |text: &str| Profiles::parse(text, ManifestId(0), "Cargo.toml", alloc);
@@ -1208,7 +1290,9 @@ opt-level = 3
     assert!(profiles.resolve_opt_level_for("fast-dev", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Zero));
     assert!(profiles.resolve_lto("fast-dev") == Ok(Lto::Off));
     assert!(profiles.resolve_opt_level("fast-dev-child", "bar") == Ok(OptLevel::One));
-    assert!(profiles.resolve_opt_level_for("fast-dev-child", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Zero));
+    assert!(
+        profiles.resolve_opt_level_for("fast-dev-child", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Zero)
+    );
     assert!(profiles.resolve_debug_for("fast-dev-child", "app", PackageScope::WorkspaceMember) == Ok(DebugInfo::None));
     assert!(profiles.resolve_lto("release-fat") == Ok(Lto::Fat));
     assert!(profiles.resolve_opt_level_for("release-fat", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Three));
@@ -1236,10 +1320,7 @@ opt-level = 3
         parse("[profile.a]\ninherits = \"b\"\n[profile.b]\ninherits = \"a\"\n"),
         Err(ProfileError::InheritsCycle { .. })
     ));
-    assert!(matches!(
-        parse("[profile.selfloop]\ninherits = \"selfloop\"\n"),
-        Err(ProfileError::InheritsCycle { .. })
-    ));
+    assert!(matches!(parse("[profile.selfloop]\ninherits = \"selfloop\"\n"), Err(ProfileError::InheritsCycle { .. })));
     assert!(matches!(
         parse("[profile.dev.package.foo]\nlto = \"thin\"\n"),
         Err(ProfileError::ForbiddenInPackageOverride { key: "lto", .. })
@@ -1248,10 +1329,7 @@ opt-level = 3
         parse("[profile.dev.package.foo]\ninherits = \"dev\"\n"),
         Err(ProfileError::ForbiddenInPackageOverride { key: "inherits", .. })
     ));
-    assert!(matches!(
-        parse("[profile.dev.package.\"\"]\nopt-level = 1\n"),
-        Err(ProfileError::EmptyPackageSpec { .. })
-    ));
+    assert!(matches!(parse("[profile.dev.package.\"\"]\nopt-level = 1\n"), Err(ProfileError::EmptyPackageSpec { .. })));
 }
 
 #[test]
@@ -1272,20 +1350,22 @@ fn external_normal_dependency_classification_covers_sources_and_kinds() -> Resul
         ],
     };
     let (units, _) = tree.read("")?;
-    let Some(app_member) = units.members.iter().find(|m| m.name.as_str() == "app") else { panic!("missing app member") };
-    let external_normal: Vec<&str> = app_member
-        .dependencies
-        .iter()
-        .filter(|dep| dep.is_external_normal())
-        .map(|dep| dep.package.as_str())
-        .collect();
+    let Some(app_member) = units.members.iter().find(|m| m.name.as_str() == "app") else {
+        panic!("missing app member")
+    };
+    let external_normal: Vec<&str> =
+        app_member.dependencies.iter().filter(|dep| dep.is_external_normal()).map(|dep| dep.package.as_str()).collect();
     assert_eq!(external_normal, ["serde", "tokio", "my_git", "vendored", "libc"]);
 
-    let Some(sibling_dep) = app_member.dependencies.iter().find(|dep| dep.name.as_str() == "sibling") else { panic!("missing sibling") };
+    let Some(sibling_dep) = app_member.dependencies.iter().find(|dep| dep.name.as_str() == "sibling") else {
+        panic!("missing sibling")
+    };
     assert!(!sibling_dep.source.is_external());
     assert!(!sibling_dep.is_external_normal());
 
-    let Some(dev_dep) = app_member.dependencies.iter().find(|dep| dep.name.as_str() == "rand") else { panic!("missing rand") };
+    let Some(dev_dep) = app_member.dependencies.iter().find(|dep| dep.name.as_str() == "rand") else {
+        panic!("missing rand")
+    };
     assert!(dev_dep.source.is_external());
     assert!(!dev_dep.is_external_normal());
     Ok(())
@@ -1294,12 +1374,19 @@ fn external_normal_dependency_classification_covers_sources_and_kinds() -> Resul
 #[test]
 fn warnings_as_errors_from_table_parses_bool_or_reports_span() -> Result<(), blaze_toml::Error> {
     let parse = |manifest: &str| {
-        blaze_toml::Document::with_parsed(manifest, blaze_toml::Limits::CARGO, blaze_own::testing::heap().alloc(), |doc| {
-            let Some(blaze) = doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze")) else {
-                panic!("missing workspace.metadata.blaze table");
-            };
-            super::warnings_as_errors_from_table(&blaze)
-        })
+        blaze_toml::Document::with_parsed(
+            manifest,
+            blaze_toml::Limits::CARGO,
+            blaze_own::testing::heap().alloc(),
+            |doc| {
+                let Some(blaze) =
+                    doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze"))
+                else {
+                    panic!("missing workspace.metadata.blaze table");
+                };
+                super::warnings_as_errors_from_table(&blaze)
+            },
+        )
     };
     assert_eq!(parse("[workspace.metadata.blaze]\nlock = \"required\"\n")?, Ok(false));
     assert_eq!(parse("[workspace.metadata.blaze]\nwarnings-as-errors = false\n")?, Ok(false));
@@ -1315,7 +1402,10 @@ fn warnings_as_errors_from_table_parses_bool_or_reports_span() -> Result<(), bla
 fn bl_targets_auto_discover_and_default_to_blaze_edition() -> Result<(), LayoutError<'static>> {
     let tree = Tree {
         files: &[
-            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n[[test]]\nname = \"explicit\"\npath = \"other/explicit.bl\"\n"),
+            (
+                "pkg/Cargo.toml",
+                "[package]\nname = \"pkg\"\n[[test]]\nname = \"explicit\"\npath = \"other/explicit.bl\"\n",
+            ),
             ("pkg/src/lib.bl", ""),
             ("pkg/src/main.bl", ""),
             ("pkg/src/bin/two.bl", ""),
@@ -1335,11 +1425,7 @@ fn bl_targets_auto_discover_and_default_to_blaze_edition() -> Result<(), LayoutE
     let bins: Vec<(&str, &str)> = pkg.bins.iter().map(|b| (b.name.as_str(), b.root.as_str())).collect();
     assert_eq!(
         bins,
-        [
-            ("pkg", "pkg/src/main.bl"),
-            ("three", "pkg/src/bin/three/main.bl"),
-            ("two", "pkg/src/bin/two.bl"),
-        ]
+        [("pkg", "pkg/src/main.bl"), ("three", "pkg/src/bin/three/main.bl"), ("two", "pkg/src/bin/two.bl"),]
     );
     let extras: Vec<(&str, &str)> = pkg.extras.iter().map(|e| (e.name.as_str(), e.root.as_str())).collect();
     assert_eq!(
@@ -1355,9 +1441,7 @@ fn bl_targets_auto_discover_and_default_to_blaze_edition() -> Result<(), LayoutE
     assert!(pkg.refused_targets.is_empty());
 
     // Plain `.rs` package with omitted edition keeps Rust 2015 default unchanged.
-    let rs_tree = Tree {
-        files: &[("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"), ("pkg/src/lib.rs", "")],
-    };
+    let rs_tree = Tree { files: &[("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"), ("pkg/src/lib.rs", "")] };
     let (rs_units, _) = rs_tree.read("pkg")?;
     assert_eq!(rs_units.members[0].edition, edition::PackageEdition::DEFAULT);
     Ok(())
@@ -1367,11 +1451,7 @@ fn bl_targets_auto_discover_and_default_to_blaze_edition() -> Result<(), LayoutE
 fn dual_bl_and_rs_targets_are_explicit_ambiguity_errors() -> Result<(), LayoutError<'static>> {
     // Dual src/lib.bl + src/lib.bl
     let dual_lib = Tree {
-        files: &[
-            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"),
-            ("pkg/src/lib.bl", ""),
-            ("pkg/src/lib.rs", ""),
-        ],
+        files: &[("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"), ("pkg/src/lib.bl", ""), ("pkg/src/lib.rs", "")],
     };
     match dual_lib.read("pkg") {
         Err(LayoutError::AmbiguousTarget { first, second, .. }) => {
@@ -1384,11 +1464,7 @@ fn dual_bl_and_rs_targets_are_explicit_ambiguity_errors() -> Result<(), LayoutEr
 
     // Dual src/main.bl + src/main.rs
     let dual_main = Tree {
-        files: &[
-            ("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"),
-            ("pkg/src/main.bl", ""),
-            ("pkg/src/main.rs", ""),
-        ],
+        files: &[("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n"), ("pkg/src/main.bl", ""), ("pkg/src/main.rs", "")],
     };
     match dual_main.read("pkg") {
         Err(LayoutError::AmbiguousTarget { first, second, .. }) => {
@@ -1446,13 +1522,15 @@ fn inherited_path_must_identify_the_declared_package_and_version() -> Result<(),
         ("real_lib", "=1.2.3", Some("package")),
         ("real-lib", "^2", Some("version")),
     ] {
-        let root = format!(r#"[workspace]
+        let root = format!(
+            r#"[workspace]
 members = ["app"]
 [workspace.package]
 version = "1.2.3+local"
 [workspace.dependencies]
 alias = {{ package = "{name}", version = "{req}", path = "lib", features = ["base"], default-features = false }}
-"#);
+"#
+        );
         let app = r#"[package]
 name = "app"
 [target.'cfg(unix)'.build-dependencies]
@@ -1463,7 +1541,10 @@ alias = { workspace = true, optional = true, features = ["extra"] }
                 ("Cargo.toml", root.as_str()),
                 ("app/Cargo.toml", app),
                 ("app/src/lib.rs", ""),
-                ("lib/Cargo.toml", "[package]\nname = \"real-lib\"\nversion.workspace = true\n[features]\nbase = []\nextra = []\n"),
+                (
+                    "lib/Cargo.toml",
+                    "[package]\nname = \"real-lib\"\nversion.workspace = true\n[features]\nbase = []\nextra = []\n",
+                ),
                 ("lib/src/lib.rs", ""),
             ],
         };
@@ -1494,7 +1575,10 @@ fn workspace_errors_distinguish_bad_exclusions_and_version_requirements() {
     ));
     let bad_req = Tree {
         files: &[
-            ("Cargo.toml", "[workspace]\n[package]\nname = 'app'\n[dependencies]\nx = { path = 'x', version = '01' }\n"),
+            (
+                "Cargo.toml",
+                "[workspace]\n[package]\nname = 'app'\n[dependencies]\nx = { path = 'x', version = '01' }\n",
+            ),
             ("x/Cargo.toml", "[package]\nname = 'x'\nversion = '1.0.0'\n"),
         ],
     };
@@ -1508,7 +1592,10 @@ fn workspace_errors_distinguish_bad_exclusions_and_version_requirements() {
 fn excluded_path_is_validated_only_when_its_manifest_is_loaded() -> Result<(), LayoutError<'static>> {
     let tree = Tree {
         files: &[
-            ("Cargo.toml", "[workspace]\nexclude = [\"vendor\"]\n[package]\nname = \"app\"\n[dependencies]\nx = { path = \"vendor\", version = \"1\" }\n"),
+            (
+                "Cargo.toml",
+                "[workspace]\nexclude = [\"vendor\"]\n[package]\nname = \"app\"\n[dependencies]\nx = { path = \"vendor\", version = \"1\" }\n",
+            ),
             ("src/lib.rs", ""),
             ("vendor/Cargo.toml", "[package]\nname = \"x\"\nversion = \"2.0.0\"\n"),
             ("vendor/src/lib.rs", ""),
@@ -1563,19 +1650,32 @@ ws_keep_off = { workspace = true }
         ],
     };
     let (units, _) = tree.read("ws")?;
-    let Some(app_member) = units.members.iter().find(|m| m.name.as_str() == "app") else { panic!("missing app member") };
-    let flag = |name: &str| {
-        app_member
-            .dependencies
-            .iter()
-            .find(|d| d.name.as_str() == name)
-            .map(|dep| dep.default_features)
+    let Some(app_member) = units.members.iter().find(|m| m.name.as_str() == "app") else {
+        panic!("missing app member")
     };
-    assert_eq!(flag("ws_default"), Some(false), "member `default-features = false` must override implicit workspace default");
-    assert_eq!(flag("ws_disabled"), Some(true), "member `default-features = true` must override workspace `default-features = false`");
-    assert_eq!(flag("ws_enabled"), Some(false), "member `default-features = false` must override workspace `default-features = true`");
+    let flag =
+        |name: &str| app_member.dependencies.iter().find(|d| d.name.as_str() == name).map(|dep| dep.default_features);
+    assert_eq!(
+        flag("ws_default"),
+        Some(false),
+        "member `default-features = false` must override implicit workspace default"
+    );
+    assert_eq!(
+        flag("ws_disabled"),
+        Some(true),
+        "member `default-features = true` must override workspace `default-features = false`"
+    );
+    assert_eq!(
+        flag("ws_enabled"),
+        Some(false),
+        "member `default-features = false` must override workspace `default-features = true`"
+    );
     assert_eq!(flag("ws_keep_on"), Some(true), "omitted member `default-features` inherits implicit workspace true");
-    assert_eq!(flag("ws_keep_off"), Some(false), "omitted member `default-features` inherits workspace `default-features = false`");
+    assert_eq!(
+        flag("ws_keep_off"),
+        Some(false),
+        "omitted member `default-features` inherits workspace `default-features = false`"
+    );
     Ok(())
 }
 
@@ -1598,9 +1698,7 @@ edition = "2024"
 new = { workspace = true, default-features = false }
 old.workspace = true
 "#;
-    let tree = Tree {
-        files: &[("ws/Cargo.toml", root), ("ws/app/Cargo.toml", app), ("ws/app/src/lib.rs", "")],
-    };
+    let tree = Tree { files: &[("ws/Cargo.toml", root), ("ws/app/Cargo.toml", app), ("ws/app/src/lib.rs", "")] };
     let (units, _) = tree.read("ws")?;
     let deps = &units.members[0].dependencies;
     assert_eq!(deps.len(), 2);
@@ -1681,10 +1779,7 @@ fn inheritance_must_reach_an_offering_workspace() {
     };
     assert!(matches!(cycle.read("a"), Err(LayoutError::NotARoot { .. })));
     let self_member = Tree {
-        files: &[
-            ("Cargo.toml", "[workspace]\nmembers=['a']"),
-            ("a/Cargo.toml", "[package]\nname='a'\nworkspace='.'"),
-        ],
+        files: &[("Cargo.toml", "[workspace]\nmembers=['a']"), ("a/Cargo.toml", "[package]\nname='a'\nworkspace='.'")],
     };
     assert!(matches!(self_member.read(""), Err(LayoutError::Expected { key: "package.workspace", .. })));
 }
@@ -1731,7 +1826,9 @@ fn discovery_rejects_two_rust_roots_until_one_is_claimed() -> Result<(), LayoutE
     assert_eq!(member.refused_targets.len(), 1);
     assert!(matches!(member.refused_targets[0].why, super::TargetRefused::Ambiguous { .. }));
     // Pathless tables also need the remaining root, even when the claim comes later.
-    let claimed = format!("{package}[[bin]]\nname='x'\n[[bin]]\nname='other'\npath='src/bin/x.rs'\n[[example]]\nname='show'\n[[example]]\nname='alias'\npath='examples/show.rs'");
+    let claimed = format!(
+        "{package}[[bin]]\nname='x'\n[[bin]]\nname='other'\npath='src/bin/x.rs'\n[[example]]\nname='show'\n[[example]]\nname='alias'\npath='examples/show.rs'"
+    );
     let tree = Tree {
         files: &[
             ("Cargo.toml", claimed.as_str()),
@@ -1781,8 +1878,8 @@ fn hidden_blaze_files_cannot_change_edition_or_disable_build_scripts() -> Result
 fn optional_aliases_need_an_activation_even_in_feature_cycles() -> Result<(), LayoutError<'static>> {
     let package = "[package]\nname='p'\n[dependencies]\nx={version='1',optional=true}\ny='1'\n[features]\n";
     for features in [
-        "x=[]", "x=['x?/f']", "a=['dep:y']", "a=['y?/f']", "a=['dep:']", "a=['x?/']",
-        "a=['dep:x/f']", "a=['x/f/g']", "a=['x','dep:x']", "a=['missing']",
+        "x=[]", "x=['x?/f']", "a=['dep:y']", "a=['y?/f']", "a=['dep:']", "a=['x?/']", "a=['dep:x/f']", "a=['x/f/g']",
+        "a=['x','dep:x']", "a=['missing']",
     ] {
         let text = format!("{package}{features}");
         let tree = Tree { files: &[("Cargo.toml", text.as_str())] };
@@ -1802,5 +1899,7 @@ fn a_patch_also_required_by_path_cannot_hide_missing_descendants() {
     let app = "[package]\nname = 'app'\n[dependencies]\np = { path = 'p' }\n[patch.crates-io]\np = { path = 'p' }\n";
     let patch = "[package]\nname = 'p'\n[dependencies]\nmissing = { path = '../missing' }\n";
     let tree = Tree { files: &[("Cargo.toml", app), ("p/Cargo.toml", patch)] };
-    assert!(matches!(tree.read_opts("", false, true), Err(LayoutError::NoManifest { path }) if path.as_str() == "missing/Cargo.toml"));
+    assert!(
+        matches!(tree.read_opts("", false, true), Err(LayoutError::NoManifest { path }) if path.as_str() == "missing/Cargo.toml")
+    );
 }

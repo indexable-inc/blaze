@@ -4,12 +4,12 @@
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
 
-pub mod par;
 #[expect(
     unsafe_code,
     reason = "two calls of `Workers::each_made`, whose contract `&mut Gathered` (the only key, lent only to `with`) meets, each with its SAFETY"
 )]
 pub mod gathered;
+pub mod par;
 
 #[cfg(test)]
 mod order;

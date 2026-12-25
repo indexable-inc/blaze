@@ -142,28 +142,12 @@ pub struct RecRule {
 #[derive(Debug)]
 pub enum Decl<'a> {
     /// Unproven axiom `axiom name.{level_params} : ty`.
-    Axiom {
-        name: NameId,
-        level_params: &'a [NameId],
-        ty: ExprId,
-    },
+    Axiom { name: NameId, level_params: &'a [NameId], ty: ExprId },
     /// Definition (`is_theorem == false`, delta-reducible) or theorem (`is_theorem == true`,
     /// opaque and required to inhabit `Prop`).
-    Def {
-        name: NameId,
-        level_params: &'a [NameId],
-        ty: ExprId,
-        value: ExprId,
-        is_theorem: bool,
-    },
+    Def { name: NameId, level_params: &'a [NameId], ty: ExprId, value: ExprId, is_theorem: bool },
     /// Inductive type family.
-    Inductive {
-        name: NameId,
-        level_params: &'a [NameId],
-        num_params: u32,
-        ty: ExprId,
-        ctors: &'a [NameId],
-    },
+    Inductive { name: NameId, level_params: &'a [NameId], num_params: u32, ty: ExprId, ctors: &'a [NameId] },
     /// Constructor of an inductive type.
     Ctor {
         name: NameId,
@@ -187,11 +171,7 @@ pub enum Decl<'a> {
         rules: &'a [RecRule],
     },
     /// Quotient primitive declaration (`Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`).
-    Quot {
-        name: NameId,
-        level_params: &'a [NameId],
-        ty: ExprId,
-    },
+    Quot { name: NameId, level_params: &'a [NameId], ty: ExprId },
 }
 
 /// Read-only classification of a stored declaration in [`KernelEnv`].
@@ -201,44 +181,17 @@ pub enum DeclKind {
     Def { is_theorem: bool },
     Inductive { num_params: u32, num_ctors: u32 },
     Ctor { ind_name: NameId, ctor_idx: u32, num_params: u32, num_fields: u32 },
-    Recursor {
-        ind_name: NameId,
-        num_params: u32,
-        num_indices: u32,
-        num_motives: u32,
-        num_minors: u32,
-    },
+    Recursor { ind_name: NameId, num_params: u32, num_indices: u32, num_motives: u32, num_minors: u32 },
     Quot,
 }
 
 /// Compact `Copy` representation of a checked declaration stored in [`KernelEnv`].
 #[derive(Clone, Copy, Debug)]
 enum StoredDecl {
-    Axiom {
-        level_params: NameRange,
-        ty: ExprId,
-    },
-    Def {
-        level_params: NameRange,
-        ty: ExprId,
-        value: ExprId,
-        is_theorem: bool,
-        height: u32,
-    },
-    Inductive {
-        level_params: NameRange,
-        num_params: u32,
-        ty: ExprId,
-        ctors: NameRange,
-    },
-    Ctor {
-        ind_name: NameId,
-        ctor_idx: u32,
-        num_params: u32,
-        num_fields: u32,
-        level_params: NameRange,
-        ty: ExprId,
-    },
+    Axiom { level_params: NameRange, ty: ExprId },
+    Def { level_params: NameRange, ty: ExprId, value: ExprId, is_theorem: bool, height: u32 },
+    Inductive { level_params: NameRange, num_params: u32, ty: ExprId, ctors: NameRange },
+    Ctor { ind_name: NameId, ctor_idx: u32, num_params: u32, num_fields: u32, level_params: NameRange, ty: ExprId },
     Recursor {
         ind_name: NameId,
         num_params: u32,
@@ -249,10 +202,7 @@ enum StoredDecl {
         ty: ExprId,
         rules: RuleRange,
     },
-    Quot {
-        level_params: NameRange,
-        ty: ExprId,
-    },
+    Quot { level_params: NameRange, ty: ExprId },
 }
 
 impl StoredDecl {
@@ -609,7 +559,9 @@ impl<'a> KernelEnv<'a> {
     /// Borrow the string representation of `id`, or the anonymous name for an invalid handle.
     #[inline]
     pub fn name_str(&self, id: NameId) -> &str {
-        self.name_ranges.as_slice().get(idx(id.0))
+        self.name_ranges
+            .as_slice()
+            .get(idx(id.0))
             .and_then(|range| self.name_text.as_str().get(range.clone()))
             .unwrap_or("")
     }
@@ -819,13 +771,7 @@ impl<'a> KernelEnv<'a> {
         Ok((value, peak))
     }
 
-    fn simplify_max(
-        &mut self,
-        u: LevelId,
-        v: LevelId,
-        depth: u32,
-        peak: &mut u32,
-    ) -> Result<LevelId, KernelError> {
+    fn simplify_max(&mut self, u: LevelId, v: LevelId, depth: u32, peak: &mut u32) -> Result<LevelId, KernelError> {
         *peak = (*peak).max(depth);
         if depth > self.max_depth {
             return Err(KernelError::DepthExceeded);
@@ -916,12 +862,7 @@ impl<'a> KernelEnv<'a> {
         self.check_unique_level_params(params)
     }
 
-    fn subst_level_checked(
-        &mut self,
-        l: LevelId,
-        params: &[NameId],
-        args: &[LevelId],
-    ) -> Result<LevelId, KernelError> {
+    fn subst_level_checked(&mut self, l: LevelId, params: &[NameId], args: &[LevelId]) -> Result<LevelId, KernelError> {
         self.check_level_args(params, args)?;
         self.subst_level_with_checked_args(l, params, args)
     }
@@ -971,12 +912,10 @@ impl<'a> KernelEnv<'a> {
         let param = match self.level(l) {
             Level::Zero | Level::Param(_) => None,
             Level::Succ(u) => self.find_imax_param(u, depth + 1, &mut local_peak, memo)?,
-            Level::Max(u, v) => {
-                match self.find_imax_param(u, depth + 1, &mut local_peak, memo)? {
-                    Some(p) => Some(p),
-                    None => self.find_imax_param(v, depth + 1, &mut local_peak, memo)?,
-                }
-            }
+            Level::Max(u, v) => match self.find_imax_param(u, depth + 1, &mut local_peak, memo)? {
+                Some(p) => Some(p),
+                None => self.find_imax_param(v, depth + 1, &mut local_peak, memo)?,
+            },
             Level::IMax(u, v) => {
                 if let Level::Param(p) = self.level(v) {
                     Some(p)
@@ -1038,8 +977,8 @@ impl<'a> KernelEnv<'a> {
         }
         comparison.steps = comparison.steps.checked_sub(1).ok_or(KernelError::DepthExceeded)?;
         let mut local_peak = depth;
-        let value = u == v || u == self.zero_level
-            || self.level_leq_uncached(u, v, depth, comparison, &mut local_peak)?;
+        let value =
+            u == v || u == self.zero_level || self.level_leq_uncached(u, v, depth, comparison, &mut local_peak)?;
         comparison.pairs.insert((u, v), (value, local_peak - depth));
         *peak = (*peak).max(local_peak);
         Ok(value)
@@ -1259,12 +1198,12 @@ impl<'a> KernelEnv<'a> {
             Expr::FVar { ty, .. } => ty < id,
             Expr::Sort(level) => idx(level.0) < self.levels.len(),
             Expr::Const { name, levels } => {
-                idx(name.0) < self.name_ranges.len()
-                    && self.checked_levels(levels).is_some()
+                idx(name.0) < self.name_ranges.len() && self.checked_levels(levels).is_some()
             }
             Expr::Lit(Literal::Str(name)) => idx(name.0) < self.name_ranges.len(),
-            Expr::App(a, b) | Expr::Lam { binder_ty: a, body: b }
-            | Expr::ForallE { binder_ty: a, body: b } => a < id && b < id,
+            Expr::App(a, b) | Expr::Lam { binder_ty: a, body: b } | Expr::ForallE { binder_ty: a, body: b } => {
+                a < id && b < id
+            }
             Expr::LetE { ty, val, body } => ty < id && val < id && body < id,
             Expr::Proj { struct_name, expr, .. } => expr < id && idx(struct_name.0) < self.name_ranges.len(),
         };
@@ -1426,13 +1365,7 @@ impl<'a> KernelEnv<'a> {
                         if bvar_depth == 0 {
                             Ok(arg)
                         } else {
-                            self.subst_expr_rec(
-                                arg,
-                                SubstOp::Lift { amount: bvar_depth },
-                                0,
-                                depth + 1,
-                                budget,
-                            )
+                            self.subst_expr_rec(arg, SubstOp::Lift { amount: bvar_depth }, 0, depth + 1, budget)
                         }
                     } else if i > bvar_depth {
                         Ok(self.mk_bvar(i - 1))
@@ -1449,9 +1382,7 @@ impl<'a> KernelEnv<'a> {
                 }
             },
             Expr::FVar { id, .. } => match op {
-                SubstOp::AbstractFVar { target_fvar } if id == target_fvar => {
-                    Ok(self.mk_bvar(bvar_depth))
-                }
+                SubstOp::AbstractFVar { target_fvar } if id == target_fvar => Ok(self.mk_bvar(bvar_depth)),
                 SubstOp::Lift { .. } | SubstOp::Instantiate { .. } | SubstOp::AbstractFVar { .. } => Ok(expr),
             },
             Expr::Sort(_) | Expr::Const { .. } | Expr::Lit(_) => Ok(expr),
@@ -1477,11 +1408,7 @@ impl<'a> KernelEnv<'a> {
                 let v2 = self.subst_expr_rec(val, op, bvar_depth, depth + 1, budget)?;
                 let inner = bvar_depth.checked_add(1).ok_or(KernelError::DepthExceeded)?;
                 let b2 = self.subst_expr_rec(body, op, inner, depth + 1, budget)?;
-                if t2 == ty && v2 == val && b2 == body {
-                    Ok(expr)
-                } else {
-                    Ok(self.mk_let(t2, v2, b2))
-                }
+                if t2 == ty && v2 == val && b2 == body { Ok(expr) } else { Ok(self.mk_let(t2, v2, b2)) }
             }
             Expr::Proj { struct_name, field_idx, expr: inner } => {
                 let x2 = self.subst_expr_rec(inner, op, bvar_depth, depth + 1, budget)?;
@@ -1597,11 +1524,7 @@ impl<'a> KernelEnv<'a> {
                 let t2 = self.instantiate_levels_rec(ty, params, args, depth + 1, budget)?;
                 let v2 = self.instantiate_levels_rec(val, params, args, depth + 1, budget)?;
                 let b2 = self.instantiate_levels_rec(body, params, args, depth + 1, budget)?;
-                if t2 == ty && v2 == val && b2 == body {
-                    Ok(expr)
-                } else {
-                    Ok(self.mk_let(t2, v2, b2))
-                }
+                if t2 == ty && v2 == val && b2 == body { Ok(expr) } else { Ok(self.mk_let(t2, v2, b2)) }
             }
             Expr::Proj { struct_name, field_idx, expr: inner } => {
                 let x2 = self.instantiate_levels_rec(inner, params, args, depth + 1, budget)?;
@@ -1665,13 +1588,7 @@ impl<'a> KernelEnv<'a> {
                 self.validate_closed_and_levels(a, allowed_params, bvar_depth, depth + 1, budget)
             }
             Expr::Lam { binder_ty, body } | Expr::ForallE { binder_ty, body } => {
-                self.validate_closed_and_levels(
-                    binder_ty,
-                    allowed_params,
-                    bvar_depth,
-                    depth + 1,
-                    budget,
-                )?;
+                self.validate_closed_and_levels(binder_ty, allowed_params, bvar_depth, depth + 1, budget)?;
                 self.validate_closed_and_levels(
                     body,
                     allowed_params,
@@ -1682,13 +1599,7 @@ impl<'a> KernelEnv<'a> {
             }
             Expr::LetE { ty, val, body } => {
                 self.validate_closed_and_levels(ty, allowed_params, bvar_depth, depth + 1, budget)?;
-                self.validate_closed_and_levels(
-                    val,
-                    allowed_params,
-                    bvar_depth,
-                    depth + 1,
-                    budget,
-                )?;
+                self.validate_closed_and_levels(val, allowed_params, bvar_depth, depth + 1, budget)?;
                 self.validate_closed_and_levels(
                     body,
                     allowed_params,
@@ -1790,12 +1701,7 @@ impl<'a> KernelEnv<'a> {
 
     /// Search for a specific free variable, or any free variable when target is None.
     /// A depth bound alone permits exponential visits to shared subterms.
-    pub(crate) fn contains_fvar(
-        &self,
-        e: ExprId,
-        target: Option<u32>,
-        depth: u32,
-    ) -> Result<bool, KernelError> {
+    pub(crate) fn contains_fvar(&self, e: ExprId, target: Option<u32>, depth: u32) -> Result<bool, KernelError> {
         self.contains_fvar_rec(e, target, depth, &mut self.budget())
     }
 
@@ -1863,16 +1769,16 @@ impl<'a> KernelEnv<'a> {
                     let Expr::Const { name: ctor_name, .. } = self.expr(t_head) else {
                         return Ok(e);
                     };
-                    let Some(&StoredDecl::Ctor { ind_name, num_params, num_fields, .. }) =
-                        self.decls.get(&ctor_name)
+                    let Some(&StoredDecl::Ctor { ind_name, num_params, num_fields, .. }) = self.decls.get(&ctor_name)
                     else {
                         return Ok(e);
                     };
-                    if ind_name == struct_name && field_idx < num_fields
+                    if ind_name == struct_name
+                        && field_idx < num_fields
                         && t_args.len().checked_sub(idx(num_params)) == Some(idx(num_fields))
                     {
-                        if let Some(&arg) = t_args.as_slice().get(idx(num_params)..)
-                            .and_then(|fields| fields.get(idx(field_idx)))
+                        if let Some(&arg) =
+                            t_args.as_slice().get(idx(num_params)..).and_then(|fields| fields.get(idx(field_idx)))
                         {
                             e = self.mk_apps(arg, args.as_slice());
                             continue;
@@ -1885,9 +1791,7 @@ impl<'a> KernelEnv<'a> {
                         return Ok(e);
                     };
                     match decl {
-                        StoredDecl::Def { level_params, value, is_theorem: false, .. }
-                            if unfold_delta =>
-                        {
+                        StoredDecl::Def { level_params, value, is_theorem: false, .. } if unfold_delta => {
                             // Delta-unfolding (only non-theorem defs).
                             if levels.len != level_params.len {
                                 return Err(KernelError::LevelParamCountMismatch {
@@ -1896,13 +1800,8 @@ impl<'a> KernelEnv<'a> {
                                     got: levels.len,
                                 });
                             }
-                            let unfolded = self.instantiate_levels_from_ranges(
-                                value,
-                                level_params,
-                                levels,
-                                depth + 1,
-                                budget,
-                            )?;
+                            let unfolded =
+                                self.instantiate_levels_from_ranges(value, level_params, levels, depth + 1, budget)?;
                             e = self.mk_apps(unfolded, args.as_slice());
                         }
                         StoredDecl::Recursor {
@@ -1921,14 +1820,15 @@ impl<'a> KernelEnv<'a> {
                                 .and_then(|n| n.checked_add(num_minors))
                                 .ok_or(KernelError::InvalidInductive(ind_name))?;
                             let prefix_len = idx(prefix);
-                            let major_idx = idx(prefix.checked_add(num_indices)
-                                .ok_or(KernelError::InvalidInductive(ind_name))?);
-                            let Some((&major, rest)) = args.as_slice().get(major_idx..)
-                                .and_then(|tail| tail.split_first()) else {
+                            let major_idx =
+                                idx(prefix.checked_add(num_indices).ok_or(KernelError::InvalidInductive(ind_name))?);
+                            let Some((&major, rest)) =
+                                args.as_slice().get(major_idx..).and_then(|tail| tail.split_first())
+                            else {
                                 return Ok(e);
                             };
-                            let prefix = args.as_slice().get(..prefix_len)
-                                .ok_or(KernelError::InvalidInductive(ind_name))?;
+                            let prefix =
+                                args.as_slice().get(..prefix_len).ok_or(KernelError::InvalidInductive(ind_name))?;
                             if levels.len != level_params.len {
                                 return Err(KernelError::LevelParamCountMismatch {
                                     name,
@@ -1936,8 +1836,7 @@ impl<'a> KernelEnv<'a> {
                                     got: levels.len,
                                 });
                             }
-                            let major_whnf =
-                                self.whnf_impl(major, true, depth + 1, budget)?;
+                            let major_whnf = self.whnf_impl(major, true, depth + 1, budget)?;
                             if let Some(reduced) = self.try_reduce_recursor(
                                 ind_name,
                                 level_params,
@@ -1960,8 +1859,7 @@ impl<'a> KernelEnv<'a> {
                                 let [_, _, _, f, _, major, rest @ ..] = args.as_slice() else {
                                     return Ok(e);
                                 };
-                                let major_whnf =
-                                    self.whnf_impl(*major, true, depth + 1, budget)?;
+                                let major_whnf = self.whnf_impl(*major, true, depth + 1, budget)?;
                                 let (m_head, m_args_storage) = self.unpack_app_spine(major_whnf);
                                 let m_args = m_args_storage.get();
                                 if let Expr::Const { name: mk_name, .. } = self.expr(m_head) {
@@ -2027,8 +1925,7 @@ impl<'a> KernelEnv<'a> {
         if ctor_ind != ind_name {
             return Ok(None);
         }
-        let matched_rule =
-            self.rule_slice(rules).iter().copied().find(|r| r.ctor_name == ctor_name);
+        let matched_rule = self.rule_slice(rules).iter().copied().find(|r| r.ctor_name == ctor_name);
         let Some(rule) = matched_rule else {
             return Ok(None);
         };
@@ -2037,18 +1934,12 @@ impl<'a> KernelEnv<'a> {
         {
             return Ok(None);
         }
-        let Some(fields) = m_args.as_slice().get(idx(ctor_num_params)..)
-            .and_then(|tail| tail.get(..idx(rule.nfields))) else {
+        let Some(fields) = m_args.as_slice().get(idx(ctor_num_params)..).and_then(|tail| tail.get(..idx(rule.nfields)))
+        else {
             return Ok(None);
         };
 
-        let rhs_inst = self.instantiate_levels_from_ranges(
-            rule.rhs,
-            rec_level_params,
-            rec_levels,
-            depth + 1,
-            budget,
-        )?;
+        let rhs_inst = self.instantiate_levels_from_ranges(rule.rhs, rec_level_params, rec_levels, depth + 1, budget)?;
         let mut res = self.mk_apps(rhs_inst, prefix);
         res = self.mk_apps(res, fields);
         res = self.mk_apps(res, rest);
@@ -2070,13 +1961,7 @@ impl<'a> KernelEnv<'a> {
         self.is_def_eq_impl(a, b, 0, &mut budget)
     }
 
-    fn is_def_eq_impl(
-        &mut self,
-        a: ExprId,
-        b: ExprId,
-        depth: u32,
-        budget: &mut Budget,
-    ) -> Result<bool, KernelError> {
+    fn is_def_eq_impl(&mut self, a: ExprId, b: ExprId, depth: u32, budget: &mut Budget) -> Result<bool, KernelError> {
         budget.tick(depth)?;
         self.checked_expr(a)?;
         self.checked_expr(b)?;
@@ -2107,14 +1992,8 @@ impl<'a> KernelEnv<'a> {
             // Interned identity includes the local type as well as its numeric ID.
             (Expr::FVar { .. }, Expr::FVar { .. }) => return Ok(a1 == b1),
             (Expr::Lit(l1), Expr::Lit(l2)) => return Ok(l1 == l2),
-            (
-                Expr::Lam { binder_ty: t1, body: e1 },
-                Expr::Lam { binder_ty: t2, body: e2 },
-            )
-            | (
-                Expr::ForallE { binder_ty: t1, body: e1 },
-                Expr::ForallE { binder_ty: t2, body: e2 },
-            ) => {
+            (Expr::Lam { binder_ty: t1, body: e1 }, Expr::Lam { binder_ty: t2, body: e2 })
+            | (Expr::ForallE { binder_ty: t1, body: e1 }, Expr::ForallE { binder_ty: t2, body: e2 }) => {
                 if !self.is_def_eq_impl(t1, t2, depth + 1, budget)? {
                     return Ok(false);
                 }
@@ -2187,12 +2066,7 @@ impl<'a> KernelEnv<'a> {
     }
 
     /// Check whether `ty` is a `Prop` (i.e. `ty : Sort 0`).
-    fn is_prop_type_impl(
-        &mut self,
-        ty: ExprId,
-        depth: u32,
-        budget: &mut Budget,
-    ) -> Result<bool, KernelError> {
+    fn is_prop_type_impl(&mut self, ty: ExprId, depth: u32, budget: &mut Budget) -> Result<bool, KernelError> {
         budget.tick(depth)?;
         let sort_expr = self.infer_type_impl(ty, true, depth + 1, budget)?;
         let sort_whnf = self.whnf_impl(sort_expr, true, depth + 1, budget)?;
@@ -2230,8 +2104,7 @@ impl<'a> KernelEnv<'a> {
     // could be empty, a proposition, or have unrelated reduction rules.
     fn nat_schema(&mut self) -> Result<(ExprId, NameId, NameId), KernelError> {
         let nat = self.intern_name("Nat");
-        let Some(&StoredDecl::Inductive { ty, num_params: 0, level_params, ctors }) =
-            self.decls.get(&nat) else {
+        let Some(&StoredDecl::Inductive { ty, num_params: 0, level_params, ctors }) = self.decls.get(&nat) else {
             return Err(KernelError::InvalidInductive(nat));
         };
         let &[zero, succ] = self.name_slice(ctors) else {
@@ -2241,16 +2114,17 @@ impl<'a> KernelEnv<'a> {
             return Err(KernelError::InvalidInductive(nat));
         };
         let one = self.mk_level_succ(self.zero_level);
-        if level_params.len != 0 || (level != one && !self.level_eq_checked(level, one)?)
-            || self.name_str(zero) != "Nat.zero" || self.name_str(succ) != "Nat.succ"
+        if level_params.len != 0
+            || (level != one && !self.level_eq_checked(level, one)?)
+            || self.name_str(zero) != "Nat.zero"
+            || self.name_str(succ) != "Nat.succ"
         {
             return Err(KernelError::InvalidInductive(nat));
         }
         let nat_ty = self.mk_const(nat, &[]);
         let succ_ty = self.mk_forall(nat_ty, nat_ty);
         for (ctor, fields, expected) in [(zero, 0, nat_ty), (succ, 1, succ_ty)] {
-            let Some(&StoredDecl::Ctor { ind_name, num_fields, ty, .. }) = self.decls.get(&ctor)
-            else {
+            let Some(&StoredDecl::Ctor { ind_name, num_fields, ty, .. }) = self.decls.get(&ctor) else {
                 return Err(KernelError::InvalidInductive(nat));
             };
             if ind_name != nat || num_fields != fields || ty != expected {
@@ -2310,10 +2184,9 @@ impl<'a> KernelEnv<'a> {
         // If heads are syntactically compatible and arities match, try structural arg comparison
         // before unfolding any definitions.
         let same_head = match (self.expr(h1), self.expr(h2)) {
-            (
-                Expr::Const { name: n1, levels: l1 },
-                Expr::Const { name: n2, levels: l2 },
-            ) if n1 == n2 && l1.len == l2.len => {
+            (Expr::Const { name: n1, levels: l1 }, Expr::Const { name: n2, levels: l2 })
+                if n1 == n2 && l1.len == l2.len =>
+            {
                 let mut ok = true;
                 for i in 0..l1.len {
                     budget.tick(depth + 1)?;
@@ -2389,14 +2262,9 @@ impl<'a> KernelEnv<'a> {
     ) -> Result<ExprId, KernelError> {
         budget.tick(depth)?;
         if levels.len != level_params.len {
-            return Err(KernelError::LevelParamCountMismatch {
-                name,
-                expected: level_params.len,
-                got: levels.len,
-            });
+            return Err(KernelError::LevelParamCountMismatch { name, expected: level_params.len, got: levels.len });
         }
-        let unfolded =
-            self.instantiate_levels_from_ranges(value, level_params, levels, depth + 1, budget)?;
+        let unfolded = self.instantiate_levels_from_ranges(value, level_params, levels, depth + 1, budget)?;
         Ok(self.mk_apps(unfolded, args))
     }
 
@@ -2471,13 +2339,7 @@ impl<'a> KernelEnv<'a> {
                         got: levels.len,
                     });
                 }
-                self.instantiate_levels_from_ranges(
-                    decl.ty(),
-                    level_params,
-                    levels,
-                    depth + 1,
-                    budget,
-                )
+                self.instantiate_levels_from_ranges(decl.ty(), level_params, levels, depth + 1, budget)
             }
             Expr::App(f, a) => {
                 let f_ty = self.infer_type_impl(f, infer_only, depth + 1, budget)?;
@@ -2500,13 +2362,8 @@ impl<'a> KernelEnv<'a> {
                 let (x_id, x) = self.try_mk_fresh_fvar(binder_ty)?;
                 let body_open = self.instantiate_impl(body, x, depth + 1, budget)?;
                 let body_ty = self.infer_type_impl(body_open, infer_only, depth + 1, budget)?;
-                let body_ty_abs = self.subst_expr_rec(
-                    body_ty,
-                    SubstOp::AbstractFVar { target_fvar: x_id },
-                    0,
-                    depth + 1,
-                    budget,
-                )?;
+                let body_ty_abs =
+                    self.subst_expr_rec(body_ty, SubstOp::AbstractFVar { target_fvar: x_id }, 0, depth + 1, budget)?;
                 Ok(self.mk_forall(binder_ty, body_ty_abs))
             }
             Expr::ForallE { binder_ty, body } => {
@@ -2535,8 +2392,8 @@ impl<'a> KernelEnv<'a> {
                 // Strings are opaque here. Check a closed inhabitant before
                 // admitting them, even when the input defines its own String.
                 let string = self.intern_name("String");
-                let Some(&StoredDecl::Inductive { ty, num_params: 0, level_params, .. }) =
-                    self.decls.get(&string) else {
+                let Some(&StoredDecl::Inductive { ty, num_params: 0, level_params, .. }) = self.decls.get(&string)
+                else {
                     return Err(KernelError::InvalidInductive(string));
                 };
                 let Expr::Sort(level) = self.expr(ty) else {
@@ -2590,8 +2447,7 @@ impl<'a> KernelEnv<'a> {
             return Err(KernelError::InvalidProjection { struct_name, field_idx });
         }
 
-        let Some(&StoredDecl::Inductive { num_params, ctors, .. }) = self.decls.get(&struct_name)
-        else {
+        let Some(&StoredDecl::Inductive { num_params, ctors, .. }) = self.decls.get(&struct_name) else {
             return Err(KernelError::InvalidProjection { struct_name, field_idx });
         };
         // Structure projections are valid only on single-constructor inductive types.
@@ -2619,13 +2475,8 @@ impl<'a> KernelEnv<'a> {
             });
         }
 
-        let mut cur_ty = self.instantiate_levels_from_ranges(
-            ctor_ty_raw,
-            ctor_level_params,
-            ind_levels,
-            depth + 1,
-            budget,
-        )?;
+        let mut cur_ty =
+            self.instantiate_levels_from_ranges(ctor_ty_raw, ctor_level_params, ind_levels, depth + 1, budget)?;
 
         // Instantiate inductive parameters.
         for &param in ind_args.iter().take(idx(num_params)) {
@@ -2637,8 +2488,7 @@ impl<'a> KernelEnv<'a> {
         }
 
         // Instantiate preceding dependent fields via `Proj(struct_name, i, inner)`.
-        let inner_is_prop =
-            !infer_only && self.is_prop_type_impl(inner_ty_whnf, depth + 1, budget)?;
+        let inner_is_prop = !infer_only && self.is_prop_type_impl(inner_ty_whnf, depth + 1, budget)?;
         for i in 0..field_idx {
             let cur_whnf = self.whnf_impl(cur_ty, true, depth + 1, budget)?;
             let Expr::ForallE { binder_ty, body } = self.expr(cur_whnf) else {
@@ -2675,12 +2525,7 @@ impl<'a> KernelEnv<'a> {
         Ok(ty)
     }
 
-    fn open_pi(
-        &mut self,
-        ty: ExprId,
-        ind: NameId,
-        budget: &mut Budget,
-    ) -> Result<(ExprId, ExprId), KernelError> {
+    fn open_pi(&mut self, ty: ExprId, ind: NameId, budget: &mut Budget) -> Result<(ExprId, ExprId), KernelError> {
         let whnf = self.whnf_impl(ty, true, 0, budget)?;
         let Expr::ForallE { binder_ty, body } = self.expr(whnf) else {
             return Err(KernelError::InvalidInductive(ind));
@@ -2690,13 +2535,7 @@ impl<'a> KernelEnv<'a> {
     }
 
     // Open parallel telescopes with the SAME locals, including dependent indices.
-    fn consume_pi(
-        &mut self,
-        ty: ExprId,
-        var: ExprId,
-        ind: NameId,
-        budget: &mut Budget,
-    ) -> Result<ExprId, KernelError> {
+    fn consume_pi(&mut self, ty: ExprId, var: ExprId, ind: NameId, budget: &mut Budget) -> Result<ExprId, KernelError> {
         let whnf = self.whnf_impl(ty, true, 0, budget)?;
         let Expr::ForallE { binder_ty, body } = self.expr(whnf) else {
             return Err(KernelError::InvalidInductive(ind));
@@ -2721,13 +2560,16 @@ impl<'a> KernelEnv<'a> {
         budget: &mut Budget,
     ) -> Result<(), KernelError> {
         let invalid = KernelError::InvalidInductive(ind);
-        let Some(&StoredDecl::Inductive {
-            level_params, num_params: params, ty: mut family, ctors,
-        }) = self.decls.get(&ind) else {
+        let Some(&StoredDecl::Inductive { level_params, num_params: params, ty: mut family, ctors }) =
+            self.decls.get(&ind)
+        else {
             return Err(invalid);
         };
-        if params != num_params || num_motives != 1 || num_minors != ctors.len
-            || rules.len() != idx(ctors.len) || !levels.ends_with(self.name_slice(level_params))
+        if params != num_params
+            || num_motives != 1
+            || num_minors != ctors.len
+            || rules.len() != idx(ctors.len)
+            || !levels.ends_with(self.name_slice(level_params))
         {
             return Err(invalid);
         }
@@ -2787,8 +2629,7 @@ impl<'a> KernelEnv<'a> {
                 return Err(invalid);
             };
             // Sort u may specialize to Prop, where distinct proofs are definitionally equal.
-            let large = !self.is_level_nonzero(source)
-                && !self.level_eq_checked(target, self.zero_level)?;
+            let large = !self.is_level_nonzero(source) && !self.level_eq_checked(target, self.zero_level)?;
             if (large && ctors.len > 1) || !self.is_def_eq_impl(codomain, result, 0, budget)? {
                 return Err(invalid);
             }
@@ -2797,14 +2638,12 @@ impl<'a> KernelEnv<'a> {
             let recurse = self.mk_apps(rec, prefix.get());
             for (i, rule) in rules.iter().enumerate() {
                 let ctor = *self.name_slice(ctors).get(i).ok_or(invalid)?;
-                let Some(&StoredDecl::Ctor {
-                    ind_name, ctor_idx, num_fields, ty: mut ctor_ty, ..
-                }) = self.decls.get(&ctor) else {
+                let Some(&StoredDecl::Ctor { ind_name, ctor_idx, num_fields, ty: mut ctor_ty, .. }) =
+                    self.decls.get(&ctor)
+                else {
                     return Err(invalid);
                 };
-                if ind_name != ind || idx(ctor_idx) != i
-                    || rule.ctor_name != ctor || rule.nfields != num_fields
-                {
+                if ind_name != ind || idx(ctor_idx) != i || rule.ctor_name != ctor || rule.nfields != num_fields {
                     return Err(invalid);
                 }
                 self.validate_closed_and_levels(rule.rhs, levels, 0, 0, budget)?;
@@ -2841,9 +2680,7 @@ impl<'a> KernelEnv<'a> {
                 let mut body = self.mk_apps(minor, fields.get());
                 for &field in fields.iter() {
                     let field_ty = self.local_ty(field, ind)?;
-                    if large && !indices.contains(&field)
-                        && !self.is_prop_type_impl(field_ty, 0, budget)?
-                    {
+                    if large && !indices.contains(&field) && !self.is_prop_type_impl(field_ty, 0, budget)? {
                         return Err(invalid);
                     }
                     // For f : ∀ x, I (i x), the IH is ∀ x, motive (i x) (f x).
@@ -2958,8 +2795,7 @@ impl<'a> KernelEnv<'a> {
                         // An unfinished family could later acquire a negative
                         // edge back to ind. Only traverse closed families.
                         for &ctor in self.name_slice(ctors) {
-                            let Some(&StoredDecl::Ctor { ind_name, ty, .. }) = self.decls.get(&ctor)
-                            else {
+                            let Some(&StoredDecl::Ctor { ind_name, ty, .. }) = self.decls.get(&ctor) else {
                                 return Err(KernelError::InvalidInductive(ind));
                             };
                             if ind_name != name {
@@ -2977,9 +2813,7 @@ impl<'a> KernelEnv<'a> {
                     StoredDecl::Axiom { .. } | StoredDecl::Ctor { .. } | StoredDecl::Quot { .. } => {}
                 }
             }
-            Expr::App(a, b)
-            | Expr::Lam { binder_ty: a, body: b }
-            | Expr::ForallE { binder_ty: a, body: b } => {
+            Expr::App(a, b) | Expr::Lam { binder_ty: a, body: b } | Expr::ForallE { binder_ty: a, body: b } => {
                 visit(a)?;
                 visit(b)?;
             }
@@ -2994,8 +2828,7 @@ impl<'a> KernelEnv<'a> {
 
     fn matches_level_params(&self, levels: LevelRange, params: &[NameId]) -> bool {
         let Some(actual) = self.checked_levels(levels) else { return false };
-        actual.len() == params.len()
-            && actual.iter().zip(params).all(|(&l, &p)| self.level(l) == Level::Param(p))
+        actual.len() == params.len() && actual.iter().zip(params).all(|(&l, &p)| self.level(l) == Level::Param(p))
     }
 
     fn check_positive_field(
@@ -3020,9 +2853,7 @@ impl<'a> KernelEnv<'a> {
                 }
                 if let Expr::Const { name, levels } = self.expr(head) {
                     if name == ind {
-                        if !self.matches_level_params(levels, level_params)
-                            || !args.as_slice().starts_with(params)
-                        {
+                        if !self.matches_level_params(levels, level_params) || !args.as_slice().starts_with(params) {
                             return Err(KernelError::InvalidInductive(ind));
                         }
                         return Ok(());
@@ -3057,9 +2888,7 @@ impl<'a> KernelEnv<'a> {
             for _ in 0..num_fields {
                 let (field, rest) = self.open_pi(ty, ind, budget)?;
                 let field_ty = self.local_ty(field, ind)?;
-                self.check_positive_field(
-                    field_ty, ind, level_params, params.as_slice(), &mut seen, budget,
-                )?;
+                self.check_positive_field(field_ty, ind, level_params, params.as_slice(), &mut seen, budget)?;
                 if !prop {
                     let sort = self.infer_sort_impl(field_ty, false, 0, budget)?;
                     if !self.level_leq_checked(sort, level)? {
@@ -3105,9 +2934,12 @@ impl<'a> KernelEnv<'a> {
     /// Type-check `decl` and add it to the kernel environment upon success.
     pub fn check_decl(&mut self, decl: Decl<'_>) -> Result<(), KernelError> {
         let (name, params) = match &decl {
-            Decl::Axiom { name, level_params, .. } | Decl::Def { name, level_params, .. }
-            | Decl::Inductive { name, level_params, .. } | Decl::Ctor { name, level_params, .. }
-            | Decl::Recursor { name, level_params, .. } | Decl::Quot { name, level_params, .. } => (*name, *level_params),
+            Decl::Axiom { name, level_params, .. }
+            | Decl::Def { name, level_params, .. }
+            | Decl::Inductive { name, level_params, .. }
+            | Decl::Ctor { name, level_params, .. }
+            | Decl::Recursor { name, level_params, .. }
+            | Decl::Quot { name, level_params, .. } => (*name, *level_params),
         };
         if name == NameId(0) || idx(name.0) >= self.name_ranges.len() {
             return Err(KernelError::UnknownConst(name));
@@ -3140,13 +2972,7 @@ impl<'a> KernelEnv<'a> {
             }
             Decl::Def { name, level_params, ty, value, is_theorem } => {
                 self.validate_closed_and_levels(ty, level_params, 0, 0, &mut budget)?;
-                self.validate_closed_and_levels(
-                    value,
-                    level_params,
-                    0,
-                    0,
-                    &mut budget,
-                )?;
+                self.validate_closed_and_levels(value, level_params, 0, 0, &mut budget)?;
                 let ty_sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
                 if is_theorem && !self.level_eq_checked(ty_sort, self.zero_level)? {
                     return Err(KernelError::NotAProp { name, sort: ty_sort });
@@ -3158,10 +2984,7 @@ impl<'a> KernelEnv<'a> {
                 let lp_range = self.push_name_range(level_params)?;
                 let height = self.next_def_height;
                 self.next_def_height = height.checked_add(1).ok_or(KernelError::DepthExceeded)?;
-                self.decls.insert(
-                    name,
-                    StoredDecl::Def { level_params: lp_range, ty, value, is_theorem, height },
-                );
+                self.decls.insert(name, StoredDecl::Def { level_params: lp_range, ty, value, is_theorem, height });
                 with alloc = self.alloc {
                     self.decl_order.get_mut().push(name);
                 }
@@ -3172,11 +2995,16 @@ impl<'a> KernelEnv<'a> {
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
                 let (arity, _) = self.inductive_shape(ty, name, &mut budget)?;
                 let mut seen = ABTreeSet::new_in(self.alloc);
-                if arity < num_params || ctors.iter().any(|&ctor| {
-                    ctor == NameId(0) || ctor == name || idx(ctor.0) >= self.name_ranges.len()
-                        || self.decls.contains_key(&ctor) || self.ctor_owners.contains_key(&ctor)
-                        || !seen.insert(ctor)
-                }) {
+                if arity < num_params
+                    || ctors.iter().any(|&ctor| {
+                        ctor == NameId(0)
+                            || ctor == name
+                            || idx(ctor.0) >= self.name_ranges.len()
+                            || self.decls.contains_key(&ctor)
+                            || self.ctor_owners.contains_key(&ctor)
+                            || !seen.insert(ctor)
+                    })
+                {
                     return Err(KernelError::InvalidInductive(name));
                 }
                 let lp_range = self.push_name_range(level_params)?;
@@ -3184,15 +3012,8 @@ impl<'a> KernelEnv<'a> {
                 for &ctor in ctors {
                     self.ctor_owners.insert(ctor, name);
                 }
-                self.decls.insert(
-                    name,
-                    StoredDecl::Inductive {
-                        level_params: lp_range,
-                        num_params,
-                        ty,
-                        ctors: ctors_range,
-                    },
-                );
+                self.decls
+                    .insert(name, StoredDecl::Inductive { level_params: lp_range, num_params, ty, ctors: ctors_range });
                 with alloc = self.alloc {
                     self.decl_order.get_mut().push(name);
                 }
@@ -3204,7 +3025,8 @@ impl<'a> KernelEnv<'a> {
                     num_params: ind_params,
                     ty: ind_ty,
                     ctors,
-                }) = self.decls.get(&ind_name) else {
+                }) = self.decls.get(&ind_name)
+                else {
                     return Err(KernelError::InvalidInductive(ind_name));
                 };
                 if self.name_slice(ctors).get(idx(ctor_idx)) != Some(&name)
@@ -3215,20 +3037,11 @@ impl<'a> KernelEnv<'a> {
                 }
                 self.validate_closed_and_levels(ty, level_params, 0, 0, &mut budget)?;
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
-                self.check_ctor_type(
-                    ind_name, ind_ty, ty, num_params, num_fields, level_params, &mut budget,
-                )?;
+                self.check_ctor_type(ind_name, ind_ty, ty, num_params, num_fields, level_params, &mut budget)?;
                 let lp_range = self.push_name_range(level_params)?;
                 self.decls.insert(
                     name,
-                    StoredDecl::Ctor {
-                        ind_name,
-                        ctor_idx,
-                        num_params,
-                        num_fields,
-                        level_params: lp_range,
-                        ty,
-                    },
+                    StoredDecl::Ctor { ind_name, ctor_idx, num_params, num_fields, level_params: lp_range, ty },
                 );
                 with alloc = self.alloc {
                     self.decl_order.get_mut().push(name);
@@ -3253,8 +3066,8 @@ impl<'a> KernelEnv<'a> {
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
 
                 self.check_recursor(
-                    name, ind_name, num_params, num_indices, num_motives, num_minors,
-                    level_params, ty, rules, &mut budget,
+                    name, ind_name, num_params, num_indices, num_motives, num_minors, level_params, ty, rules,
+                    &mut budget,
                 )?;
                 let lp_range = self.push_name_range(level_params)?;
                 let rules_range = self.push_rule_range(rules)?;
@@ -3327,20 +3140,9 @@ impl<'a> KernelEnv<'a> {
             StoredDecl::Ctor { ind_name, ctor_idx, num_params, num_fields, .. } => {
                 Some(DeclKind::Ctor { ind_name, ctor_idx, num_params, num_fields })
             }
-            StoredDecl::Recursor {
-                ind_name,
-                num_params,
-                num_indices,
-                num_motives,
-                num_minors,
-                ..
-            } => Some(DeclKind::Recursor {
-                ind_name,
-                num_params,
-                num_indices,
-                num_motives,
-                num_minors,
-            }),
+            StoredDecl::Recursor { ind_name, num_params, num_indices, num_motives, num_minors, .. } => {
+                Some(DeclKind::Recursor { ind_name, num_params, num_indices, num_motives, num_minors })
+            }
             StoredDecl::Quot { .. } => Some(DeclKind::Quot),
         }
     }
@@ -3391,11 +3193,9 @@ impl<'a> KernelEnv<'a> {
             "Quot.mk" => self.is_quot_primitive("Quot"),
             "Quot.ind" => self.is_quot_primitive("Quot") && self.is_quot_primitive("Quot.mk"),
             "Quot.lift" | "Quot.sound" => {
-                self.is_quot_primitive("Quot") && self.is_quot_primitive("Quot.mk")
-                    && self.is_canonical_eq_inductive()?
+                self.is_quot_primitive("Quot") && self.is_quot_primitive("Quot.mk") && self.is_canonical_eq_inductive()?
             }
-            "propext" => self.is_canonical_eq_inductive()?
-                && self.canonical_inductive("Iff", "Iff.intro", 0, 2, 2)?,
+            "propext" => self.is_canonical_eq_inductive()? && self.canonical_inductive("Iff", "Iff.intro", 0, 2, 2)?,
             "Classical.choice" => self.canonical_inductive("Nonempty", "Nonempty.intro", 1, 1, 1)?,
             _other => false,
         })
@@ -3415,15 +3215,27 @@ impl<'a> KernelEnv<'a> {
     ) -> Result<bool, KernelError> {
         let Some(name) = self.lookup_name(family) else { return Ok(false) };
         let Some(ctor) = self.lookup_name(constructor) else { return Ok(false) };
-        let Some(&StoredDecl::Inductive { level_params, num_params, ty, ctors }) =
-            self.decls.get(&name) else { return Ok(false) };
+        let Some(&StoredDecl::Inductive { level_params, num_params, ty, ctors }) = self.decls.get(&name) else {
+            return Ok(false)
+        };
         let Some(&StoredDecl::Ctor {
-            ind_name, ctor_idx: 0, num_params: ctor_params, num_fields,
-            level_params: ctor_levels, ty: ctor_ty,
-        }) = self.decls.get(&ctor) else { return Ok(false) };
+            ind_name,
+            ctor_idx: 0,
+            num_params: ctor_params,
+            num_fields,
+            level_params: ctor_levels,
+            ty: ctor_ty,
+        }) = self.decls.get(&ctor)
+        else {
+            return Ok(false)
+        };
         let levels = self.name_slice(level_params);
-        if level_params.len != universes || num_params != params || self.name_slice(ctors) != [ctor]
-            || ind_name != name || ctor_params != params || num_fields != fields
+        if level_params.len != universes
+            || num_params != params
+            || self.name_slice(ctors) != [ctor]
+            || ind_name != name
+            || ctor_params != params
+            || num_fields != fields
             || self.name_slice(ctor_levels) != levels
         {
             return Ok(false);
@@ -3437,11 +3249,7 @@ impl<'a> KernelEnv<'a> {
 
     // Callers check universe arity before constructing the signature. Binder
     // annotations are erased by this kernel, including implicit arguments.
-    fn canonical_signature(
-        &mut self,
-        name: NameId,
-        params: &[NameId],
-    ) -> Result<ExprId, KernelError> {
+    fn canonical_signature(&mut self, name: NameId, params: &[NameId]) -> Result<ExprId, KernelError> {
         let prop = self.mk_prop();
         let b0 = self.mk_bvar(0);
         let b1 = self.mk_bvar(1);
@@ -3629,7 +3437,8 @@ impl<'a> KernelEnv<'a> {
                     };
                     let actual = self.decl_ty(dep).ok_or(KernelError::UnknownConst(dep))?;
                     // Reject missing or ill-typed dependencies of the canonical signature.
-                    let check = self.infer_sort_impl(expected, false, 0, &mut budget)
+                    let check = self
+                        .infer_sort_impl(expected, false, 0, &mut budget)
                         .and_then(|_| self.is_def_eq_impl(actual, expected, 0, &mut budget));
                     if !check.map_err(|cause| {
                         if matches!(
@@ -3825,13 +3634,11 @@ impl<'a> KernelEnv<'a> {
             // Only the first non-comment record can be a version header.
             if line.contains('.') && line.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 let mut parts = line.split('.');
-                if !at_header || !(0..3).all(|_| matches!(parts.next(), Some(s) if !s.is_empty()))
+                if !at_header
+                    || !(0..3).all(|_| matches!(parts.next(), Some(s) if !s.is_empty()))
                     || parts.next().is_some()
                 {
-                    return Err(KernelError::ExportParseError {
-                        line: line_no,
-                        kind: ExportParseKind::InvalidHeader,
-                    });
+                    return Err(KernelError::ExportParseError { line: line_no, kind: ExportParseKind::InvalidHeader });
                 }
                 at_header = false;
                 continue;
@@ -3965,13 +3772,7 @@ impl<'a> KernelEnv<'a> {
                         let level_params = with alloc = self.alloc {
                             parse_export_name_list(params.get_mut(), &mut tokens, &exp_names, line_no)?
                         };
-                        self.check_decl(Decl::Def {
-                            name,
-                            level_params,
-                            ty,
-                            value,
-                            is_theorem: false,
-                        })?;
+                        self.check_decl(Decl::Def { name, level_params, ty, value, is_theorem: false })?;
                         summary.decls += 1;
                     }
                     "#THM" => {
@@ -3984,13 +3785,7 @@ impl<'a> KernelEnv<'a> {
                         let level_params = with alloc = self.alloc {
                             parse_export_name_list(params.get_mut(), &mut tokens, &exp_names, line_no)?
                         };
-                        self.check_decl(Decl::Def {
-                            name,
-                            level_params,
-                            ty,
-                            value,
-                            is_theorem: true,
-                        })?;
+                        self.check_decl(Decl::Def { name, level_params, ty, value, is_theorem: true })?;
                         summary.decls += 1;
                     }
                     "#QUOT" => {
@@ -4005,19 +3800,15 @@ impl<'a> KernelEnv<'a> {
                         summary.decls += 1;
                     }
                     _ => {
-                        return Err(KernelError::ExportParseError {
-                            line: line_no,
-                            kind: ExportParseKind::UnknownTag,
-                        });
+                        return Err(KernelError::ExportParseError { line: line_no, kind: ExportParseKind::UnknownTag });
                     }
                 }
             } else {
                 // Indexed item line: `<id> <TAG> <args...>`.
                 let id = parse_export_uint::<u32>(first, line_no)?;
-                let tag = tokens.next().ok_or(KernelError::ExportParseError {
-                    line: line_no,
-                    kind: ExportParseKind::MissingToken,
-                })?;
+                let tag = tokens
+                    .next()
+                    .ok_or(KernelError::ExportParseError { line: line_no, kind: ExportParseKind::MissingToken })?;
 
                 // Names, levels and expressions have independent index spaces.
                 // In particular neither pre-seeded zero can be rebound.
@@ -4162,11 +3953,8 @@ impl<'a> KernelEnv<'a> {
                         let body_idx = parse_u32_tok(&mut tokens, line_no)?;
                         let binder_ty = lookup_export_expr(&exp_exprs, ty_idx, line_no)?;
                         let body = lookup_export_expr(&exp_exprs, body_idx, line_no)?;
-                        let expr = if tag == "#EL" {
-                            self.mk_lam(binder_ty, body)
-                        } else {
-                            self.mk_forall(binder_ty, body)
-                        };
+                        let expr =
+                            if tag == "#EL" { self.mk_lam(binder_ty, body) } else { self.mk_forall(binder_ty, body) };
                         exp_exprs.insert(id, self.checked_expr(expr)?);
                         summary.exprs += 1;
                     }
@@ -4225,18 +4013,12 @@ impl<'a> KernelEnv<'a> {
                         summary.exprs += 1;
                     }
                     _ => {
-                        return Err(KernelError::ExportParseError {
-                            line: line_no,
-                            kind: ExportParseKind::UnknownTag,
-                        });
+                        return Err(KernelError::ExportParseError { line: line_no, kind: ExportParseKind::UnknownTag });
                     }
                 }
             }
             if tokens.next().is_some() {
-                return Err(KernelError::ExportParseError {
-                    line: line_no,
-                    kind: ExportParseKind::TrailingToken,
-                });
+                return Err(KernelError::ExportParseError { line: line_no, kind: ExportParseKind::TrailingToken });
             }
         }
 
@@ -4569,10 +4351,8 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
                         id
                     }
                     Expr::Lam { binder_ty, body } => {
-                        let t_id =
-                            self.expr_ids.get(&binder_ty).copied().ok_or(KernelError::LooseBVar(0))?;
-                        let b_id =
-                            self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let t_id = self.expr_ids.get(&binder_ty).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let b_id = self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
                         let id = self.alloc_expr_id();
                         self.push_u32(id);
                         self.push_str(" #EL #BD 0 ");
@@ -4583,10 +4363,8 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
                         id
                     }
                     Expr::ForallE { binder_ty, body } => {
-                        let t_id =
-                            self.expr_ids.get(&binder_ty).copied().ok_or(KernelError::LooseBVar(0))?;
-                        let b_id =
-                            self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let t_id = self.expr_ids.get(&binder_ty).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let b_id = self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
                         let id = self.alloc_expr_id();
                         self.push_u32(id);
                         self.push_str(" #EP #BD 0 ");
@@ -4599,8 +4377,7 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
                     Expr::LetE { ty, val, body } => {
                         let t_id = self.expr_ids.get(&ty).copied().ok_or(KernelError::LooseBVar(0))?;
                         let v_id = self.expr_ids.get(&val).copied().ok_or(KernelError::LooseBVar(0))?;
-                        let b_id =
-                            self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let b_id = self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
                         let id = self.alloc_expr_id();
                         self.push_u32(id);
                         self.push_str(" #EZ 0 ");
@@ -4633,8 +4410,7 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
                     }
                     Expr::Proj { struct_name, field_idx, expr: inner } => {
                         let s_id = self.emit_name(struct_name)?;
-                        let inner_id =
-                            self.expr_ids.get(&inner).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let inner_id = self.expr_ids.get(&inner).copied().ok_or(KernelError::LooseBVar(0))?;
                         let id = self.alloc_expr_id();
                         self.push_u32(id);
                         self.push_str(" #EJ ");
@@ -4837,8 +4613,7 @@ impl<'env, 'a> ExportWriter<'env, 'a> {
 // A name must round-trip through space-delimited #NS records. String literal
 // contents share the interner but are encoded separately as hexadecimal bytes.
 fn is_export_name(text: &str) -> bool {
-    text.split('.').all(|part| !part.is_empty())
-        && !text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    text.split('.').all(|part| !part.is_empty()) && !text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 fn parse_export_uint<T: core::str::FromStr<Err = core::num::ParseIntError>>(
@@ -4852,59 +4627,26 @@ fn parse_export_uint<T: core::str::FromStr<Err = core::num::ParseIntError>>(
     s.parse::<T>().map_err(|cause| invalid(*cause.kind()))
 }
 
-fn parse_u32_tok<'s>(
-    tokens: &mut impl Iterator<Item = &'s str>,
-    line: u32,
-) -> Result<u32, KernelError> {
-    let tok = tokens.next().ok_or(KernelError::ExportParseError {
-        line,
-        kind: ExportParseKind::MissingToken,
-    })?;
+fn parse_u32_tok<'s>(tokens: &mut impl Iterator<Item = &'s str>, line: u32) -> Result<u32, KernelError> {
+    let tok = tokens.next().ok_or(KernelError::ExportParseError { line, kind: ExportParseKind::MissingToken })?;
     parse_export_uint(tok, line)
 }
 
-fn parse_u64_tok<'s>(
-    tokens: &mut impl Iterator<Item = &'s str>,
-    line: u32,
-) -> Result<u64, KernelError> {
-    let tok = tokens.next().ok_or(KernelError::ExportParseError {
-        line,
-        kind: ExportParseKind::MissingToken,
-    })?;
+fn parse_u64_tok<'s>(tokens: &mut impl Iterator<Item = &'s str>, line: u32) -> Result<u64, KernelError> {
+    let tok = tokens.next().ok_or(KernelError::ExportParseError { line, kind: ExportParseKind::MissingToken })?;
     parse_export_uint(tok, line)
 }
 
-fn lookup_export_name<'a>(
-    map: &ABTreeMap<'a, u32, NameId>,
-    id: u32,
-    line: u32,
-) -> Result<NameId, KernelError> {
-    map.get(&id).copied().ok_or(KernelError::ExportParseError {
-        line,
-        kind: ExportParseKind::UnknownNameIndex(id),
-    })
+fn lookup_export_name<'a>(map: &ABTreeMap<'a, u32, NameId>, id: u32, line: u32) -> Result<NameId, KernelError> {
+    map.get(&id).copied().ok_or(KernelError::ExportParseError { line, kind: ExportParseKind::UnknownNameIndex(id) })
 }
 
-fn lookup_export_level<'a>(
-    map: &ABTreeMap<'a, u32, LevelId>,
-    id: u32,
-    line: u32,
-) -> Result<LevelId, KernelError> {
-    map.get(&id).copied().ok_or(KernelError::ExportParseError {
-        line,
-        kind: ExportParseKind::UnknownLevelIndex(id),
-    })
+fn lookup_export_level<'a>(map: &ABTreeMap<'a, u32, LevelId>, id: u32, line: u32) -> Result<LevelId, KernelError> {
+    map.get(&id).copied().ok_or(KernelError::ExportParseError { line, kind: ExportParseKind::UnknownLevelIndex(id) })
 }
 
-fn lookup_export_expr<'a>(
-    map: &ABTreeMap<'a, u32, ExprId>,
-    id: u32,
-    line: u32,
-) -> Result<ExprId, KernelError> {
-    map.get(&id).copied().ok_or(KernelError::ExportParseError {
-        line,
-        kind: ExportParseKind::UnknownExprIndex(id),
-    })
+fn lookup_export_expr<'a>(map: &ABTreeMap<'a, u32, ExprId>, id: u32, line: u32) -> Result<ExprId, KernelError> {
+    map.get(&id).copied().ok_or(KernelError::ExportParseError { line, kind: ExportParseKind::UnknownExprIndex(id) })
 }
 
 fn parse_export_name_list<'buf, 's>(
@@ -4966,14 +4708,8 @@ mod tests {
         let false_n = env.intern_name("False");
         let false_rec_n = env.intern_name("False.rec");
         let false_c = env.mk_const(false_n, &[]);
-        env.check_decl(Decl::Inductive {
-            name: false_n,
-            level_params: &[],
-            num_params: 0,
-            ty: prop,
-            ctors: &[],
-        })
-        .expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: false_n, level_params: &[], num_params: 0, ty: prop, ctors: &[] })
+            .expect("check fixture declaration");
         // ∀ (motive : False → Sort u) (t : False), motive t
         let false_motive_ty = env.mk_arrow(false_c, sort_u).expect("construct arrow type");
         let b0 = env.mk_bvar(0);
@@ -5083,12 +4819,7 @@ mod tests {
         .expect("check fixture declaration");
     }
 
-    fn nat_succ_rhs(
-        env: &mut KernelEnv<'static>,
-        rec: NameId,
-        u: LevelId,
-        domains: [ExprId; 4],
-    ) -> ExprId {
+    fn nat_succ_rhs(env: &mut KernelEnv<'static>, rec: NameId, u: LevelId, domains: [ExprId; 4]) -> ExprId {
         // λ motive z s n => s n (rec.{u} motive z s n)
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
@@ -5185,9 +4916,7 @@ mod tests {
         let z_rhs_1 = env.mk_lam(zero_case_ty, z_rhs_2);
         let z_rhs = env.mk_lam(motive_ty, z_rhs_1);
 
-        let s_rhs = nat_succ_rhs(
-            env, rec_n, u_lvl, [motive_ty, zero_case_ty, succ_case_ty, nat_c],
-        );
+        let s_rhs = nat_succ_rhs(env, rec_n, u_lvl, [motive_ty, zero_case_ty, succ_case_ty, nat_c]);
 
         env.check_decl(Decl::Recursor {
             name: rec_n,
@@ -5223,14 +4952,8 @@ mod tests {
         let add_lam_n = env.mk_lam(nat_c, add_body);
         let add_val = env.mk_lam(nat_c, add_lam_n);
 
-        env.check_decl(Decl::Def {
-            name: add_n,
-            level_params: &[],
-            ty: add_ty,
-            value: add_val,
-            is_theorem: false,
-        })
-        .expect("check fixture declaration");
+        env.check_decl(Decl::Def { name: add_n, level_params: &[], ty: add_ty, value: add_val, is_theorem: false })
+            .expect("check fixture declaration");
     }
 
     fn mk_nat_church(env: &mut KernelEnv<'static>, n: u32) -> ExprId {
@@ -5293,13 +5016,7 @@ mod tests {
         // Reject Girard's paradox: `def bad : Type 0 := Type 0`
         let bad_n = env.intern_name("girard_bad");
         let err = env
-            .check_decl(Decl::Def {
-                name: bad_n,
-                level_params: &[],
-                ty: type0,
-                value: type0,
-                is_theorem: false,
-            })
+            .check_decl(Decl::Def { name: bad_n, level_params: &[], ty: type0, value: type0, is_theorem: false })
             .unwrap_err();
         assert!(matches!(err, KernelError::TypeMismatch { .. }));
     }
@@ -5322,14 +5039,8 @@ mod tests {
         let id_ty = env.mk_forall(type_u, a_to_a);
         let id_inner = env.mk_lam(b0, b0);
         let id_val = env.mk_lam(type_u, id_inner);
-        env.check_decl(Decl::Def {
-            name: id_n,
-            level_params: &[u_name],
-            ty: id_ty,
-            value: id_val,
-            is_theorem: false,
-        })
-        .expect("check fixture declaration");
+        env.check_decl(Decl::Def { name: id_n, level_params: &[u_name], ty: id_ty, value: id_val, is_theorem: false })
+            .expect("check fixture declaration");
 
         // Check `id.{0} Prop P ≡ P` for a free `P : Prop`.
         let (_, p_var) = env.mk_fresh_fvar(prop);
@@ -5352,14 +5063,8 @@ mod tests {
         let mp_l1 = env.mk_lam(prop, mp_l2);
         let mp_val = env.mk_lam(prop, mp_l1);
 
-        env.check_decl(Decl::Def {
-            name: mp_n,
-            level_params: &[],
-            ty: mp_ty,
-            value: mp_val,
-            is_theorem: true,
-        })
-        .expect("check fixture declaration");
+        env.check_decl(Decl::Def { name: mp_n, level_params: &[], ty: mp_ty, value: mp_val, is_theorem: true })
+            .expect("check fixture declaration");
         let report = env.verify_theorem(mp_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(report.used_axioms.is_empty());
 
@@ -5443,8 +5148,7 @@ mod tests {
         add_nat(&mut env);
         let nat = env.lookup_name("Nat").expect("fixture declares Nat");
         let rec = env.lookup_name("Nat.rec").expect("fixture declares Nat.rec");
-        let Some(&StoredDecl::Recursor { ty, rules, level_params, .. }) = env.decls.get(&rec)
-        else {
+        let Some(&StoredDecl::Recursor { ty, rules, level_params, .. }) = env.decls.get(&rec) else {
             panic!("missing Nat.rec")
         };
         let u = env.name_slice(level_params)[0];
@@ -5457,9 +5161,7 @@ mod tests {
         let mut cursor = ty;
         let mut domains = [prop; 4];
         for domain in &mut domains {
-            let Expr::ForallE { binder_ty, body } = env.expr(cursor) else {
-                panic!("unexpected Nat.rec telescope")
-            };
+            let Expr::ForallE { binder_ty, body } = env.expr(cursor) else { panic!("unexpected Nat.rec telescope") };
             *domain = binder_ty;
             cursor = body;
         }
@@ -5473,16 +5175,21 @@ mod tests {
         }
         let mut check = |ty, num_params, num_indices, num_motives, num_minors, rules: &[RecRule]| {
             let result = env.check_decl(Decl::Recursor {
-                name, ind_name: nat, num_params, num_indices, num_motives, num_minors,
-                level_params: &[u], ty, rules,
+                name,
+                ind_name: nat,
+                num_params,
+                num_indices,
+                num_motives,
+                num_minors,
+                level_params: &[u],
+                ty,
+                rules,
             });
             assert!(!env.contains_decl(name));
             result.unwrap_err()
         };
         let valid = [zero, succ];
-        for (params, indices, motives, minors) in [
-            (1, 0, 1, 2), (0, 1, 1, 2), (0, 0, 0, 2), (0, 0, 1, 1),
-        ] {
+        for (params, indices, motives, minors) in [(1, 0, 1, 2), (0, 1, 1, 2), (0, 0, 0, 2), (0, 0, 1, 1)] {
             check(ty, params, indices, motives, minors, &valid);
         }
         check(prop, 0, 0, 1, 2, &valid);
@@ -5493,20 +5200,22 @@ mod tests {
         check(ty, 0, 0, 1, 2, &[zero, nat_succ]);
         check(ty, 0, 0, 1, 2, &[RecRule { nfields: 1, ..zero }, succ]);
         check(ty, 0, 0, 1, 2, &[RecRule { rhs: succ.rhs, ..zero }, succ]);
-        assert_eq!(
-            check(ty, 0, 0, 1, 2, &[RecRule { rhs: loose, ..zero }, succ]),
-            KernelError::LooseBVar(101),
-        );
+        assert_eq!(check(ty, 0, 0, 1, 2, &[RecRule { rhs: loose, ..zero }, succ]), KernelError::LooseBVar(101),);
         let levels = [u];
         let declaration = || Decl::Recursor {
-            name, ind_name: nat, num_params: 0, num_indices: 0, num_motives: 1,
-            num_minors: 2, level_params: &levels, ty, rules: &valid,
+            name,
+            ind_name: nat,
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            level_params: &levels,
+            ty,
+            rules: &valid,
         };
         let stored = *env.decls.get(&succ.ctor_name).expect("constructor is registered");
         let mut corrupted = stored;
-        let StoredDecl::Ctor { ctor_idx, .. } = &mut corrupted else {
-            panic!("missing Nat.succ")
-        };
+        let StoredDecl::Ctor { ctor_idx, .. } = &mut corrupted else { panic!("missing Nat.succ") };
         *ctor_idx = 0;
         env.decls.insert(succ.ctor_name, corrupted);
         assert_eq!(env.check_decl(declaration()), Err(KernelError::InvalidInductive(nat)));
@@ -5521,9 +5230,7 @@ mod tests {
         let ctor = env.intern_name("Repeated.mk");
         let ty = env.mk_type0();
         assert_eq!(
-            env.check_decl(Decl::Inductive {
-                name, level_params: &[], num_params: 0, ty, ctors: &[ctor, ctor],
-            }),
+            env.check_decl(Decl::Inductive { name, level_params: &[], num_params: 0, ty, ctors: &[ctor, ctor] }),
             Err(KernelError::InvalidInductive(name)),
         );
         assert!(!env.contains_decl(name));
@@ -5541,13 +5248,24 @@ mod tests {
         let name = env.intern_name("Two.rec");
         let two = env.mk_const(ind, &[level]);
         env.check_decl(Decl::Inductive {
-            name: ind, level_params: &[u], num_params: 0, ty: sort, ctors: &[left, right],
-        }).expect("check fixture declaration");
+            name: ind,
+            level_params: &[u],
+            num_params: 0,
+            ty: sort,
+            ctors: &[left, right],
+        })
+        .expect("check fixture declaration");
         for (ctor_idx, ctor) in [(0, left), (1, right)] {
             env.check_decl(Decl::Ctor {
-                name: ctor, ind_name: ind, ctor_idx, num_params: 0, num_fields: 0,
-                level_params: &[u], ty: two,
-            }).expect("check fixture declaration");
+                name: ctor,
+                ind_name: ind,
+                ctor_idx,
+                num_params: 0,
+                num_fields: 0,
+                level_params: &[u],
+                ty: two,
+            })
+            .expect("check fixture declaration");
         }
         // ∀ (P : Two → Sort v), P left → P right → ∀ t, P t
         let b0 = env.mk_bvar(0);
@@ -5572,8 +5290,15 @@ mod tests {
             };
             let rules = [rule(left, b1), rule(right, b0)];
             let result = env.check_decl(Decl::Recursor {
-                name, ind_name: ind, num_params: 0, num_indices: 0, num_motives: 1,
-                num_minors: 2, level_params: &[u], ty, rules: &rules,
+                name,
+                ind_name: ind,
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                level_params: &[u],
+                ty,
+                rules: &rules,
             });
             if target == prop {
                 result.expect("Prop inductive must be valid");
@@ -5594,13 +5319,24 @@ mod tests {
         let type0 = env.mk_type0();
         let two = env.mk_const(ind, &[]);
         env.check_decl(Decl::Inductive {
-            name: ind, level_params: &[], num_params: 0, ty: prop, ctors: &[left, right],
-        }).expect("check fixture declaration");
+            name: ind,
+            level_params: &[],
+            num_params: 0,
+            ty: prop,
+            ctors: &[left, right],
+        })
+        .expect("check fixture declaration");
         for (ctor_idx, ctor) in [(0, left), (1, right)] {
             env.check_decl(Decl::Ctor {
-                name: ctor, ind_name: ind, ctor_idx, num_params: 0, num_fields: 0,
-                level_params: &[], ty: two,
-            }).expect("check fixture declaration");
+                name: ctor,
+                ind_name: ind,
+                ctor_idx,
+                num_params: 0,
+                num_fields: 0,
+                level_params: &[],
+                ty: two,
+            })
+            .expect("check fixture declaration");
         }
         // ∀ P, P → P → TwoProofs → P
         let b0 = env.mk_bvar(0);
@@ -5618,8 +5354,15 @@ mod tests {
             };
             let rules = [rule(left, b1), rule(right, b0)];
             let result = env.check_decl(Decl::Recursor {
-                name, ind_name: ind, num_params: 0, num_indices: 0, num_motives: 1,
-                num_minors: 2, level_params: &[], ty, rules: &rules,
+                name,
+                ind_name: ind,
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                level_params: &[],
+                ty,
+                rules: &rules,
             });
             if sort == prop {
                 result.expect("Prop inductive must be valid");
@@ -5638,9 +5381,8 @@ mod tests {
         let prop = env.mk_prop();
         let type0 = env.mk_type0();
         let family = env.mk_forall(type0, prop);
-        env.check_decl(Decl::Inductive {
-            name: ind, level_params: &[], num_params: 0, ty: family, ctors: &[ctor],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: ind, level_params: &[], num_params: 0, ty: family, ctors: &[ctor] })
+            .expect("check fixture declaration");
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
         let b3 = env.mk_bvar(3);
@@ -5648,9 +5390,15 @@ mod tests {
         let indexed_x = env.mk_app(indexed, b0);
         let ctor_ty = env.mk_forall(type0, indexed_x);
         env.check_decl(Decl::Ctor {
-            name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
-            level_params: &[], ty: ctor_ty,
-        }).expect("check fixture declaration");
+            name: ctor,
+            ind_name: ind,
+            ctor_idx: 0,
+            num_params: 0,
+            num_fields: 1,
+            level_params: &[],
+            ty: ctor_ty,
+        })
+        .expect("check fixture declaration");
         // ∀ (M : Type → Type), (∀ x, M x) → ∀ x, Indexed x → M x
         let motive = env.mk_forall(type0, type0);
         let mx = env.mk_app(b1, b0);
@@ -5664,10 +5412,17 @@ mod tests {
         let body = env.mk_lam(minor, field);
         let rhs = env.mk_lam(motive, body);
         env.check_decl(Decl::Recursor {
-            name, ind_name: ind, num_params: 0, num_indices: 1, num_motives: 1,
-            num_minors: 1, level_params: &[], ty,
+            name,
+            ind_name: ind,
+            num_params: 0,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            level_params: &[],
+            ty,
             rules: &[RecRule { ctor_name: ctor, nfields: 1, rhs }],
-        }).expect("check fixture declaration");
+        })
+        .expect("check fixture declaration");
     }
 
     #[test]
@@ -5679,14 +5434,19 @@ mod tests {
         let prop = env.mk_prop();
         let type0 = env.mk_type0();
         let hidden = env.mk_const(ind, &[]);
-        env.check_decl(Decl::Inductive {
-            name: ind, level_params: &[], num_params: 0, ty: prop, ctors: &[ctor],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: ind, level_params: &[], num_params: 0, ty: prop, ctors: &[ctor] })
+            .expect("check fixture declaration");
         let ctor_ty = env.mk_arrow(type0, hidden).expect("construct arrow type");
         env.check_decl(Decl::Ctor {
-            name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
-            level_params: &[], ty: ctor_ty,
-        }).expect("check fixture declaration");
+            name: ctor,
+            ind_name: ind,
+            ctor_idx: 0,
+            num_params: 0,
+            num_fields: 1,
+            level_params: &[],
+            ty: ctor_ty,
+        })
+        .expect("check fixture declaration");
         // ∀ (P : Sort u), (Type → P) → Hidden → P
         let b0 = env.mk_bvar(0);
         let b1 = env.mk_bvar(1);
@@ -5701,8 +5461,14 @@ mod tests {
             let ty = env.mk_forall(sort, tail);
             let rhs = env.mk_lam(sort, body);
             let result = env.check_decl(Decl::Recursor {
-                name, ind_name: ind, num_params: 0, num_indices: 0, num_motives: 1,
-                num_minors: 1, level_params: &[], ty,
+                name,
+                ind_name: ind,
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                level_params: &[],
+                ty,
                 rules: &[RecRule { ctor_name: ctor, nfields: 1, rhs }],
             });
             if sort == prop {
@@ -5717,7 +5483,8 @@ mod tests {
     fn nat_literals_accept_an_equivalent_universe() {
         let mut env = KernelEnv::new_in(alloc());
         // Sort (max 0 1) is Type 0 even though the two sort IDs differ.
-        env.load_export("1 #NS 0 Nat
+        env.load_export(
+            "1 #NS 0 Nat
 2 #NS 1 zero
 3 #NS 1 succ
 1 #US 0
@@ -5727,7 +5494,9 @@ mod tests {
 2 #EP #BD 0 1 1
 #IND 1 0 0 2 2 3
 #CTOR 2 1 0 0 0 1
-#CTOR 3 1 1 0 1 2").expect("load kernel export");
+#CTOR 3 1 1 0 1 2",
+        )
+        .expect("load kernel export");
         let lit = env.mk_lit_nat(1);
         let nat = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
         assert_eq!(env.infer_type(lit), Ok(nat));
@@ -5754,14 +5523,8 @@ mod tests {
         let thm_n = env.intern_name("add_two_two");
         let thm_ty = env.mk_apps(eq_c, &[nat_c, add_2_2, four]);
         let thm_pf = env.mk_apps(eq_refl_c, &[nat_c, four]);
-        env.check_decl(Decl::Def {
-            name: thm_n,
-            level_params: &[],
-            ty: thm_ty,
-            value: thm_pf,
-            is_theorem: true,
-        })
-        .expect("check fixture declaration");
+        env.check_decl(Decl::Def { name: thm_n, level_params: &[], ty: thm_ty, value: thm_pf, is_theorem: true })
+            .expect("check fixture declaration");
         let verified = env.verify_theorem(thm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert!(verified.used_axioms.is_empty());
 
@@ -5804,7 +5567,8 @@ mod tests {
         let true_c = env.mk_const(env.lookup_name("True").expect("fixture declares True"), &[]);
         let true_intro_c = env.mk_const(env.lookup_name("True.intro").expect("fixture declares True.intro"), &[]);
         let false_c = env.mk_const(env.lookup_name("False").expect("fixture declares False"), &[]);
-        let false_rec_0 = env.mk_const(env.lookup_name("False.rec").expect("fixture declares False.rec"), &[env.level_zero()]);
+        let false_rec_0 =
+            env.mk_const(env.lookup_name("False.rec").expect("fixture declares False.rec"), &[env.level_zero()]);
 
         // -----------------------------------------------------------------
         // 1. Blaze `Dir` capability narrowing monotonicity (`Flat ⊆ Subtree`)
@@ -5891,8 +5655,7 @@ mod tests {
 
         let const_prop_motive = env.mk_lam(dir_c, prop);
         let sub_when_subtree = env.mk_apps(dir_rec_1, &[const_prop_motive, false_c, true_c, b0]);
-        let dir_sub_body =
-            env.mk_apps(dir_rec_1, &[const_prop_motive, true_c, sub_when_subtree, b1]);
+        let dir_sub_body = env.mk_apps(dir_rec_1, &[const_prop_motive, true_c, sub_when_subtree, b1]);
         let dir_sub_l1 = env.mk_lam(dir_c, dir_sub_body);
         let dir_sub_val = env.mk_lam(dir_c, dir_sub_l1);
 
@@ -5918,7 +5681,12 @@ mod tests {
             is_theorem: true,
         })
         .expect("check fixture declaration");
-        assert!(env.verify_theorem(flat_sub_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
+        assert!(
+            env.verify_theorem(flat_sub_n, &DEFAULT_ALLOWED_AXIOMS)
+                .expect("verify fixture theorem")
+                .used_axioms
+                .is_empty()
+        );
 
         // Theorem 1b: `Dir.sub_refl : ∀ (d : Dir), Dir.sub d d`
         let dir_rec_0 = env.mk_const(dir_rec_n, &[env.level_zero()]);
@@ -5936,7 +5704,12 @@ mod tests {
             is_theorem: true,
         })
         .expect("check fixture declaration");
-        assert!(env.verify_theorem(dir_refl_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
+        assert!(
+            env.verify_theorem(dir_refl_n, &DEFAULT_ALLOWED_AXIOMS)
+                .expect("verify fixture theorem")
+                .used_axioms
+                .is_empty()
+        );
 
         // Theorem 1c: `Dir.sub_trans : ∀ (a b c : Dir), Dir.sub a b → Dir.sub b c → Dir.sub a c`
         let dir_trans_n = env.intern_name("Dir.sub_trans");
@@ -6000,7 +5773,12 @@ mod tests {
             is_theorem: true,
         })
         .expect("check fixture declaration");
-        assert!(env.verify_theorem(dir_trans_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
+        assert!(
+            env.verify_theorem(dir_trans_n, &DEFAULT_ALLOWED_AXIOMS)
+                .expect("verify fixture theorem")
+                .used_axioms
+                .is_empty()
+        );
 
         // -----------------------------------------------------------------
         // 2. Blaze `TypeSet` union commutativity (pointwise, 0 axioms)
@@ -6085,14 +5863,8 @@ mod tests {
         let bor_body = env.mk_apps(bool_rec_1, &[const_bool_m, b0, btrue_c, b1]);
         let bor_l1 = env.mk_lam(bool_c, bor_body);
         let bor_val = env.mk_lam(bool_c, bor_l1);
-        env.check_decl(Decl::Def {
-            name: bor_n,
-            level_params: &[],
-            ty: bor_ty,
-            value: bor_val,
-            is_theorem: false,
-        })
-        .expect("check fixture declaration");
+        env.check_decl(Decl::Def { name: bor_n, level_params: &[], ty: bor_ty, value: bor_val, is_theorem: false })
+            .expect("check fixture declaration");
 
         // Bool.or_comm : ∀ (a b : Bool), Eq Bool (Bool.or a b) (Bool.or b a)
         let bor_c = env.mk_const(bor_n, &[]);
@@ -6132,21 +5904,20 @@ mod tests {
             is_theorem: true,
         })
         .expect("check fixture declaration");
-        assert!(env.verify_theorem(bor_comm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
+        assert!(
+            env.verify_theorem(bor_comm_n, &DEFAULT_ALLOWED_AXIOMS)
+                .expect("verify fixture theorem")
+                .used_axioms
+                .is_empty()
+        );
 
         // TypeSet := Nat → Bool
         // TypeSet.union (s1 s2 : TypeSet) (t : Nat) : Bool := Bool.or (s1 t) (s2 t)
         let nat_c = env.mk_const(env.lookup_name("Nat").expect("fixture declares Nat"), &[]);
         let ts_n = env.intern_name("TypeSet");
         let ts_val = env.mk_arrow(nat_c, bool_c).expect("construct arrow type");
-        env.check_decl(Decl::Def {
-            name: ts_n,
-            level_params: &[],
-            ty: type0,
-            value: ts_val,
-            is_theorem: false,
-        })
-        .expect("check fixture declaration");
+        env.check_decl(Decl::Def { name: ts_n, level_params: &[], ty: type0, value: ts_val, is_theorem: false })
+            .expect("check fixture declaration");
         let ts_c = env.mk_const(ts_n, &[]);
 
         let union_n = env.intern_name("TypeSet.union");
@@ -6204,18 +5975,9 @@ mod tests {
         let name = env.intern_name("captured");
         let prop = env.mk_prop();
         let local = env.mk_fvar(37, prop);
+        assert_eq!(env.check_decl(Decl::Axiom { name, level_params: &[], ty: local }), Err(KernelError::LooseBVar(37)));
         assert_eq!(
-            env.check_decl(Decl::Axiom { name, level_params: &[], ty: local }),
-            Err(KernelError::LooseBVar(37))
-        );
-        assert_eq!(
-            env.check_decl(Decl::Def {
-                name,
-                level_params: &[],
-                ty: prop,
-                value: local,
-                is_theorem: false,
-            }),
+            env.check_decl(Decl::Def { name, level_params: &[], ty: prop, value: local, is_theorem: false }),
             Err(KernelError::LooseBVar(37))
         );
         assert!(!env.contains_decl(name));
@@ -6227,25 +5989,27 @@ mod tests {
         let name = env.intern_name("SomeProp");
         let ctor = env.intern_name("SomeProp.mk");
         let prop = env.mk_prop();
-        env.check_decl(Decl::Inductive {
-            name, level_params: &[], num_params: 0, ty: prop, ctors: &[ctor],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name, level_params: &[], num_params: 0, ty: prop, ctors: &[ctor] })
+            .expect("check fixture declaration");
         // SomeProp.mk : ∀ p : Prop, p → SomeProp.
         let some = env.mk_const(name, &[]);
         let p = env.mk_bvar(0);
         let proof = env.mk_forall(p, some);
         let ty = env.mk_forall(prop, proof);
         env.check_decl(Decl::Ctor {
-            name: ctor, ind_name: name, ctor_idx: 0, num_params: 0,
-            num_fields: 2, level_params: &[], ty,
-        }).expect("check fixture declaration");
+            name: ctor,
+            ind_name: name,
+            ctor_idx: 0,
+            num_params: 0,
+            num_fields: 2,
+            level_params: &[],
+            ty,
+        })
+        .expect("check fixture declaration");
         let (_, h) = env.mk_fresh_fvar(some);
         for field_idx in 0..2 {
             let proj = env.mk_proj(name, field_idx, h);
-            assert_eq!(
-                env.infer_type(proj),
-                Err(KernelError::InvalidProjection { struct_name: name, field_idx })
-            );
+            assert_eq!(env.infer_type(proj), Err(KernelError::InvalidProjection { struct_name: name, field_idx }));
         }
     }
 
@@ -6284,10 +6048,7 @@ mod tests {
         let deeper = env.mk_level_succ(shared);
         let root = env.mk_level_max(shared, deeper);
         env.set_max_depth(65);
-        assert_eq!(
-            env.validate_level_params(root, &[p], 0, &mut env.budget()),
-            Err(KernelError::DepthExceeded)
-        );
+        assert_eq!(env.validate_level_params(root, &[p], 0, &mut env.budget()), Err(KernelError::DepthExceeded));
         let mut comparison = env.level_comparison();
         assert_eq!(
             env.find_imax_param(root, 0, &mut 0, comparison.searches.get_mut()),
@@ -6297,10 +6058,7 @@ mod tests {
         assert_eq!(env.subst_level_checked(root, &[p], &[z]), Err(KernelError::DepthExceeded));
         env.set_max_depth(66);
         assert_eq!(env.validate_level_params(root, &[p], 0, &mut env.budget()), Ok(()));
-        assert_eq!(
-            env.validate_level_params(root, &[], 0, &mut env.budget()),
-            Err(KernelError::UnknownLevelParam(p))
-        );
+        assert_eq!(env.validate_level_params(root, &[], 0, &mut env.budget()), Err(KernelError::UnknownLevelParam(p)));
         assert_eq!(env.find_imax_param(root, 0, &mut 0, comparison.searches.get_mut()), Ok(None));
         assert_eq!(env.normalize_level_rec_checked(root, 0), Ok(env.mk_level_succ(u)));
         assert_eq!(env.subst_level_checked(root, &[p], &[z]), Ok(env.mk_level_succ(z)));
@@ -6353,10 +6111,7 @@ mod tests {
         let deep = env.mk_level_nat(9);
         let sort = env.mk_sort(deep);
         env.set_max_depth(2);
-        assert_eq!(
-            env.validate_level_params(deep, &[], 0, &mut env.budget()),
-            Err(KernelError::DepthExceeded)
-        );
+        assert_eq!(env.validate_level_params(deep, &[], 0, &mut env.budget()), Err(KernelError::DepthExceeded));
         assert_eq!(env.level_to_offset_checked(deep), Err(KernelError::DepthExceeded));
         assert_eq!(env.infer_type(sort), Err(KernelError::DepthExceeded));
         assert_eq!(env.is_def_eq(sort, sort), Err(KernelError::DepthExceeded));
@@ -6397,10 +6152,19 @@ mod tests {
         let rules = env.push_rule_range(&[]).expect("store empty rule range");
         let head = env.mk_const(rec, &[]);
         for (num_minors, num_indices) in [(1, 0), (0, 1)] {
-            env.decls.insert(rec, StoredDecl::Recursor {
-                ind_name, num_params: u32::MAX - 1, num_indices, num_motives: 1,
-                num_minors, level_params, ty, rules,
-            });
+            env.decls.insert(
+                rec,
+                StoredDecl::Recursor {
+                    ind_name,
+                    num_params: u32::MAX - 1,
+                    num_indices,
+                    num_motives: 1,
+                    num_minors,
+                    level_params,
+                    ty,
+                    rules,
+                },
+            );
             assert_eq!(env.whnf(head), Err(KernelError::InvalidInductive(ind_name)));
         }
     }
@@ -6611,13 +6375,7 @@ mod tests {
         let bad_l1 = env.mk_lam(prop, bad_l2);
         let bad_val = env.mk_lam(prop, bad_l1);
         let err = env
-            .check_decl(Decl::Def {
-                name: bad_pf_n,
-                level_params: &[],
-                ty: bad_ty,
-                value: bad_val,
-                is_theorem: true,
-            })
+            .check_decl(Decl::Def { name: bad_pf_n, level_params: &[], ty: bad_ty, value: bad_val, is_theorem: true })
             .unwrap_err();
         assert!(matches!(err, KernelError::TypeMismatch { .. }));
 
@@ -6685,9 +6443,8 @@ mod tests {
         let intro = env.intern_name("Iff.intro");
         let iff_tail = env.mk_forall(prop, prop);
         let iff_ty = env.mk_forall(prop, iff_tail);
-        env.check_decl(Decl::Inductive {
-            name: iff_n, level_params: &[], num_params: 2, ty: iff_ty, ctors: &[intro],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: iff_n, level_params: &[], num_params: 2, ty: iff_ty, ctors: &[intro] })
+            .expect("check fixture declaration");
         let iff = env.mk_const(iff_n, &[]);
         let ab = env.mk_apps(iff, &[b1, b0]);
         let mp = env.mk_arrow(b1, b0).expect("construct arrow type");
@@ -6697,9 +6454,15 @@ mod tests {
         let all_b = env.mk_forall(prop, fields);
         let intro_ty = env.mk_forall(prop, all_b);
         env.check_decl(Decl::Ctor {
-            name: intro, ind_name: iff_n, ctor_idx: 0, num_params: 2, num_fields: 2,
-            level_params: &[], ty: intro_ty,
-        }).expect("check fixture declaration");
+            name: intro,
+            ind_name: iff_n,
+            ctor_idx: 0,
+            num_params: 2,
+            num_fields: 2,
+            level_params: &[],
+            ty: intro_ty,
+        })
+        .expect("check fixture declaration");
         let one = env.mk_level_nat(1);
         let eq = env.mk_const(env.lookup_name("Eq").expect("fixture declares Eq"), &[one]);
         let b2 = env.mk_bvar(2);
@@ -6722,10 +6485,7 @@ mod tests {
         let report = env.verify_theorem(uses_propext_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem");
         assert_eq!(report.used_axioms.as_slice(), &[propext_n]);
         let err_strict = env.verify_theorem(uses_propext_n, &[]).unwrap_err();
-        assert_eq!(
-            err_strict,
-            KernelError::DisallowedAxiom { theorem: uses_propext_n, axiom: propext_n }
-        );
+        assert_eq!(err_strict, KernelError::DisallowedAxiom { theorem: uses_propext_n, axiom: propext_n });
     }
 
     #[test]
@@ -6739,11 +6499,11 @@ mod tests {
                 let prop = env.mk_prop();
                 let p = env.mk_bvar(0);
                 let ty = env.mk_forall(prop, p);
-                env.check_decl(Decl::Axiom { name: axiom, level_params: &[u][..arity], ty }).expect("check fixture declaration");
+                env.check_decl(Decl::Axiom { name: axiom, level_params: &[u][..arity], ty })
+                    .expect("check fixture declaration");
                 let value = env.mk_const(axiom, &[env.level_zero()][..arity]);
-                env.check_decl(Decl::Def {
-                    name: theorem, level_params: &[], ty, value, is_theorem: true,
-                }).expect("check fixture declaration");
+                env.check_decl(Decl::Def { name: theorem, level_params: &[], ty, value, is_theorem: true })
+                    .expect("check fixture declaration");
                 assert_eq!(
                     env.verify_theorem(theorem, &DEFAULT_ALLOWED_AXIOMS).unwrap_err(),
                     KernelError::DisallowedAxiom { theorem, axiom }
@@ -6763,9 +6523,8 @@ mod tests {
             let ne = env.intern_name("Nonempty");
             let intro = env.intern_name("Nonempty.intro");
             let ty = env.mk_forall(sort, prop);
-            env.check_decl(Decl::Inductive {
-                name: ne, level_params: &[u], num_params: 1, ty, ctors: &[intro],
-            }).expect("check fixture declaration");
+            env.check_decl(Decl::Inductive { name: ne, level_params: &[u], num_params: 1, ty, ctors: &[intro] })
+                .expect("check fixture declaration");
             // Same constructor name and field count, but a proof of P → P
             // for every proposition P cannot witness an arbitrary α.
             let b0 = env.mk_bvar(0);
@@ -6776,18 +6535,23 @@ mod tests {
             let tail = env.mk_arrow(if canonical { b0 } else { tautology }, result).expect("construct arrow type");
             let ty = env.mk_forall(sort, tail);
             env.check_decl(Decl::Ctor {
-                name: intro, ind_name: ne, ctor_idx: 0, num_params: 1, num_fields: 1,
-                level_params: &[u], ty,
-            }).expect("check fixture declaration");
+                name: intro,
+                ind_name: ne,
+                ctor_idx: 0,
+                num_params: 1,
+                num_fields: 1,
+                level_params: &[u],
+                ty,
+            })
+            .expect("check fixture declaration");
             let axiom = env.intern_name("Classical.choice");
             let ty = env.canonical_signature(axiom, &[u]).expect("construct canonical axiom signature");
             env.check_decl(Decl::Axiom { name: axiom, level_params: &[u], ty }).expect("check fixture declaration");
             let theorem = env.intern_name("choice_prop");
             let value = env.mk_const(axiom, &[env.level_zero()]);
             let ty = env.infer_type(value).expect("infer fixture type");
-            env.check_decl(Decl::Def {
-                name: theorem, level_params: &[], ty, value, is_theorem: true,
-            }).expect("check fixture declaration");
+            env.check_decl(Decl::Def { name: theorem, level_params: &[], ty, value, is_theorem: true })
+                .expect("check fixture declaration");
             let verdict = env.verify_theorem(theorem, &DEFAULT_ALLOWED_AXIOMS);
             if canonical {
                 verdict.expect("canonical axiom must verify");
@@ -6816,9 +6580,8 @@ mod tests {
         let v = env.intern_name("v");
         let eq = env.intern_name("Eq");
         let ty = env.canonical_signature(eq, &[u]).expect("construct canonical axiom signature");
-        env.check_decl(Decl::Inductive {
-            name: eq, level_params: &[u], num_params: 2, ty, ctors: &[],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: eq, level_params: &[u], num_params: 2, ty, ctors: &[] })
+            .expect("check fixture declaration");
         for text in ["Quot", "Quot.mk"] {
             let name = env.intern_name(text);
             let ty = env.canonical_signature(name, &[u]).expect("construct canonical axiom signature");
@@ -6939,15 +6702,11 @@ mod tests {
         let symm_l1 = env.mk_lam(nat_c, symm_l2);
         let symm_val = env.mk_lam(nat_c, symm_l1);
 
-        env.check_decl(Decl::Def {
-            name: symm_n,
-            level_params: &[],
-            ty: symm_ty,
-            value: symm_val,
-            is_theorem: true,
-        })
-        .expect("check fixture declaration");
-        assert!(env.verify_theorem(symm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty());
+        env.check_decl(Decl::Def { name: symm_n, level_params: &[], ty: symm_ty, value: symm_val, is_theorem: true })
+            .expect("check fixture declaration");
+        assert!(
+            env.verify_theorem(symm_n, &DEFAULT_ALLOWED_AXIOMS).expect("verify fixture theorem").used_axioms.is_empty()
+        );
 
         // Check `Eq.rec` iota-reduction directly on `Eq.refl Nat 0`.
         let refl_0 = env.mk_apps(eq_refl_1, &[nat_c, zero]);
@@ -7028,14 +6787,8 @@ mod tests {
         let symm_l2 = env.mk_lam(eq_a_b, symm_body);
         let symm_l1 = env.mk_lam(nat_c, symm_l2);
         let symm_val = env.mk_lam(nat_c, symm_l1);
-        env.check_decl(Decl::Def {
-            name: symm_n,
-            level_params: &[],
-            ty: symm_ty,
-            value: symm_val,
-            is_theorem: true,
-        })
-        .expect("check fixture declaration");
+        env.check_decl(Decl::Def { name: symm_n, level_params: &[], ty: symm_ty, value: symm_val, is_theorem: true })
+            .expect("check fixture declaration");
 
         // 3. Unrelated rogue axiom — should NOT leak into `export_theorem_cert` for pure theorems.
         let prop = env.mk_prop();
@@ -7089,18 +6842,16 @@ mod tests {
         let type0 = env.mk_type0();
         let prop = env.mk_prop();
         let false_name = env.intern_name("False");
-        env.check_decl(Decl::Inductive {
-            name: false_name, level_params: &[], num_params: 0, ty: prop, ctors: &[],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: false_name, level_params: &[], num_params: 0, ty: prop, ctors: &[] })
+            .expect("check fixture declaration");
         let false_ty = env.mk_const(false_name, &[]);
         let i = env.intern_name("I");
         let j = env.intern_name("J");
         let mk_i = env.intern_name("I.mk");
         let mk_j = env.intern_name("J.mk");
         for (name, ctor) in [(i, mk_i), (j, mk_j)] {
-            env.check_decl(Decl::Inductive {
-                name, level_params: &[], num_params: 0, ty: type0, ctors: &[ctor],
-            }).expect("check fixture declaration");
+            env.check_decl(Decl::Inductive { name, level_params: &[], num_params: 0, ty: type0, ctors: &[ctor] })
+                .expect("check fixture declaration");
         }
         let i_ty = env.mk_const(i, &[]);
         let j_ty = env.mk_const(j, &[]);
@@ -7111,8 +6862,13 @@ mod tests {
         for (name, ind_name, ty) in [(mk_j, j, j_ctor), (mk_i, i, i_ctor)] {
             assert_eq!(
                 env.check_decl(Decl::Ctor {
-                    name, ind_name, ctor_idx: 0, num_params: 0, num_fields: 1,
-                    level_params: &[], ty,
+                    name,
+                    ind_name,
+                    ctor_idx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    level_params: &[],
+                    ty,
                 }),
                 Err(KernelError::InvalidInductive(ind_name))
             );
@@ -7121,33 +6877,55 @@ mod tests {
         // even when its own field reduced to False during registration.
         let k = env.intern_name("K");
         let mk_k = env.intern_name("K.mk");
-        env.check_decl(Decl::Inductive {
-            name: k, level_params: &[], num_params: 0, ty: type0, ctors: &[mk_k],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: k, level_params: &[], num_params: 0, ty: type0, ctors: &[mk_k] })
+            .expect("check fixture declaration");
         let k_ty = env.mk_const(k, &[]);
         let field = env.mk_let(type0, i_ty, false_ty);
         let k_ctor = env.mk_arrow(field, k_ty).expect("construct arrow type");
         env.check_decl(Decl::Ctor {
-            name: mk_k, ind_name: k, ctor_idx: 0, num_params: 0, num_fields: 1,
-            level_params: &[], ty: k_ctor,
-        }).expect("check fixture declaration");
+            name: mk_k,
+            ind_name: k,
+            ctor_idx: 0,
+            num_params: 0,
+            num_fields: 1,
+            level_params: &[],
+            ty: k_ctor,
+        })
+        .expect("check fixture declaration");
         let through_k = env.mk_arrow(k_ty, i_ty).expect("construct arrow type");
         assert_eq!(
             env.check_decl(Decl::Ctor {
-                name: mk_i, ind_name: i, ctor_idx: 0, num_params: 0, num_fields: 1,
-                level_params: &[], ty: through_k,
+                name: mk_i,
+                ind_name: i,
+                ctor_idx: 0,
+                num_params: 0,
+                num_fields: 1,
+                level_params: &[],
+                ty: through_k,
             }),
             Err(KernelError::InvalidInductive(i))
         );
         // Once J is closed without the back edge, I may depend on it.
         env.check_decl(Decl::Ctor {
-            name: mk_j, ind_name: j, ctor_idx: 0, num_params: 0, num_fields: 0,
-            level_params: &[], ty: j_ty,
-        }).expect("check fixture declaration");
+            name: mk_j,
+            ind_name: j,
+            ctor_idx: 0,
+            num_params: 0,
+            num_fields: 0,
+            level_params: &[],
+            ty: j_ty,
+        })
+        .expect("check fixture declaration");
         env.check_decl(Decl::Ctor {
-            name: mk_i, ind_name: i, ctor_idx: 0, num_params: 0, num_fields: 1,
-            level_params: &[], ty: i_ctor,
-        }).expect("check fixture declaration");
+            name: mk_i,
+            ind_name: i,
+            ctor_idx: 0,
+            num_params: 0,
+            num_fields: 1,
+            level_params: &[],
+            ty: i_ctor,
+        })
+        .expect("check fixture declaration");
     }
 
     #[test]
@@ -7162,23 +6940,19 @@ mod tests {
         let dependent = env.mk_forall(prop, b0);
         for (num_params, ty) in [(1, type0), (0, dependent)] {
             assert_eq!(
-                env.check_decl(Decl::Inductive {
-                    name: ind, level_params: &[], num_params, ty, ctors: &[ctor],
-                }),
+                env.check_decl(Decl::Inductive { name: ind, level_params: &[], num_params, ty, ctors: &[ctor] }),
                 Err(KernelError::InvalidInductive(ind))
             );
         }
-        env.check_decl(Decl::Inductive {
-            name: ind, level_params: &[], num_params: 0, ty: type0, ctors: &[ctor],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: ind, level_params: &[], num_params: 0, ty: type0, ctors: &[ctor] })
+            .expect("check fixture declaration");
         let tree = env.mk_const(ind, &[]);
         let arrow = env.mk_arrow(tree, tree).expect("construct arrow type");
         let negative = env.mk_arrow(arrow, tree).expect("construct arrow type");
         let too_large = env.mk_arrow(type0, tree).expect("construct arrow type");
         let alias = env.intern_name("Alias");
-        env.check_decl(Decl::Def {
-            name: alias, level_params: &[], ty: type0, value: tree, is_theorem: false,
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Def { name: alias, level_params: &[], ty: type0, value: tree, is_theorem: false })
+            .expect("check fixture declaration");
         let hidden = env.mk_const(alias, &[]);
         let hidden_arrow = env.mk_arrow(hidden, tree).expect("construct arrow type");
         let hidden_negative = env.mk_arrow(hidden_arrow, tree).expect("construct arrow type");
@@ -7198,16 +6972,20 @@ mod tests {
             (ctor, 0, 0, 1, empty, too_large),
         ] {
             assert_eq!(
-                env.check_decl(Decl::Ctor {
-                    name, ind_name: ind, ctor_idx, num_params, num_fields, level_params, ty,
-                }),
+                env.check_decl(Decl::Ctor { name, ind_name: ind, ctor_idx, num_params, num_fields, level_params, ty }),
                 Err(KernelError::InvalidInductive(ind))
             );
         }
         env.check_decl(Decl::Ctor {
-            name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
-            level_params: &[], ty: arrow,
-        }).expect("check fixture declaration");
+            name: ctor,
+            ind_name: ind,
+            ctor_idx: 0,
+            num_params: 0,
+            num_fields: 1,
+            level_params: &[],
+            ty: arrow,
+        })
+        .expect("check fixture declaration");
     }
 
     #[test]
@@ -7221,9 +6999,8 @@ mod tests {
         let type0 = env.mk_type0();
         let prop = env.mk_prop();
         let ty = env.mk_arrow(type0, type0).expect("construct arrow type");
-        env.check_decl(Decl::Inductive {
-            name: ind, level_params: &[u], num_params: 1, ty, ctors: &[ctor],
-        }).expect("check fixture declaration");
+        env.check_decl(Decl::Inductive { name: ind, level_params: &[u], num_params: 1, ty, ctors: &[ctor] })
+            .expect("check fixture declaration");
         let tagged = env.mk_const(ind, &[level]);
         let other = env.mk_const(ind, &[zero]);
         let b0 = env.mk_bvar(0);
@@ -7235,20 +7012,26 @@ mod tests {
         let wrong_field_ty = env.mk_forall(type0, wrong_field);
         assert_eq!(
             env.check_decl(Decl::Ctor {
-                name: ctor, ind_name: ind, ctor_idx: 0, num_params: 1, num_fields: 1,
-                level_params: &[u], ty: wrong_field_ty,
+                name: ctor,
+                ind_name: ind,
+                ctor_idx: 0,
+                num_params: 1,
+                num_fields: 1,
+                level_params: &[u],
+                ty: wrong_field_ty,
             }),
             Err(KernelError::InvalidInductive(ind))
         );
-        for ty in [
-            env.mk_forall(prop, wrong_arg),
-            env.mk_forall(type0, wrong_arg),
-            env.mk_forall(type0, wrong_level),
-        ] {
+        for ty in [env.mk_forall(prop, wrong_arg), env.mk_forall(type0, wrong_arg), env.mk_forall(type0, wrong_level)] {
             assert_eq!(
                 env.check_decl(Decl::Ctor {
-                    name: ctor, ind_name: ind, ctor_idx: 0, num_params: 1, num_fields: 0,
-                    level_params: &[u], ty,
+                    name: ctor,
+                    ind_name: ind,
+                    ctor_idx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                    level_params: &[u],
+                    ty,
                 }),
                 Err(KernelError::InvalidInductive(ind))
             );

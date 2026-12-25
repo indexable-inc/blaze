@@ -38,13 +38,12 @@ pub mod synth;
 mod tests;
 
 pub use probe::{
-    DEFAULT_LATENCY_JUMP_RATIO_PCT, DeviceMeta, MAX_SAMPLES_PER_KIND, ProbeError, ProbeKind,
-    ProbeMeasurement, ProbeSpec, STANDARD_PROBE_COUNT, calibrate_profile,
-    calibrate_profile_with_threshold, standard_probe_plan, standard_probe_spec,
+    DEFAULT_LATENCY_JUMP_RATIO_PCT, DeviceMeta, MAX_SAMPLES_PER_KIND, ProbeError, ProbeKind, ProbeMeasurement,
+    ProbeSpec, STANDARD_PROBE_COUNT, calibrate_profile, calibrate_profile_with_threshold, standard_probe_plan,
+    standard_probe_spec,
 };
 pub use profile::{
-    HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, MemKind, MemLevel, NeuralAccelerator,
-    ProfileFullError,
+    HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, MemKind, MemLevel, NeuralAccelerator, ProfileFullError,
 };
 pub use synth::{
     ProblemSpec, SynthError, SynthGoal, SynthProof, SynthesizedSchedule, synthesize_schedule,

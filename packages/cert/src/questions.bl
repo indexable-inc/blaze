@@ -9,8 +9,8 @@
 //! check, not a solve. Everything else of the solve's reads is kept, sorted and deduplicated.
 
 use blaze_int::idx;
-use blaze_own::cap::Vec as CapVec;
 use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
 use blaze_solve::error::Stop;
 use blaze_solve::facts::{Ask, Facts, Question, Read};
 
@@ -60,8 +60,7 @@ impl<'a> Questions<'a> {
     /// The questions of a solve whose response `checked` certifies: the solve's reads minus the
     /// impl headers and ADTs the check read itself.
     pub fn from_solve(solve_reads: &[Read], checked: &Checked<'_, '_>) -> Result<Questions<'a>, StandError>
-    using alloc: Alloc<'a>
-    {
+    using alloc: Alloc<'a> {
         let mut made = guard(CapVec::new(), alloc);
         for r in checked.reads() {
             if matches!(r.question, Question::ImplHeader(_) | Question::Adt(_)) {
@@ -69,15 +68,12 @@ impl<'a> Questions<'a> {
             }
         }
         made.get_mut().sort_unstable();
-        Self::from_reads(
-            solve_reads.iter().copied().filter(|r| made.as_slice().binary_search(&r.question).is_err()),
-        )
+        Self::from_reads(solve_reads.iter().copied().filter(|r| made.as_slice().binary_search(&r.question).is_err()))
     }
 
     /// The list from recorded reads as they are (a fetched certificate's list, a test's).
     pub fn from_reads(recorded: impl IntoIterator<Item = Read>) -> Result<Questions<'a>, StandError>
-    using alloc: Alloc<'a>
-    {
+    using alloc: Alloc<'a> {
         let mut reads = guard(CapVec::new(), alloc);
         // Ignore the iterator's size hint. Compact in batches so duplicates do
         // not count against the limit or force a sort after every push.

@@ -186,10 +186,7 @@ impl<T, const N: usize> FixedVec<T, N> {
                 return value;
             }
         }
-        panic!(
-            "blaze_fixed::FixedVec::{method}: index {index} is out of bounds of the length {}",
-            self.len
-        )
+        panic!("blaze_fixed::FixedVec::{method}: index {index} is out of bounds of the length {}", self.len)
     }
 
     /// Drops the values from `new_len` on; does nothing when `new_len >= len`. A drop that panics

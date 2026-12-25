@@ -18,29 +18,33 @@ pub type Cushion(length: f64, width: f64, loft: f64, round: f64, slack: f64)
 pub type Layer(bottom: f64, top: f64, give: f64)
 
 impl Cushion {
-    fn size(self) -> [f64;3] {
+    fn size(self) -> [f64; 3] {
         let a = self.length.max(0.0) * 0.5;
         let b = self.width.max(0.0) * 0.5;
-        [a,b,self.round.max(0.0).min(a).min(b)]
+        [a, b, self.round.max(0.0).min(a).min(b)]
     }
 
     /// Map a regular grid on [-1,1]² to local metres. Warp only the four
     /// corner squares into quarter disks. Even the corner vertex is distinct.
-    pub fn point(self, u: f64, v: f64) -> [f64;2] {
-        let [a,b,r] = self.size();
-        let x = a * u.clamp(-1.0,1.0);
-        let y = b * v.clamp(-1.0,1.0);
-        let s = x - x.clamp(r-a,a-r);
-        let t = y - y.clamp(r-b,b-r);
-        if s == 0.0 || t == 0.0 { return [x,y]; }
-        [x + s*(math::sqrt(1.0 - 0.5*(t/r)*(t/r)) - 1.0),
-         y + t*(math::sqrt(1.0 - 0.5*(s/r)*(s/r)) - 1.0)]
+    pub fn point(self, u: f64, v: f64) -> [f64; 2] {
+        let [a, b, r] = self.size();
+        let x = a * u.clamp(-1.0, 1.0);
+        let y = b * v.clamp(-1.0, 1.0);
+        let s = x - x.clamp(r - a, a - r);
+        let t = y - y.clamp(r - b, b - r);
+        if s == 0.0 || t == 0.0 {
+            return [x, y];
+        }
+        [
+            x + s * (math::sqrt(1.0 - 0.5 * (t / r) * (t / r)) - 1.0),
+            y + t * (math::sqrt(1.0 - 0.5 * (s / r) * (s / r)) - 1.0),
+        ]
     }
 
     /// Sample inside the footprint at the local position returned by point.
     /// base is the actual height of the supporting surface at this position.
     pub fn rest(self, x: f64, y: f64, base: f64) -> Layer {
-        let [a,b,r] = self.size();
+        let [a, b, r] = self.size();
         let dx = a - x.abs();
         let dy = b - y.abs();
         let h = self.loft.max(0.0);
@@ -48,40 +52,46 @@ impl Cushion {
             return Layer(bottom: base, top: base, give: 0.0);
         }
         // Distance inward from the circular corner or either straight seam.
-        let d = if dx < r && dy < r {
-            r - math::sqrt((r-dx)*(r-dx) + (r-dy)*(r-dy))
-        } else { dx.min(dy) };
-        if d < -1e-12 { return Layer(bottom: base, top: base, give: 0.0); }
+        let d = if dx < r && dy < r { r - math::sqrt((r - dx) * (r - dx) + (r - dy) * (r - dy)) } else { dx.min(dy) };
+        if d < -1e-12 {
+            return Layer(bottom: base, top: base, give: 0.0);
+        }
         // Elliptic section pinched to a thin welt. The two faces meet the
         // flat area tangentially. Pin sub-picometre rounding error to the rim.
-        let inset = if d <= 1e-12 { 0.0 } else if d < r { d/r } else { 1.0 };
-        let roll = if r > 0.0 { 1.0 - math::sqrt(inset*(2.0-inset)) } else { 0.0 };
-        let bottom = base + h*0.34*roll;
+        let inset = if d <= 1e-12 {
+            0.0
+        } else if d < r {
+            d / r
+        } else {
+            1.0
+        };
+        let roll = if r > 0.0 { 1.0 - math::sqrt(inset * (2.0 - inset)) } else { 0.0 };
+        let bottom = base + h * 0.34 * roll;
         // Even a square corner needs a gradual transition to a fixed edge.
         let span = r.max(h.min(a).min(b));
-        let t = if d <= 1e-12 { 0.0 } else { (d/span).min(1.0) };
-        let free = self.slack.max(0.0).min(0.6*h)*t*t*(3.0-2.0*t);
-        let mut top = base + h*(1.0-0.56*roll);
+        let t = if d <= 1e-12 { 0.0 } else { (d / span).min(1.0) };
+        let free = self.slack.max(0.0).min(0.6 * h) * t * t * (3.0 - 2.0 * t);
+        let mut top = base + h * (1.0 - 0.56 * roll);
         if free > 0.0 {
             // Long gathers fan out from opposite edges and fade before they
             // reach the far side. A shallow valley lies between the ridges.
-            let u = x/a;
-            let v = y/b;
-            let warp = u + 0.19*v - 0.14*v*v;
-            let weft = v - 0.23*u*u;
-            let fold = 0.58*(1.0-v)*ridge((warp+0.55)*5.0)
-                + 0.42*(1.0+v)*ridge((warp-0.26)*6.0)
-                + 0.35*(1.0+u)*ridge((weft+0.21)*4.5);
-            top += free*(fold - 0.32*(u*u+v*v));
+            let u = x / a;
+            let v = y / b;
+            let warp = u + 0.19 * v - 0.14 * v * v;
+            let weft = v - 0.23 * u * u;
+            let fold = 0.58 * (1.0 - v) * ridge((warp + 0.55) * 5.0)
+                + 0.42 * (1.0 + v) * ridge((warp - 0.26) * 6.0)
+                + 0.35 * (1.0 + u) * ridge((weft + 0.21) * 4.5);
+            top += free * (fold - 0.32 * (u * u + v * v));
         }
-        Layer(bottom: bottom, top: top, give: (0.22*free).min(0.1*(top-bottom)))
+        Layer(bottom: bottom, top: top, give: (0.22 * free).min(0.1 * (top - bottom)))
     }
 }
 
 /// A rounded crease with shoulders that return smoothly to the rest surface.
 fn ridge(offset: f64) -> f64 {
-    let q = (1.0-offset*offset).max(0.0);
-    q*q*(1.0-4.0*(1.0-q))
+    let q = (1.0 - offset * offset).max(0.0);
+    q * q * (1.0 - 4.0 * (1.0 - q))
 }
 
 #[cfg(test)]
@@ -89,16 +99,16 @@ mod tests {
     #[test]
     fn pad_has_a_flat_bearing_surface_inside_the_rolled_seam() {
         let pad = super::Cushion(length: 1.6, width: 0.8, loft: 0.1, round: 0.03, slack: 0.0);
-        for [x,y] in [[0.0,0.0],[0.76,-0.36],[-0.72,0.1]] {
-            let layer = pad.rest(x,y,0.5);
-            assert_eq!(layer.bottom,0.5);
-            assert_eq!(layer.top,0.6);
-            assert_eq!(layer.give,0.0);
+        for [x, y] in [[0.0, 0.0], [0.76, -0.36], [-0.72, 0.1]] {
+            let layer = pad.rest(x, y, 0.5);
+            assert_eq!(layer.bottom, 0.5);
+            assert_eq!(layer.top, 0.6);
+            assert_eq!(layer.give, 0.0);
         }
-        let [x,y] = pad.point(1.0,1.0);
-        assert!(x<0.8 && y<0.4);
-        let seam = pad.rest(x,y,0.5);
-        assert!(seam.bottom>0.5 && seam.top<0.6);
+        let [x, y] = pad.point(1.0, 1.0);
+        assert!(x < 0.8 && y < 0.4);
+        let seam = pad.rest(x, y, 0.5);
+        assert!(seam.bottom > 0.5 && seam.top < 0.6);
     }
 
     #[test]
@@ -109,19 +119,23 @@ mod tests {
         let mut high = 0.0;
         for i in 0..41 {
             for j in 0..41 {
-                let [x,y] = cover.point(i as f64 / 20.0 - 1.0, j as f64 / 20.0 - 1.0);
-                let support = seat.rest(x,y,0.0).top;
-                let layer = cover.rest(x,y,support);
+                let [x, y] = cover.point(i as f64 / 20.0 - 1.0, j as f64 / 20.0 - 1.0);
+                let support = seat.rest(x, y, 0.0).top;
+                let layer = cover.rest(x, y, support);
                 assert!(layer.bottom >= support && layer.top - layer.give > layer.bottom);
-                if x.abs()<0.06 && y.abs()<0.12 {
-                    assert_eq!(layer.bottom,support);
+                if x.abs() < 0.06 && y.abs() < 0.12 {
+                    assert_eq!(layer.bottom, support);
                     let depth = layer.top - support;
-                    if depth < low { low = depth; }
-                    if depth > high { high = depth; }
+                    if depth < low {
+                        low = depth;
+                    }
+                    if depth > high {
+                        high = depth;
+                    }
                 }
             }
         }
-        assert!(high-low>0.002);
+        assert!(high - low > 0.002);
     }
 
     #[test]
@@ -131,16 +145,22 @@ mod tests {
         let mut moving = 0;
         for i in 0..41 {
             for j in 0..31 {
-                let [x,y] = cover.point(i as f64 / 20.0 - 1.0, j as f64 / 15.0 - 1.0);
-                let base = 1.0 + 0.12*x - 0.22*y*y;
-                let layer = cover.rest(x,y,base);
+                let [x, y] = cover.point(i as f64 / 20.0 - 1.0, j as f64 / 15.0 - 1.0);
+                let base = 1.0 + 0.12 * x - 0.22 * y * y;
+                let layer = cover.rest(x, y, base);
                 assert!(layer.bottom >= base);
                 assert!(layer.give >= 0.0 && layer.top - layer.give > layer.bottom);
-                if i==0 || i==40 || j==0 || j==30 { assert_eq!(layer.give,0.0); }
-                if layer.bottom==base { contact += 1; }
-                if layer.give>0.0 { moving += 1; }
+                if i == 0 || i == 40 || j == 0 || j == 30 {
+                    assert_eq!(layer.give, 0.0);
+                }
+                if layer.bottom == base {
+                    contact += 1;
+                }
+                if layer.give > 0.0 {
+                    moving += 1;
+                }
             }
         }
-        assert!(contact>800 && moving>800);
+        assert!(contact > 800 && moving > 800);
     }
 }

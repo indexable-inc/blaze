@@ -72,7 +72,14 @@ fn draw_limits(tape: &Tape) -> Limits {
 }
 
 /// Moves everything `from` has to send into `to`, in drawn pieces.
-fn pump(from: &mut Connection<'_>, to: &mut Connection<'_>, tape: &Tape, buf: &mut [u8], now: Instant, what: &str) -> Result<bool, Broke> {
+fn pump(
+    from: &mut Connection<'_>,
+    to: &mut Connection<'_>,
+    tape: &Tape,
+    buf: &mut [u8],
+    now: Instant,
+    what: &str,
+) -> Result<bool, Broke> {
     let mut moved = false;
     loop {
         let n = from.transmit(buf);
@@ -88,7 +95,8 @@ fn pump(from: &mut Connection<'_>, to: &mut Connection<'_>, tape: &Tape, buf: &m
                 tape.int_in(1usize..=40_000, "piece")
             };
             let cut = size.min(rest.len());
-            let (piece, after) = rest.get(..cut).zip(rest.get(cut..)).ok_or_else(|| Broke::Harness(format!("bad piece {size}")))?;
+            let (piece, after) =
+                rest.get(..cut).zip(rest.get(cut..)).ok_or_else(|| Broke::Harness(format!("bad piece {size}")))?;
             to.received(piece, now).map_err(|e| broke(what, e))?;
             rest = after;
         }
@@ -96,7 +104,13 @@ fn pump(from: &mut Connection<'_>, to: &mut Connection<'_>, tape: &Tape, buf: &m
 }
 
 /// Reads up to a drawn budget of `id`'s body into `into`; a stream gone (closed and read) reads 0.
-fn read_some(conn: &mut Connection<'_>, id: StreamId, into: &mut Vec<u8>, tape: &Tape, buf: &mut [u8]) -> Result<bool, Broke> {
+fn read_some(
+    conn: &mut Connection<'_>,
+    id: StreamId,
+    into: &mut Vec<u8>,
+    tape: &Tape,
+    buf: &mut [u8],
+) -> Result<bool, Broke> {
     let budget = tape.int_in(1usize..=70_000, "read budget");
     let mut total = 0;
     while total < budget {
@@ -109,13 +123,23 @@ fn read_some(conn: &mut Connection<'_>, id: StreamId, into: &mut Vec<u8>, tape: 
                 total += n;
             }
             Err(H2Error::Refused(Refusal::NoSuchStream { .. })) => break,
-            Err(e @ (H2Error::Connection(_) | H2Error::Closed | H2Error::Alloc(_)
-            | H2Error::Refused(
-                Refusal::WrongRole { .. } | Refusal::StreamsFull { .. } | Refusal::IdsExhausted
-                | Refusal::GoingAway | Refusal::NotSendable { .. } | Refusal::HeadFirst { .. }
-                | Refusal::Head(_) | Refusal::HeadOverPeerLimit { .. }
-                | Refusal::PingsFull { .. } | Refusal::Limits(_),
-            ))) => return Err(broke("read", e)),
+            Err(
+                e @ (H2Error::Connection(_)
+                | H2Error::Closed
+                | H2Error::Alloc(_)
+                | H2Error::Refused(
+                    Refusal::WrongRole { .. }
+                    | Refusal::StreamsFull { .. }
+                    | Refusal::IdsExhausted
+                    | Refusal::GoingAway
+                    | Refusal::NotSendable { .. }
+                    | Refusal::HeadFirst { .. }
+                    | Refusal::Head(_)
+                    | Refusal::HeadOverPeerLimit { .. }
+                    | Refusal::PingsFull { .. }
+                    | Refusal::Limits(_),
+                )),
+            ) => return Err(broke("read", e)),
         }
     }
     Ok(total > 0)
@@ -177,7 +201,9 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         for (req, c) in reqs.iter().zip(&mut cs) {
             if c.id.is_none() {
                 let length = [Field::new(b"content-length", req.body_len.as_bytes()), Field::new(b"x-k", b"v")];
-                let fields = length.get(usize::from(!req.length_field)..).ok_or_else(|| Broke::Harness(String::from("missing field")))?;
+                let fields = length
+                    .get(usize::from(!req.length_field)..)
+                    .ok_or_else(|| Broke::Harness(String::from("missing field")))?;
                 let head = RequestHead {
                     method: if req.post { &b"POST"[..] } else { &b"GET"[..] },
                     scheme: Some(&b"https"[..]),
@@ -203,9 +229,19 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 Event::Headers { stream, fields, end } => {
                     let path = fields.value(b":path").map(<[u8]>::to_vec).unwrap_or_default();
                     let Some(req) = reqs.iter().position(|r| r.path == path) else {
-                        return Err(Broke::Oracle(format!("exchange broke: a request for an unknown path on {}", stream.0)));
+                        return Err(Broke::Oracle(format!(
+                            "exchange broke: a request for an unknown path on {}",
+                            stream.0
+                        )));
                     };
-                    ss.push(ServerSide { id: stream, req, body: Vec::new(), req_ended: end, responded: false, sent: 0 });
+                    ss.push(ServerSide {
+                        id: stream,
+                        req,
+                        body: Vec::new(),
+                        req_ended: end,
+                        responded: false,
+                        sent: 0,
+                    });
                 }
                 Event::End { stream } => {
                     if let Some(s) = ss.iter_mut().find(|s| s.id == stream) {
@@ -213,10 +249,17 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     }
                 }
                 Event::Reset { stream, code, by } => {
-                    return Err(Broke::Oracle(format!("exchange broke: the server saw stream {} reset {code:?} by {by:?}", stream.0)));
+                    return Err(Broke::Oracle(format!(
+                        "exchange broke: the server saw stream {} reset {code:?} by {by:?}",
+                        stream.0
+                    )));
                 }
-                Event::Settings(_) | Event::SettingsAcked | Event::Data { .. }
-                | Event::Writable { .. } | Event::GoAway { .. } | Event::Pong { .. } => {}
+                Event::Settings(_)
+                | Event::SettingsAcked
+                | Event::Data { .. }
+                | Event::Writable { .. }
+                | Event::GoAway { .. }
+                | Event::Pong { .. } => {}
             }
         }
         for s in &mut ss {
@@ -254,10 +297,17 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     }
                 }
                 Event::Reset { stream, code, by } => {
-                    return Err(Broke::Oracle(format!("exchange broke: the client saw stream {} reset {code:?} by {by:?}", stream.0)));
+                    return Err(Broke::Oracle(format!(
+                        "exchange broke: the client saw stream {} reset {code:?} by {by:?}",
+                        stream.0
+                    )));
                 }
-                Event::Settings(_) | Event::SettingsAcked | Event::Data { .. }
-                | Event::Writable { .. } | Event::GoAway { .. } | Event::Pong { .. } => {}
+                Event::Settings(_)
+                | Event::SettingsAcked
+                | Event::Data { .. }
+                | Event::Writable { .. }
+                | Event::GoAway { .. }
+                | Event::Pong { .. } => {}
             }
         }
         for c in &mut cs {
@@ -280,7 +330,11 @@ fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     return Err(Broke::Oracle(format!("exchange broke: request {k} never reached the server")));
                 };
                 if s.body != r.body {
-                    return Err(Broke::Oracle(format!("exchange broke: request body {k} differs: {} of {} bytes", s.body.len(), r.body.len())));
+                    return Err(Broke::Oracle(format!(
+                        "exchange broke: request body {k} differs: {} of {} bytes",
+                        s.body.len(),
+                        r.body.len()
+                    )));
                 }
             }
             return Ok(());

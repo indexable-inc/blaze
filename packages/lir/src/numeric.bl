@@ -47,9 +47,7 @@ impl NumericContractMask {
     pub const STRICT: Self = Self { bits: 0 };
 
     /// Reassociative floating-point arithmetic and FMA contraction (`REASSOC | CONTRACT`).
-    pub const REASSOCIATIVE: Self = Self {
-        bits: Flags::REASSOC.bits() | Flags::CONTRACT.bits(),
-    };
+    pub const REASSOCIATIVE: Self = Self { bits: Flags::REASSOC.bits() | Flags::CONTRACT.bits() };
 
     /// Tensor-core numeric contract (`NNAN | NINF | NSZ | CONTRACT | AFN | REASSOC`).
     pub const TENSOR_CORE: Self = Self {
@@ -64,9 +62,7 @@ impl NumericContractMask {
     /// Constructs a mask from raw fast-math bits, masking with [`Flags::FAST`] (`0x7f`).
     #[inline]
     pub const fn from_fast_math_bits(bits: u8) -> Self {
-        Self {
-            bits: bits & Flags::FAST.bits(),
-        }
+        Self { bits: bits & Flags::FAST.bits() }
     }
 
     /// Returns the raw masked fast-math bits (`bits & 0x7f`).
@@ -102,9 +98,7 @@ impl NumericContractMask {
 
 const _: () = assert!(Flags::FAST.bits() == 0x7f);
 const _: () = assert!(NumericContractMask::STRICT.bits() == 0);
-const _: () = assert!(
-    NumericContractMask::REASSOCIATIVE.bits() == (Flags::REASSOC.bits() | Flags::CONTRACT.bits())
-);
+const _: () = assert!(NumericContractMask::REASSOCIATIVE.bits() == (Flags::REASSOC.bits() | Flags::CONTRACT.bits()));
 const _: () = assert!(
     NumericContractMask::TENSOR_CORE.bits()
         == (Flags::NNAN.bits()
@@ -143,10 +137,7 @@ impl fmt::Display for FloatContractViolation {
             "float instruction v{} carries forbidden fast-math flags ({:#04x}{})",
             self.inst,
             self.forbidden.bits(),
-            Shown {
-                class: FlagClass::Float,
-                flags: self.forbidden,
-            },
+            Shown { class: FlagClass::Float, flags: self.forbidden },
         )
     }
 }
@@ -159,10 +150,7 @@ impl core::error::Error for FloatContractViolation {}
 /// Only instructions with `op.info().flags == FlagClass::Float` are modified; integer, pointer,
 /// memory, atomic, and control-flow instructions are skipped so their flag bits are never
 /// corrupted.
-pub fn apply_numeric_contract<A: Allocator>(
-    func: &mut Func<A>,
-    contract: NumericContractMask,
-) -> NumericPassStats {
+pub fn apply_numeric_contract<A: Allocator>(func: &mut Func<A>, contract: NumericContractMask) -> NumericPassStats {
     let mut stats = NumericPassStats::default();
     let contract_flags = contract.to_flags();
     for (&byte, flags) in func.ops.iter().zip(func.flags.iter_mut()) {
@@ -215,10 +203,7 @@ pub fn strip_fast_math_promises<A: Allocator>(func: &mut Func<A>) -> u32 {
 ///
 /// Returns `Ok(())` if every float instruction complies, or `Err(FloatContractViolation { inst,
 /// forbidden })` naming the first violating float instruction and its disallowed bits.
-pub fn verify_float_contract(
-    func: &View<'_>,
-    allowed: NumericContractMask,
-) -> Result<(), FloatContractViolation> {
+pub fn verify_float_contract(func: &View<'_>, allowed: NumericContractMask) -> Result<(), FloatContractViolation> {
     let allowed_bits = allowed.to_flags().bits();
     for (i, (&byte, &flags)) in func.ops.iter().zip(func.flags.iter()).enumerate() {
         let Some(op) = Op::from_byte(byte) else {
@@ -249,11 +234,11 @@ mod tests {
         strip_fast_math_promises, verify_float_contract,
     };
     use crate::{
-        tests::{must_err_msg, must_ok_msg},
         builder::{Builder, Full, Param, Variadic},
         flags::Flags,
         func::{BlockKind, Conv, Func},
         op::Op,
+        tests::{must_err_msg, must_ok_msg},
         ty::Ty,
         verify::verify_in,
     };
@@ -272,12 +257,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[
-                Param::of(Ty::I32),
-                Param::of(Ty::I32),
-                Param::of(Ty::F32),
-                Param::of(Ty::F32),
-            ],
+            &[Param::of(Ty::I32), Param::of(Ty::I32), Param::of(Ty::F32), Param::of(Ty::F32)],
             &[Param::of(Ty::F32)],
         );
         b.set_signature(sig);
@@ -309,20 +289,12 @@ mod tests {
         assert!(!NumericContractMask::STRICT.allows_contract());
         assert!(!NumericContractMask::STRICT.allows_approx_fn());
 
-        assert_eq!(
-            NumericContractMask::REASSOCIATIVE.to_flags(),
-            Flags::REASSOC | Flags::CONTRACT,
-        );
+        assert_eq!(NumericContractMask::REASSOCIATIVE.to_flags(), Flags::REASSOC | Flags::CONTRACT,);
         assert!(NumericContractMask::REASSOCIATIVE.allows_reassociate());
         assert!(NumericContractMask::REASSOCIATIVE.allows_contract());
         assert!(!NumericContractMask::REASSOCIATIVE.allows_approx_fn());
 
-        let expected_tensor = Flags::NNAN
-            | Flags::NINF
-            | Flags::NSZ
-            | Flags::CONTRACT
-            | Flags::AFN
-            | Flags::REASSOC;
+        let expected_tensor = Flags::NNAN | Flags::NINF | Flags::NSZ | Flags::CONTRACT | Flags::AFN | Flags::REASSOC;
         assert_eq!(NumericContractMask::TENSOR_CORE.to_flags(), expected_tensor);
         assert!(NumericContractMask::TENSOR_CORE.allows_reassociate());
         assert!(NumericContractMask::TENSOR_CORE.allows_contract());
@@ -342,14 +314,7 @@ mod tests {
 
         // Applying STRICT is a no-op on float flags.
         let strict_stats = apply_numeric_contract(&mut func, NumericContractMask::STRICT);
-        assert_eq!(
-            strict_stats,
-            NumericPassStats {
-                float_ops_annotated: 0,
-                flags_added: 0,
-                non_float_ops_skipped: 8,
-            },
-        );
+        assert_eq!(strict_stats, NumericPassStats { float_ops_annotated: 0, flags_added: 0, non_float_ops_skipped: 8 },);
         assert_eq!(func.view().flags(4), Flags::NSW);
         assert_eq!(func.view().flags(5), Flags::NSW | Flags::NUW);
         assert_eq!(func.view().flags(7), Flags::NONE);
@@ -360,11 +325,7 @@ mod tests {
         let reassoc_stats = apply_numeric_contract(&mut func, NumericContractMask::REASSOCIATIVE);
         assert_eq!(
             reassoc_stats,
-            NumericPassStats {
-                float_ops_annotated: 3,
-                flags_added: 6,
-                non_float_ops_skipped: 8,
-            },
+            NumericPassStats { float_ops_annotated: 3, flags_added: 6, non_float_ops_skipped: 8 },
         );
         must_ok_msg(verify_in(func.view(), TestHeap), "LIR verifies after apply_numeric_contract");
 
@@ -382,24 +343,13 @@ mod tests {
 
         // Re-applying the same contract is idempotent (0 new bits).
         let repeat_stats = apply_numeric_contract(&mut func, NumericContractMask::REASSOCIATIVE);
-        assert_eq!(
-            repeat_stats,
-            NumericPassStats {
-                float_ops_annotated: 0,
-                flags_added: 0,
-                non_float_ops_skipped: 8,
-            },
-        );
+        assert_eq!(repeat_stats, NumericPassStats { float_ops_annotated: 0, flags_added: 0, non_float_ops_skipped: 8 },);
 
         // Upgrading to TENSOR_CORE adds only the 4 newly enabled bits (NNAN, NINF, NSZ, AFN) x 3.
         let tensor_stats = apply_numeric_contract(&mut func, NumericContractMask::TENSOR_CORE);
         assert_eq!(
             tensor_stats,
-            NumericPassStats {
-                float_ops_annotated: 3,
-                flags_added: 12,
-                non_float_ops_skipped: 8,
-            },
+            NumericPassStats { float_ops_annotated: 3, flags_added: 12, non_float_ops_skipped: 8 },
         );
         must_ok_msg(verify_in(func.view(), TestHeap), "LIR verifies after TENSOR_CORE upgrade");
         assert_eq!(func.view().flags(4), Flags::NSW);
@@ -438,10 +388,7 @@ mod tests {
 
         // Strict function passes STRICT, REASSOCIATIVE, and TENSOR_CORE.
         assert_eq!(verify_float_contract(&func.view(), NumericContractMask::STRICT), Ok(()));
-        assert_eq!(
-            verify_float_contract(&func.view(), NumericContractMask::REASSOCIATIVE),
-            Ok(()),
-        );
+        assert_eq!(verify_float_contract(&func.view(), NumericContractMask::REASSOCIATIVE), Ok(()),);
         assert_eq!(verify_float_contract(&func.view(), NumericContractMask::TENSOR_CORE), Ok(()));
 
         // Carry REASSOC on float ops: allowed by REASSOCIATIVE/TENSOR_CORE, rejected by STRICT.
@@ -449,23 +396,14 @@ mod tests {
         apply_numeric_contract(&mut func, reassoc_only);
         must_ok_msg(verify_in(func.view(), TestHeap), "reassoc LIR verifies");
 
-        assert_eq!(
-            verify_float_contract(&func.view(), NumericContractMask::REASSOCIATIVE),
-            Ok(()),
-        );
+        assert_eq!(verify_float_contract(&func.view(), NumericContractMask::REASSOCIATIVE), Ok(()),);
         assert_eq!(verify_float_contract(&func.view(), NumericContractMask::TENSOR_CORE), Ok(()));
 
         let err = must_err_msg(
             verify_float_contract(&func.view(), NumericContractMask::STRICT),
             "STRICT must reject float op carrying REASSOC",
         );
-        assert_eq!(
-            err,
-            FloatContractViolation {
-                inst: 7,
-                forbidden: Flags::REASSOC,
-            },
-        );
+        assert_eq!(err, FloatContractViolation { inst: 7, forbidden: Flags::REASSOC },);
 
         // Verify Display formatting without heap allocation.
         struct StackBuf {

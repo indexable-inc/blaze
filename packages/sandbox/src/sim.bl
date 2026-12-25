@@ -15,10 +15,12 @@ use core::{cell::RefCell, time::Duration};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, replace_linear, take_option};
 use blaze_roots::{Digest, RelPath, RootId, RootKind, Seen};
 
-use blaze_sandbox_plan::{Access, Event, Fault, FilesError, FilesOp, HermeticSpec, ReportParser, ReportSpec, RootFiles, Stream, Usage};
 use super::{Port, StartView};
 use blaze_int::{Int, idx};
 use blaze_process::Exit;
+use blaze_sandbox_plan::{
+    Access, Event, Fault, FilesError, FilesOp, HermeticSpec, ReportParser, ReportSpec, RootFiles, Stream, Usage,
+};
 
 /// The virtual time one act takes.
 pub const STEP: Duration = Duration::from_millis(1);
@@ -111,7 +113,9 @@ impl<'a> SimOs<'a> {
         for at in 0..self.files.len() {
             if !self.files[at].0.strip_prefix(folder).is_some_and(|rest| rest.first() == Some(&b'/')) {
                 if at != kept {
-                    with alloc = self.alloc { self.files.swap(kept, at); }
+                    with alloc = self.alloc {
+                        self.files.swap(kept, at);
+                    }
                 }
                 kept += 1;
             }
@@ -192,7 +196,12 @@ enum Pending {
 
 impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
     /// The child of `script`, its clock starting at `now`.
-    pub fn new(os: &'o RefCell<SimOs<'a>>, script: &'s [Act<'s>], now: Duration, alloc: Alloc<'a>) -> SimPort<'s, 'o, 'a> {
+    pub fn new(
+        os: &'o RefCell<SimOs<'a>>,
+        script: &'s [Act<'s>],
+        now: Duration,
+        alloc: Alloc<'a>,
+    ) -> SimPort<'s, 'o, 'a> {
         SimPort {
             os,
             alloc,
@@ -242,7 +251,10 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
             return true;
         }
         self.rules.iter().any(|&(at, end, subtree, rule)| {
-            let granted = matches!((rule, access), (Access::Write, _) | (Access::Exec, Access::Exec | Access::Read) | (Access::Read, Access::Read));
+            let granted = matches!(
+                (rule, access),
+                (Access::Write, _) | (Access::Exec, Access::Exec | Access::Read) | (Access::Read, Access::Read)
+            );
             granted && blaze_sandbox_plan::plan::covers(&self.rule_text[at..end], subtree, path)
         })
     }
@@ -307,7 +319,8 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
                 match other {
                     Act::Read { path } => {
                         if self.read(path)? {
-                            with alloc = self.alloc { self.reported.try_extend_from_slice(path.as_bytes()) }.map_err(|_| Fault::OutOfMemory)?;
+                            with alloc = self.alloc { self.reported.try_extend_from_slice(path.as_bytes()) }
+                                .map_err(|_| Fault::OutOfMemory)?;
                             with alloc = self.alloc { self.reported.try_push(b'\n') }.map_err(|_| Fault::OutOfMemory)?;
                         }
                         Ok(false)
@@ -322,7 +335,8 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
                     }
                     Act::Print { stream, bytes } => {
                         self.print.clear();
-                        with alloc = self.alloc { self.print.try_extend_from_slice(bytes) }.map_err(|_| Fault::OutOfMemory)?;
+                        with alloc = self.alloc { self.print.try_extend_from_slice(bytes) }
+                            .map_err(|_| Fault::OutOfMemory)?;
                         self.pending = Some(Pending::Print { stream });
                         Ok(true)
                     }
@@ -365,10 +379,17 @@ impl Port for SimPort<'_, '_, '_> {
             Some(plan) => {
                 for rule in plan.rules() {
                     let at = self.rule_text.len();
-                    with alloc = self.alloc { self.rule_text.try_extend_from_slice(rule.path.as_bytes()) }.map_err(|_| Fault::OutOfMemory)?;
-                    with alloc = self.alloc { self.rules.try_push((at, self.rule_text.len(), rule.subtree, rule.access)) }.map_err(|_| Fault::OutOfMemory)?;
+                    with alloc = self.alloc { self.rule_text.try_extend_from_slice(rule.path.as_bytes()) }
+                        .map_err(|_| Fault::OutOfMemory)?;
+                    with alloc = self.alloc {
+                        self.rules.try_push((at, self.rule_text.len(), rule.subtree, rule.access))
+                    }
+                    .map_err(|_| Fault::OutOfMemory)?;
                 }
-                self.confined = Some(u32::try_from(plan.len()).map_err(|_| Fault::PlanOver { most: blaze_sandbox_plan::plan::MOST_RULES })?);
+                self.confined = Some(
+                    u32::try_from(plan.len())
+                        .map_err(|_| Fault::PlanOver { most: blaze_sandbox_plan::plan::MOST_RULES })?,
+                );
             }
             None => self.confined = None,
         }
@@ -439,9 +460,14 @@ impl SimFiles<'_, '_, '_> {
 }
 
 impl RootFiles for SimFiles<'_, '_, '_> {
-    fn package_files(&self, root: RootId, each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault> {
+    fn package_files(
+        &self,
+        root: RootId,
+        each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
         let mount = self.mount(root, FilesOp::PackageFiles)?;
-        let declared = self.spec.roots().get(root).ok_or(Fault::Files(FilesError { op: FilesOp::PackageFiles, root, code: 0 }))?;
+        let declared =
+            self.spec.roots().get(root).ok_or(Fault::Files(FilesError { op: FilesOp::PackageFiles, root, code: 0 }))?;
         if !matches!(declared.kind, RootKind::Package { .. }) {
             return Ok(());
         }
@@ -464,12 +490,15 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         }
         let os = self.os.borrow();
         Ok(match os.get(&full) {
-            Some(content) => Seen::File { digest: Digest(blaze_digest::blake3(content)), len: content.len().widen_to::<u64>() },
+            Some(content) => {
+                Seen::File { digest: Digest(blaze_digest::blake3(content)), len: content.len().widen_to::<u64>() }
+            }
             None => Seen::Absent,
         })
     }
 
-    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut Vec<u8>) -> Result<(), Fault> using alloc: Alloc<'_> {
+    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut Vec<u8>) -> Result<(), Fault> using alloc: Alloc<'_>
+    {
         let (root, mount) = self.output(FilesOp::ReadOutput)?;
         let scratch = self.alloc;
         let mut full = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(scratch));

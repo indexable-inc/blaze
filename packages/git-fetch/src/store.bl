@@ -225,7 +225,10 @@ impl<'i> Idx<'i> {
                 return Err((small_at.widen_to::<u64>(), StoreWhy::IdxOffset { entry: at }));
             }
             let big_at = IDS + idx(self.count) * 28 + entry * 8;
-            let bytes = self.bytes.get(big_at..).and_then(|rest| rest.first_chunk::<8>())
+            let bytes = self
+                .bytes
+                .get(big_at..)
+                .and_then(|rest| rest.first_chunk::<8>())
                 .ok_or((big_at.widen_to::<u64>(), StoreWhy::IdxShort))?;
             u64::from_be_bytes(*bytes)
         };
@@ -297,8 +300,8 @@ pub fn entry_head(window: &[u8]) -> Result<EntryHead, StoreWhy> {
     let base = match number {
         6 => Base::Ofs { back: pack::ofs_back(window, &mut pos).ok_or(StoreWhy::Entry(PackWhy::Header))? },
         7 => {
-            let id = window.get(pos..).and_then(|rest| rest.first_chunk::<20>())
-                .ok_or(StoreWhy::Entry(PackWhy::Header))?;
+            let id =
+                window.get(pos..).and_then(|rest| rest.first_chunk::<20>()).ok_or(StoreWhy::Entry(PackWhy::Header))?;
             pos += 20;
             Base::Ref { base: Oid(*id) }
         }
@@ -308,7 +311,12 @@ pub fn entry_head(window: &[u8]) -> Result<EntryHead, StoreWhy> {
 }
 
 /// The entry's body (or delta) inflated into `out`, refused past `most` bytes.
-pub fn inflate_entry<B: Allocator>(window: &[u8], head: &EntryHead, most: u64, out: &mut Vec<u8, B>) -> Result<(), StoreWhy> {
+pub fn inflate_entry<B: Allocator>(
+    window: &[u8],
+    head: &EntryHead,
+    most: u64,
+    out: &mut Vec<u8, B>,
+) -> Result<(), StoreWhy> {
     let input = entry_input(window, head, most)?;
     out.clear();
     let size = pack::inflated_len(input, head.size).map_err(StoreWhy::Entry)?;
@@ -352,9 +360,19 @@ pub fn apply_delta<B: Allocator>(base: &[u8], delta: &[u8], most: u64, out: &mut
 
 /// A loose object's file inflated into `out` (header and body), refused past `most` bytes:
 /// returns its kind and where its body starts. The bytes are checked to hash to `want`.
-pub fn loose<A: Allocator + Clone>(file: &[u8], want: &Oid, most: u64, alloc: A, out: &mut Vec<u8, A>) -> Result<(Kind, usize), (u64, StoreWhy)> {
+pub fn loose<A: Allocator + Clone>(
+    file: &[u8],
+    want: &Oid,
+    most: u64,
+    alloc: A,
+    out: &mut Vec<u8, A>,
+) -> Result<(Kind, usize), (u64, StoreWhy)> {
     out.clear();
-    let limits = blaze_deflate::Limits { most_out: most.saturating_add(32), most_ratio: blaze_deflate::MAX_RATIO, most_header: 0 };
+    let limits = blaze_deflate::Limits {
+        most_out: most.saturating_add(32),
+        most_ratio: blaze_deflate::MAX_RATIO,
+        most_header: 0,
+    };
     let mut zlib = ZlibDecoder::new_in(limits, alloc);
     let fed = zlib.feed(file, out).map_err(|why| (zlib.stream_len(), StoreWhy::Loose(why)))?;
     let file_len = file.len().widen_to::<u64>();
@@ -363,17 +381,15 @@ pub fn loose<A: Allocator + Clone>(file: &[u8], want: &Oid, most: u64, alloc: A,
     }
     if zlib.stream_len() != file_len {
         out.clear();
-        return Err((zlib.stream_len(), StoreWhy::Entry(PackWhy::Size {
-            declared: file_len,
-            got: zlib.stream_len(),
-        })));
+        return Err((zlib.stream_len(), StoreWhy::Entry(PackWhy::Size { declared: file_len, got: zlib.stream_len() })));
     }
     let bad = (0, StoreWhy::LooseHeader);
     let nul = out.iter().take(32).position(|b| *b == 0).ok_or(bad)?;
-    let header = core::str::from_utf8(&out[..nul])
-        .map_err(|e| (e.valid_up_to().widen_to::<u64>(), StoreWhy::LooseHeader))?;
+    let header =
+        core::str::from_utf8(&out[..nul]).map_err(|e| (e.valid_up_to().widen_to::<u64>(), StoreWhy::LooseHeader))?;
     let (name, size) = header.split_once(' ').ok_or(bad)?;
-    let kind = [Kind::Commit, Kind::Tree, Kind::Blob, Kind::Tag].into_iter().find(|kind| kind.name() == name).ok_or(bad)?;
+    let kind =
+        [Kind::Commit, Kind::Tree, Kind::Blob, Kind::Tag].into_iter().find(|kind| kind.name() == name).ok_or(bad)?;
     if size.is_empty() || (size.len() > 1 && size.starts_with('0')) {
         return Err(bad);
     }
@@ -382,8 +398,7 @@ pub fn loose<A: Allocator + Clone>(file: &[u8], want: &Oid, most: u64, alloc: A,
         if !digit.is_ascii_digit() {
             return Err(invalid);
         }
-        n.checked_mul(10).and_then(|n| n.checked_add(u64::from(digit - b'0')))
-            .ok_or(invalid)
+        n.checked_mul(10).and_then(|n| n.checked_add(u64::from(digit - b'0'))).ok_or(invalid)
     })?;
     if size > most {
         return Err((0, StoreWhy::Entry(PackWhy::ObjectOver { size, most })));
@@ -433,7 +448,8 @@ fn parse_identity_date(line: &[u8], prefix: &[u8]) -> Option<(i64, i32)> {
         return None;
     }
     let zone_bytes = zone.as_bytes();
-    if zone_bytes.len() != 5 || !matches!(zone_bytes[0], b'+' | b'-') || !zone_bytes[1..].iter().all(u8::is_ascii_digit) {
+    if zone_bytes.len() != 5 || !matches!(zone_bytes[0], b'+' | b'-') || !zone_bytes[1..].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
     let magnitude: i32 = zone[1..].parse().ok()?;
@@ -468,7 +484,8 @@ impl<'c> Commit<'c> {
         if !line.starts_with(b"author ") {
             return Err(header(at));
         }
-        let (authored, author_zone) = parse_identity_date(line, b"author ").ok_or((at.widen_to::<u64>(), CommitWhy::Author))?;
+        let (authored, author_zone) =
+            parse_identity_date(line, b"author ").ok_or((at.widen_to::<u64>(), CommitWhy::Author))?;
         let committer_at = next;
         let bad = (committer_at.widen_to::<u64>(), CommitWhy::Committer);
         let (line, _) = line_at(committer_at).ok_or(bad)?;
@@ -491,7 +508,13 @@ pub trait ObjectSource<A: Allocator> {
 
     /// Reads `len` bytes at `offset` from pack `pack_idx` into `out` (cleared first).
     /// Returns `Ok(true)` if all `len` bytes were read, `Ok(false)` if short or absent.
-    fn read_pack_range(&mut self, pack_idx: usize, offset: u64, len: u64, out: &mut Vec<u8, A>) -> Result<bool, StoreWhy>;
+    fn read_pack_range(
+        &mut self,
+        pack_idx: usize,
+        offset: u64,
+        len: u64,
+        out: &mut Vec<u8, A>,
+    ) -> Result<bool, StoreWhy>;
 }
 
 struct PackTable<'i> {
@@ -631,7 +654,9 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
         if self.resolved_objects >= self.limits.most_objects {
             return Err((0, StoreWhy::Entry(PackWhy::ObjectsOver { count, most: self.limits.most_objects })));
         }
-        let total = self.resolved_bytes.checked_add(bytes)
+        let total = self
+            .resolved_bytes
+            .checked_add(bytes)
             .ok_or((0, StoreWhy::Entry(PackWhy::TotalOver { most: self.limits.most_total })))?;
         if total > self.limits.most_total {
             return Err((0, StoreWhy::Entry(PackWhy::TotalOver { most: self.limits.most_total })));
@@ -708,7 +733,8 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
         let mut seen = BTreeSet::new_in(self.alloc);
 
         let kind = loop {
-            let fresh = seen.try_insert((cur_pack, cur_at)).map_err(|r| (cur_at, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
+            let fresh =
+                seen.try_insert((cur_pack, cur_at)).map_err(|r| (cur_at, StoreWhy::Entry(PackWhy::Alloc(r.why))))?;
             if !fresh {
                 return Err((cur_at, StoreWhy::Entry(PackWhy::DepthOver { most: self.limits.most_depth })));
             }
@@ -841,10 +867,7 @@ mod tests {
         let db = ObjectDb::new(&packs, limits, alloc).expect("exact index budget");
         assert_eq!(db.find_in_packs(&Oid([0xff; 20])), Some((0, 0)));
         limits.most_objects = 1;
-        assert!(matches!(
-            ObjectDb::new(&packs, limits, alloc),
-            Err((_, StoreWhy::IdxOver { count: 1, most: 0 }))
-        ));
+        assert!(matches!(ObjectDb::new(&packs, limits, alloc), Err((_, StoreWhy::IdxOver { count: 1, most: 0 }))));
     }
 
     #[test]

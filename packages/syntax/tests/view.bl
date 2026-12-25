@@ -17,8 +17,8 @@ use std::{
 };
 
 use syntax::{
-    Edition, Extensions, NodeOrToken, Parse, SourceFile, SyntaxElement, SyntaxNode, TextRange,
-    TextSize, TokenAtOffset, WalkEvent,
+    Edition, Extensions, NodeOrToken, Parse, SourceFile, SyntaxElement, SyntaxNode, TextRange, TextSize, TokenAtOffset,
+    WalkEvent,
     view::{self, AstNode as _, HasName as _},
 };
 
@@ -138,8 +138,7 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
     let handles: Vec<SyntaxElement> = handle.descendants_with_tokens().collect();
     let views: Vec<view::Element<'_>> = root.descendants_with_tokens().collect();
     assert_eq!(handles.len(), views.len(), "{path:?}: as many elements");
-    let index: HashMap<SyntaxElement, usize> =
-        handles.iter().cloned().enumerate().map(|(i, it)| (it, i)).collect();
+    let index: HashMap<SyntaxElement, usize> = handles.iter().cloned().enumerate().map(|(i, it)| (it, i)).collect();
     let same = |v: Option<view::Element<'_>>, h: Option<SyntaxElement>| match (v, h) {
         (Some(v), Some(h)) => v == views[index[&h]],
         (None, None) => true,
@@ -149,11 +148,7 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
         let at = || format!("{path:?}, element {i} {:?}", key(h));
         assert_eq!(key(h), view_key(v), "{}", at());
         assert_eq!(h.index(), v.index(), "{}", at());
-        assert!(
-            same(v.parent().map(NodeOrToken::Node), h.parent().map(NodeOrToken::Node)),
-            "{}",
-            at()
-        );
+        assert!(same(v.parent().map(NodeOrToken::Node), h.parent().map(NodeOrToken::Node)), "{}", at());
         assert!(same(v.next_sibling_or_token(), h.next_sibling_or_token()), "{}", at());
         assert!(same(v.prev_sibling_or_token(), h.prev_sibling_or_token()), "{}", at());
         assert!(view::Node::at(root.shared_file(), v.id()) == v, "{}", at());
@@ -163,26 +158,10 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
                 assert!(same(v.first_child_or_token(), h.first_child_or_token()), "{}", at());
                 assert!(same(v.last_child_or_token(), h.last_child_or_token()), "{}", at());
                 let node = |it: Option<SyntaxNode>| it.map(NodeOrToken::Node);
-                assert!(
-                    same(v.first_child().map(NodeOrToken::Node), node(h.first_child())),
-                    "{}",
-                    at()
-                );
-                assert!(
-                    same(v.last_child().map(NodeOrToken::Node), node(h.last_child())),
-                    "{}",
-                    at()
-                );
-                assert!(
-                    same(v.next_sibling().map(NodeOrToken::Node), node(h.next_sibling())),
-                    "{}",
-                    at()
-                );
-                assert!(
-                    same(v.prev_sibling().map(NodeOrToken::Node), node(h.prev_sibling())),
-                    "{}",
-                    at()
-                );
+                assert!(same(v.first_child().map(NodeOrToken::Node), node(h.first_child())), "{}", at());
+                assert!(same(v.last_child().map(NodeOrToken::Node), node(h.last_child())), "{}", at());
+                assert!(same(v.next_sibling().map(NodeOrToken::Node), node(h.next_sibling())), "{}", at());
+                assert!(same(v.prev_sibling().map(NodeOrToken::Node), node(h.prev_sibling())), "{}", at());
                 assert_eq!(h.children().count(), v.children().count(), "{}", at());
                 assert_eq!(h.first_child_token_text(), v.first_child_token_text(), "{}", at());
                 let range = h.text_range();
@@ -195,16 +174,8 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
             (NodeOrToken::Token(h), NodeOrToken::Token(v)) => {
                 assert_eq!(h.text(), v.text(), "{}", at());
                 let token = |it: Option<syntax::SyntaxToken>| it.map(NodeOrToken::Token);
-                assert!(
-                    same(v.next_token().map(NodeOrToken::Token), token(h.next_token())),
-                    "{}",
-                    at()
-                );
-                assert!(
-                    same(v.prev_token().map(NodeOrToken::Token), token(h.prev_token())),
-                    "{}",
-                    at()
-                );
+                assert!(same(v.next_token().map(NodeOrToken::Token), token(h.next_token())), "{}", at());
+                assert!(same(v.prev_token().map(NodeOrToken::Token), token(h.prev_token())), "{}", at());
                 let offset = h.text_range().start();
                 assert_eq!(
                     handle_tokens(handle.token_at_offset(offset)),
@@ -214,8 +185,7 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
                 );
                 // The walk is linear in the parent's children, which for the root are a file's
                 // items: one token in 64 of the root's is enough there.
-                if let Some(parent) = v.parent().filter(|it| it.parent().is_some() || i % 64 == 0)
-                {
+                if let Some(parent) = v.parent().filter(|it| it.parent().is_some() || i % 64 == 0) {
                     assert_eq!(
                         view_tokens(&parent.token_at_offset(offset)),
                         tokens_at_offset_by_walk(parent, offset),
@@ -224,14 +194,9 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
                     );
                 }
                 let range = h.text_range();
-                assert!(
-                    same(Some(root.covering_element(range)), Some(handle.covering_element(range))),
-                    "{}",
-                    at()
-                );
+                assert!(same(Some(root.covering_element(range)), Some(handle.covering_element(range))), "{}", at());
             }
-            (NodeOrToken::Node(_), NodeOrToken::Token(_))
-            | (NodeOrToken::Token(_), NodeOrToken::Node(_)) => {
+            (NodeOrToken::Node(_), NodeOrToken::Token(_)) | (NodeOrToken::Token(_), NodeOrToken::Node(_)) => {
                 panic!("{}: a node in one walk and a token in the other", at())
             }
         }
@@ -283,8 +248,7 @@ fn views_match_handles_for_record_and_union_types() {
 fn views_answer_as_handles_on_every_fixture_and_file() {
     // Schedule each parse independently, largest files first, to keep all cores busy.
     let corpus = corpus();
-    let mut work: Vec<(usize, bool)> =
-        (0..corpus.len()).flat_map(|file| [(file, false), (file, true)]).collect();
+    let mut work: Vec<(usize, bool)> = (0..corpus.len()).flat_map(|file| [(file, false), (file, true)]).collect();
     work.sort_by_key(|&(file, _)| core::cmp::Reverse(corpus[file].1.len()));
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -348,9 +312,7 @@ fn walking_a_whole_file_allocates_nothing() {
         for parse in parses(&text) {
             // An outline's bodies are parsed by the first walk; the budget is for reads.
             let first = walk(parse.root());
-            let again = blaze_alloc_count::assert_at_most(0, &format!("walking {path:?}"), || {
-                walk(parse.root())
-            });
+            let again = blaze_alloc_count::assert_at_most(0, &format!("walking {path:?}"), || walk(parse.root()));
             assert_eq!(first, again);
         }
     }
@@ -364,9 +326,7 @@ fn validating_a_file_without_errors_allocates_nothing() {
         if !parse.errors().is_empty() {
             continue;
         }
-        let errors = blaze_alloc_count::assert_at_most(0, &format!("validating {path:?}"), || {
-            parse.errors()
-        });
+        let errors = blaze_alloc_count::assert_at_most(0, &format!("validating {path:?}"), || parse.errors());
         assert!(errors.is_empty());
         checked += 1;
     }

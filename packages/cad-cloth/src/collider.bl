@@ -139,7 +139,8 @@ impl<'a> MeshCollider<'a> {
         let mut tri_boxes = crate::Scratch::new(alloc);
 
         for (ti, &[ia, ib, ic]) in tri_copy.as_slice().iter().enumerate() {
-            let point = |i| pos_copy.as_slice().get(idx(i)).copied().ok_or(ClothError::Invalid("collider triangle index"));
+            let point =
+                |i| pos_copy.as_slice().get(idx(i)).copied().ok_or(ClothError::Invalid("collider triangle index"));
             let a = point(ia)?;
             let b = point(ib)?;
             let c = point(ic)?;
@@ -209,7 +210,8 @@ impl<'a> MeshCollider<'a> {
                     2
                 };
                 // Every centroid in this slice was checked above.
-                let component = |i| centroids.as_slice().get(idx(i)).map(|&c| axis_val(c, axis)).unwrap_or(f64::INFINITY);
+                let component =
+                    |i| centroids.as_slice().get(idx(i)).map(|&c| axis_val(c, axis)).unwrap_or(f64::INFINITY);
                 slice.sort_unstable_by(|&a, &b| component(a).total_cmp(&component(b)).then_with(|| a.cmp(&b)));
                 let mid = start + count / 2;
                 let left_box = range_bounds(tri_order.as_slice(), tri_boxes.as_slice(), start, mid)?;
@@ -236,19 +238,11 @@ impl<'a> MeshCollider<'a> {
             tri_order: tri_order.into_vec(),
             nodes: nodes.into_vec(),
         };
-        Ok(Self {
-            snapshot: crate::owned(data, alloc),
-            modesty_enabled,
-            is_open_sheet: false,
-        })
+        Ok(Self { snapshot: crate::owned(data, alloc), modesty_enabled, is_open_sheet: false })
     }
 
     /// Build a deterministic BVH collider for an already-draped single-sided inner cloth layer.
-    pub fn build_open_sheet(
-        positions: &[Vec3],
-        triangles: &[[u32; 3]],
-        alloc: Alloc<'a>,
-    ) -> Result<Self, ClothError> {
+    pub fn build_open_sheet(positions: &[Vec3], triangles: &[[u32; 3]], alloc: Alloc<'a>) -> Result<Self, ClothError> {
         let mut col = Self::build(positions, triangles, false, alloc)?;
         col.is_open_sheet = true;
         Ok(col)
@@ -410,11 +404,7 @@ impl<'a> MeshCollider<'a> {
                 }
                 *worst = sample;
             }
-            Some(if count < cap {
-                f64::INFINITY
-            } else {
-                samples.iter().map(|s| s.3).fold(0.0, f64::max)
-            })
+            Some(if count < cap { f64::INFINITY } else { samples.iter().map(|s| s.3).fold(0.0, f64::max) })
         });
         if complete.is_none() {
             return 0;
@@ -540,8 +530,26 @@ fn range_bounds(order: &[u32], boxes: &[Aabb3], start: usize, end: usize) -> Res
 
 #[inline]
 fn box_dist_sq(b: Aabb3, p: Vec3) -> f64 {
-    let dx = if p.x < b.lo.x { b.lo.x - p.x } else if p.x > b.hi.x { p.x - b.hi.x } else { 0.0 };
-    let dy = if p.y < b.lo.y { b.lo.y - p.y } else if p.y > b.hi.y { p.y - b.hi.y } else { 0.0 };
-    let dz = if p.z < b.lo.z { b.lo.z - p.z } else if p.z > b.hi.z { p.z - b.hi.z } else { 0.0 };
+    let dx = if p.x < b.lo.x {
+        b.lo.x - p.x
+    } else if p.x > b.hi.x {
+        p.x - b.hi.x
+    } else {
+        0.0
+    };
+    let dy = if p.y < b.lo.y {
+        b.lo.y - p.y
+    } else if p.y > b.hi.y {
+        p.y - b.hi.y
+    } else {
+        0.0
+    };
+    let dz = if p.z < b.lo.z {
+        b.lo.z - p.z
+    } else if p.z > b.hi.z {
+        p.z - b.hi.z
+    } else {
+        0.0
+    };
     dx * dx + dy * dy + dz * dz
 }

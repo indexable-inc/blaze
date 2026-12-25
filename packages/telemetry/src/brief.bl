@@ -90,11 +90,15 @@ impl Field {
     pub const fn unit(self) -> Unit {
         match self {
             Field::UserNs | Field::SystemNs | Field::CallNs | Field::WaitNs => Unit::Ns,
-            Field::HeapBytes | Field::FreedBytes | Field::ArenaBytes | Field::Mapped | Field::StoreRead | Field::StorePutBytes | Field::Hashed => {
-                Unit::Bytes
-            }
-            Field::Instructions | Field::Cycles | Field::Faults | Field::Allocs | Field::Frees
-            | Field::StoreGets | Field::StorePuts | Field::Calls | Field::Waits => Unit::Count,
+            Field::HeapBytes
+            | Field::FreedBytes
+            | Field::ArenaBytes
+            | Field::Mapped
+            | Field::StoreRead
+            | Field::StorePutBytes
+            | Field::Hashed => Unit::Bytes,
+            Field::Instructions | Field::Cycles | Field::Faults | Field::Allocs | Field::Frees | Field::StoreGets
+            | Field::StorePuts | Field::Calls | Field::Waits => Unit::Count,
         }
     }
 }

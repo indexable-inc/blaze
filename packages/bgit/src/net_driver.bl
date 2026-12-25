@@ -22,8 +22,8 @@ use blaze_git::{
     pack_write::PackWriteOpts,
     storage::{ObjectStore, RefStore, RefTarget, RefUpdate, ZERO_OID},
     wire::{
-        HttpParse, ReceivePackServer, RemoteRef, Transport, UploadPackServer, WireClient,
-        WireLimits, handle_smart_http, parse_http_request,
+        HttpParse, ReceivePackServer, RemoteRef, Transport, UploadPackServer, WireClient, WireLimits,
+        handle_smart_http, parse_http_request,
     },
 };
 use blaze_git_fetch::{Kind as ObjectKind, Lines, Oid, Pkt, store::Commit};
@@ -31,11 +31,11 @@ use blaze_own::Alloc;
 use blaze_safety::ScopeGuard;
 
 use crate::{
-    error::{BgitError, GitOp, git_err},
     disk::{BgitDiskStore, open_or_infect, worktree_target},
+    error::{BgitError, GitOp, git_err},
     remote_transport::{
-        RemoteUrl, Replay, SOCKET_TIMEOUT, SmartHttpSession, SshSession, parse_remote_url,
-        read_pkt_request, read_transfer, remote_label,
+        RemoteUrl, Replay, SOCKET_TIMEOUT, SmartHttpSession, SshSession, parse_remote_url, read_pkt_request,
+        read_transfer, remote_label,
     },
 };
 
@@ -62,11 +62,7 @@ pub(crate) fn serve_http<'a>(bind_addr: &str, repo_root: &Path, alloc: Alloc<'a>
     Ok(())
 }
 
-fn handle_http_conn<'a>(
-    stream: &mut TcpStream,
-    store: &mut BgitDiskStore<'a>,
-    alloc: Alloc<'a>,
-) -> io::Result<()> {
+fn handle_http_conn<'a>(stream: &mut TcpStream, store: &mut BgitDiskStore<'a>, alloc: Alloc<'a>) -> io::Result<()> {
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     let mut buf = Scratch::new_in(alloc);
@@ -117,15 +113,8 @@ fn handle_http_conn<'a>(
             let mut out = io::stdout();
             let mut err = io::stderr();
             let mut streams = crate::IoStreams { out: &mut out, err: &mut err };
-            synced = crate::worktree_driver::sync_all_worktrees(
-                repo_dir,
-                None,
-                false,
-                false,
-                false,
-                alloc,
-                &mut streams,
-            );
+            synced =
+                crate::worktree_driver::sync_all_worktrees(repo_dir, None, false, false, false, alloc, &mut streams);
         }
     }
     stream.write_all(&resp)?;
@@ -182,14 +171,8 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
                 return Ok(());
             }
             let mut resp = Scratch::new_in(alloc);
-            let handled = ReceivePackServer::handle_push(
-                &req_all,
-                &mut store,
-                WireLimits::SHIPPED,
-                alloc,
-                &mut resp,
-            )
-            .map_err(|e| io::Error::other(format!("{e}")))?;
+            let handled = ReceivePackServer::handle_push(&req_all, &mut store, WireLimits::SHIPPED, alloc, &mut resp)
+                .map_err(|e| io::Error::other(format!("{e}")))?;
             // The client gets git's one-line `unpack error ...` report; the server's log gets
             // the typed cause.
             if let Some(e) = handled.unpack_error {
@@ -199,15 +182,8 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
             let mut out_sink = io::sink();
             let mut err_sink = io::stderr();
             let mut streams = crate::IoStreams { out: &mut out_sink, err: &mut err_sink };
-            let synced = crate::worktree_driver::sync_all_worktrees(
-                repo_root,
-                None,
-                false,
-                false,
-                false,
-                alloc,
-                &mut streams,
-            );
+            let synced =
+                crate::worktree_driver::sync_all_worktrees(repo_root, None, false, false, false, alloc, &mut streams);
             // The refs are already updated, so the client is told what happened to them first;
             // a worktree that failed to follow is then this command's error.
             stdout.write_all(&resp)?;
@@ -255,18 +231,16 @@ impl<'a> UploadPackClient<'a> {
                         b"",
                         Replay::Idempotent,
                     )?;
-                    blaze_git_fetch::check_advertisement(&advert).map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("bad v2 advert: {e:?}"))
-                    })?;
+                    blaze_git_fetch::check_advertisement(&advert)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad v2 advert: {e:?}")))?;
                 }
                 Ok(UploadPackClient::Http(sess))
             }
             RemoteUrl::Ssh(target) => {
                 let mut ssh = SshSession::connect(&target, "git-upload-pack", true)?;
                 let result = ssh.read_pkt_until_flush(alloc).and_then(|advert| {
-                    blaze_git_fetch::check_advertisement(&advert).map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh v2 advert: {e:?}"))
-                    })
+                    blaze_git_fetch::check_advertisement(&advert)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh v2 advert: {e:?}")))
                 });
                 if let Err(e) = result {
                     if let Err(close) = ssh.finish(false) {
@@ -298,8 +272,7 @@ impl<'a> UploadPackClient<'a> {
     // `Replay::Idempotent`.
     fn ls_refs(&mut self, prefixes: &[&str], alloc: Alloc<'a>) -> io::Result<Scratch<'a, RemoteRef<'a>>> {
         let mut req = Scratch::new_in(alloc);
-        WireClient::encode_ls_refs(prefixes, alloc, &mut req)
-            .map_err(|e| io::Error::other(format!("{e}")))?;
+        WireClient::encode_ls_refs(prefixes, alloc, &mut req).map_err(|e| io::Error::other(format!("{e}")))?;
         let resp = match self {
             UploadPackClient::Http(sess) => sess.exchange(
                 "POST",
@@ -332,8 +305,8 @@ impl<'a> UploadPackClient<'a> {
         let mut buf = Scratch::new_in(alloc);
         let mut wants = Scratch::new_in(alloc);
         for oid in tips {
-            let kind = with alloc = alloc { store.read_object_into(oid, &mut buf) }
-                .map_err(git_err(GitOp::ReadObject(*oid)))?;
+            let kind =
+                with alloc = alloc { store.read_object_into(oid, &mut buf) }.map_err(git_err(GitOp::ReadObject(*oid)))?;
             if kind.is_none() {
                 wants.push_in(*oid);
             }
@@ -375,8 +348,8 @@ impl<'a> UploadPackClient<'a> {
         // A valid PACK checksum proves the transfer was intact, not that the remote
         // actually supplied the tips that we are about to publish.
         for oid in &wants {
-            let kind = with alloc = alloc { store.read_object_into(oid, &mut buf) }
-                .map_err(git_err(GitOp::ReadObject(*oid)))?;
+            let kind =
+                with alloc = alloc { store.read_object_into(oid, &mut buf) }.map_err(git_err(GitOp::ReadObject(*oid)))?;
             if kind.is_none() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("fetch omitted requested object {oid}")));
             }
@@ -387,9 +360,9 @@ impl<'a> UploadPackClient<'a> {
             let mut lines = Lines::new(&resp);
             let mut boundaries = Scratch::new_in(alloc);
             loop {
-                let pkt = lines.expect_line().map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("clone shallow-info: {e:?}"))
-                })?;
+                let pkt = lines
+                    .expect_line()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("clone shallow-info: {e:?}")))?;
                 match pkt {
                     Pkt::Data(payload) => {
                         let line = payload.strip_suffix(b"\n").unwrap_or(payload);
@@ -407,9 +380,9 @@ impl<'a> UploadPackClient<'a> {
                         }
                     }
                     Pkt::Delim => {}
-                    Pkt::Flush | Pkt::End => return Err(io::Error::new(
-                        io::ErrorKind::InvalidData, "clone response ended before packfile",
-                    )),
+                    Pkt::Flush | Pkt::End => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "clone response ended before packfile"))
+                    }
                 }
             }
             if !boundaries.is_empty() {
@@ -449,9 +422,10 @@ fn with_session<S, T>(
         (Ok(_), Err(close)) => Err(close),
         (Err(primary), Err(close)) => {
             if let Err(report) = writeln!(io::stderr(), "bgit: closing failed {service} session: {close}") {
-                let context = io::Error::new(primary.kind(), format!(
-                    "{primary} (closing failed {service} session: {close}, writing stderr: {report})"
-                ));
+                let context = io::Error::new(
+                    primary.kind(),
+                    format!("{primary} (closing failed {service} session: {close}, writing stderr: {report})"),
+                );
                 return Err(crate::error::with_cause(context, primary));
             }
             Err(primary)
@@ -460,11 +434,7 @@ fn with_session<S, T>(
 }
 
 /// Lists remote refs over Git Protocol v2 (`https://` HTTP/2+TLS1.3, `http://`, `ssh://`/`git@`).
-pub(crate) fn remote_ls_remote<'a>(
-    url: &str,
-    alloc: Alloc<'a>,
-    out: &mut dyn Write,
-) -> io::Result<()> {
+pub(crate) fn remote_ls_remote<'a>(url: &str, alloc: Alloc<'a>, out: &mut dyn Write) -> io::Result<()> {
     let client = UploadPackClient::open(url, alloc)?;
     with_session(client, "upload-pack", UploadPackClient::close, |client| {
         let session = client.as_mut().ok_or_else(|| io::Error::other("upload-pack session closed"))?;
@@ -488,8 +458,10 @@ pub(crate) fn validate_clone_destination(dest: &Path) -> io::Result<()> {
             std::path::Component::Normal(name) => !crate::valid_path(name.as_encoded_bytes()),
             // Explicit host destinations can name a sibling. check_dir below
             // verifies every prefix before traversing a parent component.
-            std::path::Component::ParentDir |
-            std::path::Component::Prefix(_) | std::path::Component::RootDir | std::path::Component::CurDir => false,
+            std::path::Component::ParentDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir => false,
         };
         if invalid {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid destination {}", dest.display())));
@@ -510,7 +482,10 @@ pub(crate) fn remote_clone<'a>(
 ) -> io::Result<()> {
     validate_clone_destination(dest_dir)?;
     if dest_dir.try_exists()? && std::fs::read_dir(dest_dir)?.next().transpose()?.is_some() {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("clone destination {} is not empty", dest_dir.display())));
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("clone destination {} is not empty", dest_dir.display()),
+        ));
     }
     let client = UploadPackClient::open(url, alloc)?;
     with_session(client, "upload-pack", UploadPackClient::close, |client| {
@@ -570,18 +545,10 @@ pub(crate) fn remote_clone<'a>(
             let Some(oid) = r.oid else {
                 continue;
             };
-            updates.push_in(RefUpdate {
-                name: Text::from_str_in(name, alloc),
-                old: None,
-                new: oid,
-            });
+            updates.push_in(RefUpdate { name: Text::from_str_in(name, alloc), old: None, new: oid });
             if let Some(branch) = name.strip_prefix("refs/heads/") {
                 let remote_ref = format!("refs/remotes/origin/{branch}");
-                updates.push_in(RefUpdate {
-                    name: Text::from_str_in(&remote_ref, alloc),
-                    old: None,
-                    new: oid,
-                });
+                updates.push_in(RefUpdate { name: Text::from_str_in(&remote_ref, alloc), old: None, new: oid });
             }
         }
         crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
@@ -590,9 +557,7 @@ pub(crate) fn remote_clone<'a>(
                 .write_head(&RefTarget::Symbolic(Text::from_str_in(sym, alloc)))
                 .map_err(|e| io::Error::other(format!("{e}")))?;
         } else if let Some(oid) = head_oid {
-            store
-                .write_head(&RefTarget::Direct(oid))
-                .map_err(|e| io::Error::other(format!("{e}")))?;
+            store.write_head(&RefTarget::Direct(oid)).map_err(|e| io::Error::other(format!("{e}")))?;
         }
         store.flush()?;
 
@@ -601,14 +566,14 @@ pub(crate) fn remote_clone<'a>(
         let is_blobless = params.filter.is_some_and(|f| f.contains("blob:none"));
         if let Some(tip) = head_oid.filter(|_| checkout && !is_blobless) {
             let mut buf = Scratch::new_in(alloc);
-            let kind = with alloc = alloc { store.read_object_into(&tip, &mut buf) }
-                .map_err(git_err(GitOp::ReadObject(tip)))?;
+            let kind =
+                with alloc = alloc { store.read_object_into(&tip, &mut buf) }.map_err(git_err(GitOp::ReadObject(tip)))?;
             // HEAD of a fresh clone names a commit: anything else is a broken remote, not "no checkout".
             if kind != Some(ObjectKind::Commit) {
                 return Err(BgitError::WrongObject { oid: tip, want: ObjectKind::Commit, got: kind }.into());
             }
-            let c = Commit::parse(&buf)
-                .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: tip, at, why }))?;
+            let c =
+                Commit::parse(&buf).map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: tip, at, why }))?;
             let flat = crate::index_io::flatten_tree(&store, c.tree, alloc)?;
             for (path, &(mode, oid)) in &flat {
                 if mode == 0o160000 {
@@ -619,8 +584,7 @@ pub(crate) fn remote_clone<'a>(
                 with alloc = alloc {
                     crate::index_io::write_blob_to_worktree(&store, dest_dir, path, mode, oid, &mut buf)
                 }?;
-                checked_out = checked_out.checked_add(1)
-                    .ok_or_else(|| io::Error::other("checkout count overflow"))?;
+                checked_out = checked_out.checked_add(1).ok_or_else(|| io::Error::other("checkout count overflow"))?;
             }
             let idx = crate::index_io::index_from_flat_tree(dest_dir, &flat);
             crate::index_io::write_index(dest_dir, &idx)?;
@@ -672,10 +636,12 @@ pub(crate) fn remote_fetch<'a>(
                 RefTarget::Direct(oid) => Some(*oid),
                 RefTarget::Symbolic(_) => None,
             }))
-        }.map_err(|e| io::Error::other(format!("local tips: {e}")))?;
+        }
+        .map_err(|e| io::Error::other(format!("local tips: {e}")))?;
         let wants = with alloc = alloc {
             WireClient::unique_tips(remote_refs.iter().filter_map(|r| r.oid))
-        }.map_err(|e| io::Error::other(format!("remote tips: {e}")))?;
+        }
+        .map_err(|e| io::Error::other(format!("remote tips: {e}")))?;
 
         let unpacked_count = session.fetch_into_store(&wants, &haves, params, None, &mut store, alloc)?;
         let reconnects = session.reconnects();
@@ -695,11 +661,7 @@ pub(crate) fn remote_fetch<'a>(
             } else {
                 continue;
             };
-            updates.push_in(RefUpdate {
-                name: Text::from_str_in(&local_ref, alloc),
-                old: None,
-                new: oid,
-            });
+            updates.push_in(RefUpdate { name: Text::from_str_in(&local_ref, alloc), old: None, new: oid });
         }
         crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
 
@@ -739,11 +701,7 @@ pub(crate) fn remote_push<'a>(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let store = open_or_infect(repo_root, alloc)?;
-    let full_ref = if ref_name.starts_with("refs/") {
-        ref_name.to_string()
-    } else {
-        format!("refs/heads/{ref_name}")
-    };
+    let full_ref = if ref_name.starts_with("refs/") { ref_name.to_string() } else { format!("refs/heads/{ref_name}") };
     let local_oid = store
         .resolve_ref(&full_ref)
         .map_err(|e| io::Error::other(format!("{e}")))?
@@ -752,33 +710,20 @@ pub(crate) fn remote_push<'a>(
     match parse_remote_url(url)? {
         RemoteUrl::Http(target) => {
             let mut sess = SmartHttpSession::new(target, alloc)?;
-            let advert_bytes = sess.exchange(
-                "GET",
-                "/info/refs?service=git-receive-pack",
-                None,
-                false,
-                b"",
-                Replay::Idempotent,
-            )?;
+            let advert_bytes =
+                sess.exchange("GET", "/info/refs?service=git-receive-pack", None, false, b"", Replay::Idempotent)?;
             let advert = with alloc = alloc { WireClient::parse_receive_pack_advert(&advert_bytes) }
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
 
-            let remote_old = advert
-                .refs
-                .iter()
-                .find(|r| r.name.as_str() == full_ref)
-                .and_then(|r| r.oid)
-                .unwrap_or(ZERO_OID);
+            let remote_old =
+                advert.refs.iter().find(|r| r.name.as_str() == full_ref).and_then(|r| r.oid).unwrap_or(ZERO_OID);
             if remote_old == local_oid {
                 writeln!(out, "Everything up-to-date ({full_ref} @ {local_oid})")?;
                 return Ok(());
             }
 
-            let updates = [RefUpdate {
-                name: Text::from_str_in(&full_ref, alloc),
-                old: Some(remote_old),
-                new: local_oid,
-            }];
+            let updates =
+                [RefUpdate { name: Text::from_str_in(&full_ref, alloc), old: Some(remote_old), new: local_oid }];
             let mut push_req = Scratch::new_in(alloc);
             WireClient::encode_push_request(
                 &store,
@@ -805,51 +750,56 @@ pub(crate) fn remote_push<'a>(
         }
         RemoteUrl::Ssh(target) => {
             let ssh = SshSession::connect(&target, "git-receive-pack", false)?;
-            with_session(ssh, "receive-pack", |s| s.finish(false), |ssh| {
-                let session = ssh.as_mut().ok_or_else(|| io::Error::other("SSH session closed"))?;
-                let advert_bytes = session.read_pkt_until_flush(alloc)?;
-                let advert = with alloc = alloc { WireClient::parse_receive_pack_advert(&advert_bytes) }
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+            with_session(
+                ssh,
+                "receive-pack",
+                |s| s.finish(false),
+                |ssh| {
+                    let session = ssh.as_mut().ok_or_else(|| io::Error::other("SSH session closed"))?;
+                    let advert_bytes = session.read_pkt_until_flush(alloc)?;
+                    let advert = with alloc = alloc { WireClient::parse_receive_pack_advert(&advert_bytes) }
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
 
-                let remote_old = advert
-                    .refs
-                    .iter()
-                    .find(|r| r.name.as_str() == full_ref)
-                    .and_then(|r| r.oid)
-                    .unwrap_or(ZERO_OID);
-                if remote_old == local_oid {
-                    if let Some(s) = ssh.take() {
-                        s.finish(true)?;
+                    let remote_old = advert
+                        .refs
+                        .iter()
+                        .find(|r| r.name.as_str() == full_ref)
+                        .and_then(|r| r.oid)
+                        .unwrap_or(ZERO_OID);
+                    if remote_old == local_oid {
+                        if let Some(s) = ssh.take() {
+                            s.finish(true)?;
+                        }
+                        writeln!(out, "Everything up-to-date ({full_ref} @ {local_oid})")?;
+                        return Ok(());
                     }
-                    writeln!(out, "Everything up-to-date ({full_ref} @ {local_oid})")?;
-                    return Ok(());
-                }
 
-                let updates = [RefUpdate {
-                    name: Text::from_str_in(&full_ref, alloc),
-                    old: Some(remote_old),
-                    new: local_oid,
-                }];
-                let mut push_req = Scratch::new_in(alloc);
-                WireClient::encode_push_request(
-                    &store,
-                    &advert,
-                    &updates,
-                    true,
-                    WireLimits::SHIPPED,
-                    PackWriteOpts::FAST,
-                    alloc,
-                    &mut push_req,
-                )
-                .map_err(|e| io::Error::other(format!("encode push: {e}")))?;
+                    let updates = [RefUpdate {
+                        name: Text::from_str_in(&full_ref, alloc),
+                        old: Some(remote_old),
+                        new: local_oid,
+                    }];
+                    let mut push_req = Scratch::new_in(alloc);
+                    WireClient::encode_push_request(
+                        &store,
+                        &advert,
+                        &updates,
+                        true,
+                        WireLimits::SHIPPED,
+                        PackWriteOpts::FAST,
+                        alloc,
+                        &mut push_req,
+                    )
+                    .map_err(|e| io::Error::other(format!("encode push: {e}")))?;
 
-                session.write_all(&push_req)?;
-                let push_resp = session.read_to_end(alloc)?;
-                if let Some(s) = ssh.take() {
-                    s.finish(false)?;
-                }
-                report_push_result(&push_resp, advert.sideband_64k, &full_ref, remote_old, local_oid, alloc, out)
-            })
+                    session.write_all(&push_req)?;
+                    let push_resp = session.read_to_end(alloc)?;
+                    if let Some(s) = ssh.take() {
+                        s.finish(false)?;
+                    }
+                    report_push_result(&push_resp, advert.sideband_64k, &full_ref, remote_old, local_oid, alloc, out)
+                },
+            )
         }
     }
 }
@@ -866,10 +816,7 @@ fn report_push_result<'a>(
     let report = with alloc = alloc { WireClient::parse_push_response(push_resp, sideband_64k) }
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
     if !report.unpack_ok {
-        return Err(io::Error::other(format!(
-            "remote unpack failed: {}",
-            report.unpack_message.as_str()
-        )));
+        return Err(io::Error::other(format!("remote unpack failed: {}", report.unpack_message.as_str())));
     }
     if report.refs.len() != 1 || report.refs.first().map(|r| r.name.as_str()) != Some(expected_ref) {
         return Err(io::Error::new(

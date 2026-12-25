@@ -5,15 +5,18 @@
 //! A picture renders again only when its uniforms change (its pose, its look, its size), so a still Kip costs one quad a
 //! frame and nothing when nothing else draws. The renders go in a command buffer of their own on the frame's queue,
 //! committed just before the frame's, so the frame samples them finished (Metal orders tracked textures on one queue).
-use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, TEXTURE_EDGE, Tex, emitted_library, entry, slot_index, texture_2d};
+use crate::gpu::{
+    Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, TEXTURE_EDGE, Tex, emitted_library, entry, slot_index,
+    texture_2d,
+};
 use crate::pack::Frame;
+use core::ptr::NonNull;
 use harness_native_kip::MascotQuad;
 use harness_native_shaders::mascot as shaders;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 use std::collections::HashMap;
-use core::ptr::NonNull;
 
 /// Samples a pixel of the picture takes.
 const SAMPLES: usize = 4;
@@ -29,11 +32,7 @@ pub(crate) struct QuadParams {
     pub(crate) color: [f32; 4],
 }
 
-blaze_own::impl_pod!(QuadParams {
-    rect: [f32; 4],
-    shape: [f32; 4],
-    color: [f32; 4],
-});
+blaze_own::impl_pod!(QuadParams { rect: [f32; 4], shape: [f32; 4], color: [f32; 4] });
 
 struct Picture {
     tex: Tex,
@@ -108,7 +107,8 @@ impl Mascots {
         let dd = MTLDepthStencilDescriptor::new();
         dd.setDepthCompareFunction(MTLCompareFunction::Less);
         dd.setDepthWriteEnabled(true);
-        let depth = dev.newDepthStencilStateWithDescriptor(&dd)
+        let depth = dev
+            .newDepthStencilStateWithDescriptor(&dd)
             .ok_or(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot depth state") })?;
 
         let sd = MTLSamplerDescriptor::new();
@@ -116,10 +116,21 @@ impl Mascots {
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = dev.newSamplerStateWithDescriptor(&sd)
+        let sampler = dev
+            .newSamplerStateWithDescriptor(&sd)
             .ok_or(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot sampler") })?;
         let memoryless = dev.supportsFamily(MTLGPUFamily::Apple1);
-        Ok(Self { dev: dev.clone(), mesh, composite, depth, sampler, memoryless, meshes: HashMap::new(), pictures: HashMap::new(), serial: 0 })
+        Ok(Self {
+            dev: dev.clone(),
+            mesh,
+            composite,
+            depth,
+            sampler,
+            memoryless,
+            meshes: HashMap::new(),
+            pictures: HashMap::new(),
+            serial: 0,
+        })
     }
 
     fn texture(&self, format: MTLPixelFormat, (w, h): (usize, usize), samples: usize) -> Option<Tex> {
@@ -154,7 +165,9 @@ impl Mascots {
         // SAFETY: Metal copies the nonempty initialized slice synchronously, within the device limit.
         let buf = unsafe {
             self.dev.newBufferWithBytes_length_options(
-                NonNull::from(bytes).cast(), bytes.len(), MTLResourceOptions::StorageModeShared,
+                NonNull::from(bytes).cast(),
+                bytes.len(),
+                MTLResourceOptions::StorageModeShared,
             )
         }?;
         if buf.length() < bytes.len() {
@@ -175,8 +188,11 @@ impl Mascots {
             let size = (width, height);
             let fits = self.pictures.get(&q.id).is_some_and(|p| (p.tex.width(), p.tex.height()) == size);
             if !fits {
-                let (Some(tex), Some(msaa), Some(depth)) = (self.texture(PIXEL_FORMAT, size, 1), self.texture(PIXEL_FORMAT, size, SAMPLES), self.texture(MTLPixelFormat::Depth32Float, size, SAMPLES))
-                else {
+                let (Some(tex), Some(msaa), Some(depth)) = (
+                    self.texture(PIXEL_FORMAT, size, 1),
+                    self.texture(PIXEL_FORMAT, size, SAMPLES),
+                    self.texture(MTLPixelFormat::Depth32Float, size, SAMPLES),
+                ) else {
                     continue;
                 };
                 self.pictures.insert(q.id, Picture { tex, msaa, depth, shown: None, seen: serial });
@@ -243,7 +259,10 @@ impl Mascots {
                 // SAFETY: live bytes, copied by setBytes; a live sampler at a slot the shader declares.
                 unsafe {
                     enc.setVertexBytes_length_atIndex(ptr, len, slot_index(shaders::mascot_quad_vs::frame.index));
-                    enc.setFragmentSamplerState_atIndex(Some(&self.sampler), slot_index(shaders::mascot_quad_fs::smp.index));
+                    enc.setFragmentSamplerState_atIndex(
+                        Some(&self.sampler),
+                        slot_index(shaders::mascot_quad_fs::smp.index),
+                    );
                 }
                 bound = true;
             }

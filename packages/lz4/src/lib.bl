@@ -21,8 +21,7 @@ use core::fmt;
 
 use blaze_digest::{Xxh32, xxh32};
 use blaze_lz77::{
-    HASH_SIZE, alloc_hash_table, count_match, match_hash, read_u16_le_fast, read_u32_le_fast,
-    reserve_for_decode,
+    HASH_SIZE, alloc_hash_table, count_match, match_hash, read_u16_le_fast, read_u32_le_fast, reserve_for_decode,
 };
 use blaze_own::{AllocFailure, ByteCursor, Erased, Vec};
 
@@ -118,12 +117,8 @@ pub struct Lz4FrameOpts {
 impl Lz4FrameOpts {
     /// Standard defaults: 64 KiB independent blocks, content checksum and content size enabled,
     /// per-block checksums disabled.
-    pub const DEFAULT: Self = Self {
-        block_size: BlockMaxSize::Kb64,
-        content_checksum: true,
-        block_checksum: false,
-        content_size: true,
-    };
+    pub const DEFAULT: Self =
+        Self { block_size: BlockMaxSize::Kb64, content_checksum: true, block_checksum: false, content_size: true };
 }
 
 /// Caller-supplied bounds enforced while decoding untrusted LZ4 frame streams.
@@ -197,44 +192,25 @@ impl fmt::Display for Lz4Error {
             Lz4Error::UnsupportedVersion { version } => {
                 write!(f, "lz4: unsupported frame version {version} (expected 1)")
             }
-            Lz4Error::ReservedBitSet => {
-                f.write_str("lz4: reserved bit set in LZ4 frame descriptor")
-            }
+            Lz4Error::ReservedBitSet => f.write_str("lz4: reserved bit set in LZ4 frame descriptor"),
             Lz4Error::InvalidBlockMaxSize { code } => {
                 write!(f, "lz4: invalid block max size code {code} (expected 4..=7)")
             }
-            Lz4Error::UnsupportedDictionary => {
-                f.write_str("lz4: preset dictionaries (DictID) are not supported")
-            }
+            Lz4Error::UnsupportedDictionary => f.write_str("lz4: preset dictionaries (DictID) are not supported"),
             Lz4Error::HeaderChecksumMismatch { expected, found } => {
-                write!(
-                    f,
-                    "lz4: frame header checksum mismatch (expected 0x{expected:02x}, found 0x{found:02x})"
-                )
+                write!(f, "lz4: frame header checksum mismatch (expected 0x{expected:02x}, found 0x{found:02x})")
             }
             Lz4Error::BlockChecksumMismatch { expected, found } => {
-                write!(
-                    f,
-                    "lz4: block XXH32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
-                )
+                write!(f, "lz4: block XXH32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})")
             }
             Lz4Error::ContentChecksumMismatch { expected, found } => {
-                write!(
-                    f,
-                    "lz4: content XXH32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
-                )
+                write!(f, "lz4: content XXH32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})")
             }
             Lz4Error::ContentSizeMismatch { expected, found } => {
-                write!(
-                    f,
-                    "lz4: content size mismatch (header declared {expected} bytes, decoded {found})"
-                )
+                write!(f, "lz4: content size mismatch (header declared {expected} bytes, decoded {found})")
             }
             Lz4Error::InvalidOffset { offset, available } => {
-                write!(
-                    f,
-                    "lz4: invalid match offset {offset} with only {available} history bytes available"
-                )
+                write!(f, "lz4: invalid match offset {offset} with only {available} history bytes available")
             }
             Lz4Error::BlockTooLarge { size, limit } => {
                 write!(f, "lz4: block size {size} exceeds frame block max size {limit}")
@@ -349,10 +325,7 @@ fn compress_block_into_cursor<A: Allocator>(
                 None => break,
             };
 
-            if prev < input_pos
-                && input_pos - prev <= MAX_DISTANCE
-                && read_u32_le_fast(input, prev) == Some(cur_seq)
-            {
+            if prev < input_pos && input_pos - prev <= MAX_DISTANCE && read_u32_le_fast(input, prev) == Some(cur_seq) {
                 cand = prev;
                 found = true;
                 break;
@@ -387,10 +360,7 @@ fn compress_block_into_cursor<A: Allocator>(
 
         let lit_len = input_pos - anchor;
         let offset = input_pos - cand;
-        let offset_u16 = u16::try_from(offset).map_err(|_| Lz4Error::InvalidOffset {
-            offset,
-            available: input_pos,
-        })?;
+        let offset_u16 = u16::try_from(offset).map_err(|_| Lz4Error::InvalidOffset { offset, available: input_pos })?;
         let ml_code = match_len - MINMATCH;
 
         let seq_bytes = 1 + extra_len_bytes(lit_len) + lit_len + 2 + extra_len_bytes(ml_code);
@@ -452,10 +422,7 @@ fn compress_block_into_cursor<A: Allocator>(
 /// Compress `input` into a raw LZ4 block allocated in `alloc`.
 ///
 /// Uses a 4096-entry 4-byte hash table and honors `MFLIMIT = 12` and `LASTLITERALS = 5`.
-pub fn compress_block_in<A: Allocator + Copy>(
-    input: &[u8],
-    alloc: A,
-) -> Result<Vec<u8, A>, Lz4Error> {
+pub fn compress_block_in<A: Allocator + Copy>(input: &[u8], alloc: A) -> Result<Vec<u8, A>, Lz4Error> {
     if input.is_empty() {
         return Ok(Vec::new_in(alloc));
     }
@@ -479,8 +446,7 @@ pub fn compress_block_in<A: Allocator + Copy>(
 
     let scratch = Erased::new(alloc);
     let mut table_vec = alloc_hash_table(scratch.handle())?;
-    let table_arr: &mut [u32; HASH_SIZE] =
-        table_vec.as_mut_slice().try_into().map_err(|_| Lz4Error::Truncated)?;
+    let table_arr: &mut [u32; HASH_SIZE] = table_vec.as_mut_slice().try_into().map_err(|_| Lz4Error::Truncated)?;
 
     let mut cur = out.byte_cursor();
     let fitted = compress_block_into_cursor(input, &mut cur, table_arr, max_out)?;
@@ -493,12 +459,7 @@ pub fn compress_block_in<A: Allocator + Copy>(
 
 #[cold]
 #[inline(never)]
-fn output_limit_err(
-    new_len: usize,
-    block_start: usize,
-    block_max_size: Option<usize>,
-    total_limit: usize,
-) -> Lz4Error {
+fn output_limit_err(new_len: usize, block_start: usize, block_max_size: Option<usize>, total_limit: usize) -> Lz4Error {
     if let Some(max_block) = block_max_size {
         let block_written = new_len.saturating_sub(block_start);
         if block_written > max_block {
@@ -566,10 +527,9 @@ fn read_long_len(
     loop {
         let extra = *input.get(*pos).ok_or(Lz4Error::Truncated)?;
         *pos += 1;
-        total = total.checked_add(usize::from(extra)).ok_or(Lz4Error::OutputLimitExceeded {
-            bytes: usize::MAX,
-            limit: total_limit,
-        })?;
+        total = total
+            .checked_add(usize::from(extra))
+            .ok_or(Lz4Error::OutputLimitExceeded { bytes: usize::MAX, limit: total_limit })?;
         check_output_bounds(dst, total, block_start, block_max_size, total_limit)?;
         if extra < 255 {
             return Ok(total);
@@ -613,25 +573,15 @@ fn decompress_block_into<A: Allocator>(
 
         let mut lit_len = usize::from(token >> 4);
         if lit_len == 15 {
-            lit_len = read_extra_len(
-                input,
-                &mut pos,
-                lit_len,
-                dst,
-                block_start,
-                block_max_size,
-                total_limit,
-            )?;
+            lit_len = read_extra_len(input, &mut pos, lit_len, dst, block_start, block_max_size, total_limit)?;
         }
 
         let lit_end = pos.checked_add(lit_len).ok_or(Lz4Error::Truncated)?;
         if lit_end > input.len() {
             return Err(Lz4Error::Truncated);
         }
-        let new_dst = dst.checked_add(lit_len).ok_or(Lz4Error::OutputLimitExceeded {
-            bytes: usize::MAX,
-            limit: total_limit,
-        })?;
+        let new_dst =
+            dst.checked_add(lit_len).ok_or(Lz4Error::OutputLimitExceeded { bytes: usize::MAX, limit: total_limit })?;
         if new_dst > block_limit {
             return Err(output_limit_err(new_dst, block_start, block_max_size, total_limit));
         }
@@ -661,20 +611,12 @@ fn decompress_block_into<A: Allocator>(
         let ml_nibble = token & 0x0F;
         let mut match_len = usize::from(ml_nibble) + MINMATCH;
         if ml_nibble == 15 {
-            match_len = read_extra_len(
-                input,
-                &mut pos,
-                match_len,
-                match_dst,
-                block_start,
-                block_max_size,
-                total_limit,
-            )?;
+            match_len =
+                read_extra_len(input, &mut pos, match_len, match_dst, block_start, block_max_size, total_limit)?;
         }
-        let match_end = match_dst.checked_add(match_len).ok_or(Lz4Error::OutputLimitExceeded {
-            bytes: usize::MAX,
-            limit: total_limit,
-        })?;
+        let match_end = match_dst
+            .checked_add(match_len)
+            .ok_or(Lz4Error::OutputLimitExceeded { bytes: usize::MAX, limit: total_limit })?;
         if match_end > block_limit {
             return Err(output_limit_err(match_end, block_start, block_max_size, total_limit));
         }
@@ -748,10 +690,8 @@ pub fn compress_frame_in<A: Allocator + Copy>(
         *slot = bd;
     }
     if opts.content_size {
-        let len_u64 = u64::try_from(input.len()).map_err(|_| Lz4Error::InputTooLarge {
-            bytes: input.len(),
-            limit: usize::MAX,
-        })?;
+        let len_u64 =
+            u64::try_from(input.len()).map_err(|_| Lz4Error::InputTooLarge { bytes: input.len(), limit: usize::MAX })?;
         if let Some(dst) = desc.get_mut(2..10) {
             dst.copy_from_slice(&len_u64.to_le_bytes());
         }
@@ -773,8 +713,7 @@ pub fn compress_frame_in<A: Allocator + Copy>(
 
         let compressed_len = if chunk.len() > MFLIMIT {
             let tvec = table_vec.as_mut().ok_or(Lz4Error::Truncated)?;
-            let table_arr: &mut [u32; HASH_SIZE] =
-                tvec.as_mut_slice().try_into().map_err(|_| Lz4Error::Truncated)?;
+            let table_arr: &mut [u32; HASH_SIZE] = tvec.as_mut_slice().try_into().map_err(|_| Lz4Error::Truncated)?;
             table_arr.fill(0);
             let mut cur = out.byte_cursor();
             let fitted = compress_block_into_cursor(chunk, &mut cur, table_arr, chunk.len() - 1)?;
@@ -787,16 +726,11 @@ pub fn compress_frame_in<A: Allocator + Copy>(
 
         let header_u32 = match compressed_len {
             Some(clen) if clen < chunk.len() => {
-                u32::try_from(clen).map_err(|_| Lz4Error::BlockTooLarge {
-                    size: clen,
-                    limit: block_max,
-                })?
+                u32::try_from(clen).map_err(|_| Lz4Error::BlockTooLarge { size: clen, limit: block_max })?
             }
             Some(_) | None => {
-                let size_u32 = u32::try_from(chunk.len()).map_err(|_| Lz4Error::BlockTooLarge {
-                    size: chunk.len(),
-                    limit: block_max,
-                })?;
+                let size_u32 = u32::try_from(chunk.len())
+                    .map_err(|_| Lz4Error::BlockTooLarge { size: chunk.len(), limit: block_max })?;
                 out.truncate(payload_start);
                 out.try_extend_from_slice(chunk)?;
                 BLOCK_UNCOMPRESSED_BIT | size_u32
@@ -915,10 +849,7 @@ fn decompress_frame_in_planted<A: Allocator + Copy>(
             let found_hc = *input.get(pos).ok_or(Lz4Error::Truncated)?;
             pos += 1;
             if found_hc != expected_hc {
-                return Err(Lz4Error::HeaderChecksumMismatch {
-                    expected: expected_hc,
-                    found: found_hc,
-                });
+                return Err(Lz4Error::HeaderChecksumMismatch { expected: expected_hc, found: found_hc });
             }
 
             if has_dict_id {
@@ -926,26 +857,17 @@ fn decompress_frame_in_planted<A: Allocator + Copy>(
             }
 
             let declared_frame_end = if let Some(declared_u64) = declared_content_size {
-                let declared_usize =
-                    usize::try_from(declared_u64).map_err(|_| Lz4Error::OutputLimitExceeded {
-                        bytes: usize::MAX,
-                        limit: limits.most_output_bytes,
-                    })?;
-                let total_needed = cur.len().checked_add(declared_usize).ok_or(
-                    Lz4Error::OutputLimitExceeded {
-                        bytes: usize::MAX,
-                        limit: limits.most_output_bytes,
-                    },
-                )?;
+                let declared_usize = usize::try_from(declared_u64)
+                    .map_err(|_| Lz4Error::OutputLimitExceeded { bytes: usize::MAX, limit: limits.most_output_bytes })?;
+                let total_needed = cur
+                    .len()
+                    .checked_add(declared_usize)
+                    .ok_or(Lz4Error::OutputLimitExceeded { bytes: usize::MAX, limit: limits.most_output_bytes })?;
                 if total_needed > limits.most_output_bytes {
-                    return Err(Lz4Error::OutputLimitExceeded {
-                        bytes: total_needed,
-                        limit: limits.most_output_bytes,
-                    });
+                    return Err(Lz4Error::OutputLimitExceeded { bytes: total_needed, limit: limits.most_output_bytes });
                 }
                 if declared_usize > 0 {
-                    let prealloc =
-                        declared_usize.min(limits.most_output_bytes).min(MAX_FRAME_PREALLOC);
+                    let prealloc = declared_usize.min(limits.most_output_bytes).min(MAX_FRAME_PREALLOC);
                     cur.try_reserve(prealloc.saturating_add(32))?;
                 }
                 Some(total_needed)
@@ -1005,8 +927,7 @@ fn decompress_frame_in_planted<A: Allocator + Copy>(
                     cur.try_write_slice(block_data)?;
                 } else {
                     let history_base = if block_indep { block_out_start } else { frame_start };
-                    let hint_bytes =
-                        declared_frame_end.map(|end| end.saturating_sub(block_out_start));
+                    let hint_bytes = declared_frame_end.map(|end| end.saturating_sub(block_out_start));
                     decompress_block_into(
                         block_data,
                         cur.reborrow(),
@@ -1018,8 +939,7 @@ fn decompress_frame_in_planted<A: Allocator + Copy>(
                 }
 
                 if has_content_checksum {
-                    let written =
-                        cur.as_slice().get(block_out_start..).ok_or(Lz4Error::Truncated)?;
+                    let written = cur.as_slice().get(block_out_start..).ok_or(Lz4Error::Truncated)?;
                     content_hasher.update(written);
                 }
             }
@@ -1040,10 +960,7 @@ fn decompress_frame_in_planted<A: Allocator + Copy>(
                 let decoded_frame = cur.len().saturating_sub(frame_start);
                 let decoded_u64 = u64::try_from(decoded_frame).unwrap_or(u64::MAX);
                 if decoded_u64 != declared_u64 {
-                    return Err(Lz4Error::ContentSizeMismatch {
-                        expected: declared_u64,
-                        found: decoded_u64,
-                    });
+                    return Err(Lz4Error::ContentSizeMismatch { expected: declared_u64, found: decoded_u64 });
                 }
             }
         }
@@ -1062,9 +979,9 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
-        BlockMaxSize, FLG_CONTENT_CHECKSUM, FLG_VERSION_01, LZ4_FRAME_MAGIC, Lz4Error,
-        Lz4FrameOpts, Lz4Limits, compress_block_in, compress_frame_in, decompress_block_in,
-        decompress_frame_in, decompress_frame_in_planted, header_checksum_byte,
+        BlockMaxSize, FLG_CONTENT_CHECKSUM, FLG_VERSION_01, LZ4_FRAME_MAGIC, Lz4Error, Lz4FrameOpts, Lz4Limits,
+        compress_block_in, compress_frame_in, decompress_block_in, decompress_frame_in, decompress_frame_in_planted,
+        header_checksum_byte,
     };
     use blaze_digest::xxh32;
 
@@ -1090,15 +1007,12 @@ mod tests {
         rle.resize(8_192, b'Z');
         let comp_rle = compress_block_in(rle.as_slice(), alloc).expect("compress rle");
         assert!(comp_rle.len() < 128);
-        let decomp_rle =
-            decompress_block_in(comp_rle.as_slice(), 16_384, alloc).expect("decompress rle");
+        let decomp_rle = decompress_block_in(comp_rle.as_slice(), 16_384, alloc).expect("decompress rle");
         assert_eq!(decomp_rle.as_slice(), rle.as_slice());
 
         // Hand-crafted RLE block: 1 literal 'X', offset 1, match_len = 4 + 15 + 255 + 10 = 284,
         // followed by 5 trailing literals "12345".
-        let valid_rle: [u8; 12] = [
-            0x1F, b'X', 0x01, 0x00, 0xFF, 10, 0x50, b'1', b'2', b'3', b'4', b'5',
-        ];
+        let valid_rle: [u8; 12] = [0x1F, b'X', 0x01, 0x00, 0xFF, 10, 0x50, b'1', b'2', b'3', b'4', b'5'];
         let decoded = decompress_block_in(&valid_rle, 1024, alloc).expect("hand rle");
         assert_eq!(decoded.len(), 1 + 284 + 5);
         assert!(decoded.get(..285).expect("x").iter().all(|&b| b == b'X'));
@@ -1129,30 +1043,16 @@ mod tests {
             incomp.push(hi);
         }
 
-        let block_sizes = [
-            BlockMaxSize::Kb64,
-            BlockMaxSize::Kb256,
-            BlockMaxSize::Mb1,
-            BlockMaxSize::Mb4,
-        ];
+        let block_sizes = [BlockMaxSize::Kb64, BlockMaxSize::Kb256, BlockMaxSize::Mb1, BlockMaxSize::Mb4];
         for &block_size in &block_sizes {
             for &content_checksum in &[false, true] {
                 for &block_checksum in &[false, true] {
                     for &content_size in &[false, true] {
-                        let opts = Lz4FrameOpts {
-                            block_size,
-                            content_checksum,
-                            block_checksum,
-                            content_size,
-                        };
+                        let opts = Lz4FrameOpts { block_size, content_checksum, block_checksum, content_size };
                         for payload in [b"".as_slice(), incomp.as_slice(), big.as_slice()] {
                             let framed = compress_frame_in(payload, opts, alloc).expect("compress");
-                            let out = decompress_frame_in(
-                                framed.as_slice(),
-                                Lz4Limits::SHIPPED,
-                                alloc,
-                            )
-                            .expect("decompress");
+                            let out =
+                                decompress_frame_in(framed.as_slice(), Lz4Limits::SHIPPED, alloc).expect("decompress");
                             assert_eq!(out.as_slice(), payload);
                         }
                     }
@@ -1169,8 +1069,7 @@ mod tests {
         concat.extend_from_slice(b"SKIP!");
         concat.extend_from_slice(f1.as_slice());
         concat.extend_from_slice(f2.as_slice());
-        let joined = decompress_frame_in(concat.as_slice(), Lz4Limits::SHIPPED, alloc)
-            .expect("concat frames");
+        let joined = decompress_frame_in(concat.as_slice(), Lz4Limits::SHIPPED, alloc).expect("concat frames");
         assert_eq!(joined.as_slice(), b"first frame second frame!");
     }
 
@@ -1184,9 +1083,7 @@ mod tests {
         let build_frame = |indep: bool| {
             let mut frame = OwnVec::new_in(alloc);
             frame.extend_from_slice(&LZ4_FRAME_MAGIC.to_le_bytes());
-            let flg = FLG_VERSION_01
-                | if indep { super::FLG_BLOCK_INDEP } else { 0 }
-                | FLG_CONTENT_CHECKSUM;
+            let flg = FLG_VERSION_01 | if indep { super::FLG_BLOCK_INDEP } else { 0 } | FLG_CONTENT_CHECKSUM;
             let bd = BlockMaxSize::Kb64.code() << 4;
             let desc = [flg, bd];
             let hc = header_checksum_byte(&desc);
@@ -1211,8 +1108,7 @@ mod tests {
         };
 
         let dep_frame = build_frame(false);
-        let decoded =
-            decompress_frame_in(dep_frame.as_slice(), Lz4Limits::SHIPPED, alloc).expect("dep");
+        let decoded = decompress_frame_in(dep_frame.as_slice(), Lz4Limits::SHIPPED, alloc).expect("dep");
         assert_eq!(decoded.as_slice(), b"ABCDEFGHABCDEFGH");
 
         let indep_frame = build_frame(true);
@@ -1233,8 +1129,7 @@ mod tests {
             block_checksum: true,
             content_size: true,
         };
-        let framed = compress_frame_in(b"integrity verified payload 1234567890", opts, alloc)
-            .expect("compress");
+        let framed = compress_frame_in(b"integrity verified payload 1234567890", opts, alloc).expect("compress");
 
         // Corrupt header checksum byte (offset 4 magic + 10 descriptor = 14)
         let mut bad_hc = OwnVec::new_in(alloc);
@@ -1389,21 +1284,13 @@ mod tests {
                 *slot ^= xor;
             }
 
-            match decompress_frame_in_planted(
-                framed.as_slice(),
-                Lz4Limits::SHIPPED,
-                alloc,
-                plant,
-            ) {
+            match decompress_frame_in_planted(framed.as_slice(), Lz4Limits::SHIPPED, alloc, plant) {
                 Err(Lz4Error::ContentChecksumMismatch { .. }) => Ok(()),
                 Ok(_) => Err(Broke::Oracle(
-                    "corrupted LZ4 frame checksum was accepted without ContentChecksumMismatch"
-                        .into(),
+                    "corrupted LZ4 frame checksum was accepted without ContentChecksumMismatch".into(),
                 )),
                 Err(other) => Err(Broke::Oracle(
-                    format_in!(alloc, "expected ContentChecksumMismatch, got {other}")
-                        .as_str()
-                        .into(),
+                    format_in!(alloc, "expected ContentChecksumMismatch, got {other}").as_str().into(),
                 )),
             }
         });

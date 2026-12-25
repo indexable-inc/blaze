@@ -1,10 +1,10 @@
 //! Turn the Markdown people read in the checkout into the same page blocks as RFCs.
 
-use blaze_ecs::{Entity, World};
-use blaze_own::Alloc;
 use super::add_block;
 use crate::SiteGenError;
 use crate::schema::{Block, CodeLang, Description, Icon, InGroup, NavItem, PageRoute, Title};
+use blaze_ecs::{Entity, World};
+use blaze_own::Alloc;
 
 pub(super) use site_web::GUIDES;
 
@@ -13,8 +13,7 @@ pub(super) fn populate<'a>(
     prefab: Entity,
     root: Entity,
     nav: Entity,
-) -> Result<[Entity; GUIDES.len()], SiteGenError>
-using alloc: Alloc<'a> {
+) -> Result<[Entity; GUIDES.len()], SiteGenError> using alloc: Alloc<'a> {
     let mut pages = [prefab; GUIDES.len()];
 
     for (i, (slot, &(label, url, file, source))) in pages.iter_mut().zip(GUIDES).enumerate() {
@@ -32,10 +31,15 @@ using alloc: Alloc<'a> {
         let body = if url == "/install" {
             w.set_name(page, "site.install")?;
             // The first command and the Windows example also drive the platform picker.
-            let (unix, rest) = body.trim_start().strip_prefix("```sh\n")
-                .and_then(|s| s.split_once("\n```")).ok_or(SiteGenError::InvalidData { what: file })?;
-            let (windows, _) = rest.split_once("```powershell\n")
-                .and_then(|(_, s)| s.split_once("\n```")).ok_or(SiteGenError::InvalidData { what: file })?;
+            let (unix, rest) = body
+                .trim_start()
+                .strip_prefix("```sh\n")
+                .and_then(|s| s.split_once("\n```"))
+                .ok_or(SiteGenError::InvalidData { what: file })?;
+            let (windows, _) = rest
+                .split_once("```powershell\n")
+                .and_then(|(_, s)| s.split_once("\n```"))
+                .ok_or(SiteGenError::InvalidData { what: file })?;
             let picker = add_block(w, page, Block::Picker { label: "Platform" })?;
             for (label, picked, cmd) in [("macOS / Linux", true, unix), ("Windows", false, windows)] {
                 let pick = add_block(w, picker, Block::Pick { label, picked })?;
@@ -52,12 +56,7 @@ using alloc: Alloc<'a> {
     Ok(pages)
 }
 
-fn blocks<'a>(
-    w: &mut World<'a>,
-    page: Entity,
-    mut body: &'static str,
-    file: &'static str,
-) -> Result<(), SiteGenError>
+fn blocks<'a>(w: &mut World<'a>, page: Entity, mut body: &'static str, file: &'static str) -> Result<(), SiteGenError>
 using alloc: Alloc<'a> {
     let mut parent = page;
     while !body.trim_start().is_empty() {

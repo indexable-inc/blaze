@@ -159,8 +159,7 @@ impl ExpectFile {
     #[track_caller]
     pub fn assert_eq(&self, actual: &str) {
         let path = self.abs_path().unwrap_or_else(|error| panic!("{}: {error}", self.position));
-        let original = read_existing(&path)
-            .unwrap_or_else(|error| panic!("can't read {}: {error}", path.display()));
+        let original = read_existing(&path).unwrap_or_else(|error| panic!("can't read {}: {error}", path.display()));
         let expected = original.as_deref().map(|text| text.replace("\r\n", "\n"));
         let normalized = actual.replace("\r\n", "\n");
         if expected.as_deref() == Some(normalized.as_str()) {
@@ -224,8 +223,8 @@ fn publish(path: &Path, text: &str, original: Option<&str>) {
     let mut name = path.as_os_str().to_owned();
     name.push(".expect.tmp");
     let temp = PathBuf::from(name);
-    let mut file = fs::File::create_new(&temp)
-        .unwrap_or_else(|error| panic!("can't reserve {}: {error}", temp.display()));
+    let mut file =
+        fs::File::create_new(&temp).unwrap_or_else(|error| panic!("can't reserve {}: {error}", temp.display()));
     let result = (|| -> io::Result<()> {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
@@ -257,8 +256,7 @@ static HELP_PRINTED: AtomicBool = AtomicBool::new(false);
 
 /// The source files rewritten in this process, each with the patches made to it so far: a
 /// second update in one file finds its literal by the line it had in the original text.
-static FILES: Lock<BTreeMap<&'static str, FileRuntime>> =
-    Lock::new("blaze_snapshot::expect.files", BTreeMap::new());
+static FILES: Lock<BTreeMap<&'static str, FileRuntime>> = Lock::new("blaze_snapshot::expect.files", BTreeMap::new());
 
 struct FileRuntime {
     path: PathBuf,
@@ -269,8 +267,7 @@ struct FileRuntime {
 fn update_inline(position: Position, indent: bool, syntax: Syntax, actual: &str) {
     let mut files = FILES.lock();
     let file = files.entry(position.file).or_insert_with(|| {
-        let path = to_abs_ws_path(Path::new(position.file))
-            .unwrap_or_else(|error| panic!("{position}: {error}"));
+        let path = to_abs_ws_path(Path::new(position.file)).unwrap_or_else(|error| panic!("{position}: {error}"));
         let original_text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => panic!("can't read {} to update it: {error}", path.display()),
@@ -278,19 +275,15 @@ fn update_inline(position: Position, indent: bool, syntax: Syntax, actual: &str)
         let patchwork = Patchwork::new(original_text.clone());
         FileRuntime { path, original_text, patchwork }
     });
-    let loc = locate_inline(&file.original_text, position, syntax)
-        .unwrap_or_else(|error| panic!("{error} at {position}"));
+    let loc =
+        locate_inline(&file.original_text, position, syntax).unwrap_or_else(|error| panic!("{error} at {position}"));
     if actual.contains('\n') && trim_indent(&format!("\n{actual}")) != actual {
         panic!("inline snapshot at {position} would lose common indentation; use expect_file_at");
     }
     let patch = format_inline(indent.then_some(loc.line_indent), actual, syntax);
-    let mut next = Patchwork {
-        text: file.patchwork.text.clone(),
-        indels: file.patchwork.indels.clone(),
-    };
-    next.patch(loc.literal_range.clone(), &patch).unwrap_or_else(|error| {
-        panic!("cannot patch {:?} at {position}: {error:?}", loc.literal_range)
-    });
+    let mut next = Patchwork { text: file.patchwork.text.clone(), indels: file.patchwork.indels.clone() };
+    next.patch(loc.literal_range.clone(), &patch)
+        .unwrap_or_else(|error| panic!("cannot patch {:?} at {position}: {error:?}", loc.literal_range));
     publish(&file.path, next.as_str(), Some(file.patchwork.as_str()));
     file.patchwork = next;
 }
@@ -344,16 +337,10 @@ fn call_at(file: &str, position: Position) -> Result<(&str, usize), &'static str
     for (i, line) in file.split_inclusive('\n').enumerate() {
         if u32::try_from(i + 1) == Ok(position.line) {
             // The column counts characters, while the patch range counts bytes.
-            let Ok(column) = usize::try_from(position.column) else {
-                return Err("invalid column")
-            };
+            let Ok(column) = usize::try_from(position.column) else { return Err("invalid column") };
             let start = column.checked_sub(1).and_then(|index| line.char_indices().nth(index));
-            let Some((offset, _)) = start else {
-                return Err("invalid column")
-            };
-            let Some(call) = file.get(line_start + offset..) else {
-                return Err("invalid column")
-            };
+            let Some((offset, _)) = start else { return Err("invalid column") };
+            let Some(call) = file.get(line_start + offset..) else { return Err("invalid column") };
             let indent = line.chars().take_while(|&it| it == ' ').count();
             return Ok((call, indent));
         }
@@ -370,9 +357,7 @@ fn locate_inline(file: &str, position: Position, syntax: Syntax) -> Result<Locat
     };
     let (path, rest) = call.split_once(delimiter).ok_or("missing snapshot call delimiter")?;
     let path = path.trim_end();
-    if path.rsplit("::").next() != Some(name)
-        || !path.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
-    {
+    if path.rsplit("::").next() != Some(name) || !path.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':')) {
         return Err("unexpected snapshot call");
     }
     let (literal, literal_len, closing, diagnostic) = match syntax {
@@ -498,9 +483,7 @@ impl Patchwork {
         let at = self.indels.partition_point(|(delete, _)| delete.start < range.start);
         let previous = at.checked_sub(1).and_then(|index| self.indels.get(index));
         if previous.is_some_and(|(prev, _)| prev.end > range.start)
-            || self.indels.get(at).is_some_and(|(next, _)| {
-                next.start == range.start || next.start < range.end
-            })
+            || self.indels.get(at).is_some_and(|(next, _)| next.start == range.start || next.start < range.end)
         {
             return Err(PatchError::Overlap);
         }
@@ -574,22 +557,21 @@ fn format_inline(desired_indent: Option<usize>, patch: &str, syntax: Syntax) -> 
     let mut buf = String::new();
     // Indentation is optional. Reserve the complete padded literal before emitting
     // any spaces so even a caller-supplied usize::MAX cannot overflow repeat.
-    let indent = desired_indent
-        .filter(|_| is_multiline && !patch.trim().is_empty())
-        .filter(|&width| {
-            let lines = patch.split_inclusive('\n').filter(|&line| line != "\n").count();
-            let closing = if patch.ends_with('\n') { width } else { 0 };
-            let delimiters = match kind {
-                StrLitKind::Normal => 3,
-                StrLitKind::Raw(n) => 6 + 2 * n,
-            };
-            width.checked_add(4)
-                .and_then(|n| n.checked_mul(lines))
-                .and_then(|n| n.checked_add(closing))
-                .and_then(|n| n.checked_add(patch.len()))
-                .and_then(|n| n.checked_add(delimiters))
-                .is_some_and(|len| buf.try_reserve_exact(len).is_ok())
-        });
+    let indent = desired_indent.filter(|_| is_multiline && !patch.trim().is_empty()).filter(|&width| {
+        let lines = patch.split_inclusive('\n').filter(|&line| line != "\n").count();
+        let closing = if patch.ends_with('\n') { width } else { 0 };
+        let delimiters = match kind {
+            StrLitKind::Normal => 3,
+            StrLitKind::Raw(n) => 6 + 2 * n,
+        };
+        width
+            .checked_add(4)
+            .and_then(|n| n.checked_mul(lines))
+            .and_then(|n| n.checked_add(closing))
+            .and_then(|n| n.checked_add(patch.len()))
+            .and_then(|n| n.checked_add(delimiters))
+            .is_some_and(|len| buf.try_reserve_exact(len).is_ok())
+    });
     if let StrLitKind::Raw(n) = kind {
         if syntax == Syntax::Macro {
             buf.push('[');
@@ -675,8 +657,8 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{
-        Patchwork, Position, Syntax, TOO_FEW_HASHES, expect_text, format_inline, format_patch,
-        literal_text, locate, locate_inline, trim_indent, trimmed,
+        Patchwork, Position, Syntax, TOO_FEW_HASHES, expect_text, format_inline, format_patch, literal_text, locate,
+        locate_inline, trim_indent, trimmed,
     };
 
     #[test]
@@ -816,15 +798,11 @@ mod tests {
         let indent = if tape.coin("indent") { Some(tape.index(9, "line indent")) } else { None };
         let literal = format_patch(indent, &actual);
         let Some(data) = literal_text(&literal) else {
-            return Err(Broke::Oracle(format!(
-                "the literal {literal:?} written for {actual:?} ends before its end"
-            )));
+            return Err(Broke::Oracle(format!("the literal {literal:?} written for {actual:?} ends before its end")));
         };
         let read = trimmed(data);
         if read != actual {
-            return Err(Broke::Oracle(format!(
-                "the literal {literal:?} written for {actual:?} reads back as {read:?}"
-            )));
+            return Err(Broke::Oracle(format!("the literal {literal:?} written for {actual:?} reads back as {read:?}")));
         }
         Ok(())
     }
@@ -864,7 +842,8 @@ mod tests {
         let mut patchwork = Patchwork::new(file.to_owned());
         for (position, actual) in [(first, "one\n\"#two\n"), (second, "y")] {
             let loc = locate(file, position)?;
-            patchwork.patch(loc.literal_range, &format_patch(Some(loc.line_indent), actual))
+            patchwork
+                .patch(loc.literal_range, &format_patch(Some(loc.line_indent), actual))
                 .map_err(|error| format!("{error:?}"))?;
         }
         assert_eq!(

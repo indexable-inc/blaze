@@ -262,7 +262,11 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
     /// it breaks. A pointer of no provenance, or into a returned call's slot, takes only a zero
     /// step ("`self` must be derived from a pointer to some allocation").
     pub(super) fn inbounds(
-        &self, inst: usize, slot: u32, offset: i128, by: i128,
+        &self,
+        inst: usize,
+        slot: u32,
+        offset: i128,
+        by: i128,
     ) -> Result<Result<i128, &'static str>, EvalError> {
         Ok(match self.memory.find(slot) {
             Some(alloc) if by != 0 && matches!(alloc.kind, Kind::Func { .. }) => {
@@ -366,9 +370,11 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
         let Ok(size) = usize::try_from(size) else {
             return Err(self.refuse(inst, "a size beyond host address space"));
         };
-        let first = crate::index(alloc.start).checked_add(offset)
+        let first = crate::index(alloc.start)
+            .checked_add(offset)
             .ok_or_else(|| self.refuse(inst, "an access offset beyond host address space"))?;
-        let end = first.checked_add(size)
+        let end = first
+            .checked_add(size)
             .filter(|&end| end <= self.memory.bytes.len())
             .ok_or_else(|| self.refuse(inst, "an access beyond the evaluator's backing store"))?;
         Ok(Ok(first..end))
@@ -413,14 +419,16 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
         // Read-only data never changes, so an `invariant` load of it (a vtable's) keeps its
         // promise; elsewhere that the memory never changes is not checked.
         if bits & MemAttrsRec::INVARIANT != 0 && !self.read_only(ptr) {
-            return Err(self.refuse(inst, "an `invariant` load of other than read-only data: that memory never changes is not checked"));
+            return Err(self.refuse(
+                inst,
+                "an `invariant` load of other than read-only data: that memory never changes is not checked",
+            ));
         }
         let span = match self.access(inst, ptr, at, size, align)? {
             Ok(it) => it,
             Err(why) => return Ok(Err(why)),
         };
-        let bytes = self.memory.bytes.get(span)
-            .ok_or_else(|| self.refuse(inst, "a load beyond the backing store"))?;
+        let bytes = self.memory.bytes.get(span).ok_or_else(|| self.refuse(inst, "a load beyond the backing store"))?;
         if bytes.contains(&Byte::Uninit) {
             return Ok(Err("a load of uninitialized bytes"));
         }
@@ -428,9 +436,7 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
             if !ty.is_ptr() {
                 return Err(self.refuse(inst, "an integer or float load of a pointer's bytes: a slot has no address"));
             }
-            let whole = (0u8..=u8::MAX).zip(bytes).all(|(index, &byte)| {
-                byte == Byte::Pointer { slot, offset, index }
-            });
+            let whole = (0u8..=u8::MAX).zip(bytes).all(|(index, &byte)| byte == Byte::Pointer { slot, offset, index });
             if !whole {
                 return Err(self.refuse(inst, "a pointer loaded from parts of pointers"));
             }
@@ -448,7 +454,11 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
                 };
                 value = (value << 8) | u128::from(byte);
             }
-            if ty.is_ptr() { Val::Ptr { slot: Val::NO_SLOT, offset: i128::from_ne_bytes(value.to_ne_bytes()) } } else { Val::Int(value) }
+            if ty.is_ptr() {
+                Val::Ptr { slot: Val::NO_SLOT, offset: i128::from_ne_bytes(value.to_ne_bytes()) }
+            } else {
+                Val::Int(value)
+            }
         };
         if range != 0 {
             let Some(rec) = self.view.range(range) else {
@@ -474,7 +484,9 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
                     Some(alloc) if pointee != 0 && matches!(alloc.kind, Kind::Func { .. }) => {
                         return Err(self.refuse(inst, "a pointee alignment promised of a function pointer"));
                     }
-                    Some(alloc) if bits & MemAttrsRec::NONNULL != 0 && !(0..=i128::from(alloc.size)).contains(&offset) => {
+                    Some(alloc)
+                        if bits & MemAttrsRec::NONNULL != 0 && !(0..=i128::from(alloc.size)).contains(&offset) =>
+                    {
                         return Err(self.refuse(inst, "a nonnull promise on a pointer outside its allocation"));
                     }
                     Some(alloc) => (u128::from_ne_bytes(offset.to_ne_bytes()), alloc.align),

@@ -3,7 +3,8 @@
 
 fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     gpu::fullscreen::emit_wgsl(mut *out)?;
-    out.write_str(r#"
+    out.write_str(
+        r#"
 struct Frame {
     blades: f32, twist: f32, angle: f32, inlet: f32,
     splitter: f32, outlet: f32, rootWidth: f32, tipWidth: f32,
@@ -193,5 +194,6 @@ fn metal(p: vec3f, d: vec3f, light: vec3f, turn: mat2x2f) -> vec3f {
     let alpha = (contact + .24 * exp(-penumbra * 12.)) * mix(1., 1.2, frame.night);
     return vec4(0., 0., 0., alpha * smoothstep(0., .10, edge));
 }
-"#)
+"#,
+    )
 }

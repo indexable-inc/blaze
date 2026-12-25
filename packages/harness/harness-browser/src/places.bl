@@ -11,9 +11,9 @@
 //! name through the Objective-C runtime, as location.bl calls Core Location.
 //!
 //! [`KernelUp::Places`]: harness_proto::browser::KernelUp::Places
-use harness_proto::OwnedVec;
 use blaze_text::{Put, Show, Writes};
 use block2::RcBlock;
+use harness_proto::OwnedVec;
 use harness_proto::browser::{KernelDown, Place};
 use objc2::encode::{Encode, Encoding};
 use objc2::msg_send;
@@ -99,9 +99,14 @@ impl Show for Refusal<'_> {
             Self::EmptyQuery => out.str("the query is empty"),
             Self::QueryTooLong => out.str("the query exceeds 4096 bytes"),
             Self::AtCapacity => out.str("64 places searches are already running"),
-            Self::NoPlace { latitude, longitude, radius_m } => {
-                out.str("near ").float(*latitude).str(", ").float(*longitude).str(" within ").float(*radius_m).str(" m is no place on Earth")
-            }
+            Self::NoPlace { latitude, longitude, radius_m } => out
+                .str("near ")
+                .float(*latitude)
+                .str(", ")
+                .float(*longitude)
+                .str(" within ")
+                .float(*radius_m)
+                .str(" m is no place on Earth"),
             Self::NoMapKit => out.str("MapKit's MKLocalSearch is not loaded"),
             Self::InitFailed => out.str("MapKit could not create the search"),
             Self::DuplicateRequest => out.str("a places search with this request ID is already running"),
@@ -171,7 +176,10 @@ unsafe fn text(obj: &AnyObject, sel: objc2::runtime::Sel, alloc: Al) -> Text {
 }
 
 fn valid_coords(latitude: f64, longitude: f64) -> bool {
-    latitude.is_finite() && (-90.0..=90.0).contains(&latitude) && longitude.is_finite() && (-180.0..=180.0).contains(&longitude)
+    latitude.is_finite()
+        && (-90.0..=90.0).contains(&latitude)
+        && longitude.is_finite()
+        && (-180.0..=180.0).contains(&longitude)
 }
 
 /// The kernel's request `req` on connection `conn`: the places Apple Maps finds for `query` within `radius_m` of the
@@ -187,12 +195,15 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
     if !valid_coords(latitude, longitude) || !radius_m.is_finite() || radius_m <= 0.0 {
         return refuse_now(conn, req, &Refusal::NoPlace { latitude, longitude, radius_m });
     }
-    let (Some(request_cls), Some(search_cls)) = (AnyClass::get(c"MKLocalSearchRequest"), AnyClass::get(c"MKLocalSearch")) else {
+    let (Some(request_cls), Some(search_cls)) =
+        (AnyClass::get(c"MKLocalSearchRequest"), AnyClass::get(c"MKLocalSearch"))
+    else {
         return refuse_now(conn, req, &Refusal::NoMapKit);
     };
     let Some(alloc) = host::with("taking the host's allocator", |h| h.alloc()) else { return };
     let degrees = radius_m / DEGREE_M * 2.0;
-    let span = Span { latitude: degrees.min(180.0), longitude: (degrees / latitude.to_radians().cos().max(0.01)).min(360.0) };
+    let span =
+        Span { latitude: degrees.min(180.0), longitude: (degrees / latitude.to_radians().cos().max(0.01)).min(360.0) };
     let region = Region { center: Coordinate { latitude, longitude }, span };
     // SAFETY: +new, the request's setters (an NSString, an MKCoordinateRegion by value), and MKLocalSearch's
     // designated initialiser with that request; all on the main thread.
@@ -214,7 +225,8 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
             }
             // SAFETY: an NSError when there is no response (the handler's contract): -code is an NSInteger, -domain an
             // NSString.
-            let (code, domain): (isize, Text) = unsafe { (msg_send![&*error, code], text(&*error, objc2::sel!(domain), alloc)) };
+            let (code, domain): (isize, Text) =
+                unsafe { (msg_send![&*error, code], text(&*error, objc2::sel!(domain), alloc)) };
             // MKErrorPlacemarkNotFound (4): nothing matched, which is an answer, not a failure.
             if domain.as_str() == "MKErrorDomain" && code == 4 {
                 return KernelDown::Places { req, places: OwnedVec::new_in(alloc) };
@@ -250,7 +262,8 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
                 // MKMapItem.identifier (macOS 15): an MKMapItemIdentifier, or nil; its identifierString is the id's text
                 // (Swift's rawValue; Objective-C has no selector of that name).
                 let has_identifier: bool = msg_send![&*item, respondsToSelector: objc2::sel!(identifier)];
-                let ident: Option<Retained<AnyObject>> = if has_identifier { msg_send![&*item, identifier] } else { None };
+                let ident: Option<Retained<AnyObject>> =
+                    if has_identifier { msg_send![&*item, identifier] } else { None };
                 let category = text(&item, objc2::sel!(pointOfInterestCategory), alloc);
                 out.push(Place {
                     id: ident.map_or_else(|| Text::new_in(alloc), |i| text(&i, objc2::sel!(identifierString), alloc)),

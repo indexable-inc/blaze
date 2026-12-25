@@ -25,8 +25,7 @@ pub(crate) fn spliced(source: &str, edits: &[(TextRange, &str)]) -> Result<Text,
         if range.checked_slice(source).is_none() {
             return Err(EditError::InvalidRange(range));
         }
-        len = len.checked_add(start - end).and_then(|n| n.checked_add(insert.len()))
-            .ok_or(EditError::TooLong)?;
+        len = len.checked_add(start - end).and_then(|n| n.checked_add(insert.len())).ok_or(EditError::TooLong)?;
         end = usize::from(range.end());
     }
     let len = len.checked_add(source.len() - end).ok_or(EditError::TooLong)?;

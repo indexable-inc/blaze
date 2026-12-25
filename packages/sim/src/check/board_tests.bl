@@ -6,18 +6,14 @@
 //! `cargo test -p blaze-sim board_tests` runs the three; `search_on_board` prints nothing, so
 //! each prints only `ok`, and the process's panic hook prints case 17's panic, `case 17 broke`.
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::search_on_board;
 use crate::board::{
-    Board, Budget, Bytes, CaseOrigin, End, Plan, Plant, Progress, Seeds, Shape, Spec, TailWord,
-    Writer, encode,
+    Board, Budget, Bytes, CaseOrigin, End, Plan, Plant, Progress, Seeds, Shape, Spec, TailWord, Writer, encode,
 };
 use crate::search::{Broke, Config, Failed, Origin, Passed, Verdict};
 use crate::tape::Tape;
@@ -122,29 +118,26 @@ fn a_returned_failure_ends_the_board_with_its_record() {
     let cases = Cell::new(0u32);
     let drew = Cell::new((0, 0));
     let mut writer = Writer::new(Bytes(&mut page), shape);
-    let Ok(verdict) =
-        search_on_board(Config::cases(256), 1, &plan, &mut writer, |tape: &Tape| -> Result<(), Broke> {
-            cases.set(cases.get() + 1);
-            let (a, b) = (tape.below(10, "a"), tape.below(10, "b"));
-            if cases.get() == 1 && (a, b) != (3, 4) {
-                return Err(Broke::Harness(format!("the first given tape drew {a} {b}")));
-            }
-            if cases.get() == 5 {
-                drew.set((a, b));
-                return Err(Broke::Oracle("planted: case 5".to_owned()));
-            }
-            Ok(())
-        }) else { panic!("the board rejected a write") };
-    drop(writer);
-    let Verdict::Failed(Failed { seed, case, cases: of, failure, .. }) = &verdict else {
-        panic!("{verdict:?}")
+    let Ok(verdict) = search_on_board(Config::cases(256), 1, &plan, &mut writer, |tape: &Tape| -> Result<(), Broke> {
+        cases.set(cases.get() + 1);
+        let (a, b) = (tape.below(10, "a"), tape.below(10, "b"));
+        if cases.get() == 1 && (a, b) != (3, 4) {
+            return Err(Broke::Harness(format!("the first given tape drew {a} {b}")));
+        }
+        if cases.get() == 5 {
+            drew.set((a, b));
+            return Err(Broke::Oracle("planted: case 5".to_owned()));
+        }
+        Ok(())
+    }) else {
+        panic!("the board rejected a write")
     };
+    drop(writer);
+    let Verdict::Failed(Failed { seed, case, cases: of, failure, .. }) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((*seed, *case, *of), (Some(2), 5, 12), "{verdict:?}");
     assert_eq!(failure.origin, Origin::Oracle, "{verdict:?}");
     let Ok(board) = Board::open(&page) else { panic!("an ended board failed to open") };
-    let Progress::Ended { counts, case, tape, end } = board.progress() else {
-        panic!("{:?}", board.progress())
-    };
+    let Progress::Ended { counts, case, tape, end } = board.progress() else { panic!("{:?}", board.progress()) };
     assert_eq!((case, counts.tally.passed, counts.given_run), (5, 4, 2));
     assert_eq!(tape.tail, TailWord::Seeded(2));
     let End::Failed { origin, record, text, .. } = end else { panic!("{end:?}") };
@@ -173,11 +166,11 @@ fn a_pass_ends_the_board_passed_and_another_check_runs_its_declared_cases() {
         let mut writer = Writer::new(Bytes(&mut page), shape);
         let Ok(verdict) = search_on_board(Config::cases(7), check, &plan, &mut writer, |tape: &Tape| {
             tape.below(10, "a");
-        }) else { panic!("the board rejected a write") };
-        drop(writer);
-        let Verdict::Passed(Passed { cases: ran, .. }) = verdict else {
-            panic!("check {check}: {verdict:?}")
+        }) else {
+            panic!("the board rejected a write")
         };
+        drop(writer);
+        let Verdict::Passed(Passed { cases: ran, .. }) = verdict else { panic!("check {check}: {verdict:?}") };
         assert_eq!(ran, cases, "check {check}");
         let Ok(board) = Board::open(&page) else { panic!("an ended board failed to open") };
         let Progress::Ended { counts, case, end: End::Passed, .. } = board.progress() else {

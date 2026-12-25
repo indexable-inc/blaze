@@ -14,14 +14,13 @@
 
 use core::mem::size_of;
 
-use blaze_core::planted::Plants;
 use blaze_bytes::le;
+use blaze_core::planted::Plants;
 use blaze_int::Int;
 
 use super::{
-    BLOCK_SIZE, BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq,
-    BlockVol, IoBatch, IoOp, Lba, StorageError, write_u32_le,
-    write_u64_le,
+    BLOCK_SIZE, BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, BlockVol, IoBatch, IoOp,
+    Lba, StorageError, write_u32_le, write_u64_le,
 };
 use blaze_digest::{BLAKE3_LEN, Blake3};
 use blaze_runtime::own::Capability;
@@ -302,18 +301,15 @@ impl From<TimeTravelError> for StorageError {
             TimeTravelError::OutOfBounds { .. } => StorageError::OutOfBounds,
             TimeTravelError::NoValidSuperblock => StorageError::NoValidSuperblock,
             TimeTravelError::TornSuperblock { slot } => StorageError::TornWrite { lba: slot },
-            TimeTravelError::CorruptBlock { pba, .. } => StorageError::CorruptPage {
-                lba: Lba(pba),
-                expected_lba: Lba(pba),
-                checksum_mismatch: true,
-            },
-            TimeTravelError::SnapshotNotFound { .. }
-            | TimeTravelError::SnapshotAtTimeNotFound { .. } => StorageError::KeyNotFound,
+            TimeTravelError::CorruptBlock { pba, .. } => {
+                StorageError::CorruptPage { lba: Lba(pba), expected_lba: Lba(pba), checksum_mismatch: true }
+            }
+            TimeTravelError::SnapshotNotFound { .. } | TimeTravelError::SnapshotAtTimeNotFound { .. } => {
+                StorageError::KeyNotFound
+            }
             TimeTravelError::SnapshotTableFull { .. } => StorageError::TableFull,
             TimeTravelError::LabelTooLong { len, max } => StorageError::PayloadTooLarge { len, max },
-            TimeTravelError::ReadOnly | TimeTravelError::RetentionLocked { .. } => {
-                StorageError::ReadOnly
-            }
+            TimeTravelError::ReadOnly | TimeTravelError::RetentionLocked { .. } => StorageError::ReadOnly,
             TimeTravelError::InvalidArg { .. }
             | TimeTravelError::CorruptDelta { .. }
             | TimeTravelError::DeltaBufferFull
@@ -413,9 +409,7 @@ impl TimeTravelSuperblock {
             tm.copy_from_slice(&SUPERBLOCK_TRAILER_MAGIC);
         }
         write_u64_le(raw, SB_TRAILER_OFFSET + 8, self.txg);
-        if let Some(tck) =
-            raw.get_mut(SB_TRAILER_OFFSET + 16..SB_TRAILER_OFFSET + 16 + BLAKE3_LEN)
-        {
+        if let Some(tck) = raw.get_mut(SB_TRAILER_OFFSET + 16..SB_TRAILER_OFFSET + 16 + BLAKE3_LEN) {
             tck.copy_from_slice(&checksum);
         }
     }
@@ -448,9 +442,7 @@ impl VerifiedSuperblock {
         let Some(hdr_ck) = raw.get(SB_CHECKSUM_OFFSET..SB_CHECKSUM_OFFSET + BLAKE3_LEN) else {
             return Err(TimeTravelError::TornSuperblock { slot: expected_slot });
         };
-        let Some(trl_ck) =
-            raw.get(SB_TRAILER_OFFSET + 16..SB_TRAILER_OFFSET + 16 + BLAKE3_LEN)
-        else {
+        let Some(trl_ck) = raw.get(SB_TRAILER_OFFSET + 16..SB_TRAILER_OFFSET + 16 + BLAKE3_LEN) else {
             return Err(TimeTravelError::TornSuperblock { slot: expected_slot });
         };
         if hdr_ck != trl_ck {
@@ -547,12 +539,7 @@ struct VerifiedRadixNode {
 }
 
 impl VerifiedRadixNode {
-    fn decode_verified(
-        level: u8,
-        pba: u64,
-        expected_hash: u64,
-        block: &Block4K,
-    ) -> Result<Self, TimeTravelError> {
+    fn decode_verified(level: u8, pba: u64, expected_hash: u64, block: &Block4K) -> Result<Self, TimeTravelError> {
         let actual = compute_radix_node_hash(level, pba, block);
         if actual != expected_hash {
             return Err(TimeTravelError::CorruptBlock { pba, expected_hash, actual_hash: actual });
@@ -614,11 +601,7 @@ struct VerifiedBitmapDir {
 }
 
 impl VerifiedBitmapDir {
-    fn decode_verified(
-        pba: u64,
-        expected_hash: u64,
-        block: &Block4K,
-    ) -> Result<Self, TimeTravelError> {
+    fn decode_verified(pba: u64, expected_hash: u64, block: &Block4K) -> Result<Self, TimeTravelError> {
         let actual = compute_bitmap_dir_hash(pba, block);
         if actual != expected_hash {
             return Err(TimeTravelError::CorruptBlock { pba, expected_hash, actual_hash: actual });
@@ -742,11 +725,7 @@ impl VerifiedSnapTable {
             }
             let label_len = raw.get(off + 112).copied().unwrap_or(0);
             if usize::from(label_len) > MAX_SNAP_LABEL_LEN {
-                return Err(TimeTravelError::CorruptBlock {
-                    pba,
-                    expected_hash,
-                    actual_hash: actual,
-                });
+                return Err(TimeTravelError::CorruptBlock { pba, expected_hash, actual_hash: actual });
             }
             let flags = raw.get(off + 113).copied().unwrap_or(0);
             *dst = SnapshotMeta {
@@ -768,12 +747,7 @@ impl VerifiedSnapTable {
         Ok(Self { snapshots, count })
     }
 
-    fn encode_into(
-        snapshots: &[SnapshotMeta; MAX_SNAPSHOTS],
-        count: usize,
-        pba: u64,
-        dst: &mut Block4K,
-    ) -> u64 {
+    fn encode_into(snapshots: &[SnapshotMeta; MAX_SNAPSHOTS], count: usize, pba: u64, dst: &mut Block4K) -> u64 {
         let raw = dst.as_bytes_mut();
         raw.fill(0);
         if let Some(m) = raw.get_mut(0..8) {
@@ -830,11 +804,7 @@ struct VerifiedDeadListPage {
 }
 
 impl VerifiedDeadListPage {
-    fn decode_verified(
-        pba: u64,
-        expected_hash: u64,
-        block: &Block4K,
-    ) -> Result<Self, TimeTravelError> {
+    fn decode_verified(pba: u64, expected_hash: u64, block: &Block4K) -> Result<Self, TimeTravelError> {
         let actual = compute_dead_list_hash(pba, block);
         if actual != expected_hash {
             return Err(TimeTravelError::CorruptBlock { pba, expected_hash, actual_hash: actual });
@@ -1011,12 +981,7 @@ struct TxAllocSet {
 
 impl TxAllocSet {
     const fn new() -> Self {
-        Self {
-            allocs: [0u64; MAX_TX_ALLOCS],
-            alloc_len: 0,
-            frees: [0u64; MAX_TX_FREES],
-            free_len: 0,
-        }
+        Self { allocs: [0u64; MAX_TX_ALLOCS], alloc_len: 0, frees: [0u64; MAX_TX_FREES], free_len: 0 }
     }
 
     fn contains_alloc(&self, pba: u64) -> bool {
@@ -1100,17 +1065,13 @@ impl DeadListAppender {
         }
     }
 
-    fn load_head_if_room<D: BlockDriver>(
-        &mut self,
-        driver: &D,
-    ) -> Result<(), TimeTravelError> {
+    fn load_head_if_room<D: BlockDriver>(&mut self, driver: &D) -> Result<(), TimeTravelError> {
         if self.head_pba == 0 || self.len > 0 || self.old_head_to_free != 0 {
             return Ok(());
         }
         let mut blk = Block4K::ZERO;
         driver.read_block(Lba(self.head_pba), &mut blk)?;
-        let verified =
-            VerifiedDeadListPage::decode_verified(self.head_pba, self.head_hash, &blk)?;
+        let verified = VerifiedDeadListPage::decode_verified(self.head_pba, self.head_hash, &blk)?;
         if verified.count < DEAD_ENTRIES_PER_PAGE {
             self.old_head_to_free = self.head_pba;
             self.head_pba = verified.next_pba;
@@ -1138,31 +1099,15 @@ impl DeadListAppender {
         Ok(())
     }
 
-    fn flush_page<D: BlockDriver>(
-        &mut self,
-        driver: &mut D,
-        alloc: &mut AllocCtx<'_>,
-    ) -> Result<(), TimeTravelError> {
+    fn flush_page<D: BlockDriver>(&mut self, driver: &mut D, alloc: &mut AllocCtx<'_>) -> Result<(), TimeTravelError> {
         if self.len == 0 {
             return Ok(());
         }
-        let new_pba = alloc_free_pba(
-            driver,
-            alloc.bm_dir,
-            alloc.bm_pages,
-            alloc.physical_blocks,
-            alloc.alloc_hint,
-            alloc.tx,
-        )?;
+        let new_pba =
+            alloc_free_pba(driver, alloc.bm_dir, alloc.bm_pages, alloc.physical_blocks, alloc.alloc_hint, alloc.tx)?;
         let mut blk = Block4K::ZERO;
-        let hash = VerifiedDeadListPage::encode_into(
-            self.head_pba,
-            self.head_hash,
-            &self.buf,
-            self.len,
-            new_pba,
-            &mut blk,
-        );
+        let hash =
+            VerifiedDeadListPage::encode_into(self.head_pba, self.head_hash, &self.buf, self.len, new_pba, &mut blk);
         write_single_block(driver, Lba(new_pba), &blk)?;
         if self.old_head_to_free != 0 {
             alloc.tx.push_free(self.old_head_to_free)?;
@@ -1229,8 +1174,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         // BitmapLeaves (4..4+bitmap_pages), plus >= MIN_SPARE_BLOCKS free blocks so the first CoW
         // write + checkpoint always succeed.
         let initial_live = 4u64.checked_add(bm_pages_u64).ok_or(TimeTravelError::OutOfSpace)?;
-        let min_phys =
-            initial_live.checked_add(MIN_SPARE_BLOCKS).ok_or(TimeTravelError::OutOfSpace)?;
+        let min_phys = initial_live.checked_add(MIN_SPARE_BLOCKS).ok_or(TimeTravelError::OutOfSpace)?;
         if physical_blocks < min_phys {
             return Err(TimeTravelError::OutOfSpace);
         }
@@ -1263,12 +1207,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             let leaf_hash = compute_bitmap_leaf_hash(s, leaf_pba, &scratch);
             write_single_block(&mut driver, Lba(leaf_pba), &scratch)?;
             if let Some(slot) = bm_dir.get_mut(s) {
-                *slot = BitmapDirEntry {
-                    pba: leaf_pba,
-                    born_txg: 1,
-                    free_count,
-                    blake3_64: leaf_hash,
-                };
+                *slot = BitmapDirEntry { pba: leaf_pba, born_txg: 1, free_count, blake3_64: leaf_hash };
             }
         }
 
@@ -1319,14 +1258,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         // 6. Phase 4 superblock durability sync barrier.
         sync_driver(&mut driver)?;
 
-        Ok(Self {
-            driver,
-            superblock: sb,
-            snapshots,
-            snap_count: 0,
-            plant,
-            alloc_hint: initial_live,
-        })
+        Ok(Self { driver, superblock: sb, snapshots, snap_count: 0, plant, alloc_hint: initial_live })
     }
 
     /// Recovers a [`TimeTravelVolume`] from `driver` in O(1) superblock reads (zero WAL replay),
@@ -1353,9 +1285,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         let sb0 = match read0 {
             Ok(()) => match VerifiedSuperblock::verify(Lba::SUPERBLOCK_A, &blk0) {
                 Ok(v) => Some(v.superblock()),
-                Err(
-                    TimeTravelError::TornSuperblock { .. } | TimeTravelError::CorruptBlock { .. },
-                ) => None,
+                Err(TimeTravelError::TornSuperblock { .. } | TimeTravelError::CorruptBlock { .. }) => None,
                 Err(other) => return Err(other),
             },
             Err(_) => None,
@@ -1363,22 +1293,14 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         let sb1 = match read1 {
             Ok(()) => match VerifiedSuperblock::verify(Lba::SUPERBLOCK_B, &blk1) {
                 Ok(v) => Some(v.superblock()),
-                Err(
-                    TimeTravelError::TornSuperblock { .. } | TimeTravelError::CorruptBlock { .. },
-                ) => None,
+                Err(TimeTravelError::TornSuperblock { .. } | TimeTravelError::CorruptBlock { .. }) => None,
                 Err(other) => return Err(other),
             },
             Err(_) => None,
         };
 
         let winning = match (sb0, sb1) {
-            (Some(a), Some(b)) => {
-                if a.txg >= b.txg {
-                    a
-                } else {
-                    b
-                }
-            }
+            (Some(a), Some(b)) => if a.txg >= b.txg { a } else { b },
             (Some(a), None) => a,
             (None, Some(b)) => b,
             (None, None) => {
@@ -1409,11 +1331,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         // referenced metadata or root fails verification!
         let mut blk = Block4K::ZERO;
         driver.read_block(Lba(winning.free_bitmap_pba), &mut blk)?;
-        let bm_dir = VerifiedBitmapDir::decode_verified(
-            winning.free_bitmap_pba,
-            winning.free_bitmap_blake3_64,
-            &blk,
-        )?;
+        let bm_dir = VerifiedBitmapDir::decode_verified(winning.free_bitmap_pba, winning.free_bitmap_blake3_64, &blk)?;
         let Ok(bm_pages) = usize::try_from(winning.bitmap_pages) else {
             return Err(TimeTravelError::InvalidArg { code: 3 });
         };
@@ -1470,12 +1388,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         // Verify active Radix-128 root if non-empty.
         if winning.root_pba != 0 {
             driver.read_block(Lba(winning.root_pba), &mut blk)?;
-            let _ = VerifiedRadixNode::decode_verified(
-                3,
-                winning.root_pba,
-                winning.root_blake3_64,
-                &blk,
-            )?;
+            let _ = VerifiedRadixNode::decode_verified(3, winning.root_pba, winning.root_blake3_64, &blk)?;
         }
 
         // Verify active dead-list head if non-empty.
@@ -1642,16 +1555,10 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
     pub fn trim_logical(&mut self, start: Lba, count: u32) -> Result<u32, TimeTravelError> {
         let count_u64 = u64::from(count);
         let Some(end) = start.as_u64().checked_add(count_u64) else {
-            return Err(TimeTravelError::OutOfBounds {
-                lba: start.as_u64(),
-                limit: self.superblock.logical_blocks,
-            });
+            return Err(TimeTravelError::OutOfBounds { lba: start.as_u64(), limit: self.superblock.logical_blocks });
         };
         if end > self.superblock.logical_blocks {
-            return Err(TimeTravelError::OutOfBounds {
-                lba: end,
-                limit: self.superblock.logical_blocks,
-            });
+            return Err(TimeTravelError::OutOfBounds { lba: end, limit: self.superblock.logical_blocks });
         }
         let mut offset = 0u64;
         let mut trimmed = 0u32;
@@ -1681,12 +1588,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
     ///
     /// Enforces `locked_until_ns = now_ns.saturating_add(retention_floor_ns.max(extra_lock_ns))`
     /// so applications may extend WORM lock duration but can never shorten below host policy.
-    pub fn checkpoint(
-        &mut self,
-        label: &[u8],
-        now_ns: u64,
-        extra_lock_ns: u64,
-    ) -> Result<SnapId, TimeTravelError> {
+    pub fn checkpoint(&mut self, label: &[u8], now_ns: u64, extra_lock_ns: u64) -> Result<SnapId, TimeTravelError> {
         self.checkpoint_with_phase_hook(label, now_ns, extra_lock_ns, |_, _| Ok(()))
     }
 
@@ -1710,8 +1612,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
 
         let next_txg = self.superblock.txg.checked_add(1).ok_or(TimeTravelError::OutOfSpace)?;
         let snap_id = SnapId(self.superblock.next_snap_id);
-        let next_snap_id =
-            self.superblock.next_snap_id.checked_add(1).ok_or(TimeTravelError::OutOfSpace)?;
+        let next_snap_id = self.superblock.next_snap_id.checked_add(1).ok_or(TimeTravelError::OutOfSpace)?;
         // Enforce monotonic WORM clock watermark so untrusted callers cannot backdate a new
         // checkpoint's retention window into the past.
         let effective_lock_base = now_ns.max(self.superblock.clock_watermark_ns);
@@ -1760,8 +1661,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             &mut tx,
         )?;
         let mut snap_blk = Block4K::ZERO;
-        let snap_hash =
-            VerifiedSnapTable::encode_into(&next_snaps, next_snap_count, new_snap_pba, &mut snap_blk);
+        let snap_hash = VerifiedSnapTable::encode_into(&next_snaps, next_snap_count, new_snap_pba, &mut snap_blk);
         write_single_block(&mut self.driver, Lba(new_snap_pba), &snap_blk)?;
         tx.push_free(self.superblock.snap_table_pba)?;
 
@@ -1798,11 +1698,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         if (meta.flags & SNAP_FLAG_DELETING) != 0 {
             return Err(TimeTravelError::SnapshotNotFound { snap_id });
         }
-        Ok(ReadOnlySnapshot {
-            driver: &self.driver,
-            logical_blocks: self.superblock.logical_blocks,
-            meta,
-        })
+        Ok(ReadOnlySnapshot { driver: &self.driver, logical_blocks: self.superblock.logical_blocks, meta })
     }
 
     /// Opens an O(1) read-only [`BlockDriver`] view at the latest snapshot whose
@@ -1829,11 +1725,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         let Some(meta) = best else {
             return Err(TimeTravelError::SnapshotAtTimeNotFound { target_ns });
         };
-        Ok(ReadOnlySnapshot {
-            driver: &self.driver,
-            logical_blocks: self.superblock.logical_blocks,
-            meta,
-        })
+        Ok(ReadOnlySnapshot { driver: &self.driver, logical_blocks: self.superblock.logical_blocks, meta })
     }
 
     /// Non-destructive O(1) rollback committing a NEW forward `txg` pointing to `snap_id.root_pba`.
@@ -1863,10 +1755,8 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         let bm_pages = self.bitmap_pages_usize()?;
         let mut tx = TxAllocSet::new();
         let mut alloc_hint = self.alloc_hint;
-        let mut dead_appender = DeadListAppender::new(
-            self.superblock.active_dead_list_pba,
-            self.superblock.active_dead_list_blake3_64,
-        );
+        let mut dead_appender =
+            DeadListAppender::new(self.superblock.active_dead_list_pba, self.superblock.active_dead_list_blake3_64);
 
         let old_root_pba = self.superblock.root_pba;
         let old_root_hash = self.superblock.root_blake3_64;
@@ -1883,14 +1773,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 tx: &mut tx,
             };
             self.collect_unlinked_diff(
-                3,
-                0,
-                old_root_pba,
-                old_root_hash,
-                old_root_born,
-                target.root_pba,
-                target.root_blake3_64,
-                &mut alloc,
+                3, 0, old_root_pba, old_root_hash, old_root_born, target.root_pba, target.root_blake3_64, &mut alloc,
                 &mut dead_appender,
             )?;
         }
@@ -1976,12 +1859,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 &mut tx,
             )?;
             let mut snap_blk = Block4K::ZERO;
-            let snap_hash = VerifiedSnapTable::encode_into(
-                &next_snaps,
-                next_snap_count,
-                new_snap_pba,
-                &mut snap_blk,
-            );
+            let snap_hash = VerifiedSnapTable::encode_into(&next_snaps, next_snap_count, new_snap_pba, &mut snap_blk);
             write_single_block(&mut self.driver, Lba(new_snap_pba), &snap_blk)?;
             tx.push_free(self.superblock.snap_table_pba)?;
             next_sb.snap_table_pba = new_snap_pba;
@@ -2004,11 +1882,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
     /// Deletes a single unlocked snapshot and reclaims every physical block it solely pinned.
     ///
     /// Returns [`TimeTravelError::RetentionLocked`] if `now_ns < snap.locked_until_ns`.
-    pub fn delete_snapshot(
-        &mut self,
-        snap_id: SnapId,
-        now_ns: u64,
-    ) -> Result<PruneReport, TimeTravelError> {
+    pub fn delete_snapshot(&mut self, snap_id: SnapId, now_ns: u64) -> Result<PruneReport, TimeTravelError> {
         let Some(idx) = self.find_snapshot_idx(snap_id) else {
             return Err(TimeTravelError::SnapshotNotFound { snap_id });
         };
@@ -2030,21 +1904,13 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
     ///
     /// If ANY expired snapshot is WORM-locked (`now_ns < locked_until_ns`), atomically refuses
     /// with [`TimeTravelError::RetentionLocked`] without deleting anything!
-    pub fn prune(
-        &mut self,
-        policy: RetentionPolicy,
-        now_ns: u64,
-    ) -> Result<PruneReport, TimeTravelError> {
+    pub fn prune(&mut self, policy: RetentionPolicy, now_ns: u64) -> Result<PruneReport, TimeTravelError> {
         self.prune_with_mode(policy, now_ns, PruneLockMode::RejectLocked)
     }
 
     /// Safe GFS pruning: preserves every WORM-locked snapshot (`skipped_locked`) and reclaims only
     /// expired unlocked snapshots.
-    pub fn prune_unlocked(
-        &mut self,
-        policy: RetentionPolicy,
-        now_ns: u64,
-    ) -> Result<PruneReport, TimeTravelError> {
+    pub fn prune_unlocked(&mut self, policy: RetentionPolicy, now_ns: u64) -> Result<PruneReport, TimeTravelError> {
         self.prune_with_mode(policy, now_ns, PruneLockMode::SkipLocked)
     }
 
@@ -2065,17 +1931,11 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
 
         // Under `SkipLocked`, count how many locked snapshots would have been pruned without lock
         // protection so `PruneReport::skipped_locked` stays accurate.
-        let unlocked_keep = if pre_keep_locked {
-            compute_gfs_keep_mask(self.list_snapshots(), policy, now_ns, false)
-        } else {
-            keep
-        };
+        let unlocked_keep =
+            if pre_keep_locked { compute_gfs_keep_mask(self.list_snapshots(), policy, now_ns, false) } else { keep };
 
         for (i, &snap) in self.list_snapshots().iter().enumerate() {
-            if pre_keep_locked
-                && snap.is_locked(now_ns)
-                && !unlocked_keep.get(i).copied().unwrap_or(false)
-            {
+            if pre_keep_locked && snap.is_locked(now_ns) && !unlocked_keep.get(i).copied().unwrap_or(false) {
                 skipped_locked = skipped_locked.saturating_add(1);
             }
             if !keep.get(i).copied().unwrap_or(false) {
@@ -2108,11 +1968,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 reclaimed_total = reclaimed_total.saturating_add(reclaimed);
             }
         }
-        Ok(PruneReport {
-            snapshots_deleted: deleted,
-            skipped_locked,
-            reclaimed_blocks: reclaimed_total,
-        })
+        Ok(PruneReport { snapshots_deleted: deleted, skipped_locked, reclaimed_blocks: reclaimed_total })
     }
 
     // ------------------------------------------------------------------------
@@ -2135,32 +1991,21 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             return Err(TimeTravelError::InvalidArg { code: 10 });
         }
 
-        let (root_pba, root_hash, root_max_born, is_snapshot_target) =
-            if to_txg == self.superblock.txg {
-                (
-                    self.superblock.root_pba,
-                    self.superblock.root_blake3_64,
-                    self.superblock.root_max_born_txg,
-                    false,
-                )
-            } else {
-                let mut found = None;
-                for &snap in self.list_snapshots() {
-                    if snap.txg == to_txg {
-                        found = Some((
-                            snap.root_pba,
-                            snap.root_blake3_64,
-                            snap.root_max_born_txg,
-                            true,
-                        ));
-                        break;
-                    }
+        let (root_pba, root_hash, root_max_born, is_snapshot_target) = if to_txg == self.superblock.txg {
+            (self.superblock.root_pba, self.superblock.root_blake3_64, self.superblock.root_max_born_txg, false)
+        } else {
+            let mut found = None;
+            for &snap in self.list_snapshots() {
+                if snap.txg == to_txg {
+                    found = Some((snap.root_pba, snap.root_blake3_64, snap.root_max_born_txg, true));
+                    break;
                 }
-                let Some(target) = found else {
-                    return Err(TimeTravelError::SnapshotNotFound { snap_id: SnapId(to_txg) });
-                };
-                target
+            }
+            let Some(target) = found else {
+                return Err(TimeTravelError::SnapshotNotFound { snap_id: SnapId(to_txg) });
             };
+            target
+        };
 
         // If `from_txg == 0` or a rollback happened after `from_txg`, mark the delta as a full
         // replacement (`DELTA_FLAG_FULL_REPLACE`) so the replica clears stale post-restore blocks
@@ -2219,8 +2064,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                     continue;
                 }
                 self.driver.read_block(Lba(e3.physical_pba), &mut l2_blk)?;
-                let l2 =
-                    VerifiedRadixNode::decode_verified(2, e3.physical_pba, e3.blake3_64, &l2_blk)?;
+                let l2 = VerifiedRadixNode::decode_verified(2, e3.physical_pba, e3.blake3_64, &l2_blk)?;
 
                 for (i2, e2) in l2.entries.iter().enumerate() {
                     if e2.physical_pba == 0 {
@@ -2231,20 +2075,14 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                         continue;
                     }
                     self.driver.read_block(Lba(e2.physical_pba), &mut l1_blk)?;
-                    let l1 = VerifiedRadixNode::decode_verified(
-                        1,
-                        e2.physical_pba,
-                        e2.blake3_64,
-                        &l1_blk,
-                    )?;
+                    let l1 = VerifiedRadixNode::decode_verified(1, e2.physical_pba, e2.blake3_64, &l1_blk)?;
 
                     for (i1, e1) in l1.entries.iter().enumerate() {
                         if e1.born_txg <= effective_from_txg {
                             continue;
                         }
-                        let logical_lba = (i3.widen_to::<u64>() << 14)
-                            | (i2.widen_to::<u64>() << 7)
-                            | i1.widen_to::<u64>();
+                        let logical_lba =
+                            (i3.widen_to::<u64>() << 14) | (i2.widen_to::<u64>() << 7) | i1.widen_to::<u64>();
                         if logical_lba >= self.superblock.logical_blocks {
                             continue;
                         }
@@ -2257,12 +2095,8 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                             holes_exported = holes_exported.saturating_add(1);
                         } else {
                             self.driver.read_block(Lba(e1.physical_pba), &mut data_blk)?;
-                            let actual_data_hash = compute_data_block_hash(
-                                logical_lba,
-                                e1.physical_pba,
-                                e1.born_txg,
-                                &data_blk,
-                            );
+                            let actual_data_hash =
+                                compute_data_block_hash(logical_lba, e1.physical_pba, e1.born_txg, &data_blk);
                             if actual_data_hash != e1.blake3_64 {
                                 return Err(TimeTravelError::CorruptBlock {
                                     pba: e1.physical_pba,
@@ -2270,19 +2104,13 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                                     actual_hash: actual_data_hash,
                                 });
                             }
-                            let wire_data_hash =
-                                compute_delta_data_hash(logical_lba, e1.born_txg, &data_blk);
+                            let wire_data_hash = compute_delta_data_hash(logical_lba, e1.born_txg, &data_blk);
                             rec_hdr[0] = DELTA_TAG_DATA_BLOCK;
                             write_u64_le(&mut rec_hdr, 8, logical_lba);
                             write_u64_le(&mut rec_hdr, 16, e1.born_txg);
                             write_u64_le(&mut rec_hdr, 24, wire_data_hash);
                             emit_delta_chunk(sink, &mut hasher, &mut bytes_written, &rec_hdr)?;
-                            emit_delta_chunk(
-                                sink,
-                                &mut hasher,
-                                &mut bytes_written,
-                                data_blk.as_bytes(),
-                            )?;
+                            emit_delta_chunk(sink, &mut hasher, &mut bytes_written, data_blk.as_bytes())?;
                             blocks_exported = blocks_exported.saturating_add(1);
                         }
                     }
@@ -2341,8 +2169,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
 
         // Enforce monotonic backup cursor and base-txg continuity so stale or out-of-order
         // delta streams (including stale full-replace streams) can never regress a replica!
-        if self.superblock.last_backup_txg != 0 && verified.to_txg <= self.superblock.last_backup_txg
-        {
+        if self.superblock.last_backup_txg != 0 && verified.to_txg <= self.superblock.last_backup_txg {
             return Err(TimeTravelError::InvalidArg { code: 13 });
         }
         if !verified.full_replace && verified.from_txg != self.superblock.last_backup_txg {
@@ -2355,8 +2182,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         // For full-replacement deltas (initial sync or post-restore rollback), reset the live root
         // to empty and clear `last_backup_txg` first (CoW-preserving any replica snapshots!) so a
         // mid-replay crash never advertises the stale pre-replay cursor.
-        if verified.full_replace && (self.superblock.root_pba != 0 || self.superblock.last_backup_txg != 0)
-        {
+        if verified.full_replace && (self.superblock.root_pba != 0 || self.superblock.last_backup_txg != 0) {
             self.reset_live_root_to_empty()?;
         }
 
@@ -2459,10 +2285,8 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         let bm_pages = self.bitmap_pages_usize()?;
         let mut tx = TxAllocSet::new();
         let mut alloc_hint = self.alloc_hint;
-        let mut dead_appender = DeadListAppender::new(
-            self.superblock.active_dead_list_pba,
-            self.superblock.active_dead_list_blake3_64,
-        );
+        let mut dead_appender =
+            DeadListAppender::new(self.superblock.active_dead_list_pba, self.superblock.active_dead_list_blake3_64);
         {
             let mut alloc = AllocCtx {
                 bm_dir: &bm_dir.entries,
@@ -2512,18 +2336,13 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
     // ------------------------------------------------------------------------
 
     fn bitmap_pages_usize(&self) -> Result<usize, TimeTravelError> {
-        usize::try_from(self.superblock.bitmap_pages)
-            .map_err(|_| TimeTravelError::InvalidArg { code: 5 })
+        usize::try_from(self.superblock.bitmap_pages).map_err(|_| TimeTravelError::InvalidArg { code: 5 })
     }
 
     fn load_bitmap_dir(&self) -> Result<VerifiedBitmapDir, TimeTravelError> {
         let mut blk = Block4K::ZERO;
         self.driver.read_block(Lba(self.superblock.free_bitmap_pba), &mut blk)?;
-        VerifiedBitmapDir::decode_verified(
-            self.superblock.free_bitmap_pba,
-            self.superblock.free_bitmap_blake3_64,
-            &blk,
-        )
+        VerifiedBitmapDir::decode_verified(self.superblock.free_bitmap_pba, self.superblock.free_bitmap_blake3_64, &blk)
     }
 
     fn find_snapshot_idx(&self, snap_id: SnapId) -> Option<usize> {
@@ -2558,14 +2377,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             return Ok(born_txg <= self.latest_snap_txg());
         }
         for &snap in self.list_snapshots() {
-            if root_points_to(
-                &self.driver,
-                snap.root_pba,
-                snap.root_blake3_64,
-                logical_lba,
-                level,
-                pba,
-            )? {
+            if root_points_to(&self.driver, snap.root_pba, snap.root_blake3_64, logical_lba, level, pba)? {
                 return Ok(true);
             }
         }
@@ -2581,12 +2393,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         if entry.pba < 2 {
             return Ok(());
         }
-        let pinned = self.is_pinned_by_any_snapshot(
-            entry.pba,
-            entry.logical_lba,
-            entry.level,
-            entry.born_txg,
-        )?;
+        let pinned = self.is_pinned_by_any_snapshot(entry.pba, entry.logical_lba, entry.level, entry.born_txg)?;
         if pinned {
             match self.plant {
                 TimeTravelPlant::ReclaimReferencedBlock => {
@@ -2617,10 +2424,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 LogicalMutation::Write { lba, .. } | LogicalMutation::Trim { lba } => lba,
             };
             if lba.as_u64() >= self.superblock.logical_blocks {
-                return Err(TimeTravelError::OutOfBounds {
-                    lba: lba.as_u64(),
-                    limit: self.superblock.logical_blocks,
-                });
+                return Err(TimeTravelError::OutOfBounds { lba: lba.as_u64(), limit: self.superblock.logical_blocks });
             }
         }
 
@@ -2629,10 +2433,8 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         let bm_pages = self.bitmap_pages_usize()?;
         let mut tx = TxAllocSet::new();
         let mut alloc_hint = self.alloc_hint;
-        let mut dead_appender = DeadListAppender::new(
-            self.superblock.active_dead_list_pba,
-            self.superblock.active_dead_list_blake3_64,
-        );
+        let mut dead_appender =
+            DeadListAppender::new(self.superblock.active_dead_list_pba, self.superblock.active_dead_list_blake3_64);
 
         let mut cur_root_pba = self.superblock.root_pba;
         let mut cur_root_born = self.superblock.root_born_txg;
@@ -2667,8 +2469,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 let mut l3_entries = if cur_root_pba != 0 {
                     let mut blk = Block4K::ZERO;
                     self.driver.read_block(Lba(cur_root_pba), &mut blk)?;
-                    VerifiedRadixNode::decode_verified(3, cur_root_pba, cur_root_hash, &blk)?
-                        .entries
+                    VerifiedRadixNode::decode_verified(3, cur_root_pba, cur_root_hash, &blk)?.entries
                 } else {
                     [RadixEntry::EMPTY; RADIX_FANOUT]
                 };
@@ -2678,13 +2479,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 let mut l2_entries = if old_e3.physical_pba != 0 {
                     let mut blk = Block4K::ZERO;
                     self.driver.read_block(Lba(old_e3.physical_pba), &mut blk)?;
-                    VerifiedRadixNode::decode_verified(
-                        2,
-                        old_e3.physical_pba,
-                        old_e3.blake3_64,
-                        &blk,
-                    )?
-                    .entries
+                    VerifiedRadixNode::decode_verified(2, old_e3.physical_pba, old_e3.blake3_64, &blk)?.entries
                 } else {
                     [RadixEntry::EMPTY; RADIX_FANOUT]
                 };
@@ -2694,13 +2489,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 let mut l1_entries = if old_e2.physical_pba != 0 {
                     let mut blk = Block4K::ZERO;
                     self.driver.read_block(Lba(old_e2.physical_pba), &mut blk)?;
-                    VerifiedRadixNode::decode_verified(
-                        1,
-                        old_e2.physical_pba,
-                        old_e2.blake3_64,
-                        &blk,
-                    )?
-                    .entries
+                    VerifiedRadixNode::decode_verified(1, old_e2.physical_pba, old_e2.blake3_64, &blk)?.entries
                 } else {
                     [RadixEntry::EMPTY; RADIX_FANOUT]
                 };
@@ -2763,12 +2552,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                             }
                         }
                         // Tombstone records `born_txg = next_txg` so `export_delta` emits a hole!
-                        RadixEntry {
-                            physical_pba: 0,
-                            born_txg: next_txg,
-                            max_born_txg: next_txg,
-                            blake3_64: 0,
-                        }
+                        RadixEntry { physical_pba: 0, born_txg: next_txg, max_born_txg: next_txg, blake3_64: 0 }
                     }
                 };
                 if let Some(slot) = l1_entries.get_mut(i1) {
@@ -2801,8 +2585,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                     )?
                 };
                 let mut node_blk = Block4K::ZERO;
-                let new_l1_hash =
-                    VerifiedRadixNode::encode_into(&l1_entries, 1, new_l1_pba, &mut node_blk);
+                let new_l1_hash = VerifiedRadixNode::encode_into(&l1_entries, 1, new_l1_pba, &mut node_blk);
                 write_single_block(&mut self.driver, Lba(new_l1_pba), &node_blk)?;
                 let new_l1_max = VerifiedRadixNode::max_born_txg(&l1_entries);
                 if let Some(slot) = l2_entries.get_mut(i2) {
@@ -2839,8 +2622,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                         alloc.tx,
                     )?
                 };
-                let new_l2_hash =
-                    VerifiedRadixNode::encode_into(&l2_entries, 2, new_l2_pba, &mut node_blk);
+                let new_l2_hash = VerifiedRadixNode::encode_into(&l2_entries, 2, new_l2_pba, &mut node_blk);
                 write_single_block(&mut self.driver, Lba(new_l2_pba), &node_blk)?;
                 let new_l2_max = VerifiedRadixNode::max_born_txg(&l2_entries);
                 if let Some(slot) = l3_entries.get_mut(i3) {
@@ -2858,12 +2640,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 } else {
                     if cur_root_pba != 0 {
                         self.record_unlinked_block(
-                            DeadEntry {
-                                pba: cur_root_pba,
-                                logical_lba: 0,
-                                born_txg: cur_root_born,
-                                level: 3,
-                            },
+                            DeadEntry { pba: cur_root_pba, logical_lba: 0, born_txg: cur_root_born, level: 3 },
                             &mut alloc,
                             &mut dead_appender,
                         )?;
@@ -2877,8 +2654,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                         alloc.tx,
                     )?
                 };
-                let new_l3_hash =
-                    VerifiedRadixNode::encode_into(&l3_entries, 3, new_l3_pba, &mut node_blk);
+                let new_l3_hash = VerifiedRadixNode::encode_into(&l3_entries, 3, new_l3_pba, &mut node_blk);
                 write_single_block(&mut self.driver, Lba(new_l3_pba), &node_blk)?;
                 cur_root_pba = new_l3_pba;
                 cur_root_born = next_txg;
@@ -2979,15 +2755,8 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             }
             let child_lba = lba_prefix | (i.widen_to::<u64>() << shift);
             self.collect_unlinked_diff(
-                child_level,
-                child_lba,
-                old_c.physical_pba,
-                old_c.blake3_64,
-                old_c.born_txg,
-                new_c.physical_pba,
-                new_c.blake3_64,
-                alloc,
-                dead_appender,
+                child_level, child_lba, old_c.physical_pba, old_c.blake3_64, old_c.born_txg, new_c.physical_pba,
+                new_c.blake3_64, alloc, dead_appender,
             )?;
         }
         Ok(())
@@ -3016,16 +2785,10 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             let mut tx = TxAllocSet::new();
             let mut alloc_hint = self.alloc_hint;
 
-            let prev_txg = if del_idx > 0 {
-                self.snapshots.get(del_idx - 1).map_or(0, |s| s.txg)
-            } else {
-                0
-            };
+            let prev_txg = if del_idx > 0 { self.snapshots.get(del_idx - 1).map_or(0, |s| s.txg) } else { 0 };
             let has_succ_snap = del_idx + 1 < self.snap_count;
             let (succ_dead_pba, succ_dead_hash) = if has_succ_snap {
-                self.snapshots
-                    .get(del_idx + 1)
-                    .map_or((0, 0), |s| (s.dead_list_pba, s.dead_list_blake3_64))
+                self.snapshots.get(del_idx + 1).map_or((0, 0), |s| (s.dead_list_pba, s.dead_list_blake3_64))
             } else {
                 (self.superblock.active_dead_list_pba, self.superblock.active_dead_list_blake3_64)
             };
@@ -3266,12 +3029,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 &mut tx,
             )?;
             let mut snap_blk = Block4K::ZERO;
-            let snap_hash = VerifiedSnapTable::encode_into(
-                &next_snaps,
-                next_snap_count,
-                new_snap_pba,
-                &mut snap_blk,
-            );
+            let snap_hash = VerifiedSnapTable::encode_into(&next_snaps, next_snap_count, new_snap_pba, &mut snap_blk);
             write_single_block(&mut self.driver, Lba(new_snap_pba), &snap_blk)?;
             tx.push_free(self.superblock.snap_table_pba)?;
 
@@ -3295,8 +3053,8 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 |_, _| Ok(()),
             )?;
             let live_after = self.superblock.live_physical_blocks;
-            total_reclaimed = total_reclaimed
-                .saturating_add(live_before.saturating_sub(live_after).max(reclaimed_data_and_radix));
+            total_reclaimed =
+                total_reclaimed.saturating_add(live_before.saturating_sub(live_after).max(reclaimed_data_and_radix));
 
             if !more_chunks_needed {
                 return Ok(total_reclaimed);
@@ -3324,18 +3082,11 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             // Stop cleanly before exhausting `MAX_TX_FREES` (leaving headroom for 1 full dead-list
             // page of 127 entries + 1 page itself + BITMAP_FREE_RESERVE) so oversized dead-lists
             // drain across bounded commits!
-            if pages_walked > 0
-                && alloc.tx.free_len + BITMAP_FREE_RESERVE + DEAD_ENTRIES_PER_PAGE + 2
-                    >= MAX_TX_FREES
-            {
+            if pages_walked > 0 && alloc.tx.free_len + BITMAP_FREE_RESERVE + DEAD_ENTRIES_PER_PAGE + 2 >= MAX_TX_FREES {
                 return Ok((freed_count, cur_pba, cur_hash));
             }
             if pages_walked >= MAX_DEAD_LIST_PAGES {
-                return Err(TimeTravelError::CorruptBlock {
-                    pba: cur_pba,
-                    expected_hash: cur_hash,
-                    actual_hash: 0,
-                });
+                return Err(TimeTravelError::CorruptBlock { pba: cur_pba, expected_hash: cur_hash, actual_hash: 0 });
             }
             pages_walked += 1;
 
@@ -3396,12 +3147,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                     }
                     if snap_uses {
                         out_dead.push(&mut self.driver, alloc, entry)?;
-                    } else if is_pba_allocated_in_bitmap(
-                        &self.driver,
-                        alloc.bm_dir,
-                        alloc.bm_pages,
-                        entry.pba,
-                    )? {
+                    } else if is_pba_allocated_in_bitmap(&self.driver, alloc.bm_dir, alloc.bm_pages, entry.pba)? {
                         alloc.tx.push_free(entry.pba)?;
                         freed_count = freed_count.saturating_add(1);
                     }
@@ -3438,11 +3184,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
 
         while cur_pba != 0 {
             if pages_walked >= MAX_DEAD_LIST_PAGES {
-                return Err(TimeTravelError::CorruptBlock {
-                    pba: cur_pba,
-                    expected_hash: cur_hash,
-                    actual_hash: 0,
-                });
+                return Err(TimeTravelError::CorruptBlock { pba: cur_pba, expected_hash: cur_hash, actual_hash: 0 });
             }
             pages_walked += 1;
             self.driver.read_block(Lba(cur_pba), &mut blk)?;
@@ -3478,11 +3220,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
         pages_walked = 0;
         while cur_pba != 0 {
             if pages_walked >= MAX_DEAD_LIST_PAGES {
-                return Err(TimeTravelError::CorruptBlock {
-                    pba: cur_pba,
-                    expected_hash: cur_hash,
-                    actual_hash: 0,
-                });
+                return Err(TimeTravelError::CorruptBlock { pba: cur_pba, expected_hash: cur_hash, actual_hash: 0 });
             }
             pages_walked += 1;
             self.driver.read_block(Lba(cur_pba), &mut blk)?;
@@ -3567,8 +3305,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             &mut tx,
         )?;
         let mut snap_blk = Block4K::ZERO;
-        let snap_hash =
-            VerifiedSnapTable::encode_into(&next_snaps, next_snap_count, new_snap_pba, &mut snap_blk);
+        let snap_hash = VerifiedSnapTable::encode_into(&next_snaps, next_snap_count, new_snap_pba, &mut snap_blk);
         write_single_block(&mut self.driver, Lba(new_snap_pba), &snap_blk)?;
         tx.push_free(self.superblock.snap_table_pba)?;
 
@@ -3629,14 +3366,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
             if let Some(d) = dirty_shards.get_mut(shard_of(old_bm_dir_pba)) {
                 *d = true;
             }
-            let new_bm_dir_pba = alloc_free_pba(
-                &self.driver,
-                &bm_dir,
-                bm_pages,
-                physical_blocks,
-                alloc_hint,
-                tx,
-            )?;
+            let new_bm_dir_pba = alloc_free_pba(&self.driver, &bm_dir, bm_pages, physical_blocks, alloc_hint, tx)?;
             if let Some(d) = dirty_shards.get_mut(shard_of(new_bm_dir_pba)) {
                 *d = true;
             }
@@ -3649,14 +3379,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                     let is_dirty = dirty_shards.get(s).copied().unwrap_or(false);
                     let cur_new = new_leaf_pba.get(s).copied().unwrap_or(0);
                     if is_dirty && cur_new == 0 {
-                        let pba = alloc_free_pba(
-                            &self.driver,
-                            &bm_dir,
-                            bm_pages,
-                            physical_blocks,
-                            alloc_hint,
-                            tx,
-                        )?;
+                        let pba = alloc_free_pba(&self.driver, &bm_dir, bm_pages, physical_blocks, alloc_hint, tx)?;
                         if let Some(slot) = new_leaf_pba.get_mut(s) {
                             *slot = pba;
                         }
@@ -3714,12 +3437,7 @@ impl<D: BlockDriver> TimeTravelVolume<D> {
                 write_single_block(&mut self.driver, Lba(target_pba), &leaf_blk)?;
 
                 if let Some(dst) = bm_dir.get_mut(s) {
-                    *dst = BitmapDirEntry {
-                        pba: target_pba,
-                        born_txg: next_sb.txg,
-                        free_count,
-                        blake3_64: leaf_hash,
-                    };
+                    *dst = BitmapDirEntry { pba: target_pba, born_txg: next_sb.txg, free_count, blake3_64: leaf_hash };
                 }
             }
 
@@ -3898,14 +3616,7 @@ impl<D: BlockDriver> ReadOnlySnapshot<'_, D> {
 
     /// Reads and BLAKE3-verifies logical 4 KiB block `lba` as it existed at this snapshot.
     pub fn read_logical(&self, lba: Lba, dst: &mut Block4K) -> Result<(), TimeTravelError> {
-        read_logical_from_root(
-            self.driver,
-            self.logical_blocks,
-            self.meta.root_pba,
-            self.meta.root_blake3_64,
-            lba,
-            dst,
-        )
+        read_logical_from_root(self.driver, self.logical_blocks, self.meta.root_pba, self.meta.root_blake3_64, lba, dst)
     }
 }
 
@@ -4016,12 +3727,7 @@ pub struct SnapshotControl<'a, D> {
 
 impl<D: BlockDriver> SnapshotControl<'_, D> {
     #[inline]
-    pub fn checkpoint(
-        &mut self,
-        label: &[u8],
-        now_ns: u64,
-        extra_lock_ns: u64,
-    ) -> Result<SnapId, TimeTravelError> {
+    pub fn checkpoint(&mut self, label: &[u8], now_ns: u64, extra_lock_ns: u64) -> Result<SnapId, TimeTravelError> {
         self.vol.checkpoint(label, now_ns, extra_lock_ns)
     }
 
@@ -4053,29 +3759,17 @@ impl<D: BlockDriver> SnapshotControl<'_, D> {
     }
 
     #[inline]
-    pub fn delete_snapshot(
-        &mut self,
-        snap_id: SnapId,
-        now_ns: u64,
-    ) -> Result<PruneReport, TimeTravelError> {
+    pub fn delete_snapshot(&mut self, snap_id: SnapId, now_ns: u64) -> Result<PruneReport, TimeTravelError> {
         self.vol.delete_snapshot(snap_id, now_ns)
     }
 
     #[inline]
-    pub fn prune(
-        &mut self,
-        policy: RetentionPolicy,
-        now_ns: u64,
-    ) -> Result<PruneReport, TimeTravelError> {
+    pub fn prune(&mut self, policy: RetentionPolicy, now_ns: u64) -> Result<PruneReport, TimeTravelError> {
         self.vol.prune(policy, now_ns)
     }
 
     #[inline]
-    pub fn prune_unlocked(
-        &mut self,
-        policy: RetentionPolicy,
-        now_ns: u64,
-    ) -> Result<PruneReport, TimeTravelError> {
+    pub fn prune_unlocked(&mut self, policy: RetentionPolicy, now_ns: u64) -> Result<PruneReport, TimeTravelError> {
         self.vol.prune_unlocked(policy, now_ns)
     }
 
@@ -4108,10 +3802,7 @@ impl<D: BlockDriver> HostRetentionAdmin<'_, D> {
     }
 
     /// Persists the host-enforced automatic checkpoint interval (`0` disables auto-checkpoints).
-    pub fn set_auto_checkpoint_interval_ns(
-        &mut self,
-        interval_ns: u64,
-    ) -> Result<(), TimeTravelError> {
+    pub fn set_auto_checkpoint_interval_ns(&mut self, interval_ns: u64) -> Result<(), TimeTravelError> {
         self.vol.update_admin_superblock_fields(
             self.vol.superblock.retention_floor_ns,
             interval_ns,
@@ -4160,10 +3851,7 @@ impl<D: BlockDriver> HostRetentionAdmin<'_, D> {
     }
 
     /// Administratively unlocks and deletes `snap_id`, reclaiming its unreferenced blocks.
-    pub fn admin_force_delete_snapshot(
-        &mut self,
-        snap_id: SnapId,
-    ) -> Result<PruneReport, TimeTravelError> {
+    pub fn admin_force_delete_snapshot(&mut self, snap_id: SnapId) -> Result<PruneReport, TimeTravelError> {
         let Some(idx) = self.vol.find_snapshot_idx(snap_id) else {
             return Err(TimeTravelError::SnapshotNotFound { snap_id });
         };
@@ -4315,22 +4003,10 @@ fn link_dead_tail<D: BlockDriver>(
     } else {
         link_dead_tail(driver, alloc, page.next_pba, page.next_blake3_64, tail_pba, tail_hash)?
     };
-    let new_pba = alloc_free_pba(
-        driver,
-        alloc.bm_dir,
-        alloc.bm_pages,
-        alloc.physical_blocks,
-        alloc.alloc_hint,
-        alloc.tx,
-    )?;
-    let new_hash = VerifiedDeadListPage::encode_into(
-        new_next_pba,
-        new_next_hash,
-        &page.entries,
-        page.count,
-        new_pba,
-        &mut blk,
-    );
+    let new_pba =
+        alloc_free_pba(driver, alloc.bm_dir, alloc.bm_pages, alloc.physical_blocks, alloc.alloc_hint, alloc.tx)?;
+    let new_hash =
+        VerifiedDeadListPage::encode_into(new_next_pba, new_next_hash, &page.entries, page.count, new_pba, &mut blk);
     write_single_block(driver, Lba(new_pba), &blk)?;
     alloc.tx.push_free(head_pba)?;
     Ok((new_pba, new_hash))
@@ -4472,9 +4148,7 @@ fn bitmap_pages_for_physical(physical_blocks: u64) -> Result<u64, TimeTravelErro
     if physical_blocks < 4 + 1 + MIN_SPARE_BLOCKS {
         return Err(TimeTravelError::OutOfSpace);
     }
-    let pages = physical_blocks
-        .checked_add(BITS_PER_BITMAP_PAGE - 1)
-        .ok_or(TimeTravelError::InvalidArg { code: 6 })?
+    let pages = physical_blocks.checked_add(BITS_PER_BITMAP_PAGE - 1).ok_or(TimeTravelError::InvalidArg { code: 6 })?
         / BITS_PER_BITMAP_PAGE;
     if pages == 0 || pages > MAX_BITMAP_PAGES.widen_to::<u64>() {
         return Err(TimeTravelError::InvalidArg { code: 7 });
@@ -4556,11 +4230,7 @@ fn is_pba_allocated_in_bitmap<D: BlockDriver>(
     driver.read_block(Lba(entry.pba), &mut leaf)?;
     let hash = compute_bitmap_leaf_hash(shard, entry.pba, &leaf);
     if hash != entry.blake3_64 {
-        return Err(TimeTravelError::CorruptBlock {
-            pba: entry.pba,
-            expected_hash: entry.blake3_64,
-            actual_hash: hash,
-        });
+        return Err(TimeTravelError::CorruptBlock { pba: entry.pba, expected_hash: entry.blake3_64, actual_hash: hash });
     }
     Ok(leaf_bitmap_is_set(&leaf, pba))
 }
@@ -4629,13 +4299,7 @@ fn alloc_free_pba<D: BlockDriver>(
     Err(TimeTravelError::OutOfSpace)
 }
 
-fn scan_leaf_range(
-    leaf: &Block4K,
-    shard_base: u64,
-    start_bit: u64,
-    end_bit: u64,
-    tx: &TxAllocSet,
-) -> Option<u64> {
+fn scan_leaf_range(leaf: &Block4K, shard_base: u64, start_bit: u64, end_bit: u64, tx: &TxAllocSet) -> Option<u64> {
     let raw = leaf.as_bytes();
     let mut bit = start_bit;
     while bit < end_bit {
@@ -4657,11 +4321,7 @@ fn scan_leaf_range(
     None
 }
 
-fn write_single_block<D: BlockDriver>(
-    driver: &mut D,
-    lba: Lba,
-    blk: &Block4K,
-) -> Result<(), TimeTravelError> {
+fn write_single_block<D: BlockDriver>(driver: &mut D, lba: Lba, blk: &Block4K) -> Result<(), TimeTravelError> {
     let vol = BlockVol::<1>::grant_for_host();
     let mut batch = IoBatch::<1>::new();
     batch.writer().push_write(lba, 0).map_err(StorageError::from)?;
@@ -4755,10 +4415,7 @@ struct VerifiedDeltaStream {
     trailer_offset: usize,
 }
 
-fn verify_delta_stream(
-    stream: &[u8],
-    expected_logical_blocks: u64,
-) -> Result<VerifiedDeltaStream, TimeTravelError> {
+fn verify_delta_stream(stream: &[u8], expected_logical_blocks: u64) -> Result<VerifiedDeltaStream, TimeTravelError> {
     if stream.len() < DELTA_HEADER_BYTES + DELTA_TRAILER_BYTES {
         return Err(TimeTravelError::CorruptDelta { offset: 0 });
     }
@@ -4895,15 +4552,14 @@ mod tests {
     use blaze_sim::{Broken, Config, Point, Tape, check, controls};
 
     use super::{
-        BLOCK_SIZE, Block4K, BlockDriver, BlockVol, DeltaSink, HostAdminGrant, Lba,
-        MAX_BITMAP_PAGES, MAX_LOGICAL_BLOCKS, MAX_SNAPSHOTS, NANOS_PER_DAY, NANOS_PER_HOUR,
-        NANOS_PER_WEEK, RADIX_FANOUT, RetentionPolicy, SnapId, StorageError,
-        TimeTravelCommitPhase, TimeTravelError, TimeTravelPlant, TimeTravelVolume,
-        VerifiedBitmapDir, VerifiedDeadListPage, VerifiedRadixNode, compute_bitmap_leaf_hash,
+        BLOCK_SIZE, Block4K, BlockDriver, BlockVol, DeltaSink, HostAdminGrant, Lba, MAX_BITMAP_PAGES,
+        MAX_LOGICAL_BLOCKS, MAX_SNAPSHOTS, NANOS_PER_DAY, NANOS_PER_HOUR, NANOS_PER_WEEK, RADIX_FANOUT,
+        RetentionPolicy, SnapId, StorageError, TimeTravelCommitPhase, TimeTravelError, TimeTravelPlant,
+        TimeTravelVolume, VerifiedBitmapDir, VerifiedDeadListPage, VerifiedRadixNode, compute_bitmap_leaf_hash,
         leaf_bitmap_is_set,
     };
-    use blaze_block::{Blocks, SimBlockIo};
     use crate::{BlockIoDriver, CowKv, SimBlockVol};
+    use blaze_block::{Blocks, SimBlockIo};
 
     blaze_sim::trace_failures!();
 
@@ -4966,9 +4622,7 @@ mod tests {
                     .field("locked_until_ns", locked_until_ns)
                     .field("now_ns", now_ns)
                     .finish(),
-                TimeTravelError::InvalidArg { code } => {
-                    f.debug_struct("InvalidArg").field("code", code).finish()
-                }
+                TimeTravelError::InvalidArg { code } => f.debug_struct("InvalidArg").field("code", code).finish(),
                 TimeTravelError::CorruptDelta { offset } => {
                     f.debug_struct("CorruptDelta").field("offset", offset).finish()
                 }
@@ -5010,18 +4664,12 @@ mod tests {
     impl fmt::Display for TimeTravelBroken {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match *self {
-                Self::CrashRecoveryCorrupt => {
-                    f.write_str("crash recovery failed due to corrupt/torn metadata or root")
-                }
+                Self::CrashRecoveryCorrupt => f.write_str("crash recovery failed due to corrupt/torn metadata or root"),
                 Self::LiveStateDiverged { lba } => {
                     write!(f, "live logical block {lba} diverged from reference model")
                 }
                 Self::SnapshotCorrupted { snap_id, lba } => {
-                    write!(
-                        f,
-                        "snapshot {} logical block {lba} corrupted or failed BLAKE3 verification",
-                        snap_id.0
-                    )
+                    write!(f, "snapshot {} logical block {lba} corrupted or failed BLAKE3 verification", snap_id.0)
                 }
                 Self::WormLockViolated { snap_id } => {
                     write!(f, "WORM-locked snapshot {} was deleted before expiry", snap_id.0)
@@ -5083,32 +4731,21 @@ mod tests {
 
     impl VolumeModel {
         fn new(logical_blocks: usize) -> Self {
-            Self {
-                logical_blocks,
-                live: std::vec![Block4K::ZERO; logical_blocks],
-                snaps: Vec::new(),
-            }
+            Self { logical_blocks, live: std::vec![Block4K::ZERO; logical_blocks], snaps: Vec::new() }
         }
 
-        fn verify_live<D: BlockDriver>(
-            &self,
-            vol: &TimeTravelVolume<D>,
-        ) -> Result<(), Broken<TimeTravelBroken>> {
+        fn verify_live<D: BlockDriver>(&self, vol: &TimeTravelVolume<D>) -> Result<(), Broken<TimeTravelBroken>> {
             let mut got = Block4K::ZERO;
             for lba in 0..self.logical_blocks {
                 let lba_u64 = u64::try_from(lba).unwrap_or(0);
                 vol.read_logical(Lba(lba_u64), &mut got).map_err(|e| match e {
                     TimeTravelError::CorruptBlock { .. }
                     | TimeTravelError::TornSuperblock { .. }
-                    | TimeTravelError::NoValidSuperblock => {
-                        Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt)
-                    }
+                    | TimeTravelError::NoValidSuperblock => Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt),
                     other => Broken::Harness(std::format!("read_logical({lba}): {other:?}")),
                 })?;
                 if got != self.live[lba] {
-                    return Err(Broken::Oracle(TimeTravelBroken::LiveStateDiverged {
-                        lba: lba_u64,
-                    }));
+                    return Err(Broken::Oracle(TimeTravelBroken::LiveStateDiverged { lba: lba_u64 }));
                 }
             }
             Ok(())
@@ -5120,19 +4757,13 @@ mod tests {
         ) -> Result<(), Broken<TimeTravelBroken>> {
             let mut got = Block4K::ZERO;
             for (snap_id, _ts, _lock, expected_blocks) in &self.snaps {
-                let view = vol.open_at(*snap_id).map_err(|_| {
-                    Broken::Oracle(TimeTravelBroken::SnapshotCorrupted {
-                        snap_id: *snap_id,
-                        lba: 0,
-                    })
-                })?;
+                let view = vol
+                    .open_at(*snap_id)
+                    .map_err(|_| Broken::Oracle(TimeTravelBroken::SnapshotCorrupted { snap_id: *snap_id, lba: 0 }))?;
                 for lba in 0..self.logical_blocks {
                     let lba_u64 = u64::try_from(lba).unwrap_or(0);
                     view.read_logical(Lba(lba_u64), &mut got).map_err(|_| {
-                        Broken::Oracle(TimeTravelBroken::SnapshotCorrupted {
-                            snap_id: *snap_id,
-                            lba: lba_u64,
-                        })
+                        Broken::Oracle(TimeTravelBroken::SnapshotCorrupted { snap_id: *snap_id, lba: lba_u64 })
                     })?;
                     if got != expected_blocks[lba] {
                         return Err(Broken::Oracle(TimeTravelBroken::SnapshotCorrupted {
@@ -5164,12 +4795,8 @@ mod tests {
         driver
             .read_block(Lba(sb.free_bitmap_pba), &mut blk)
             .map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
-        let bm_dir = VerifiedBitmapDir::decode_verified(
-            sb.free_bitmap_pba,
-            sb.free_bitmap_blake3_64,
-            &blk,
-        )
-        .map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
+        let bm_dir = VerifiedBitmapDir::decode_verified(sb.free_bitmap_pba, sb.free_bitmap_blake3_64, &blk)
+            .map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
         let bm_pages = usize::try_from(sb.bitmap_pages).unwrap_or(0);
         for s in 0..bm_pages {
             mark_pba(&mut reachable, bm_dir.entries[s].pba);
@@ -5239,9 +4866,7 @@ mod tests {
                 return Err(Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt));
             }
             mark_pba(reachable, pba);
-            driver
-                .read_block(Lba(pba), &mut blk)
-                .map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
+            driver.read_block(Lba(pba), &mut blk).map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
             let page = VerifiedDeadListPage::decode_verified(pba, hash, &blk)
                 .map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
             pba = page.next_pba;
@@ -5265,9 +4890,7 @@ mod tests {
             return Ok(());
         }
         let mut blk = Block4K::ZERO;
-        driver
-            .read_block(Lba(pba), &mut blk)
-            .map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
+        driver.read_block(Lba(pba), &mut blk).map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
         let node = VerifiedRadixNode::decode_verified(level, pba, hash, &blk)
             .map_err(|_| Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt))?;
         for i in 0..RADIX_FANOUT {
@@ -5286,10 +4909,7 @@ mod tests {
     /// Core Rule-43 DST driver exercising hostile tiny caps, writes, mid-commit power cuts,
     /// rogue agent wipes + non-destructive restore, WORM lock rejection, GFS pruning, and delta
     /// round-trip replication.
-    fn run_time_travel_dst(
-        tape: &Tape,
-        plant: TimeTravelPlant,
-    ) -> Result<(), Broken<TimeTravelBroken>> {
+    fn run_time_travel_dst(tape: &Tape, plant: TimeTravelPlant) -> Result<(), Broken<TimeTravelBroken>> {
         // Hostile tiny logical capacity (2..=6 logical blocks) over tight 96-block physical vol!
         let logical_blocks = tape.tiny_cap(2usize, 6usize, "logical blocks");
         let logical_u64 = u64::try_from(logical_blocks).unwrap_or(2);
@@ -5384,25 +5004,19 @@ mod tests {
                         match target_phase {
                             TimeTravelCommitPhase::DataWritten => {
                                 if !matches_prev {
-                                    return Err(Broken::Oracle(
-                                        TimeTravelBroken::CrashRecoveryCorrupt,
-                                    ));
+                                    return Err(Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt));
                                 }
                             }
                             TimeTravelCommitPhase::SuperblockWritten => {
                                 if matches_next {
                                     model = next_model;
                                 } else if !matches_prev {
-                                    return Err(Broken::Oracle(
-                                        TimeTravelBroken::CrashRecoveryCorrupt,
-                                    ));
+                                    return Err(Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt));
                                 }
                             }
                             TimeTravelCommitPhase::SuperblockSynced => {
                                 if !matches_next {
-                                    return Err(Broken::Oracle(
-                                        TimeTravelBroken::CrashRecoveryCorrupt,
-                                    ));
+                                    return Err(Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt));
                                 }
                                 model = next_model;
                             }
@@ -5432,14 +5046,10 @@ mod tests {
                                     tape.reach(TimeTravelPoint::RetentionLockRejected);
                                 }
                                 Ok(_) => {
-                                    return Err(Broken::Oracle(
-                                        TimeTravelBroken::WormLockViolated { snap_id },
-                                    ));
+                                    return Err(Broken::Oracle(TimeTravelBroken::WormLockViolated { snap_id }));
                                 }
                                 Err(e) => {
-                                    return Err(Broken::Harness(std::format!(
-                                        "hostile prune err: {e:?}"
-                                    )));
+                                    return Err(Broken::Harness(std::format!("hostile prune err: {e:?}")));
                                 }
                             }
                         }
@@ -5453,12 +5063,10 @@ mod tests {
 
                         // Verify historical snapshot via open_at AND open_at_time!
                         model.verify_all_snapshots(&vol)?;
-                        let _ = vol.snapshot_control().open_at_time(snap_ts).map_err(|_| {
-                            Broken::Oracle(TimeTravelBroken::SnapshotCorrupted {
-                                snap_id,
-                                lba: 0,
-                            })
-                        })?;
+                        let _ = vol
+                            .snapshot_control()
+                            .open_at_time(snap_ts)
+                            .map_err(|_| Broken::Oracle(TimeTravelBroken::SnapshotCorrupted { snap_id, lba: 0 }))?;
 
                         // Non-destructive O(1) restore back to `snap_id`!
                         if vol.snapshot_control().restore(snap_id, clock_ns).is_ok() {
@@ -5484,13 +5092,10 @@ mod tests {
                             tape.reach(TimeTravelPoint::GfsPruneReclaimed);
                         }
                         // Sync model's surviving snapshot list with volume's surviving IDs.
-                        let surviving: Vec<SnapId> =
-                            vol.list_snapshots().iter().map(|s| s.id).collect();
+                        let surviving: Vec<SnapId> = vol.list_snapshots().iter().map(|s| s.id).collect();
                         for (id, _ts, lock_until, _) in &model.snaps {
                             if clock_ns < *lock_until && !surviving.contains(id) {
-                                return Err(Broken::Oracle(TimeTravelBroken::WormLockViolated {
-                                    snap_id: *id,
-                                }));
+                                return Err(Broken::Oracle(TimeTravelBroken::WormLockViolated { snap_id: *id }));
                             }
                         }
                         model.snaps.retain(|(id, _, _, _)| surviving.contains(id));
@@ -5509,15 +5114,10 @@ mod tests {
         // End-of-case incremental delta backup -> fresh replica byte-for-byte identity check!
         let mut sink = VecDeltaSink(Vec::new());
         let to_txg = vol.txg();
-        let summary = vol
-            .snapshot_control()
-            .export_delta(0, to_txg, &mut sink)
-            .map_err(|e| match e {
-                TimeTravelError::CorruptBlock { .. } => {
-                    Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt)
-                }
-                other => Broken::Harness(std::format!("export_delta: {other:?}")),
-            })?;
+        let summary = vol.snapshot_control().export_delta(0, to_txg, &mut sink).map_err(|e| match e {
+            TimeTravelError::CorruptBlock { .. } => Broken::Oracle(TimeTravelBroken::CrashRecoveryCorrupt),
+            other => Broken::Harness(std::format!("export_delta: {other:?}")),
+        })?;
         assert!(summary.bytes_written == sink.0.len());
 
         let replica_sim = SimBlockVol::<112, 32>::new();
@@ -5534,9 +5134,7 @@ mod tests {
                 .read_logical(Lba(lba_u64), &mut rep_blk)
                 .map_err(|_| Broken::Oracle(TimeTravelBroken::DeltaReplicaDiverged { lba: lba_u64 }))?;
             if src_blk != rep_blk {
-                return Err(Broken::Oracle(TimeTravelBroken::DeltaReplicaDiverged {
-                    lba: lba_u64,
-                }));
+                return Err(Broken::Oracle(TimeTravelBroken::DeltaReplicaDiverged { lba: lba_u64 }));
             }
         }
         tape.reach(TimeTravelPoint::DeltaRoundTrip);
@@ -5583,10 +5181,7 @@ mod tests {
 
         // O(1) checkpoint before destructive mutation.
         let t1 = NANOS_PER_DAY;
-        let snap1 = ttv
-            .snapshot_control()
-            .checkpoint(b"pre-migration", t1, NANOS_PER_HOUR)
-            .expect("checkpoint v1");
+        let snap1 = ttv.snapshot_control().checkpoint(b"pre-migration", t1, NANOS_PER_HOUR).expect("checkpoint v1");
 
         // Mutate & delete keys on live volume.
         kv.put(b"account:alice", b"balance=0").expect("wipe alice");
@@ -5602,27 +5197,15 @@ mod tests {
             let ctrl = ttv.snapshot_control();
             let ro_view = ctrl.open_at(snap1).expect("open_at snap1");
             let hist_kv = CowKv::recover(&ro_view).expect("recover historical CowKv from snapshot");
-            assert_eq!(
-                hist_kv.get(&ro_view, b"account:alice").expect("hist alice").as_slice(),
-                b"balance=1000"
-            );
-            assert_eq!(
-                hist_kv.get(&ro_view, b"account:bob").expect("hist bob").as_slice(),
-                b"balance=500"
-            );
+            assert_eq!(hist_kv.get(&ro_view, b"account:alice").expect("hist alice").as_slice(), b"balance=1000");
+            assert_eq!(hist_kv.get(&ro_view, b"account:bob").expect("hist bob").as_slice(), b"balance=500");
         }
 
         // Non-destructive O(1) restore brings live CowKv back to `snap1`!
         let _ = ttv.snapshot_control().restore(snap1, t1 + 1000).expect("restore snap1");
         let restored_kv = CowKv::recover(&ttv).expect("recover restored CowKv");
-        assert_eq!(
-            restored_kv.get(&ttv, b"account:alice").expect("restored alice").as_slice(),
-            b"balance=1000"
-        );
-        assert_eq!(
-            restored_kv.get(&ttv, b"account:bob").expect("restored bob").as_slice(),
-            b"balance=500"
-        );
+        assert_eq!(restored_kv.get(&ttv, b"account:alice").expect("restored alice").as_slice(), b"balance=1000");
+        assert_eq!(restored_kv.get(&ttv, b"account:bob").expect("restored bob").as_slice(), b"balance=500");
         verify_exact_bitmap_accounting(&ttv).expect("exact bitmap accounting");
     }
 
@@ -5648,14 +5231,9 @@ mod tests {
         ttv.write_block(Lba(16_384), &updated).expect("update single far lba");
 
         let mut delta = VecDeltaSink(Vec::new());
-        let summary = ttv
-            .export_delta(txg_after_initial, ttv.txg(), &mut delta)
-            .expect("incremental delta");
+        let summary = ttv.export_delta(txg_after_initial, ttv.txg(), &mut delta).expect("incremental delta");
         assert_eq!(summary.blocks_exported, 1, "delta must export ONLY the 1 changed block");
-        assert!(
-            summary.subtrees_skipped > 0,
-            "O(changed blocks) delta walk must skip unchanged Radix-128 subtrees"
-        );
+        assert!(summary.subtrees_skipped > 0, "O(changed blocks) delta walk must skip unchanged Radix-128 subtrees");
 
         // Verify full delta stream replay onto a fresh 8 GiB sparse replica over `BlockIoDriver`.
         let mut full_delta = VecDeltaSink(Vec::new());
@@ -5664,18 +5242,14 @@ mod tests {
 
         let rep_io = SimBlockIo::new_4k(Blocks(128), 888, System).expect("rep_io");
         let rep_drv = BlockIoDriver::from_ext(rep_io);
-        let mut replica =
-            TimeTravelVolume::format(rep_drv, MAX_LOGICAL_BLOCKS).expect("format replica");
+        let mut replica = TimeTravelVolume::format(rep_drv, MAX_LOGICAL_BLOCKS).expect("format replica");
         let apply_rep = replica.apply_delta(&full_delta.0).expect("apply full delta");
         assert_eq!(apply_rep.blocks_applied, 5);
 
         // Tampering with 1 byte of the delta stream MUST be refused with CorruptDelta!
         let mut bad_stream = full_delta.0.clone();
         bad_stream[DELTA_HEADER_BYTES_FOR_TEST] ^= 0xFF;
-        assert!(matches!(
-            replica.apply_delta(&bad_stream),
-            Err(TimeTravelError::CorruptDelta { .. })
-        ));
+        assert!(matches!(replica.apply_delta(&bad_stream), Err(TimeTravelError::CorruptDelta { .. })));
 
         let mut got = Block4K::ZERO;
         for &lba in &far_lbas {
@@ -5690,14 +5264,8 @@ mod tests {
         assert!(got == Block4K::ZERO, "sparse hole must read as all zeros");
 
         // Stale / replayed delta streams (incremental or full-replace) MUST be rejected loudly!
-        assert!(matches!(
-            replica.apply_delta(&delta.0),
-            Err(TimeTravelError::InvalidArg { code: 13 })
-        ));
-        assert!(matches!(
-            replica.apply_delta(&full_delta.0),
-            Err(TimeTravelError::InvalidArg { code: 13 })
-        ));
+        assert!(matches!(replica.apply_delta(&delta.0), Err(TimeTravelError::InvalidArg { code: 13 })));
+        assert!(matches!(replica.apply_delta(&full_delta.0), Err(TimeTravelError::InvalidArg { code: 13 })));
 
         // Prove post-restore delta clears stale blocks written AFTER the restore snapshot!
         let pre_extra_snap = ttv.checkpoint(b"8gib-snap", NANOS_PER_DAY, 0).expect("snap");
@@ -5708,9 +5276,7 @@ mod tests {
 
         // Sync replica up to include `extra_lba`.
         let mut inc_delta = VecDeltaSink(Vec::new());
-        let _ = ttv
-            .export_delta(full_sum.to_txg, ttv.txg(), &mut inc_delta)
-            .expect("export inc with extra");
+        let _ = ttv.export_delta(full_sum.to_txg, ttv.txg(), &mut inc_delta).expect("export inc with extra");
         let _ = replica.apply_delta(&inc_delta.0).expect("apply inc with extra");
         replica.read_logical(extra_lba, &mut got).expect("read extra on replica");
         assert!(got == extra_blk, "replica must have extra block before restore");
@@ -5719,9 +5285,8 @@ mod tests {
         // the already-populated replica: `extra_lba` MUST revert to zero!
         let _ = ttv.restore(pre_extra_snap, NANOS_PER_DAY + 1000).expect("restore");
         let mut post_restore_delta = VecDeltaSink(Vec::new());
-        let _ = ttv
-            .export_delta(txg_before_extra, ttv.txg(), &mut post_restore_delta)
-            .expect("export post-restore delta");
+        let _ =
+            ttv.export_delta(txg_before_extra, ttv.txg(), &mut post_restore_delta).expect("export post-restore delta");
         let _ = replica.apply_delta(&post_restore_delta.0).expect("apply post-restore delta");
         replica.read_logical(extra_lba, &mut got).expect("read extra after restore delta");
         assert!(got == Block4K::ZERO, "stale post-restore block must be zeroed on replica");
@@ -5732,10 +5297,7 @@ mod tests {
         write_batch.writer().push_write(Lba(0), 0).expect("push");
         let mut slots = [Block4K::ZERO; 1];
         let vcap = BlockVol::<1>::grant_for_host();
-        assert!(matches!(
-            ro.execute_batch(vcap.submit_batch(&write_batch), &mut slots),
-            Err(StorageError::ReadOnly)
-        ));
+        assert!(matches!(ro.execute_batch(vcap.submit_batch(&write_batch), &mut slots), Err(StorageError::ReadOnly)));
         assert_eq!(ro.execute_trim(vcap.trim(Lba(0), 1)), Err(StorageError::ReadOnly));
 
         verify_exact_bitmap_accounting(&ttv).expect("exact bitmap accounting src");
@@ -5761,10 +5323,10 @@ mod tests {
         let base_t = NANOS_PER_WEEK * 2;
         let timestamps = [
             base_t,
-            base_t + 10 * 60 * 1_000_000_000, // +10 min (same hour bucket as 0)
-            base_t + NANOS_PER_HOUR,           // +1 hour
-            base_t + NANOS_PER_HOUR * 2,       // +2 hours
-            base_t + NANOS_PER_DAY,            // +1 day
+            base_t + 10 * 60 * 1_000_000_000,        // +10 min (same hour bucket as 0)
+            base_t + NANOS_PER_HOUR,                 // +1 hour
+            base_t + NANOS_PER_HOUR * 2,             // +2 hours
+            base_t + NANOS_PER_DAY,                  // +1 day
             base_t + NANOS_PER_DAY + NANOS_PER_HOUR, // +1 day 1 hour
         ];
         let mut ids = Vec::new();
@@ -5797,10 +5359,7 @@ mod tests {
 
         // Safe `prune_unlocked` skips locked snapshots and only prunes expired unlocked ones.
         let live_before_prune = vol.live_physical_blocks();
-        let safe_rep = vol
-            .snapshot_control()
-            .prune_unlocked(strict_wipe, mid_now)
-            .expect("prune_unlocked");
+        let safe_rep = vol.snapshot_control().prune_unlocked(strict_wipe, mid_now).expect("prune_unlocked");
         assert!(safe_rep.skipped_locked > 0, "locked snapshots must be skipped, never deleted");
 
         // Test real GFS exponential bucket selection once WORM locks expire:
@@ -5838,18 +5397,13 @@ mod tests {
 
         // Host admin can trigger auto-checkpoint.
         let later = gfs_now + NANOS_PER_DAY * 2;
-        let auto_snap = vol
-            .host_admin(grant)
-            .maybe_auto_checkpoint(later)
-            .expect("auto checkpoint");
+        let auto_snap = vol.host_admin(grant).maybe_auto_checkpoint(later).expect("auto checkpoint");
         assert!(auto_snap.is_some());
 
         // Pruning everything reclaims all historical blocks cleanly.
         let far_future = later + NANOS_PER_DAY * 10;
-        let final_rep = vol
-            .snapshot_control()
-            .prune(strict_wipe, far_future)
-            .expect("prune expired unlocked snapshots");
+        let final_rep =
+            vol.snapshot_control().prune(strict_wipe, far_future).expect("prune expired unlocked snapshots");
         assert!(final_rep.snapshots_deleted > 0);
         assert_eq!(vol.list_snapshots().len(), 0);
         assert!(

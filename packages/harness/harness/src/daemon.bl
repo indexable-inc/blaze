@@ -3,7 +3,6 @@
 //! socket API plus the web UI. Survives client exit like a tmux server. A driver (tasks, PTYs, std fs and
 //! threads); the terminal and query filter it runs are cores (harness-vt, [`crate::queries`]).
 use crate::err::{Context, Error, Result, panic_text};
-use blaze_own::{DropWith, LinearGuard, cap};
 use crate::frame_io;
 use crate::json::{self, J};
 use crate::proto::{self, Body, Down, H, List, Reply, Request as Req, SessionInfo, Up, Value};
@@ -11,18 +10,22 @@ use crate::runs::now_ms;
 use crate::sync::Mutex;
 use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
 use blaze_data::value;
-use harness_proto::frame::{T_CBOR, T_DATA};
+use blaze_own::{DropWith, LinearGuard, cap};
 use blaze_sys::WindowSize;
-use std::os::unix::process::ExitStatusExt;
+use blaze_tasks::net::{UnixListener, UnixStream};
+use blaze_tasks::scope::wait;
+use blaze_tasks::sync::broadcast;
+use blaze_tasks::{
+    Turn,
+    Winner::{First, Second},
+};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use harness_proto::frame::{T_CBOR, T_DATA};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::os::unix::process::ExitStatusExt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use blaze_tasks::scope::wait;
-use blaze_tasks::net::{UnixListener, UnixStream};
-use blaze_tasks::sync::broadcast;
-use blaze_tasks::{Turn, Winner::{First, Second}};
 
 // Serialize process setup, never a child wait.
 pub(crate) static PTY_EXEC: Mutex<()> = Mutex::new(());
@@ -38,9 +41,9 @@ impl SignalTarget {
     pub(crate) fn send(self, signal: i32) -> std::io::Result<()> {
         // kill(0, ...) targets our group and kill(-1, ...) broadcasts.
         let checked_pid = |pid: u32| {
-            i32::try_from(pid).map_err(|e| std::io::Error::new(
-                std::io::ErrorKind::InvalidInput, format!("invalid signal target {pid}: {e}"),
-            ))
+            i32::try_from(pid).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid signal target {pid}: {e}"))
+            })
         };
         let target = match self {
             Self::Process(0) | Self::Group(0 | 1) => {
@@ -139,7 +142,8 @@ struct Look {
 
 impl Look {
     fn new(heap: &'static blaze_own::Heap) -> Result<Look> {
-        let live = harness_ghostty_config::Live::new(heap.alloc()).map_err(|e| Error::msg(blaze_text::Shown(&e).to_string()))?;
+        let live =
+            harness_ghostty_config::Live::new(heap.alloc()).map_err(|e| Error::msg(blaze_text::Shown(&e).to_string()))?;
         Ok(Look { live, appearance: harness_ghostty_config::Appearance::from_env(), given: None })
     }
 
@@ -253,17 +257,42 @@ impl crate::ui_feed::Sink for FeedSink {
 impl Session {
     /// A chat session around `chat`, its agent not running yet (a new chat starts it next; a restored one when resumed).
     fn chat(
-        id: u64, kind: &str, name: Option<String>, label: Option<String>, parent: Option<u64>, cwd: String, argv: Vec<String>,
-        created_ms: u64, chat: Arc<chat::Chat>, ended: Option<(&'static str, u64)>, exit: Option<i32>,
+        id: u64,
+        kind: &str,
+        name: Option<String>,
+        label: Option<String>,
+        parent: Option<u64>,
+        cwd: String,
+        argv: Vec<String>,
+        created_ms: u64,
+        chat: Arc<chat::Chat>,
+        ended: Option<(&'static str, u64)>,
+        exit: Option<i32>,
         heap: &'static blaze_own::Heap,
     ) -> Result<Self> {
         let (tx, _) = broadcast::channel(16384);
         Ok(Self {
-            id, kind: kind.into(), name, label: Mutex::new(label), parent, cwd, argv, created_ms, pid: Mutex::new(None),
-            term: Mutex::new(new_term(80, 24, 0, heap)?), heap,
-            writer: Mutex::new(Box::new(NoAgent)), master: Mutex::new(None),
-            tx, exit: Mutex::new(exit), ended: Mutex::new(ended), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
-            last_out: AtomicU64::new(0), busy: AtomicBool::new(chat.busy.load(Ordering::Relaxed)), chat: Some(chat),
+            id,
+            kind: kind.into(),
+            name,
+            label: Mutex::new(label),
+            parent,
+            cwd,
+            argv,
+            created_ms,
+            pid: Mutex::new(None),
+            term: Mutex::new(new_term(80, 24, 0, heap)?),
+            heap,
+            writer: Mutex::new(Box::new(NoAgent)),
+            master: Mutex::new(None),
+            tx,
+            exit: Mutex::new(exit),
+            ended: Mutex::new(ended),
+            killed: AtomicBool::new(false),
+            attached: AtomicUsize::new(0),
+            last_out: AtomicU64::new(0),
+            busy: AtomicBool::new(chat.busy.load(Ordering::Relaxed)),
+            chat: Some(chat),
             resuming: Mutex::new(()),
         })
     }
@@ -389,7 +418,11 @@ impl Session {
 
     /// No output for [`BUSY_MS`]: not busy any more (a change when it was).
     fn settle(&self, now: u64) {
-        if self.chat.is_none() && self.busy.load(Ordering::Relaxed) && now.saturating_sub(self.last_out.load(Ordering::Relaxed)) >= BUSY_MS && self.busy.swap(false, Ordering::Relaxed) {
+        if self.chat.is_none()
+            && self.busy.load(Ordering::Relaxed)
+            && now.saturating_sub(self.last_out.load(Ordering::Relaxed)) >= BUSY_MS
+            && self.busy.swap(false, Ordering::Relaxed)
+        {
             changed();
         }
     }
@@ -414,7 +447,9 @@ impl Session {
     /// Switch a chat session's model and/or effort for its turns from here on ([`chat::Chat::choose`]): recorded, and asked
     /// of its agent when it runs (else its resume starts with it).
     pub fn chat_choose(&self, model: Option<&str>, effort: Option<&str>) -> Result<()> {
-        let c = self.chat.as_ref().ok_or_else(|| Error::msg(format!("session {} is not a chat session, so it has no model to set", self.id)))?;
+        let c = self.chat.as_ref().ok_or_else(|| {
+            Error::msg(format!("session {} is not a chat session, so it has no model to set", self.id))
+        })?;
         // An ended chat only records the choice (nothing runs to tell); its resume starts the agent with it.
         let live = self.ended.lock().is_none();
         let lines = c.choose(&self.kind, model, effort, live, &self.tx)?;
@@ -454,7 +489,8 @@ impl Session {
     pub fn kill(&self) {
         let target = self.pid.lock();
         let Some(pid) = *target else { return };
-        let signal = if self.chat.is_some() { blaze_sys::posix::signal::SIGTERM } else { blaze_sys::posix::signal::SIGHUP };
+        let signal =
+            if self.chat.is_some() { blaze_sys::posix::signal::SIGTERM } else { blaze_sys::posix::signal::SIGHUP };
         match SignalTarget::Process(pid).send(signal) {
             Ok(()) => self.killed.store(true, Ordering::Relaxed),
             Err(e) => eprintln!("session {}: stopping child: {e}", self.id),
@@ -491,12 +527,19 @@ impl Daemon {
         }
         let row = db::session(id, self.heap.shared()).ok_or_else(|| Error::msg(format!("no session {id}")))?;
         if row.mode != "chat" {
-            return Err(Error::msg(format!("no session {id}: it ended before this daemon started, and only a chat can be opened again")));
+            return Err(Error::msg(format!(
+                "no session {id}: it ended before this daemon started, and only a chat can be opened again"
+            )));
         }
         // A new chat has an index row before its waiter and reader are ready.
         // Restoring that row would open a second writer on the same log.
         if row.status.as_deref() == Some("running") {
-            return self.sessions.lock().get(&id).cloned().ok_or_else(|| Error::msg(format!("chat {id} is still starting")));
+            return self
+                .sessions
+                .lock()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| Error::msg(format!("chat {id} is still starting")));
         }
         let s = Arc::new(Self::restore_chat(id, &row, self.heap)?);
         Ok(self.sessions.lock().entry(id).or_insert(s).clone())
@@ -515,9 +558,18 @@ impl Daemon {
         };
         let ended = row.ended_ms.or(row.created_ms).unwrap_or(0);
         Session::chat(
-            id, &row.kind, row.name.as_deref().map(str::to_owned), row.label.as_deref().map(str::to_owned), row.parent,
-            row.cwd.as_deref().unwrap_or("/").to_owned(), proto::owned_all(row.argv.as_slice()), row.created_ms.unwrap_or(0),
-            Arc::new(c), Some((status, ended)), row.exit.map(i32::try_from).transpose().context("invalid session exit code")?, heap,
+            id,
+            &row.kind,
+            row.name.as_deref().map(str::to_owned),
+            row.label.as_deref().map(str::to_owned),
+            row.parent,
+            row.cwd.as_deref().unwrap_or("/").to_owned(),
+            proto::owned_all(row.argv.as_slice()),
+            row.created_ms.unwrap_or(0),
+            Arc::new(c),
+            Some((status, ended)),
+            row.exit.map(i32::try_from).transpose().context("invalid session exit code")?,
+            heap,
         )
     }
 
@@ -533,15 +585,29 @@ impl Daemon {
     }
 
     pub fn spawn(
-        self: &Arc<Self>, kind: &str, args: &[String], parent: Option<u64>, cwd: Option<String>, prompt: Option<&str>,
-        cols: u16, rows: u16,
+        self: &Arc<Self>,
+        kind: &str,
+        args: &[String],
+        parent: Option<u64>,
+        cwd: Option<String>,
+        prompt: Option<&str>,
+        cols: u16,
+        rows: u16,
     ) -> Result<u64> {
         self.spawn_named(kind, args, parent, cwd, prompt, None, &BTreeMap::new(), cols, rows)
     }
 
     pub fn spawn_named(
-        self: &Arc<Self>, kind: &str, args: &[String], parent: Option<u64>, cwd: Option<String>, prompt: Option<&str>,
-        name: Option<String>, env: &BTreeMap<String, String>, cols: u16, rows: u16,
+        self: &Arc<Self>,
+        kind: &str,
+        args: &[String],
+        parent: Option<u64>,
+        cwd: Option<String>,
+        prompt: Option<&str>,
+        name: Option<String>,
+        env: &BTreeMap<String, String>,
+        cols: u16,
+        rows: u16,
     ) -> Result<u64> {
         self.spawn_full(kind, args, parent, cwd, prompt, name, env, cols, rows, None)
     }
@@ -549,8 +615,16 @@ impl Daemon {
     /// [`Self::spawn_named`], a Codex chat starting on `codex_choice` (its model and effort, on its thread/start and every
     /// turn; recorded as the chat's choice, so a resume keeps them).
     pub fn spawn_full(
-        self: &Arc<Self>, kind: &str, args: &[String], parent: Option<u64>, cwd: Option<String>, prompt: Option<&str>,
-        name: Option<String>, env: &BTreeMap<String, String>, cols: u16, rows: u16,
+        self: &Arc<Self>,
+        kind: &str,
+        args: &[String],
+        parent: Option<u64>,
+        cwd: Option<String>,
+        prompt: Option<&str>,
+        name: Option<String>,
+        env: &BTreeMap<String, String>,
+        cols: u16,
+        rows: u16,
         codex_choice: Option<(Option<String>, Option<String>)>,
     ) -> Result<u64> {
         if let Some(n) = &name {
@@ -575,14 +649,24 @@ impl Daemon {
             // What the person asked for (a model, flags): a resume launches with them again.
             json::set(&mut meta, "user_args", &args, a);
         }
-        let resumes = args.iter().any(|a| matches!(a.as_str(), "-r" | "--resume" | "-c" | "--continue" | "--session-id"));
+        let resumes =
+            args.iter().any(|a| matches!(a.as_str(), "-r" | "--resume" | "-c" | "--continue" | "--session-id"));
         if kind == "claude" && !resumes {
             let uuid = uuid_v4()?;
             args.splice(0..0, ["--session-id".to_string(), uuid.clone()]);
             json::set(&mut meta, "claude_session", &uuid, a);
         }
         let launch = profiles::launch(
-            kind, &profiles::Ctx { session: id, cwd: &cwd, sock: &sock, user_args: &args, prompt: if chat { None } else { prompt }, chat, a },
+            kind,
+            &profiles::Ctx {
+                session: id,
+                cwd: &cwd,
+                sock: &sock,
+                user_args: &args,
+                prompt: if chat { None } else { prompt },
+                chat,
+                a,
+            },
         )?;
         if chat {
             return self.spawn_chat(id, kind, launch, parent, cwd, prompt, name, env, meta, created_ms, codex_choice);
@@ -622,16 +706,43 @@ impl Daemon {
         };
         let mut child = WatchedChild(Box::new(child));
         let pid = child.0.id();
-        db::session_start(&db::SessionRow {
-            id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "pty",
-        }, a);
+        db::session_start(
+            &db::SessionRow {
+                id,
+                kind,
+                name: name.as_deref(),
+                parent,
+                cwd: &cwd,
+                argv: &argv,
+                created_ms,
+                meta,
+                stream: "pty",
+            },
+            a,
+        );
         let session = Arc::new(Session {
-            id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(Some(pid)),
+            id,
+            kind: kind.into(),
+            name,
+            label: Mutex::new(None),
+            parent,
+            cwd,
+            argv,
+            created_ms,
+            pid: Mutex::new(Some(pid)),
             term: Mutex::new(term),
             heap: self.heap,
-            writer: Mutex::new(Box::new(writer)), master: Mutex::new(Some(master)),
-            tx, exit: Mutex::new(None), ended: Mutex::new(None), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
-            last_out: AtomicU64::new(0), busy: AtomicBool::new(false), chat: None, resuming: Mutex::new(()),
+            writer: Mutex::new(Box::new(writer)),
+            master: Mutex::new(Some(master)),
+            tx,
+            exit: Mutex::new(None),
+            ended: Mutex::new(None),
+            killed: AtomicBool::new(false),
+            attached: AtomicUsize::new(0),
+            last_out: AtomicU64::new(0),
+            busy: AtomicBool::new(false),
+            chat: None,
+            resuming: Mutex::new(()),
         });
         let s = session.clone();
         let heap = self.heap;
@@ -711,30 +822,33 @@ impl Daemon {
             }
         }).map_err(&rollback)?;
         let s = session.clone();
-        std::thread::Builder::new().name(format!("pty-wait-{id}")).spawn(move || {
-            s.retire_pid(pid);
-            let st = child.0.wait();
-            if let Err(e) = &st {
-                eprintln!("session {id}: waiting for PTY child: {e}");
-            }
-            // Preserve the generic failure code for signal deaths.
-            let code = st.as_ref().map(|st| st.code().unwrap_or(1)).unwrap_or(-1);
-            let signalled = st.as_ref().is_ok_and(|st| st.signal().is_some());
-            let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
-            let ended = now_ms();
-            *s.ended.lock() = Some((status, ended));
-            *s.exit.lock() = Some(code);
-            changed();
-            let _ = s.tx.send(Ev::Exit(code));
-            db::session_end(s.id, code, status, ended);
-            // A descendant may hold the slave open. Reap and publish exit
-            // promptly, but never compact while the reader can still append.
-            s.release_child();
-            if let Err(p) = reader_thread.join() {
-                eprintln!("session {id}: PTY reader panicked: {}", panic_text(&*p));
-            }
-            archive::compact_bg(format!("s{}", s.id), s.heap.shared());
-        }).map_err(rollback)?;
+        std::thread::Builder::new()
+            .name(format!("pty-wait-{id}"))
+            .spawn(move || {
+                s.retire_pid(pid);
+                let st = child.0.wait();
+                if let Err(e) = &st {
+                    eprintln!("session {id}: waiting for PTY child: {e}");
+                }
+                // Preserve the generic failure code for signal deaths.
+                let code = st.as_ref().map(|st| st.code().unwrap_or(1)).unwrap_or(-1);
+                let signalled = st.as_ref().is_ok_and(|st| st.signal().is_some());
+                let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
+                let ended = now_ms();
+                *s.ended.lock() = Some((status, ended));
+                *s.exit.lock() = Some(code);
+                changed();
+                let _ = s.tx.send(Ev::Exit(code));
+                db::session_end(s.id, code, status, ended);
+                // A descendant may hold the slave open. Reap and publish exit
+                // promptly, but never compact while the reader can still append.
+                s.release_child();
+                if let Err(p) = reader_thread.join() {
+                    eprintln!("session {id}: PTY reader panicked: {}", panic_text(&*p));
+                }
+                archive::compact_bg(format!("s{}", s.id), s.heap.shared());
+            })
+            .map_err(rollback)?;
         start.send(()).context("starting PTY reader")?;
         self.sessions.lock().insert(id, session);
         changed();
@@ -745,31 +859,58 @@ impl Daemon {
     /// A chat session (chat/mod.bl): its log opened, its agent started ([`Daemon::start_agent`]); `prompt`, if any, sent
     /// as its first message.
     fn spawn_chat(
-        self: &Arc<Self>, id: u64, kind: &str, launch: profiles::Launch, parent: Option<u64>, cwd: String,
-        prompt: Option<&str>, name: Option<String>, env: &BTreeMap<String, String>, meta: Value, created_ms: u64,
+        self: &Arc<Self>,
+        id: u64,
+        kind: &str,
+        launch: profiles::Launch,
+        parent: Option<u64>,
+        cwd: String,
+        prompt: Option<&str>,
+        name: Option<String>,
+        env: &BTreeMap<String, String>,
+        meta: Value,
+        created_ms: u64,
         codex_choice: Option<(Option<String>, Option<String>)>,
     ) -> Result<u64> {
         let a = self.heap.shared();
         let adapter: Box<dyn chat::Adapter> = match kind {
             "claude" => Box::new(chat::claude::Claude::new(&launch, a)),
             "codex" => Box::new(chat::codex::Codex::new(&cwd, a).with_choice(codex_choice.clone().unwrap_or_default())),
-            other => return Err(Error::msg(format!("{other} has no chat adapter (chat/mod.rs); spawn it with mode \"tui\""))),
+            other => {
+                return Err(Error::msg(format!("{other} has no chat adapter (chat/mod.rs); spawn it with mode \"tui\"")))
+            }
         };
         let oid = format!("s{id}");
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
-        db::session_start(&db::SessionRow {
-            id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "chat",
-        }, a);
+        db::session_start(
+            &db::SessionRow {
+                id,
+                kind,
+                name: name.as_deref(),
+                parent,
+                cwd: &cwd,
+                argv: &argv,
+                created_ms,
+                meta,
+                stream: "chat",
+            },
+            a,
+        );
         let session = chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter), a)
-            .and_then(|c| Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, Arc::new(c), None, None, self.heap))
+            .and_then(|c| {
+                Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, Arc::new(c), None, None, self.heap)
+            })
             .map(Arc::new)
             .map_err(|e| {
                 db::session_end(id, -1, "exited", now_ms());
                 e
             })?;
         if let (Some((model, effort)), Some(c)) = (codex_choice, &session.chat) {
-            let choice = Body::Choice { model: proto::opt_text(model.as_deref(), a), effort: proto::opt_text(effort.as_deref(), a) };
+            let choice = Body::Choice {
+                model: proto::opt_text(model.as_deref(), a),
+                effort: proto::opt_text(effort.as_deref(), a),
+            };
             c.record(choice, &session.tx);
         }
         self.start_agent(&session, &launch, adapter, env)?;
@@ -785,7 +926,11 @@ impl Daemon {
     /// Start chat `s`'s agent: `launch` run with stdin and stdout piped, each line it writes recorded through `adapter`
     /// (chat/claude.bl, chat/codex.bl) into the chat's log, until it exits. The same for a new chat and a resumed one.
     fn start_agent(
-        &self, s: &Arc<Session>, launch: &profiles::Launch, adapter: Box<dyn chat::Adapter>, env: &BTreeMap<String, String>,
+        &self,
+        s: &Arc<Session>,
+        launch: &profiles::Launch,
+        adapter: Box<dyn chat::Adapter>,
+        env: &BTreeMap<String, String>,
     ) -> Result<()> {
         let c = s.chat.clone().ok_or_else(|| Error::msg(format!("session {} is not a chat session", s.id)))?;
         let (id, oid) = (s.id, format!("s{}", s.id));
@@ -796,13 +941,19 @@ impl Daemon {
         let dir = db::object_dir(&oid);
         db::index_stream(&oid, "chat", &dir.join("chat"));
         let mut cmd = agent_command(s, launch, env);
-        let stderr = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stderr"))
-            .with_context(|| format!("{oid}: open agent stderr")).map_err(&setup_failed)?;
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("stderr"))
+            .with_context(|| format!("{oid}: open agent stderr"))
+            .map_err(&setup_failed)?;
         cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr);
         let child = {
             let _guard = PTY_EXEC.lock();
             cmd.spawn()
-        }.with_context(|| format!("{oid}: spawn {}", launch.program)).map_err(&setup_failed)?;
+        }
+        .with_context(|| format!("{oid}: spawn {}", launch.program))
+        .map_err(&setup_failed)?;
         let mut child = WatchedChild(Box::new(child));
         let stdin = child.0.stdin.take().ok_or_else(|| setup_failed(Error::msg(format!("{oid}: no stdin pipe"))))?;
         let stdout = child.0.stdout.take().ok_or_else(|| setup_failed(Error::msg(format!("{oid}: no stdout pipe"))))?;
@@ -824,69 +975,75 @@ impl Daemon {
         let (start, ready) = std::sync::mpsc::channel::<()>();
         let reader = {
             let (s, c) = (s.clone(), c.clone());
-            std::thread::Builder::new().name(format!("chat-read-{id}")).spawn(move || {
-                if ready.recv().is_err() {
-                    return;
-                }
-                let mut r = std::io::BufReader::new(stdout);
-                let mut line = String::new();
-                loop {
-                    match read_agent_line(&mut r, &mut line) {
-                        Ok(0) => break,
-                        Err(e) => {
-                            eprintln!("chat session {id}: reading from the agent: {e}");
-                            // The waiter joins this reader only after the child exits. Close
-                            // both pipes so an agent awaiting another request sees EOF.
-                            drop(r);
-                            *s.writer.lock() = Box::new(NoAgent);
-                            c.record(chat::error(&format!("reading from the agent: {e}"), s.heap.shared()), &s.tx);
-                            break;
+            std::thread::Builder::new()
+                .name(format!("chat-read-{id}"))
+                .spawn(move || {
+                    if ready.recv().is_err() {
+                        return;
+                    }
+                    let mut r = std::io::BufReader::new(stdout);
+                    let mut line = String::new();
+                    loop {
+                        match read_agent_line(&mut r, &mut line) {
+                            Ok(0) => break,
+                            Err(e) => {
+                                eprintln!("chat session {id}: reading from the agent: {e}");
+                                // The waiter joins this reader only after the child exits. Close
+                                // both pipes so an agent awaiting another request sees EOF.
+                                drop(r);
+                                *s.writer.lock() = Box::new(NoAgent);
+                                c.record(chat::error(&format!("reading from the agent: {e}"), s.heap.shared()), &s.tx);
+                                break;
+                            }
+                            Ok(_) => {}
                         }
-                        Ok(_) => {}
+                        let (flipped, replies) = c.agent_line(&line, &s.tx);
+                        if flipped {
+                            s.busy.store(c.busy.load(Ordering::Relaxed), Ordering::Relaxed);
+                            changed();
+                        }
+                        if let Err(e) = s.write_lines(&replies) {
+                            eprintln!("chat session {id}: writing to the agent: {e}");
+                        }
                     }
-                    let (flipped, replies) = c.agent_line(&line, &s.tx);
-                    if flipped {
-                        s.busy.store(c.busy.load(Ordering::Relaxed), Ordering::Relaxed);
-                        changed();
-                    }
-                    if let Err(e) = s.write_lines(&replies) {
-                        eprintln!("chat session {id}: writing to the agent: {e}");
-                    }
-                }
-            }).map_err(&rollback)?
+                })
+                .map_err(&rollback)?
         };
         let s2 = s.clone();
         // A resumed chat is already visible. Publish only once the waiter
         // owns the child, and serialize publication with immediate exit.
         let mut publish = s.pid.lock();
-        std::thread::Builder::new().name(format!("chat-wait-{id}")).spawn(move || {
-            let s = s2;
-            s.retire_pid(pid);
-            let st = child.0.wait();
-            s.release_child();
-            if let Err(e) = &st {
-                eprintln!("chat session {id}: waiting for agent: {e}");
-            }
-            // Every line it wrote is recorded before the chat says it ended (and before a resume can start another).
-            if let Err(p) = reader.join() {
-                eprintln!("chat session {id}: reader panicked: {}", panic_text(&*p));
-            }
-            let code = st.as_ref().ok().and_then(std::process::ExitStatus::code).unwrap_or(-1);
-            let signalled = st.as_ref().is_ok_and(|st| std::os::unix::process::ExitStatusExt::signal(st).is_some());
-            let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
-            let ended = now_ms();
-            if let Some(c) = &s.chat {
-                c.ended(&s.tx);
-            }
-            s.busy.store(false, Ordering::Relaxed);
-            // Publishing ended permits resume. Finish the old generation's
-            // database and exit writes before another agent can replace it.
-            db::session_end(s.id, code, status, ended);
-            *s.exit.lock() = Some(code);
-            *s.ended.lock() = Some((status, ended));
-            changed();
-            let _ = s.tx.send(Ev::Exit(code));
-        }).map_err(rollback)?;
+        std::thread::Builder::new()
+            .name(format!("chat-wait-{id}"))
+            .spawn(move || {
+                let s = s2;
+                s.retire_pid(pid);
+                let st = child.0.wait();
+                s.release_child();
+                if let Err(e) = &st {
+                    eprintln!("chat session {id}: waiting for agent: {e}");
+                }
+                // Every line it wrote is recorded before the chat says it ended (and before a resume can start another).
+                if let Err(p) = reader.join() {
+                    eprintln!("chat session {id}: reader panicked: {}", panic_text(&*p));
+                }
+                let code = st.as_ref().ok().and_then(std::process::ExitStatus::code).unwrap_or(-1);
+                let signalled = st.as_ref().is_ok_and(|st| std::os::unix::process::ExitStatusExt::signal(st).is_some());
+                let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
+                let ended = now_ms();
+                if let Some(c) = &s.chat {
+                    c.ended(&s.tx);
+                }
+                s.busy.store(false, Ordering::Relaxed);
+                // Publishing ended permits resume. Finish the old generation's
+                // database and exit writes before another agent can replace it.
+                db::session_end(s.id, code, status, ended);
+                *s.exit.lock() = Some(code);
+                *s.ended.lock() = Some((status, ended));
+                changed();
+                let _ = s.tx.send(Ev::Exit(code));
+            })
+            .map_err(rollback)?;
         *publish = Some(pid);
         drop(publish);
         start.send(()).context("starting chat reader")?;
@@ -929,10 +1086,20 @@ impl Daemon {
         };
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
-        db::session_start(&db::SessionRow {
-            id: s.id, kind: &s.kind, name: s.name.as_deref(), parent: s.parent, cwd: &s.cwd, argv: &argv, created_ms: s.created_ms,
-            meta, stream: "chat",
-        }, self.heap.shared());
+        db::session_start(
+            &db::SessionRow {
+                id: s.id,
+                kind: &s.kind,
+                name: s.name.as_deref(),
+                parent: s.parent,
+                cwd: &s.cwd,
+                argv: &argv,
+                created_ms: s.created_ms,
+                meta,
+                stream: "chat",
+            },
+            self.heap.shared(),
+        );
         self.start_agent(s, &launch, adapter, &BTreeMap::new())?;
         changed();
         eprintln!("resumed chat session {}: {} {session}", s.id, s.kind);
@@ -977,10 +1144,14 @@ impl Daemon {
                 Reply::Ok
             }
             // The app's chips and hover cards (github.bl, page.bl): gh's token and curl stay in their own processes.
-            Req::GithubStatus { refs, fresh } => Reply::Github { items: crate::github::status(refs.as_slice(), fresh, a)? },
+            Req::GithubStatus { refs, fresh } => {
+                Reply::Github { items: crate::github::status(refs.as_slice(), fresh, a)? }
+            }
             Req::GithubChecks { pr } => Reply::GithubChecks { checks: crate::github::checks(&pr, a) },
             Req::PagePeek { url } => Reply::Page { page: crate::page::peek(&url, a) },
-            Req::Info => Reply::Daemon { pid: std::process::id(), sock: proto::text(&paths::sock().display().to_string(), a) },
+            Req::Info => {
+                Reply::Daemon { pid: std::process::id(), sock: proto::text(&paths::sock().display().to_string(), a) }
+            }
             Req::Last => {
                 let last = *self.last.lock();
                 let alive = last.and_then(|id| self.get(id).ok()).filter(|s| s.exit.lock().is_none()).map(|s| s.id);
@@ -997,8 +1168,16 @@ impl Daemon {
                 let (model, effort) = (model.as_ref().map(proto::owned), effort.as_ref().map(proto::owned));
                 let choice = launch_choice(&kind, &mut args, model, effort, tui)?;
                 let id = self.spawn_full(
-                    &kind, &args, parent, cwd.as_ref().map(proto::owned), prompt.as_deref(), name.as_ref().map(proto::owned),
-                    &BTreeMap::new(), cols.unwrap_or(120), rows.unwrap_or(40), choice,
+                    &kind,
+                    &args,
+                    parent,
+                    cwd.as_ref().map(proto::owned),
+                    prompt.as_deref(),
+                    name.as_ref().map(proto::owned),
+                    &BTreeMap::new(),
+                    cols.unwrap_or(120),
+                    rows.unwrap_or(40),
+                    choice,
                 )?;
                 Reply::Spawned { id }
             }
@@ -1071,7 +1250,9 @@ impl Daemon {
                 Reply::Ok
             }
             Req::Attach { .. } | Req::Watch | Req::UiListen { .. } => {
-                return Err(Error::msg("attach, watch and ui_listen hold the connection: send them as a connection's request, not through rpc"))
+                return Err(Error::msg(
+                    "attach, watch and ui_listen hold the connection: send them as a connection's request, not through rpc",
+                ))
             }
         })
     }
@@ -1141,9 +1322,14 @@ fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
     let meta = db::object_kind_meta(&oid, a).map(|(_, m)| m).unwrap_or_else(|| json::empty(a));
     // A Claude chat recorded before `session` events carried its id was started with `--session-id` set to the id
     // the index keeps (spawn_named): the same id, from where it was written then.
-    let session = c.session_id().or_else(|| (s.kind == "claude").then(|| J::of(&meta).k("claude_session").str().map(str::to_owned)).flatten());
+    let session = c
+        .session_id()
+        .or_else(|| (s.kind == "claude").then(|| J::of(&meta).k("claude_session").str().map(str::to_owned)).flatten());
     let Some(session) = session else {
-        return Err(Error::msg(format!("its log never named {}'s id for the conversation (it predates harness recording it), so there is nothing to resume or fork", s.kind)));
+        return Err(Error::msg(format!(
+            "its log never named {}'s id for the conversation (it predates harness recording it), so there is nothing to resume or fork",
+            s.kind
+        )));
     };
     let chosen = c.chosen();
     let mut args = Vec::new();
@@ -1180,7 +1366,16 @@ fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
         other => return Err(Error::msg(format!("{other} has no chat adapter to resume with"))),
     }
     let launch = profiles::launch(
-        &s.kind, &profiles::Ctx { session: s.id, cwd: &s.cwd, sock: &paths::sock(), user_args: &args, prompt: None, chat: true, a },
+        &s.kind,
+        &profiles::Ctx {
+            session: s.id,
+            cwd: &s.cwd,
+            sock: &paths::sock(),
+            user_args: &args,
+            prompt: None,
+            chat: true,
+            a,
+        },
     )?;
     Ok(Relaunch { launch, session, chosen, meta })
 }
@@ -1190,7 +1385,9 @@ fn read_agent_line(r: &mut impl std::io::BufRead, line: &mut String) -> std::io:
     use std::io::BufRead;
     let limit = harness_proto::frame::MAX_FRAME;
     line.clear();
-    let budget = u64::try_from(limit).ok().and_then(|n| n.checked_add(1))
+    let budget = u64::try_from(limit)
+        .ok()
+        .and_then(|n| n.checked_add(1))
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "agent frame limit overflow"))?;
     let n = r.take(budget).read_line(line)?;
     if n > limit {
@@ -1203,7 +1400,11 @@ fn read_agent_line(r: &mut impl std::io::BufRead, line: &mut String) -> std::io:
 /// line it writes read into `turn` (the adapter's replies written back), until the turn ends (its answer) or its stdout
 /// does (None: it exited, or the aside's watch stopped it). The events are read into `a`.
 fn ask_fork(
-    adapter: &mut dyn chat::Adapter, turn: &mut chat::aside::Turn, stdin: &mut impl Write, stdout: impl Read, text: &str,
+    adapter: &mut dyn chat::Adapter,
+    turn: &mut chat::aside::Turn,
+    stdin: &mut impl Write,
+    stdout: impl Read,
+    text: &str,
     a: H,
 ) -> std::io::Result<Option<chat::aside::Answer>> {
     send_lines(stdin, &adapter.start())?;
@@ -1263,15 +1464,20 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     let dir = db::object_dir(&oid);
     std::fs::create_dir_all(&dir).with_context(|| format!("{oid}: making {}", dir.display()))?;
     let err_path = dir.join("aside.stderr");
-    let stderr = std::fs::File::create(&err_path).with_context(|| format!("{oid}: opening {} for an aside", err_path.display()))?;
+    let stderr = std::fs::File::create(&err_path)
+        .with_context(|| format!("{oid}: opening {} for an aside", err_path.display()))?;
     let mut cmd = agent_command(s, &r.launch, &BTreeMap::new());
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr);
     let mut child = {
         let _guard = PTY_EXEC.lock();
-        WatchedChild(Box::new(cmd.spawn().with_context(|| format!("{oid}: spawning {} for an aside", r.launch.program))?))
+        WatchedChild(Box::new(
+            cmd.spawn().with_context(|| format!("{oid}: spawning {} for an aside", r.launch.program))?,
+        ))
     };
-    let mut stdin = child.0.stdin.take().ok_or_else(|| Error::msg(format!("{oid}: the aside's fork has no stdin pipe")))?;
-    let stdout = child.0.stdout.take().ok_or_else(|| Error::msg(format!("{oid}: the aside's fork has no stdout pipe")))?;
+    let mut stdin =
+        child.0.stdin.take().ok_or_else(|| Error::msg(format!("{oid}: the aside's fork has no stdin pipe")))?;
+    let stdout =
+        child.0.stdout.take().ok_or_else(|| Error::msg(format!("{oid}: the aside's fork has no stdout pipe")))?;
     let pid = child.0.id();
     // The bound: past ASIDE_SECS the fork is stopped, its stdout ends, and the aside fails saying so. The watch ends as
     // soon as `done` goes (the aside is over).
@@ -1280,7 +1486,9 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     let watch = {
         let late = late.clone();
         std::thread::Builder::new().name(format!("aside-wait-{}", s.id)).spawn(move || {
-            if over.recv_timeout(core::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if over.recv_timeout(core::time::Duration::from_secs(ASIDE_SECS))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
                 late.store(true, Ordering::Relaxed);
                 if let Err(e) = SignalTarget::Process(pid).send(blaze_sys::posix::signal::SIGKILL) {
                     eprintln!("stopping overdue aside {pid}: {e}");
@@ -1300,7 +1508,9 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     }
     let kind = &s.kind;
     if late.load(Ordering::Relaxed) {
-        return Err(Error::msg(format!("{kind}'s fork of chat {oid} did not answer the aside within {ASIDE_SECS}s, so it was stopped")));
+        return Err(Error::msg(format!(
+            "{kind}'s fork of chat {oid} did not answer the aside within {ASIDE_SECS}s, so it was stopped"
+        )));
     }
     let why = |what: String| match turn.error() {
         Some(e) => format!("{what} (it last said: {e}); its stderr is in {}", err_path.display()),
@@ -1323,8 +1533,7 @@ pub fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     let sock = paths::sock();
     // Serialize stale-socket removal and bind. Two concurrent starters can
     // otherwise both see ConnectionRefused and unlink the winner's listener.
-    let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
-        .open(sock.with_extension("lock"))?;
+    let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(sock.with_extension("lock"))?;
     guard.try_lock().with_context(|| format!("lock daemon socket {}", sock.display()))?;
     match wait(UnixStream::connect(&sock))? {
         Ok(_) => return Err(Error::msg(format!("harnessd already running at {}", sock.display()))),
@@ -1348,14 +1557,20 @@ pub fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     // left running are lost; older runs get indexed, finished objects compacted, transcripts mirrored.
     STARTED_MS.get_or_init(now_ms);
     db::mark_lost_sessions();
-    let next = db::max_session_id().context("reading the last session id")?.checked_add(1).context("session IDs exhausted")?;
+    let next =
+        db::max_session_id().context("reading the last session id")?.checked_add(1).context("session IDs exhausted")?;
     std::thread::spawn(move || {
         runs::backfill(a);
         archive::compact_pending(a);
         chat::backfill_titles(a);
     });
     std::thread::spawn(move || messages::poll(a));
-    let d = Arc::new(Daemon { heap, sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(next), last: Mutex::new(None) });
+    let d = Arc::new(Daemon {
+        heap,
+        sessions: Mutex::new(BTreeMap::new()),
+        next: AtomicU64::new(next),
+        last: Mutex::new(None),
+    });
     // What no event marks: a session going quiet (busy after BUSY_MS without output), and a live run's pipeline stages
     // starting and ending (their tee helpers write the stage files, not this process): looked at in memory here, and
     // `watch` clients told only when something did change (stages: while a run is live).
@@ -1365,7 +1580,9 @@ pub fn run(heap: &'static blaze_own::Heap) -> Result<()> {
             let mut tick = blaze_tasks::time::interval(core::time::Duration::from_millis(250));
             let mut n = 0u64;
             loop {
-                if wait(tick.tick()).is_err() { return }
+                if wait(tick.tick()).is_err() {
+                    return
+                }
                 n += 1;
                 let now = now_ms();
                 let sessions: Vec<Arc<Session>> = d.sessions.lock().values().cloned().collect();
@@ -1414,7 +1631,10 @@ fn guarded(d: Arc<Daemon>, stream: UnixStream) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => eprintln!("connection error: {e:#}"),
         Err(blaze_tasks::task::JoinError::Panic(payload)) => {
-            let error = format!("harnessd panicked serving this connection: {}; it keeps serving others", panic_text(&*payload));
+            let error = format!(
+                "harnessd panicked serving this connection: {}; it keeps serving others",
+                panic_text(&*payload)
+            );
             eprintln!("{error}");
             match report {
                 Ok(fd) => {
@@ -1457,7 +1677,8 @@ fn blocking<T: Send + 'static>(what: &str, f: impl FnOnce() -> Result<T> + Send 
     match wait(blaze_tasks::task::spawn_blocking(f))? {
         Ok(r) => r,
         Err(blaze_tasks::task::JoinError::Panic(payload)) => {
-            let error = Error::msg(format!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*payload)));
+            let error =
+                Error::msg(format!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*payload)));
             eprintln!("{error}");
             Err(error)
         }
@@ -1500,7 +1721,10 @@ fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
         other => {
             let error = match other {
                 Ok(Some(Up::Hello { schema })) => {
-                    format!("this client speaks harness schema {schema}, this daemon {}: update the older side", harness_proto::SCHEMA)
+                    format!(
+                        "this client speaks harness schema {schema}, this daemon {}: update the older side",
+                        harness_proto::SCHEMA
+                    )
                 }
                 Ok(Some(m)) => format!(
                     "the connection must start with a hello naming the schema (harness schema {}), not {}",
@@ -1519,7 +1743,8 @@ fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
             Ok(Some(Up::Req(req))) => req,
             Ok(None) => return Ok(()),
             Ok(Some(m)) => {
-                let error = format!("{} belongs on an attach or watch stream, not as a request", proto::describe(&m, a));
+                let error =
+                    format!("{} belongs on an attach or watch stream, not as a request", proto::describe(&m, a));
                 send(&mut w, &Down::Error { error: proto::text(&error, a) }, a)?;
                 continue;
             }
@@ -1571,7 +1796,11 @@ fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
 
 /// A `watch` connection: an event per change of the tree's generation, at most one each 50 ms (a burst of changes is
 /// one event, sent after the burst's first), until the client sends anything or goes.
-fn watch(mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H) -> Result<()> {
+fn watch(
+    mut r: blaze_tasks::net::unix::OwnedReadHalf,
+    mut w: blaze_tasks::net::unix::OwnedWriteHalf,
+    a: H,
+) -> Result<()> {
     let mut rx = changes().subscribe();
     let mut closed = blaze_tasks::task::call(move || frame_io::read(&mut r, a)).abort_on_drop();
     let mut turn = Turn::default();
@@ -1593,7 +1822,10 @@ fn watch(mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::
 /// A `ui_listen` connection: kernel `repl`'s UI feed, a [`Down::Ui`] per event the app sends for one of its cells, until
 /// the kernel sends anything or goes, or a newer listener for `repl` replaces it (its queue's sender is dropped).
 fn ui_listen(
-    repl: proto::Str, mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
+    repl: proto::Str,
+    mut r: blaze_tasks::net::unix::OwnedReadHalf,
+    mut w: blaze_tasks::net::unix::OwnedWriteHalf,
+    a: H,
 ) -> Result<()> {
     let (tx, mut rx) = blaze_tasks::sync::mpsc::channel(crate::ui_feed::FEED_CAP);
     let id = feeds().lock().listen(&repl, FeedSink(tx));
@@ -1603,7 +1835,9 @@ fn ui_listen(
         loop {
             match wait(turn.select(rx.recv(), &mut closed))? {
                 First(ev) => match ev {
-                    Some(crate::ui_feed::UiEv { cell, handler, value }) => send(&mut w, &Down::Ui { cell, handler, value }, a)?,
+                    Some(crate::ui_feed::UiEv { cell, handler, value }) => {
+                        send(&mut w, &Down::Ui { cell, handler, value }, a)?
+                    }
                     None => return Ok::<(), Error>(()),
                 },
                 Second(_) => return Ok(()),
@@ -1632,7 +1866,10 @@ impl Drop for Attachment<'_> {
 }
 
 fn attach(
-    s: Arc<Session>, mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
+    s: Arc<Session>,
+    mut r: blaze_tasks::net::unix::OwnedReadHalf,
+    mut w: blaze_tasks::net::unix::OwnedWriteHalf,
+    a: H,
 ) -> Result<()> {
     let _attachment = Attachment::new(&s.attached);
     let (snap, mut rx) = s.snapshot_and_subscribe()?;
@@ -1674,10 +1911,19 @@ fn attach(
                 T_CBOR => match proto::decode::<Up>(payload.as_slice(), a) {
                     Ok(Up::Resize { cols, rows }) => s.resize(cols, rows)?,
                     Ok(Up::Detach) => break,
-                    Ok(m) => return Err(Error::msg(format!("{} on an attach stream (it takes keys, resize and detach)", proto::describe(&m, a)))),
+                    Ok(m) => {
+                        return Err(Error::msg(format!(
+                            "{} on an attach stream (it takes keys, resize and detach)",
+                            proto::describe(&m, a)
+                        )))
+                    }
                     Err(e) => return Err(Error::msg(format!("on an attach stream: {e:#}"))),
                 },
-                t => return Err(Error::msg(format!("a frame of type {t} on an attach stream (it takes keys and messages)"))),
+                t => {
+                    return Err(Error::msg(format!(
+                        "a frame of type {t} on an attach stream (it takes keys and messages)"
+                    )))
+                }
             }
         }
         Ok::<_, Error>(())
@@ -1691,8 +1937,12 @@ fn attach(
 /// resume's events come on it). Detached by `Up::Detach` (or the client going); a client that falls behind the broadcast
 /// is dropped, and attaches again for a fresh history.
 fn attach_chat(
-    s: Arc<Session>, c: Arc<chat::Chat>, events: bool, mut r: blaze_tasks::net::unix::OwnedReadHalf,
-    mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
+    s: Arc<Session>,
+    c: Arc<chat::Chat>,
+    events: bool,
+    mut r: blaze_tasks::net::unix::OwnedReadHalf,
+    mut w: blaze_tasks::net::unix::OwnedWriteHalf,
+    a: H,
 ) -> Result<()> {
     let _attachment = Attachment::new(&s.attached);
     let (history, mut rx) = c.history_and_subscribe(&s.tx);
@@ -1749,7 +1999,12 @@ fn send_events(w: &mut blaze_tasks::net::unix::OwnedWriteHalf, frames: &[u8], ev
 }
 
 /// A chat's history to an attach, about 256 KB of frames at a time.
-fn send_history(w: &mut blaze_tasks::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool, a: H) -> Result<()> {
+fn send_history(
+    w: &mut blaze_tasks::net::unix::OwnedWriteHalf,
+    history: &[Arc<[u8]>],
+    events: bool,
+    a: H,
+) -> Result<()> {
     let bytes = with alloc = a.local() { cap::Vec::try_with_capacity(256 * 1024) }?;
     let mut buf = LinearGuard::new(bytes, move |v: cap::Vec<u8>| v.drop_with(a.local()));
     for f in history {
@@ -1801,7 +2056,10 @@ mod tests {
     fn a_chat_never_spoken_in_starts_instead_of_resuming() {
         assert_eq!(claude_conversation("id", false, false), ["--session-id", "id"]);
         assert_eq!(claude_conversation("id", true, false), ["--resume", "id"]);
-        assert_eq!(claude_conversation("id", true, true), ["--resume", "id", "--fork-session", "--no-session-persistence"]);
+        assert_eq!(
+            claude_conversation("id", true, true),
+            ["--resume", "id", "--fork-session", "--no-session-persistence"]
+        );
         assert_eq!(claude_conversation("id", false, true), ["--no-session-persistence"]);
     }
 
@@ -1856,7 +2114,11 @@ mod tests {
 /// # Errors
 /// A model or effort its kind does not list, or an effort for a kind that takes none at launch.
 pub fn launch_choice(
-    kind: &str, args: &mut Vec<String>, model: Option<String>, effort: Option<String>, tui: bool,
+    kind: &str,
+    args: &mut Vec<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    tui: bool,
 ) -> Result<Option<(Option<String>, Option<String>)>> {
     let codex_chat = kind == "codex" && !tui;
     chat::models::check(kind, model.as_deref(), effort.as_deref())?;

@@ -38,30 +38,32 @@ use blaze_int::Int as _;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
-#[cfg(target_os = "macos")]
-use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
-#[cfg(target_os = "macos")]
 use blaze_clock::Clock as HostClock;
 #[cfg(target_os = "macos")]
 use blaze_entry::entry::Os;
 #[cfg(target_os = "macos")]
-use blaze_runtime::rt::{Exit, Status};
+use blaze_file_system::{
+    Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits,
+};
 #[cfg(target_os = "macos")]
-use blaze_file_system::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
+use blaze_image::{Color, Depth, Image, ImageError};
+#[cfg(target_os = "macos")]
+use blaze_output::out::{Out, OutError};
+#[cfg(target_os = "macos")]
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 #[cfg(target_os = "macos")]
 use blaze_path::PathError;
 #[cfg(target_os = "macos")]
-use blaze_image::{Color, Depth, Image, ImageError};
+use blaze_runtime::cx::Cx;
+use blaze_runtime::io::Io;
 #[cfg(target_os = "macos")]
 use blaze_runtime::io::Missing;
 #[cfg(target_os = "macos")]
 use blaze_runtime::mem::Heap;
 #[cfg(target_os = "macos")]
-use blaze_output::out::{Out, OutError};
+use blaze_runtime::rt::{Exit, Status};
 #[cfg(target_os = "macos")]
-use blaze_runtime::cx::Cx;
-use blaze_runtime::io::Io;
+use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
 #[cfg(target_os = "macos")]
 use harness_native_api::Clock;
 #[cfg(target_os = "macos")]
@@ -115,7 +117,9 @@ struct Text {
 #[cfg(target_os = "macos")]
 fn diagnostic(
     heap: Alloc<'static>,
-    write: impl for<'o, 's, 'a> FnOnce(&'o mut blaze_text::put::TextSink<'s, 'a>) -> &'o mut blaze_text::put::TextSink<'s, 'a>,
+    write: impl for<'o, 's, 'a> FnOnce(
+        &'o mut blaze_text::put::TextSink<'s, 'a>,
+    ) -> &'o mut blaze_text::put::TextSink<'s, 'a>,
 ) -> Text {
     let value = with alloc = heap { blaze_text::frame_text_in(write) };
     Text { value, heap }
@@ -255,9 +259,7 @@ fn valid_mix_frames(seconds: f32, sr: u32) -> bool {
     if !(1..=384_000).contains(&sr) || !seconds.is_finite() || seconds <= 0.0 {
         return false;
     }
-    let mix_frames = harness_native_blaze::numeric::to_usize(
-        seconds * harness_native_blaze::numeric::to_f32(sr),
-    );
+    let mix_frames = harness_native_blaze::numeric::to_usize(seconds * harness_native_blaze::numeric::to_f32(sr));
     let max_mix = usize::try_from(MAX_MIX_FRAMES).unwrap_or(usize::MAX);
     mix_frames > 0 && mix_frames <= max_mix
 }
@@ -280,11 +282,16 @@ impl Show for VideoError<'_> {
                 out.str("); a scene is one video");
             }
             VideoError::BadVideo { scene, video } => {
-                out.str(scene).str(": Video ").debug(video).str(": expected finite positive values and a representable frame clock");
+                out.str(scene)
+                    .str(": Video ")
+                    .debug(video)
+                    .str(": expected finite positive values and a representable frame clock");
             }
             VideoError::OddPixels { scene, video, pw, ph } => {
                 out.str(scene).str(": Video ").debug(video).str(" is ").float(*pw).byte(b'x').float(*ph);
-                out.str(" pixels; expected even sides between 2 and 16384 and at most ").int(MAX_FRAME_PIXELS).str(" pixels");
+                out.str(" pixels; expected even sides between 2 and 16384 and at most ")
+                    .int(MAX_FRAME_PIXELS)
+                    .str(" pixels");
             }
             VideoError::PixelRange { scene, side, why } => {
                 out.str(scene).str(": pixel side ").float(*side).str(" does not fit u16: ").put_display(why);
@@ -302,7 +309,12 @@ impl Show for VideoError<'_> {
                 out.show(path).str(": fire duration ").float(*dur).str(" s exceeds ").float(*limit).str(" s");
             }
             VideoError::MixTooLong { seconds, rate } => {
-                out.float(*seconds).str(" s at ").int(*rate).str(" Hz exceeds the mix limit of ").int(MAX_MIX_FRAMES).str(" frames");
+                out.float(*seconds)
+                    .str(" s at ")
+                    .int(*rate)
+                    .str(" Hz exceeds the mix limit of ")
+                    .int(MAX_MIX_FRAMES)
+                    .str(" frames");
             }
             VideoError::ManyMarks { paths } => {
                 let paths = paths.values.as_slice();
@@ -317,7 +329,9 @@ impl Show for VideoError<'_> {
                 out.str("frame ").int(*frame).str(" (").float_fixed(*time, 3);
                 out.str(" s): the glyph atlas overflowed; the frame would miss glyphs");
             }
-            VideoError::NoSoundtrack { scene } => _ = out.str(scene).str(": no BlazeMark and no Sound, so no soundtrack"),
+            VideoError::NoSoundtrack { scene } => {
+                _ = out.str(scene).str(": no BlazeMark and no Sound, so no soundtrack")
+            }
             VideoError::Write { path, why } => _ = out.show(path).str(": ").show(why),
             VideoError::Cleanup { out: path, failed, why } => {
                 match failed {
@@ -463,12 +477,26 @@ impl Stage {
                 return;
             }
             if [o.at, dur, amp, freq].iter().any(|v| !v.is_finite() || *v < 0.0)
-                || !(-1.0..=1.0).contains(&pos) || !sweep.is_finite() {
-                bad = Some(VideoError::BadSound { path: diagnostic(alloc, |o| o.show(&e.path())), at: o.at, dur, freq, amp, pos, sweep });
+                || !(-1.0..=1.0).contains(&pos)
+                || !sweep.is_finite()
+            {
+                bad = Some(VideoError::BadSound {
+                    path: diagnostic(alloc, |o| o.show(&e.path())),
+                    at: o.at,
+                    dur,
+                    freq,
+                    amp,
+                    pos,
+                    sweep,
+                });
                 return;
             }
             if s.voice == Voice::Fire && (!fire_limit.is_finite() || dur > fire_limit) {
-                bad = Some(VideoError::FireTooLong { path: diagnostic(alloc, |o| o.show(&e.path())), dur, limit: fire_limit });
+                bad = Some(VideoError::FireTooLong {
+                    path: diagnostic(alloc, |o| o.show(&e.path())),
+                    dur,
+                    limit: fire_limit,
+                });
                 return;
             }
             let voice = match s.voice {
@@ -480,17 +508,20 @@ impl Stage {
                 Voice::Whoosh => V::Whoosh,
                 Voice::Fire => V::Fire,
             };
-            notes.push((diagnostic(alloc, |o| o.show(&e.path())), Note { voice, at: o.at, dur, freq, amp, pan: pos, sweep }));
+            notes.push((
+                diagnostic(alloc, |o| o.show(&e.path())),
+                Note { voice, at: o.at, dur, freq, amp, pan: pos, sweep },
+            ));
         });
         if let Some(err) = bad {
             return Err(err);
         }
         // Paths are unique, so (time, path) is a total order and an unstable sort gives the same mix every run.
-        notes.values.as_mut_slice().sort_unstable_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.value.as_str().cmp(b.0.value.as_str())));
-        let mut played = Scratch {
-            values: with alloc = alloc { cap::Vec::with_capacity(notes.values.len().min(4096)) },
-            alloc,
-        };
+        notes.values.as_mut_slice().sort_unstable_by(|a, b| {
+            a.1.at.total_cmp(&b.1.at).then_with(|| a.0.value.as_str().cmp(b.0.value.as_str()))
+        });
+        let mut played =
+            Scratch { values: with alloc = alloc { cap::Vec::with_capacity(notes.values.len().min(4096)) }, alloc };
         for (_, n) in notes.values.as_slice() {
             played.push(*n);
         }
@@ -505,8 +536,13 @@ impl Stage {
                 // Match sound::score, including the extra fade after an explicit exit.
                 let lit = m.start + harness_native_blaze::mark::IGNITE_AT;
                 let burns = exit.map_or(self.video.seconds, |t| t + 0.6) - lit;
-                if !fire_limit.is_finite() || !burns.is_finite() || !m.start.is_finite() || !m.exit.is_finite()
-                    || m.start.abs() > fire_limit || m.exit.abs() > fire_limit || burns > fire_limit
+                if !fire_limit.is_finite()
+                    || !burns.is_finite()
+                    || !m.start.is_finite()
+                    || !m.exit.is_finite()
+                    || m.start.abs() > fire_limit
+                    || m.exit.abs() > fire_limit
+                    || burns > fire_limit
                 {
                     return Err(VideoError::BadMark { path, start: m.start, exit: m.exit, limit: fire_limit });
                 }
@@ -520,7 +556,14 @@ impl Stage {
             return Err(VideoError::MixTooLong { seconds: self.video.seconds, rate: sr });
         }
         let glints = if mark.is_some() { glints.values.as_slice() } else { &[] };
-        Ok(Some(harness_native_blaze::sound::soundtrack(sr, self.video.seconds, mark, glints, played.values.as_slice(), 7)))
+        Ok(Some(harness_native_blaze::sound::soundtrack(
+            sr,
+            self.video.seconds,
+            mark,
+            glints,
+            played.values.as_slice(),
+            7,
+        )))
     }
 
     /// Step the world to frame `i` (`dt` since the last step) and flatten it into a Draw.
@@ -610,7 +653,9 @@ fn parse<'a>(args: &[&'a str]) -> Result<(&'a str, Want<'a>), VideoError<'a>> {
         [scene, out] if out.ends_with(".mp4") => Ok((scene, Want::Frames(Frames::Video(out)))),
         [scene, out] if out.ends_with(".wav") => Ok((scene, Want::Audio(out))),
         [scene, out, at] if out.ends_with(".png") => Ok((scene, Want::Frames(Frames::Still(out, seconds(at, true)?)))),
-        [scene, out, every] if out.ends_with('/') => Ok((scene, Want::Frames(Frames::Sheet(out, seconds(every, false)?)))),
+        [scene, out, every] if out.ends_with('/') => {
+            Ok((scene, Want::Frames(Frames::Sheet(out, seconds(every, false)?))))
+        }
         _ => Err(VideoError::Usage),
     }
 }
@@ -687,7 +732,14 @@ fn place(os: &'static Os, cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy
 /// `bytes` as the whole file at `raw` (a path from the command line), unsynced, as a derived output: a crash may leave
 /// the old file or a prefix, and the command is run again.
 #[cfg(target_os = "macos")]
-fn write_file(os: &'static Os, cx: &Cx, fs: &Fs, raw: &str, bytes: &[u8], alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+fn write_file(
+    os: &'static Os,
+    cx: &Cx,
+    fs: &Fs,
+    raw: &str,
+    bytes: &[u8],
+    alloc: Alloc<'static>,
+) -> Result<(), VideoError<'static>> {
     let fail = |why| VideoError::Write { path: diagnostic(alloc, |o| o.str(raw)), why };
     let Place { dir, leaf } = place(os, cx, fs, raw).map_err(fail)?;
     dir.publish_unsynced(cx, &leaf, Content::bytes(bytes), Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))?;
@@ -728,14 +780,22 @@ fn publish_movie<'a>(
 
 /// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by the runtime in `alloc`.
 #[cfg(target_os = "macos")]
-fn write_png(os: &'static Os, cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+fn write_png(
+    os: &'static Os,
+    cx: &Cx,
+    fs: &Fs,
+    path: Text,
+    px: &[u8],
+    (w, h): (u32, u32),
+    alloc: Alloc<'static>,
+) -> Result<(), VideoError<'static>> {
     // Image takes ownership of a stored-allocator vector.
     let mut pixels = blaze_own::Vec::new_in(alloc);
     if let Err(why) = pixels.try_extend_from_slice(px) {
         return Err(VideoError::Pixels { path, why });
     }
-    let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, pixels)
-        .and_then(|image| blaze_image::encode(&image, alloc));
+    let bytes =
+        Image::new(w, h, Color::Rgba, Depth::Eight, pixels).and_then(|image| blaze_image::encode(&image, alloc));
     let bytes = match bytes {
         Ok(bytes) => bytes,
         Err(why) => return Err(VideoError::Png { path, why }),
@@ -830,7 +890,16 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
             let wav = with alloc = alloc { harness_native_blaze::sound::wav_in(SR, &sound) };
             let wav = LinearGuard::new(wav.map_err(VideoError::Wav)?, |v| v.drop_with(alloc));
             write_file(os, cx, fs, path, wav.as_slice(), alloc)?;
-            say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
+            say(&|o| {
+                _ = o
+                    .str("harness-video: wrote ")
+                    .str(path)
+                    .str(" (")
+                    .float(v.seconds)
+                    .str(" s at ")
+                    .int(SR)
+                    .str(" Hz)")
+            })?;
             return Ok(());
         }
     };
@@ -838,8 +907,9 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     let end = total.checked_sub(1).ok_or(VideoError::NoFrames)?;
     let (width, height) = stage.pixels;
     let (pw, ph) = (u32::from(width), u32::from(height));
-    let mut renderer = Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or(VideoError::NoMetal)?, alloc)
-        .map_err(VideoError::Renderer)?;
+    let mut renderer =
+        Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or(VideoError::NoMetal)?, alloc)
+            .map_err(VideoError::Renderer)?;
     let tex = renderer.offscreen(usize::from(width), usize::from(height));
     let (tw, th) = (tex.width(), tex.height());
     if (tw, th) != (usize::from(width), usize::from(height)) {
@@ -874,7 +944,8 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
             // Drain temporary Metal and Foundation objects before advancing to the next frame.
             objc2::rc::autoreleasepool(|_| -> Result<(), VideoError<'a>> {
                 let r = &renderer;
-                let draw = stage.frame(i, if i == 0 { 0.0 } else { dt }, &mut |x, y, gw, gh, b| r.upload_atlas(x, y, gw, gh, b))?;
+                let draw = stage
+                    .frame(i, if i == 0 { 0.0 } else { dt }, &mut |x, y, gw, gh, b| r.upload_atlas(x, y, gw, gh, b))?;
                 if i < first || (i - first) % step != 0 {
                     return Ok(());
                 }
@@ -894,7 +965,9 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                 opaque(&mut px);
                 match want {
                     Frames::Video(out) => return Err(VideoError::MissingEncoder { out }),
-                    Frames::Still(path, _) => write_png(os, cx, fs, diagnostic(alloc, |o| o.str(path)), &px, (pw, ph), alloc)?,
+                    Frames::Still(path, _) => {
+                        write_png(os, cx, fs, diagnostic(alloc, |o| o.str(path)), &px, (pw, ph), alloc)?
+                    }
                     Frames::Sheet(dir, _) => {
                         // Keep sub-millisecond samples distinct and avoid saturating long timelines.
                         let ms = f64::from(i) * 1000.0 / f64::from(v.fps);
@@ -989,9 +1062,7 @@ mod tests {
                 let badge = clip.child("badge").is_a(w.lookup("hn::Badge"));
                 harness_native_ui_prims::scene::cue::fade_in(badge, "show", 0.2, 0.5);
                 if with_bell {
-                    clip.child("ding")
-                        .is_a(w.lookup("voice::Bell"))
-                        .set(Onset { at: 0.1 });
+                    clip.child("ding").is_a(w.lookup("voice::Bell")).set(Onset { at: 0.1 });
                 }
                 Ok(())
             })
@@ -1087,9 +1158,8 @@ mod tests {
 
         let mut stage = Stage::load_with("sound-bounds", heap(), |world| {
             let w = world.world_ref();
-            let clip = w
-                .entity_named("clip")
-                .set(Video { width: 64.0, height: 36.0, fps: 10.0, seconds: 1.0, scale: 2.0 });
+            let clip =
+                w.entity_named("clip").set(Video { width: 64.0, height: 36.0, fps: 10.0, seconds: 1.0, scale: 2.0 });
             clip.child("mark").set(BlazeMark { start: 0.1, exit: 0.5, glow: 1.0 });
             Ok(())
         })

@@ -101,7 +101,6 @@ pub fn check_planted<'s, A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Checked<'s, A>, Error<'s>> {
     let statement = parse::parse(text, alloc).map_err(Error::Syntax)?;
-    let description =
-        infer::infer_planted(schema, &statement, plant, alloc).map_err(Error::Type)?;
+    let description = infer::infer_planted(schema, &statement, plant, alloc).map_err(Error::Type)?;
     Ok(Checked { schema: *schema, statement, description })
 }

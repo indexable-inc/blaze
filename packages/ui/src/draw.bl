@@ -7,8 +7,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::cap::Vec;
 use blaze_own::Erased;
+use blaze_own::cap::Vec;
 
 use crate::components::GpuSlot;
 use crate::error::UiError;
@@ -58,21 +58,11 @@ pub const ATLAS_FIRST_CHAR: u8 = 32;
 pub const ATLAS_LAST_CHAR: u8 = 126;
 
 /// Double-width OpenType ligatures baked into Row 7 of the Berkeley Mono atlas.
-const LIGATURES: [(&[u8; 2], u8); 8] = [
-    (b"->", 0),
-    (b"=>", 1),
-    (b"::", 2),
-    (b"!=", 3),
-    (b"==", 4),
-    (b"<=", 5),
-    (b">=", 6),
-    (b"..", 7),
-];
+const LIGATURES: [(&[u8; 2], u8); 8] =
+    [(b"->", 0), (b"=>", 1), (b"::", 2), (b"!=", 3), (b"==", 4), (b"<=", 5), (b">=", 6), (b"..", 7)];
 
 /// Crisp symbols baked into Row 6 of the Berkeley Mono atlas.
-const ROW6_SYMBOLS: [char; 16] = [
-    '·', '×', 'µ', '→', 'Δ', '…', '—', '↵', '↗', '←', '▸', '▾', '●', '○', '◆', '⤢',
-];
+const ROW6_SYMBOLS: [char; 16] = ['·', '×', 'µ', '→', 'Δ', '…', '—', '↵', '↗', '←', '▸', '▾', '●', '○', '◆', '⤢'];
 
 #[inline]
 fn usize_to_u32_sat(v: usize) -> u32 {
@@ -80,11 +70,7 @@ fn usize_to_u32_sat(v: usize) -> u32 {
 }
 
 fn check_gpu_values(values: &[f32]) -> Result<(), UiError> {
-    if values.iter().all(|v| v.abs() <= MAX_GPU_VALUE) {
-        Ok(())
-    } else {
-        Err(UiError::CapacityExceeded)
-    }
+    if values.iter().all(|v| v.abs() <= MAX_GPU_VALUE) { Ok(()) } else { Err(UiError::CapacityExceeded) }
 }
 
 /// Logical frame dimensions, device pixel ratio and animation time.
@@ -283,7 +269,7 @@ impl<A: Allocator + Copy> DrawList<A> {
         with alloc = storage.handle() {
             self.clips.try_push(ClipRectGpu { rect: [0.0, 0.0, w, h], params: [0.0, 0.0, 0.0, 0.0] })
         }
-            .map_err(|r| UiError::Alloc(r.why))?;
+        .map_err(|r| UiError::Alloc(r.why))?;
         self.clip_stack.push(0)?;
         Ok(())
     }
@@ -355,26 +341,20 @@ impl<A: Allocator + Copy> DrawList<A> {
         }
 
         let (rects, glyphs, r_patches, g_patches) = if slot.layer > 0 {
-            (
-                &mut self.overlay_rects,
-                &mut self.overlay_glyphs,
-                &mut self.ov_rect_patches,
-                &mut self.ov_glyph_patches,
-            )
+            (&mut self.overlay_rects, &mut self.overlay_glyphs, &mut self.ov_rect_patches, &mut self.ov_glyph_patches)
         } else {
-            (
-                &mut self.rects,
-                &mut self.glyphs,
-                &mut self.rect_patches,
-                &mut self.glyph_patches,
-            )
+            (&mut self.rects, &mut self.glyphs, &mut self.rect_patches, &mut self.glyph_patches)
         };
 
         // Validate both ranges and reserve journal space before either slab changes.
-        let Some(r_dst) = slot_slice(rects.as_mut_slice(), (start: slot.rect_start, cap: slot.rect_cap, len: slot.rect_len)) else {
+        let Some(r_dst) =
+            slot_slice(rects.as_mut_slice(), (start: slot.rect_start, cap: slot.rect_cap, len: slot.rect_len))
+        else {
             return Ok(false);
         };
-        let Some(g_dst) = slot_slice(glyphs.as_mut_slice(), (start: slot.glyph_start, cap: slot.glyph_cap, len: slot.glyph_len)) else {
+        let Some(g_dst) =
+            slot_slice(glyphs.as_mut_slice(), (start: slot.glyph_start, cap: slot.glyph_cap, len: slot.glyph_len))
+        else {
             return Ok(false);
         };
         let storage = Erased::new(self.clip_stack.alloc);
@@ -384,10 +364,14 @@ impl<A: Allocator + Copy> DrawList<A> {
         if slot.glyph_len.max(new_g_len) > 0 {
             with alloc = storage.handle() { g_patches.try_reserve(1) }?;
         }
-        if let Some(patch) = patch_instances(r_dst, (start: slot.rect_start, old_len: slot.rect_len), new_rects, culled_rect_inst()) {
+        if let Some(patch) =
+            patch_instances(r_dst, (start: slot.rect_start, old_len: slot.rect_len), new_rects, culled_rect_inst())
+        {
             with alloc = storage.handle() { r_patches.try_push(patch) }.map_err(|r| UiError::Alloc(r.why))?;
         }
-        if let Some(patch) = patch_instances(g_dst, (start: slot.glyph_start, old_len: slot.glyph_len), new_glyphs, culled_glyph_inst()) {
+        if let Some(patch) =
+            patch_instances(g_dst, (start: slot.glyph_start, old_len: slot.glyph_len), new_glyphs, culled_glyph_inst())
+        {
             with alloc = storage.handle() { g_patches.try_push(patch) }.map_err(|r| UiError::Alloc(r.why))?;
         }
 
@@ -577,25 +561,12 @@ impl<A: Allocator + Copy> DrawList<A> {
 
     /// Draw a stroked rounded rectangle border (transparent interior).
     #[inline]
-    pub fn stroke_rect(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        border: Rgba,
-        border_width: f32,
-    ) -> Result<(), UiError> {
+    pub fn stroke_rect(&mut self, rect: Rect, radius: f32, border: Rgba, border_width: f32) -> Result<(), UiError> {
         self.rounded_rect_bordered(rect, radius, Rgba::TRANSPARENT, border, border_width)
     }
 
     /// Draw a soft SDF drop shadow behind `rect`.
-    pub fn shadow(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        blur: f32,
-        offset_y: f32,
-        color: Rgba,
-    ) -> Result<(), UiError> {
+    pub fn shadow(&mut self, rect: Rect, radius: f32, blur: f32, offset_y: f32, color: Rgba) -> Result<(), UiError> {
         if rect.is_empty() || color.is_transparent() || blur <= 0.1 {
             return Ok(());
         }
@@ -610,15 +581,7 @@ impl<A: Allocator + Copy> DrawList<A> {
     }
 
     /// Draw an anti-aliased SDF line segment from `(x0, y0)` to `(x1, y1)`.
-    pub fn line(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        thickness: f32,
-        color: Rgba,
-    ) -> Result<(), UiError> {
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: Rgba) -> Result<(), UiError> {
         if color.is_transparent() || thickness <= 0.05 {
             return Ok(());
         }
@@ -632,14 +595,7 @@ impl<A: Allocator + Copy> DrawList<A> {
     }
 
     /// Draw an anti-aliased SDF filled circle (when `ring_width <= 0.0`) or stroked ring.
-    pub fn circle(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        radius: f32,
-        ring_width: f32,
-        color: Rgba,
-    ) -> Result<(), UiError> {
+    pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, ring_width: f32, color: Rgba) -> Result<(), UiError> {
         if color.is_transparent() || radius <= 0.1 {
             return Ok(());
         }
@@ -714,7 +670,17 @@ impl<A: Allocator + Copy> DrawList<A> {
                         let [first, second] = **pat;
                         char::from(first) == ch && char::from(second) == next
                     }) {
-                        self.emit_atlas_cell(cx - x_pad * 2.0, y_off, cell_w * 2.0, cell_h, *idx * 2, 7, 2, color, clip_id)?;
+                        self.emit_atlas_cell(
+                            cx - x_pad * 2.0,
+                            y_off,
+                            cell_w * 2.0,
+                            cell_h,
+                            *idx * 2,
+                            7,
+                            2,
+                            color,
+                            clip_id,
+                        )?;
                         let _ = chars.next();
                         cols += 2;
                         continue;

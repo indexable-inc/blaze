@@ -12,8 +12,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use blaze_own::cap::Vec as CapVec;
 use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
 use blaze_solve::assembly::{Clause, EnvId, Goal};
 use blaze_solve::eval::{Answer, Solver};
 use blaze_solve::facts::{Read, Stopping};
@@ -78,7 +78,10 @@ pub(crate) fn fixture_with<E: Emit>(text: &str, extra: &str, emit: E) -> Fx<E> {
         }
         with alloc = alloc {
             let sized = guard(CapVec::from_elem(false, case.params.len()), alloc);
-            world.names.case_sized(&mut a, case.line, sized.as_slice(), &mut cl).unwrap_or_else(|e| panic!("the env: {e}"));
+            world
+                .names
+                .case_sized(&mut a, case.line, sized.as_slice(), &mut cl)
+                .unwrap_or_else(|e| panic!("the env: {e}"));
         }
     }
     let mut reads = blaze_own::Vec::new_in(alloc);
@@ -107,7 +110,8 @@ impl<E: Emit> Fx<E> {
         let pred = self.goal(i);
         let goal = Goal { env: self.env, pred, bound: 0 };
         let snap = self.tys.snapshot();
-        let answer = self.solver
+        let answer = self
+            .solver
             .evaluate_from_quiet(&mut self.tys, &mut Stopping(&self.world), TypingMode::Analysis, goal)
             .unwrap_or_else(|s| panic!("goal {i}: the solver stopped: {s:?}"));
         self.tys.rollback_to(snap);
@@ -122,7 +126,13 @@ impl<E: Emit> Fx<E> {
         let snap = self.tys.snapshot();
         let a = self
             .solver
-            .evaluate(&mut self.tys, &self.world, TypingMode::Analysis, Goal { env: self.env, pred, bound: 0 }, &mut reads)
+            .evaluate(
+                &mut self.tys,
+                &self.world,
+                TypingMode::Analysis,
+                Goal { env: self.env, pred, bound: 0 },
+                &mut reads,
+            )
             .unwrap_or_else(|s| panic!("goal {i}: the solver stopped: {s:?}"));
         self.tys.rollback_to(snap);
         let log = with alloc = alloc { guard(CapVec::from_slice(reads.as_slice()), alloc) };
@@ -166,27 +176,33 @@ pub(crate) fn imp(label: &str) -> Def {
 }
 
 /// A derivation's bytes from `rows` (goal index, by, nested rows) and back-edges closed after.
-pub(crate) fn bytes<E: Emit>(fx: &mut Fx<E>, rows: &[(usize, Row)], closes: &[(u32, u32)]) -> Guarded<'static, CapVec<u8>> {
+pub(crate) fn bytes<E: Emit>(
+    fx: &mut Fx<E>,
+    rows: &[(usize, Row)],
+    closes: &[(u32, u32)],
+) -> Guarded<'static, CapVec<u8>> {
     let alloc = alloc();
     let mut b = Builder::new_in(alloc);
     for (g, row) in rows {
         let goal = fx.goal(*g);
         let id = match row {
-            Row::By(by, nested) => with alloc = alloc {
-                let mut children = guard(CapVec::with_capacity(nested.len()), alloc);
-                children.get_mut().extend_from_iter(nested.iter().copied().map(StepId));
-                let mut args = guard(CapVec::with_capacity(by.args.len()), alloc);
-                args.get_mut().extend_from_iter(by.args.iter().map(|&u| fx.uint(u)));
-                let by = match by.kind {
-                    K::Impl(l) => By::Impl { impl_: imp(l), args: args.as_slice() },
-                    K::Normalize(l) => By::Normalize { impl_: imp(l), args: args.as_slice() },
-                    K::Env(c) => By::Env { clause: c },
-                    K::Builtin(r) => By::Builtin(r),
-                    K::Auto => By::Auto,
-                    K::Object(i) => By::Object { bound: i },
-                };
-                b.push(&fx.tys, goal, by, children.as_slice())
-            },
+            Row::By(by, nested) => {
+                with alloc = alloc {
+                    let mut children = guard(CapVec::with_capacity(nested.len()), alloc);
+                    children.get_mut().extend_from_iter(nested.iter().copied().map(StepId));
+                    let mut args = guard(CapVec::with_capacity(by.args.len()), alloc);
+                    args.get_mut().extend_from_iter(by.args.iter().map(|&u| fx.uint(u)));
+                    let by = match by.kind {
+                        K::Impl(l) => By::Impl { impl_: imp(l), args: args.as_slice() },
+                        K::Normalize(l) => By::Normalize { impl_: imp(l), args: args.as_slice() },
+                        K::Env(c) => By::Env { clause: c },
+                        K::Builtin(r) => By::Builtin(r),
+                        K::Auto => By::Auto,
+                        K::Object(i) => By::Object { bound: i },
+                    };
+                    b.push(&fx.tys, goal, by, children.as_slice())
+                }
+            }
             Row::Back => b.back_edge(&fx.tys, goal),
         };
         id.unwrap_or_else(|e| panic!("{e}"));
@@ -261,10 +277,17 @@ fn chain_checks_and_costs_a_line() {
     let mut solver = Solver::new_in(alloc());
     // The root alone in a fresh solver, to confirm the solver agrees.
     let mut reads = blaze_own::Vec::new_in(alloc());
-    let env = solver.env(&mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env), &mut reads).unwrap_or_else(|s| panic!("{s:?}"));
+    let env = solver
+        .env(&mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env), &mut reads)
+        .unwrap_or_else(|s| panic!("{s:?}"));
     let root = fx.goal(0);
     let a = solver
-        .evaluate_from_quiet(&mut fx.tys, &mut Stopping(&fx.world), TypingMode::Analysis, Goal { env, pred: root, bound: 0 })
+        .evaluate_from_quiet(
+            &mut fx.tys,
+            &mut Stopping(&fx.world),
+            TypingMode::Analysis,
+            Goal { env, pred: root, bound: 0 },
+        )
         .unwrap_or_else(|s| panic!("{s:?}"));
     assert_eq!(a, Answer::Yes);
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[0, 2]), &[]);
@@ -413,9 +436,9 @@ goal (?F,): Callable => yes
 
 #[test]
 fn function_pointer_needs_an_output_even_without_inputs() {
+    use crate::derivation::BuildError;
     use blaze_solve::error::{Malformed, SolveError};
     use blaze_solve::term::{FnPtrHeader, List};
-    use crate::derivation::BuildError;
 
     let mut fx = fixture(
         "
@@ -489,7 +512,10 @@ goal ?F: Sized => yes
         if valid {
             fx.check(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
         } else {
-            assert!(matches!(fx.check(b.as_slice()), Err(CheckError::Solve { step: StepId(0), error: SolveError::Malformed(..) })));
+            assert!(matches!(
+                fx.check(b.as_slice()),
+                Err(CheckError::Solve { step: StepId(0), error: SolveError::Malformed(..) })
+            ));
         }
     }
 }
@@ -682,8 +708,12 @@ mod restricted {
         fn lang(&self, s: Seal, l: Lang) -> Fetch<Option<Def>> {
             if l == Lang::Sync { Ok(None) } else { self.0.lang(s, l) }
         }
-        fn trait_def(&self, s: Seal, t: Def) -> Fetch<TraitDef<'_>> { self.0.trait_def(s, t) }
-        fn impls(&self, s: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>> { self.0.impls(s, t, shape) }
+        fn trait_def(&self, s: Seal, t: Def) -> Fetch<TraitDef<'_>> {
+            self.0.trait_def(s, t)
+        }
+        fn impls(&self, s: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>> {
+            self.0.impls(s, t, shape)
+        }
         fn impl_header(&self, s: Seal, i: Def) -> Fetch<ImplHeader<'_>> {
             let mut h = self.0.impl_header(s, i)?;
             if i == imp("ranked") {
@@ -692,12 +722,24 @@ mod restricted {
             }
             Ok(h)
         }
-        fn fn_sig(&self, s: Seal, d: Def) -> Fetch<FnSigDef<'_>> { self.0.fn_sig(s, d) }
-        fn assoc(&self, s: Seal, d: Def) -> Fetch<AssocDef> { self.0.assoc(s, d) }
-        fn opaque(&self, s: Seal, d: Def) -> Fetch<OpaqueDef<'_>> { self.0.opaque(s, d) }
-        fn is_local(&self, s: Seal, d: Def) -> Fetch<bool> { self.0.is_local(s, d) }
-        fn const_holds(&self, s: Seal, d: Def, args: &[Ty]) -> Fetch<ConstHolds> { self.0.const_holds(s, d, args) }
-        fn specializes(&self, s: Seal, a: Def, b: Def) -> Fetch<bool> { self.0.specializes(s, a, b) }
+        fn fn_sig(&self, s: Seal, d: Def) -> Fetch<FnSigDef<'_>> {
+            self.0.fn_sig(s, d)
+        }
+        fn assoc(&self, s: Seal, d: Def) -> Fetch<AssocDef> {
+            self.0.assoc(s, d)
+        }
+        fn opaque(&self, s: Seal, d: Def) -> Fetch<OpaqueDef<'_>> {
+            self.0.opaque(s, d)
+        }
+        fn is_local(&self, s: Seal, d: Def) -> Fetch<bool> {
+            self.0.is_local(s, d)
+        }
+        fn const_holds(&self, s: Seal, d: Def, args: &[Ty]) -> Fetch<ConstHolds> {
+            self.0.const_holds(s, d, args)
+        }
+        fn specializes(&self, s: Seal, a: Def, b: Def) -> Fetch<bool> {
+            self.0.specializes(s, a, b)
+        }
     }
 }
 
@@ -1196,12 +1238,16 @@ fn q_certificate() -> (Guarded<'static, CapVec<u8>>, Questions<'static>) {
     let b = bytes(&mut fx, &[(0, by(K::Impl("q1"), &[], &[]))], &[]);
     let view = View::read(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     let mut checker = Checker::new_in(alloc());
-    let checked = checker.check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e}"));
+    let checked =
+        checker.check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e}"));
     let qs = with alloc = alloc() {
         Questions::from_solve(solve_reads.as_slice(), &checked).unwrap_or_else(|e| panic!("{e}"))
     };
     assert!(!qs.reads().is_empty(), "a solve rests on at least its impl bucket");
-    assert!(qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")), "the questions stand in the world they were read in");
+    assert!(
+        qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")),
+        "the questions stand in the world they were read in"
+    );
     (b, qs)
 }
 
@@ -1236,7 +1282,8 @@ fn an_unrelated_impl_moves_none_and_still_checks() {
     let view = View::read(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
     let mut checker = Checker::new_in(alloc());
     let mut tys = TestTys::new();
-    let t = today(&mut checker, &qs, view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e:?}"));
+    let t = today(&mut checker, &qs, view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env))
+        .unwrap_or_else(|e| panic!("{e:?}"));
     assert!(matches!(t, Today::Valid(_)), "{t:?}");
     // And the solver, run today, agrees.
     let a = fx.solve(0);

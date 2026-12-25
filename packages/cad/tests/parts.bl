@@ -47,7 +47,9 @@ fn check(name: &str, want: Want, build: impl FnOnce(&mut Graph<'static>) -> Resu
 
     // The mesh as it is: the simplifier has its own tests, and takes most of the time here.
     let options = ExportStlOpts { alloc: heap(), scratch: heap(), tolerance: mm(TOLERANCE_MM), decimate: false, .. };
-    let file = LinearGuard::new(export_stl(model.graph_ref(), &part, options, Some(&mut cache)).expect(name), |f| f.drop_with(heap()));
+    let file = LinearGuard::new(export_stl(model.graph_ref(), &part, options, Some(&mut cache)).expect(name), |f| {
+        f.drop_with(heap())
+    });
     let options = StlReadOpts { unit: StlUnit::Millimetres, limits: Limits::SHIPPED, alloc: heap(), .. };
     let read = read_stl_welded(&file.stl, options, heap()).expect(name);
     let view = read.mesh.view();
@@ -60,7 +62,11 @@ fn check(name: &str, want: Want, build: impl FnOnce(&mut Graph<'static>) -> Resu
         six += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
     }
     let written = six / 6.0 * 1e9;
-    assert!((written / want.volume - 1.0).abs() < 0.015, "the file of {name} has {written} mm3, not {} mm3", want.volume);
+    assert!(
+        (written / want.volume - 1.0).abs() < 0.015,
+        "the file of {name} has {written} mm3, not {} mm3",
+        want.volume
+    );
 }
 
 /// An L bracket: two plates with a round fillet between them, counterbored holes in the foot and
@@ -74,28 +80,40 @@ fn bracket() {
         let corner = |x, y| Corner { at: [mm(x), mm(y)], .. };
         let l = Profile::Rounded {
             corners: &[
-                corner(0.0, 0.0), corner(50.0, 0.0), corner(50.0, 6.0), Corner { at: [mm(6.0), mm(6.0)], radius: mm(5.0) },
-                corner(6.0, 40.0), corner(0.0, 40.0),
+                corner(0.0, 0.0),
+                corner(50.0, 0.0),
+                corner(50.0, 6.0),
+                Corner { at: [mm(6.0), mm(6.0)], radius: mm(5.0) },
+                corner(6.0, 40.0),
+                corner(0.0, 40.0),
             ],
         };
         let l = g.profile(ProfileOpts { profile: l, .. })?;
         let body = g.extrude(l, ExtrudeOpts { height: mm(80.0), .. })?;
-        let body = drill(g, body, HoleOpts {
-            at: &[mm3(20.0, 6.0, -30.0), mm3(20.0, 6.0, 30.0), mm3(40.0, 6.0, -30.0), mm3(40.0, 6.0, 30.0)],
-            out: [0.0, 1.0, 0.0],
-            diameter: Screw::M5.clearance_hole(),
-            depth: HoleDepth::Through,
-            head: HoleHead::Counterbore { diameter: mm(10.0), depth: mm(3.0) },
-            scratch: heap(),
-        })?;
-        let body = drill(g, body, HoleOpts {
-            at: &[mm3(6.0, 28.0, -25.0), mm3(6.0, 28.0, 25.0)],
-            out: [1.0, 0.0, 0.0],
-            diameter: Screw::M6.clearance_hole(),
-            depth: HoleDepth::Through,
-            scratch: heap(),
-            ..
-        })?;
+        let body = drill(
+            g,
+            body,
+            HoleOpts {
+                at: &[mm3(20.0, 6.0, -30.0), mm3(20.0, 6.0, 30.0), mm3(40.0, 6.0, -30.0), mm3(40.0, 6.0, 30.0)],
+                out: [0.0, 1.0, 0.0],
+                diameter: Screw::M5.clearance_hole(),
+                depth: HoleDepth::Through,
+                head: HoleHead::Counterbore { diameter: mm(10.0), depth: mm(3.0) },
+                scratch: heap(),
+            },
+        )?;
+        let body = drill(
+            g,
+            body,
+            HoleOpts {
+                at: &[mm3(6.0, 28.0, -25.0), mm3(6.0, 28.0, 25.0)],
+                out: [1.0, 0.0, 0.0],
+                diameter: Screw::M6.clearance_hole(),
+                depth: HoleDepth::Through,
+                scratch: heap(),
+                ..
+            },
+        )?;
         Ok(body.weaken())
     });
 }
@@ -162,8 +180,16 @@ fn rounded(outline: &[([f64; 2], f64)]) -> Vec<[f64; 2]> {
 #[test]
 fn pulley() {
     const SECTION: [([f64; 2], f64); 10] = [
-        ([0.0, 0.0], 0.0), ([30.0, 0.0], 0.0), ([30.0, 2.5], 0.0), ([22.0, 5.5], 1.0), ([22.0, 8.5], 1.0), ([30.0, 11.5], 0.0),
-        ([30.0, 14.0], 0.0), ([12.0, 14.0], 3.0), ([12.0, 24.0], 0.0), ([0.0, 24.0], 0.0),
+        ([0.0, 0.0], 0.0),
+        ([30.0, 0.0], 0.0),
+        ([30.0, 2.5], 0.0),
+        ([22.0, 5.5], 1.0),
+        ([22.0, 8.5], 1.0),
+        ([30.0, 11.5], 0.0),
+        ([30.0, 14.0], 0.0),
+        ([12.0, 14.0], 3.0),
+        ([12.0, 24.0], 0.0),
+        ([0.0, 24.0], 0.0),
     ];
     // The key is 3 wide and its slot ends 7.3 from the axis.
     let slot = 3.0 * 7.3 - (1.5 * (25.0f64 - 2.25).sqrt() + 25.0 * (1.5f64 / 5.0).asin());
@@ -173,7 +199,12 @@ fn pulley() {
         let section = g.profile(ProfileOpts { profile: Profile::Rounded { corners: &corners }, .. })?;
         let body = g.revolve(section, RevolveOpts { .. })?;
         let bore = HoleOpts {
-            at: &[mm3(0.0, 0.0, 24.0)], out: [0.0, 0.0, 1.0], diameter: mm(10.0), depth: HoleDepth::Through, scratch: heap(), ..
+            at: &[mm3(0.0, 0.0, 24.0)],
+            out: [0.0, 0.0, 1.0],
+            diameter: mm(10.0),
+            depth: HoleDepth::Through,
+            scratch: heap(),
+            ..
         };
         let body = drill(g, body, bore)?;
         let key = g.cuboid(BoxOpts { size: mm3(7.3, 3.0, 60.0), .. })?;
@@ -185,7 +216,12 @@ fn pulley() {
 const SCREWS: [(f64, f64); 4] = [(-40.0, -20.0), (40.0, -20.0), (-40.0, 20.0), (40.0, 20.0)];
 
 /// A block of `width` by `depth` with round corners, from height `z` up to `top`.
-fn block(g: &mut Graph<'static>, [width, depth, radius]: [f64; 3], z: f64, top: f64) -> Result<Solid<Bound>, ModelError> {
+fn block(
+    g: &mut Graph<'static>,
+    [width, depth, radius]: [f64; 3],
+    z: f64,
+    top: f64,
+) -> Result<Solid<Bound>, ModelError> {
     let outline = Profile::RoundedRect { width: mm(width), height: mm(depth), radius: mm(radius) };
     let outline = g.profile(ProfileOpts { profile: outline, .. })?;
     let block = g.extrude(outline, ExtrudeOpts { height: mm(top - z), .. })?;
@@ -201,23 +237,31 @@ fn block_area([width, depth, radius]: [f64; 3]) -> f64 {
 fn enclosure() {
     let (outer, inner) = ([100.0, 60.0, 6.0], [96.0, 56.0, 4.0]);
     let volume = block_area(outer) * 30.0 - block_area(inner) * 28.0 + 4.0 * PI * (16.0 * 28.0 - 1.25 * 1.25 * 12.0);
-    check("enclosure", Want { size: [100.0, 60.0, 30.0], volume, through_holes: 0, budget: PartBudget::min_feature(mm(2.0)) }, |g| {
-        let (outer, inner) = (block(g, outer, 0.0, 30.0)?, block(g, inner, 2.0, 31.0)?);
-        let mut body = g.difference(outer, inner)?;
-        let boss = g.cylinder(CylinderOpts { radius: mm(4.0), height: mm(29.0), .. })?;
-        for (x, y) in SCREWS {
-            let boss = g.place(boss, at(x, y, 15.5))?;
-            body = g.union(body, boss)?;
-        }
-        drill(g, body, HoleOpts {
-            at: &SCREWS.map(|(x, y)| mm3(x, y, 30.0)),
-            out: [0.0, 0.0, 1.0],
-            diameter: Screw::M3.tapping_hole(),
-            depth: HoleDepth::Blind(mm(12.0)),
-            scratch: heap(),
-            ..
-        })
-    });
+    check(
+        "enclosure",
+        Want { size: [100.0, 60.0, 30.0], volume, through_holes: 0, budget: PartBudget::min_feature(mm(2.0)) },
+        |g| {
+            let (outer, inner) = (block(g, outer, 0.0, 30.0)?, block(g, inner, 2.0, 31.0)?);
+            let mut body = g.difference(outer, inner)?;
+            let boss = g.cylinder(CylinderOpts { radius: mm(4.0), height: mm(29.0), .. })?;
+            for (x, y) in SCREWS {
+                let boss = g.place(boss, at(x, y, 15.5))?;
+                body = g.union(body, boss)?;
+            }
+            drill(
+                g,
+                body,
+                HoleOpts {
+                    at: &SCREWS.map(|(x, y)| mm3(x, y, 30.0)),
+                    out: [0.0, 0.0, 1.0],
+                    diameter: Screw::M3.tapping_hole(),
+                    depth: HoleDepth::Blind(mm(12.0)),
+                    scratch: heap(),
+                    ..
+                },
+            )
+        },
+    );
 }
 
 /// The lid of that box: a lip that fits inside it, and countersunk holes over the bosses.
@@ -227,20 +271,29 @@ fn lid() {
     let cone = PI * 1.45 / 3.0 * (3.15 * 3.15 + 3.15 * 1.7 + 1.7 * 1.7);
     let hole = cone + PI * 1.7 * 1.7 * (3.0 - 1.45);
     let volume = block_area(plate) * 3.0 + (block_area(lip) - block_area(inside)) * 3.0 - 4.0 * hole;
-    check("lid", Want { size: [100.0, 60.0, 6.0], volume, through_holes: 4, budget: PartBudget::min_feature(mm(1.5)) }, |g| {
-        let (plate, lip, inside) = (block(g, plate, 0.0, 3.0)?, block(g, lip, -3.0, 1.0)?, block(g, inside, -4.0, 0.0)?);
-        // The lip reaches 1 mm into the plate. Hollow only what hangs below.
-        let lip = g.difference(lip, inside)?;
-        let body = g.union(plate, lip)?;
-        drill(g, body, HoleOpts {
-            at: &SCREWS.map(|(x, y)| mm3(x, y, 3.0)),
-            out: [0.0, 0.0, 1.0],
-            diameter: Screw::M3.clearance_hole(),
-            depth: HoleDepth::Through,
-            head: HoleHead::Countersink { diameter: mm(6.3), angle: Angle::degrees(90.0) },
-            scratch: heap(),
-        })
-    });
+    check(
+        "lid",
+        Want { size: [100.0, 60.0, 6.0], volume, through_holes: 4, budget: PartBudget::min_feature(mm(1.5)) },
+        |g| {
+            let (plate, lip, inside) =
+                (block(g, plate, 0.0, 3.0)?, block(g, lip, -3.0, 1.0)?, block(g, inside, -4.0, 0.0)?);
+            // The lip reaches 1 mm into the plate. Hollow only what hangs below.
+            let lip = g.difference(lip, inside)?;
+            let body = g.union(plate, lip)?;
+            drill(
+                g,
+                body,
+                HoleOpts {
+                    at: &SCREWS.map(|(x, y)| mm3(x, y, 3.0)),
+                    out: [0.0, 0.0, 1.0],
+                    diameter: Screw::M3.clearance_hole(),
+                    depth: HoleDepth::Through,
+                    head: HoleHead::Countersink { diameter: mm(6.3), angle: Angle::degrees(90.0) },
+                    scratch: heap(),
+                },
+            )
+        },
+    );
 }
 
 /// A cap with grip ribs and an M20 thread cut into it.
@@ -254,12 +307,19 @@ fn threaded_cap() {
         crest - (crest - root) * (from_crest / (5.0 / 16.0)).clamp(0.0, 1.0)
     };
     let steps = 4096;
-    let section = (0..steps).map(|k| radius(f64::from(k) / f64::from(steps)).powi(2)).sum::<f64>() * PI / f64::from(steps);
+    let section =
+        (0..steps).map(|k| radius(f64::from(k) / f64::from(steps)).powi(2)).sum::<f64>() * PI / f64::from(steps);
     // Half of each rib is outside of the cap: a circle of 1 less what lies within 14.
     let rib = 1.594_6;
     let volume = (PI * 14.0 * 14.0 + 12.0 * rib) * 5.5 - section * 4.0;
     // The crest is 0.3 mm wide.
-    let budget = PartBudget::Detailed { max_triangles: None, tolerance: Some(mm(0.15)), min_feature: None, max_error: None, weight: 1.0 };
+    let budget = PartBudget::Detailed {
+        max_triangles: None,
+        tolerance: Some(mm(0.15)),
+        min_feature: None,
+        max_error: None,
+        weight: 1.0,
+    };
     check("cap", Want { size: [30.0, 30.0, 5.5], volume, through_holes: 0, budget }, |g| {
         let body = g.cylinder(CylinderOpts { radius: mm(14.0), height: mm(5.5), .. })?;
         let rib = g.cylinder(CylinderOpts { radius: mm(1.0), height: mm(5.5), .. })?;
@@ -308,7 +368,8 @@ fn refusals_name_the_place() {
     let plate = g.cuboid(BoxOpts { size: mm3(40.0, 40.0, 10.0), .. }).expect("plate");
     let mut hole = |at: [Length; 3], out: [f64; 3]| {
         let at = [mm3(10.0, 0.0, 5.0), at];
-        drill(g, plate, HoleOpts { at: &at, out, diameter: mm(4.0), depth: HoleDepth::Through, scratch: heap(), .. }).err()
+        drill(g, plate, HoleOpts { at: &at, out, diameter: mm(4.0), depth: HoleDepth::Through, scratch: heap(), .. })
+            .err()
     };
     let up = [0.0, 0.0, 1.0];
     assert_eq!(hole(mm3(0.0, 0.0, 5.0), up), None);
@@ -319,7 +380,8 @@ fn refusals_name_the_place() {
     assert_eq!(hole(mm3(0.0, 0.0, 5.0), [0.0, 0.0, -1.0]), Some(ModelError::HoleBackwards { hole: 0 }));
 
     let round = |x, y| Corner { at: [mm(x), mm(y)], radius: mm(6.0) };
-    let narrow = Profile::Rounded { corners: &[round(0.0, 0.0), round(40.0, 0.0), round(40.0, 10.0), round(0.0, 10.0)] };
+    let narrow =
+        Profile::Rounded { corners: &[round(0.0, 0.0), round(40.0, 0.0), round(40.0, 10.0), round(0.0, 10.0)] };
     let refused = g.profile(ProfileOpts { profile: narrow, .. }).err();
     assert!(
         matches!(refused, Some(CadError::ShortSide { side: 1, arcs, length, .. }) if arcs == mm(12.0) && length == mm(10.0)),
@@ -331,9 +393,17 @@ fn refusals_name_the_place() {
     let turn = [mm3(0.0, 0.0, 0.0), mm3(0.0, 0.0, 20.0), mm3(50.0, 0.0, 20.0)];
     assert_eq!(pipe(&turn, 20.0), None);
     for (points, bend, says) in [
-        (turn, 21.0, "the pipe: side 0 is 20 mm long, and the arcs at its ends take 21 mm; make their radius smaller or the side longer"),
+        (
+            turn,
+            21.0,
+            "the pipe: side 0 is 20 mm long, and the arcs at its ends take 21 mm; make their radius smaller or the side longer",
+        ),
         (turn, 0.0, "the pipe: bend is 0 nm; accepted: at least the pipe's radius where the path turns"),
-        ([mm3(0.0, 0.0, 0.0), mm3(0.0, 0.0, 20.0), mm3(0.0, 0.0, 5.0)], 10.0, "the pipe: side number is 0; accepted: a path that does not turn back on itself"),
+        (
+            [mm3(0.0, 0.0, 0.0), mm3(0.0, 0.0, 20.0), mm3(0.0, 0.0, 5.0)],
+            10.0,
+            "the pipe: side number is 0; accepted: a path that does not turn back on itself",
+        ),
     ] {
         assert_eq!(pipe(&points, bend).as_deref(), Some(says));
     }

@@ -1,18 +1,24 @@
 #[derive(Clone, Copy)]
-type Bank<'a>(accounts: crate::Map<'a,u64,u64>)
+type Bank<'a>(accounts: crate::Map<'a, u64, u64>)
 
 #[derive(Debug, PartialEq, Eq)]
 type Problem { Missing(u64) | Funds(u64) | Overflow | Allocation(own::AllocFailure) }
 
 impl From<own::AllocFailure> for Problem {
-    fn from(move e: own::AllocFailure) -> Self { Self::Allocation(e) }
+    fn from(move e: own::AllocFailure) -> Self {
+        Self::Allocation(e)
+    }
 }
 
-fn transfer(bank: &mut Bank<'_>, from: u64, to: u64, amount: u64) -> Result<(),Problem> {
+fn transfer(bank: &mut Bank<'_>, from: u64, to: u64, amount: u64) -> Result<(), Problem> {
     let left = bank.accounts.get(from).ok_or(Problem::Missing(from))?;
-    if left < amount { return Err(Problem::Funds(left)); }
+    if left < amount {
+        return Err(Problem::Funds(left));
+    }
     let other = bank.accounts.get(to).ok_or(Problem::Missing(to))?;
-    if from == to { return Ok(()); }
+    if from == to {
+        return Ok(());
+    }
     let credit = other.checked_add(amount).ok_or(Problem::Overflow)?;
     let mut accounts = bank.accounts;
     accounts.insert(from, left - amount)?;
@@ -57,14 +63,14 @@ fn bank() {
 type Task(id: u64, priority: u64, owner: Option<u64>)
 
 #[derive(Clone, Copy)]
-type Board<'a>(tasks: crate::Map<'a,u64,Task>)
+type Board<'a>(tasks: crate::Map<'a, u64, Task>)
 
 #[derive(Debug)]
 type Refusal { NothingToDo | Allocation(own::AllocFailure) }
 
-fn take(board: &mut Board<'_>, agent: u64) -> Result<Task,Refusal> {
-    let mut t = board.tasks.values().filter(|t| t.owner.is_none())
-        .min_by_key(|t| t.priority).ok_or(Refusal::NothingToDo)?;
+fn take(board: &mut Board<'_>, agent: u64) -> Result<Task, Refusal> {
+    let mut t =
+        board.tasks.values().filter(|t| t.owner.is_none()).min_by_key(|t| t.priority).ok_or(Refusal::NothingToDo)?;
     t.owner = Some(agent);
     board.tasks.insert(t.id, t).map_err(Refusal::Allocation)?;
     Ok(t)
@@ -112,12 +118,12 @@ fn independent_names_and_failed_parts() {
 #[derive(Clone, Copy)]
 type Shared<'a>(
     hits: converge::Counter<'a>,
-    log: converge::Log<'a,u64>,
-    seen: converge::Grow<'a,u64>,
-    bag: converge::Bag<'a,u64>,
+    log: converge::Log<'a, u64>,
+    seen: converge::Grow<'a, u64>,
+    bag: converge::Bag<'a, u64>,
     title: converge::Text<'a>,
     last: converge::Latest<u64>,
-    groups: converge::Map<'a,u64,converge::Counter<'a>>,
+    groups: converge::Map<'a, u64, converge::Counter<'a>>,
 )
 
 #[test]

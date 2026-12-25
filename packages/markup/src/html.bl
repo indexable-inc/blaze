@@ -31,10 +31,7 @@ pub struct HtmlLimits {
 
 impl HtmlLimits {
     /// Default bounds: 4 MiB input, 8 MiB output.
-    pub const USUAL: Self = Self {
-        most_input_bytes: 4 << 20,
-        most_output_bytes: 8 << 20,
-    };
+    pub const USUAL: Self = Self { most_input_bytes: 4 << 20, most_output_bytes: 8 << 20 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -118,10 +115,7 @@ pub(crate) fn escape_markup<E>(
 }
 
 /// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) into a freshly allocated [`String`].
-pub fn escape_html_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn escape_html_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut buf = String::try_with_capacity_in(input.len(), alloc)?;
     escape_markup(input, EscapeMode::Html, |s| buf.try_push_str(s))?;
     Ok(buf)
@@ -154,10 +148,7 @@ pub fn unescape_html_into<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Resul
 }
 
 /// Decode HTML entities into a freshly allocated [`String`].
-pub fn unescape_html_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn unescape_html_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut buf = String::try_with_capacity_in(input.len(), alloc)?;
     let mut writer = TryStringWriter { buf: &mut buf, err: None };
     if unescape_html_into(input, &mut writer).is_err() {
@@ -321,7 +312,10 @@ impl<'a> Tokens<'a> {
         while i < bytes.len() {
             if bytes.get(i) == Some(&b'<')
                 && bytes.get(i + 1) == Some(&b'/')
-                && self.rest.get((i + 2)..(i + 2 + tag_len)).is_some_and(|candidate| candidate.eq_ignore_ascii_case(tag))
+                && self
+                    .rest
+                    .get((i + 2)..(i + 2 + tag_len))
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(tag))
             {
                 let after_name = i + 2 + tag_len;
                 let boundary_ok = match bytes.get(after_name) {
@@ -381,9 +375,7 @@ impl<'a> Iterator for Tokens<'a> {
         }
 
         // Doctype: `<!DOCTYPE ...>` (ASCII case-insensitive)
-        if bytes.get(1) == Some(&b'!')
-            && self.rest.get(2..9).is_some_and(|kw| kw.eq_ignore_ascii_case("doctype"))
-        {
+        if bytes.get(1) == Some(&b'!') && self.rest.get(2..9).is_some_and(|kw| kw.eq_ignore_ascii_case("doctype")) {
             let after_kw = self.rest.get(9..).unwrap_or("");
             if let Some(rel_end) = after_kw.as_bytes().iter().position(|&b| b == b'>') {
                 let body = after_kw.get(..rel_end).unwrap_or("").trim();
@@ -395,9 +387,7 @@ impl<'a> Iterator for Tokens<'a> {
         }
 
         // End tag: `</name ...>`
-        if bytes.get(1) == Some(&b'/')
-            && bytes.get(2).is_some_and(u8::is_ascii_alphabetic)
-        {
+        if bytes.get(1) == Some(&b'/') && bytes.get(2).is_some_and(u8::is_ascii_alphabetic) {
             let mut name_end = 2usize;
             while let Some(&b) = bytes.get(name_end) {
                 if is_tag_name_byte(b) {
@@ -571,11 +561,7 @@ impl<'a> Iterator for Attrs<'a> {
                         val_end += 1;
                     }
                     let val = self.rest.get(val_start..val_end).unwrap_or("");
-                    let next_pos = if bytes.get(val_end) == Some(&q) {
-                        val_end + 1
-                    } else {
-                        val_end
-                    };
+                    let next_pos = if bytes.get(val_end) == Some(&q) { val_end + 1 } else { val_end };
                     self.rest = self.rest.get(next_pos..).unwrap_or("");
                     return Some(Attr { name, value: Some(val) });
                 }
@@ -603,16 +589,9 @@ impl<'a> Iterator for Attrs<'a> {
 
 /// Strip all HTML tags, comments, doctypes, and `<script>`/`<style>` raw bodies, returning
 /// entity-decoded visible text bounded by `limits`.
-pub fn strip_tags_in<A: Allocator + Copy>(
-    input: &str,
-    limits: HtmlLimits,
-    alloc: A,
-) -> Result<String<A>, HtmlError> {
+pub fn strip_tags_in<A: Allocator + Copy>(input: &str, limits: HtmlLimits, alloc: A) -> Result<String<A>, HtmlError> {
     if input.len() > limits.most_input_bytes {
-        return Err(HtmlError::InputTooLarge {
-            bytes: input.len(),
-            limit: limits.most_input_bytes,
-        });
+        return Err(HtmlError::InputTooLarge { bytes: input.len(), limit: limits.most_input_bytes });
     }
 
     let mut out = String::new_in(alloc);
@@ -622,9 +601,7 @@ pub fn strip_tags_in<A: Allocator + Copy>(
     while let Some(tok) = toks.next() {
         match tok {
             Token::StartTag { name, self_closing, .. } => {
-                if !self_closing
-                    && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style"))
-                {
+                if !self_closing && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style")) {
                     toks.skip_raw_until(name);
                 }
             }
@@ -658,10 +635,7 @@ fn sanitize_html_in_planted<A: Allocator + Copy>(
     plant_allow_javascript_url: bool,
 ) -> Result<String<A>, HtmlError> {
     if input.len() > limits.most_input_bytes {
-        return Err(HtmlError::InputTooLarge {
-            bytes: input.len(),
-            limit: limits.most_input_bytes,
-        });
+        return Err(HtmlError::InputTooLarge { bytes: input.len(), limit: limits.most_input_bytes });
     }
 
     let mut out = String::new_in(alloc);
@@ -734,8 +708,7 @@ fn sanitize_html_in_planted<A: Allocator + Copy>(
 
                     scratch.clear();
                     {
-                        let mut scratch_writer =
-                            BoundedWriter::new(&mut scratch, limits.most_output_bytes);
+                        let mut scratch_writer = BoundedWriter::new(&mut scratch, limits.most_output_bytes);
                         if unescape_html_into(raw_val, &mut scratch_writer).is_err() {
                             return Err(scratch_writer.take_error());
                         }
@@ -779,8 +752,7 @@ fn sanitize_html_in_planted<A: Allocator + Copy>(
             Token::Text(txt) => {
                 scratch.clear();
                 {
-                    let mut scratch_writer =
-                        BoundedWriter::new(&mut scratch, limits.most_output_bytes);
+                    let mut scratch_writer = BoundedWriter::new(&mut scratch, limits.most_output_bytes);
                     if unescape_html_into(txt, &mut scratch_writer).is_err() {
                         return Err(scratch_writer.take_error());
                     }
@@ -1023,10 +995,7 @@ impl<'a, A: Allocator> BoundedWriter<'a, A> {
     }
 
     fn take_error(&self) -> HtmlError {
-        self.err.unwrap_or(HtmlError::OutputTooLarge {
-            bytes: self.buf.len(),
-            limit: self.limit,
-        })
+        self.err.unwrap_or(HtmlError::OutputTooLarge { bytes: self.buf.len(), limit: self.limit })
     }
 }
 
@@ -1048,8 +1017,8 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
-        Attr, HtmlError, HtmlLimits, Token, attrs, escape_html_in, sanitize_html_in,
-        sanitize_html_in_planted, strip_tags_in, tokens, unescape_html_in,
+        Attr, HtmlError, HtmlLimits, Token, attrs, escape_html_in, sanitize_html_in, sanitize_html_in_planted,
+        strip_tags_in, tokens, unescape_html_in,
     };
 
     #[test]
@@ -1070,26 +1039,20 @@ mod tests {
         assert_eq!(named.as_str(), "&<>\"''\u{00A0}©®™—–…«»");
 
         // Decimal, lowercase/uppercase hex, leading zeros, and emoji.
-        let numeric = unescape_html_in(
-            "&#65;&#x42;&#X43;&#0000106;&#129408;&#x1F680;",
-            h.alloc(),
-        )
-        .expect("numeric");
+        let numeric = unescape_html_in("&#65;&#x42;&#X43;&#0000106;&#129408;&#x1F680;", h.alloc()).expect("numeric");
         assert_eq!(numeric.as_str(), "ABCj🦀🚀");
 
         // Malformed / unknown entities stay literal, while trailing valid entities still decode.
-        let malformed = unescape_html_in(
-            "&unknown; &#; &#x; &#9999999999; &#xD800; &a&lt; &amp",
-            h.alloc(),
-        )
-        .expect("malformed");
+        let malformed =
+            unescape_html_in("&unknown; &#; &#x; &#9999999999; &#xD800; &a&lt; &amp", h.alloc()).expect("malformed");
         assert_eq!(malformed.as_str(), "&unknown; &#; &#x; &#9999999999; &#xD800; &a< &amp");
     }
 
     #[test]
     fn streaming_tokenizer_and_attrs_iterator() {
         let h = heap();
-        let html = "<!DOCTYPE html><!-- hi --><div class=\"box\" data-x='a > b' width=42 disabled><br/>text &amp; 1 < 2</div>";
+        let html =
+            "<!DOCTYPE html><!-- hi --><div class=\"box\" data-x='a > b' width=42 disabled><br/>text &amp; 1 < 2</div>";
         let mut collected = OwnVec::new_in(h.alloc());
         for tok in tokens(html) {
             collected.push(tok);
@@ -1138,19 +1101,11 @@ mod tests {
 
         // Enforce input and output bounds.
         assert_eq!(
-            strip_tags_in(
-                "<p>hello</p>",
-                HtmlLimits { most_input_bytes: 4, most_output_bytes: 64 },
-                h.alloc(),
-            ),
+            strip_tags_in("<p>hello</p>", HtmlLimits { most_input_bytes: 4, most_output_bytes: 64 }, h.alloc(),),
             Err(HtmlError::InputTooLarge { bytes: 12, limit: 4 })
         );
         assert_eq!(
-            strip_tags_in(
-                "<p>hello</p>",
-                HtmlLimits { most_input_bytes: 64, most_output_bytes: 3 },
-                h.alloc(),
-            ),
+            strip_tags_in("<p>hello</p>", HtmlLimits { most_input_bytes: 64, most_output_bytes: 3 }, h.alloc(),),
             Err(HtmlError::OutputTooLarge { bytes: 5, limit: 3 })
         );
     }
@@ -1169,8 +1124,7 @@ mod tests {
 
         // Dangerous tags and their bodies are completely dropped.
         let xss_tags = "<p>ok</p><script>alert(1)</script><style>body{background:url(javascript:alert(1))}</style><iframe src=\"https://evil\">x</iframe><svg><svg><script>bad()</script></svg></svg><math><mi>x</mi></math><object data=\"x\">y</object><embed src=\"x\">";
-        let cleaned_tags =
-            sanitize_html_in(xss_tags, HtmlLimits::SHIPPED, h.alloc()).expect("sanitize");
+        let cleaned_tags = sanitize_html_in(xss_tags, HtmlLimits::SHIPPED, h.alloc()).expect("sanitize");
         assert_eq!(cleaned_tags.as_str(), "<p>ok</p>");
 
         // Obfuscated javascript:/vbscript:/data: URLs are stripped.
@@ -1200,8 +1154,7 @@ mod tests {
 
         // Mailto, fragment, and relative URLs remain allowed.
         let good_urls = "<a href=\"mailto:hi@ix.dev\">m</a><a href=\"#top\">t</a><a href=\"docs/intro.html\">d</a>";
-        let out_good =
-            sanitize_html_in(good_urls, HtmlLimits::SHIPPED, h.alloc()).expect("sanitize");
+        let out_good = sanitize_html_in(good_urls, HtmlLimits::SHIPPED, h.alloc()).expect("sanitize");
         assert_eq!(out_good.as_str(), good_urls);
     }
 
@@ -1215,23 +1168,8 @@ mod tests {
 
     fn draw_utf8<A: Allocator>(tape: &Tape, alloc: A) -> OwnString<A> {
         const PIECES: &[&str] = &[
-            "",
-            "plain",
-            "&",
-            "<",
-            ">",
-            "\"",
-            "'",
-            "&amp;",
-            "&lt;",
-            "&#39;",
-            "&#x6a;",
-            "&unknown;",
-            "<script>",
-            "café",
-            "日本語",
-            "🦀",
-            "\n\t\r",
+            "", "plain", "&", "<", ">", "\"", "'", "&amp;", "&lt;", "&#39;", "&#x6a;", "&unknown;", "<script>", "café",
+            "日本語", "🦀", "\n\t\r",
         ];
         let count = tape.int_in(0usize..=10, "chunks");
         let mut s = OwnString::new_in(alloc);
@@ -1273,24 +1211,15 @@ mod tests {
         plant_allow_javascript_url: bool,
         alloc: A,
     ) -> Result<(), Broke> {
-        let out = sanitize_html_in_planted(
-            html,
-            HtmlLimits::SHIPPED,
-            alloc,
-            plant_allow_javascript_url,
-        )
-        .map_err(|e| Broke::Oracle(format_in!(alloc, "sanitize failed: {e}").as_str().into()))?;
+        let out = sanitize_html_in_planted(html, HtmlLimits::SHIPPED, alloc, plant_allow_javascript_url)
+            .map_err(|e| Broke::Oracle(format_in!(alloc, "sanitize failed: {e}").as_str().into()))?;
         let lower = ascii_lower_in(out.as_str(), alloc);
         for forbidden in ["<script", "onerror=", "javascript:"] {
             if lower.as_str().contains(forbidden) {
                 return Err(Broke::Oracle(
-                    format_in!(
-                        alloc,
-                        "forbidden '{forbidden}' leaked into sanitized output: {:?}",
-                        out.as_str()
-                    )
-                    .as_str()
-                    .into(),
+                    format_in!(alloc, "forbidden '{forbidden}' leaked into sanitized output: {:?}", out.as_str())
+                        .as_str()
+                        .into(),
                 ));
             }
         }

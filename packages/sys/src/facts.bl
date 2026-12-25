@@ -32,8 +32,7 @@
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use crate::linux::auxv::{
-    AT_CLKTCK, AT_HWCAP, AT_HWCAP2, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SYSINFO_EHDR, Auxv,
-    AuxvError,
+    AT_CLKTCK, AT_HWCAP, AT_HWCAP2, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SYSINFO_EHDR, Auxv, AuxvError,
 };
 /// The encoding's version: the first byte of [`Aux::to_bytes`]'s output.
 const VERSION: u8 = 1;
@@ -107,11 +106,17 @@ impl core::fmt::Display for AuxError {
         match self {
             AuxError::Proc(errno) => write!(f, "the process's facts: /proc/self/auxv: {errno:?}"),
             AuxError::Prctl(errno) => write!(f, "the process's facts: prctl(PR_GET_AUXV): {errno:?}"),
-            AuxError::TooLong => f.write_str("the process's facts: the auxiliary vector is longer than its bounded table"),
+            AuxError::TooLong => {
+                f.write_str("the process's facts: the auxiliary vector is longer than its bounded table")
+            }
             AuxError::Malformed => f.write_str("the process's facts: the auxiliary vector has no AT_NULL end"),
             AuxError::Missing { key } => write!(f, "the process's facts: the auxiliary vector has no {key}"),
-            AuxError::Length { found } => write!(f, "the process's facts: the parent's message is {found} bytes, not {ENCODED}"),
-            AuxError::Version { found } => write!(f, "the process's facts: the parent's message is version {found}, not {VERSION}"),
+            AuxError::Length { found } => {
+                write!(f, "the process's facts: the parent's message is {found} bytes, not {ENCODED}")
+            }
+            AuxError::Version { found } => {
+                write!(f, "the process's facts: the parent's message is version {found}, not {VERSION}")
+            }
             AuxError::Invalid { field } => write!(f, "the process's facts: {field} is not a valid value"),
         }
     }
@@ -162,11 +167,7 @@ impl Aux {
         let word = |key| table.get(key).map(|it| usize::from_ne_bytes(it.to_ne_bytes()));
         let address = |key| word(key).filter(|it| *it != 0);
         let phent_ok = table.get(AT_PHENT) == Some(56);
-        let phdr = if phent_ok {
-            address(AT_PHDR).zip(word(AT_PHNUM))
-        } else {
-            None
-        };
+        let phdr = if phent_ok { address(AT_PHDR).zip(word(AT_PHNUM)) } else { None };
         let random = address(AT_RANDOM).map(|at| {
             // SAFETY: the caller's contract: `AT_RANDOM` is the address of the 16 bytes the
             // kernel wrote above this process's start block, still readable at startup.
@@ -237,7 +238,8 @@ impl Aux {
         let root = retry_intr(|| openat(CWD, proc_dir, flags, 0)).map_err(AuxError::Proc)?;
         const PROC_SUPER_MAGIC: i64 = 0x9fa0;
         let root_stat = retry_intr(|| task::fstat(root.fd())).map_err(AuxError::Proc)?;
-        if retry_intr(|| fstatfs(root.fd())).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC || root_stat.st_ino != 1 {
+        if retry_intr(|| fstatfs(root.fd())).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC || root_stat.st_ino != 1
+        {
             return Err(AuxError::Invalid { field: "procfs root" });
         }
         let flags = PrivateOpen::NoFollow(OpenFlags::READ).flags();
@@ -338,10 +340,38 @@ impl Aux {
             return Err(AuxError::Version { found: *version });
         }
         let [
-            a0, a1, a2, a3, a4, a5, a6, a7,
-            b0, b1, b2, b3, b4, b5, b6, b7,
-            c0, c1, c2, c3, c4, c5, c6, c7,
-            d0, d1, d2, d3, d4, d5, d6, d7,
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            c0,
+            c1,
+            c2,
+            c3,
+            c4,
+            c5,
+            c6,
+            c7,
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7,
         ] = *words;
         let (page_size, clock_ticks) = checked(
             u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
@@ -367,10 +397,7 @@ impl Aux {
         let [c0, c1, c2, c3, c4, c5, c6, c7] = self.hwcap.to_le_bytes();
         let [d0, d1, d2, d3, d4, d5, d6, d7] = self.hwcap2.to_le_bytes();
         *out = [
-            VERSION,
-            a0, a1, a2, a3, a4, a5, a6, a7,
-            b0, b1, b2, b3, b4, b5, b6, b7,
-            c0, c1, c2, c3, c4, c5, c6, c7,
+            VERSION, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, c0, c1, c2, c3, c4, c5, c6, c7,
             d0, d1, d2, d3, d4, d5, d6, d7,
         ];
     }
@@ -425,7 +452,10 @@ impl Aux {
     pub fn pt_tls(&self) -> Option<(u64, u64)> {
         #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
-            use crate::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
+            use crate::linux::{
+                IoSliceMut, getpid,
+                task::{RemoteSlice, process_vm_readv},
+            };
             const ELF64_PHDR_SIZE: usize = 56;
             let (mut base, phnum) = self.phdr?;
             if base == 0 || base % 8 != 0 || phnum == 0 || phnum > 4096 {
@@ -494,9 +524,9 @@ pub fn parse_elf64_pt_tls(mut phdrs: &[u8]) -> Option<(u64, u64)> {
 /// trip.
 #[cfg(test)]
 mod tests {
-    use super::{Aux, AuxError, ENCODED, VERSION, parse_elf64_pt_tls};
     #[cfg(target_os = "linux")]
     use super::{AT_CLKTCK, AT_PAGESZ, AT_RANDOM};
+    use super::{Aux, AuxError, ENCODED, VERSION, parse_elf64_pt_tls};
     use crate::test_support::ok;
 
     /// This process's facts by the constructor its platform has.
@@ -514,11 +544,8 @@ mod tests {
         let aux = own();
         // unistd.h on Darwin and bits/confname.h on Linux.
         use crate::posix::thread::sysconf;
-        let (page, ticks) = if cfg!(target_os = "linux") {
-            (sysconf(30), sysconf(2))
-        } else {
-            (sysconf(29), sysconf(3))
-        };
+        let (page, ticks) =
+            if cfg!(target_os = "linux") { (sysconf(30), sysconf(2)) } else { (sysconf(29), sysconf(3)) };
         assert_eq!(aux.page_size(), ok(usize::try_from(page)));
         assert_eq!(aux.clock_ticks(), ok(u64::try_from(ticks)));
     }

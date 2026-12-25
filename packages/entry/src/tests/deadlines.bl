@@ -11,10 +11,10 @@ use blaze_core::FileName;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, write_synced};
-use blaze_stop::Stopped;
-use blaze_runtime::{Cx, Plant, io::Io};
 use blaze_clock::{Clock, SleepError};
 use blaze_file_system::{Dir, File, ReadWrite};
+use blaze_runtime::{Cx, Plant, io::Io};
+use blaze_stop::Stopped;
 
 /// Writes under `slow` take this long more.
 const SLOW: Duration = Duration::from_millis(50);
@@ -103,14 +103,22 @@ fn calls(plan: &Plan, cx: &Cx, slow: &Dir<ReadWrite>, file: &File<ReadWrite>) ->
         let now = clock.now().since_start();
         let limit = deadline.get().max(started.since_start());
         if now > limit {
-            return Err(Broke::Oracle(format!("call {at} ({call:?} under {ms}ms) returned at {now:?}, past its deadline {limit:?}")));
+            return Err(Broke::Oracle(format!(
+                "call {at} ({call:?} under {ms}ms) returned at {now:?}, past its deadline {limit:?}"
+            )));
         }
         match ended {
             Err(Stopped::Deadline { .. }) if !deadline.passed(now) => {
-                return Err(Broke::Oracle(format!("call {at} ({call:?}) said its deadline passed at {now:?}, before {deadline:?}")));
+                return Err(Broke::Oracle(format!(
+                    "call {at} ({call:?}) said its deadline passed at {now:?}, before {deadline:?}"
+                )));
             }
             Err(Stopped::Deadline { .. }) | Ok(()) => {}
-            Err(other) => return Err(Broke::Oracle(format!("call {at} ({call:?} under {ms}ms) ended with {other}, not its deadline"))),
+            Err(other) => {
+                return Err(Broke::Oracle(format!(
+                    "call {at} ({call:?} under {ms}ms) ended with {other}, not its deadline"
+                )))
+            }
         }
     }
     Ok(())

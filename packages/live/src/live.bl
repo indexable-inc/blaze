@@ -30,13 +30,21 @@ impl<F: Copy> Live<F> {
     /// Builds the function `entry` of `package` and loads it. The package is a folder with this name: the one that the
     /// program was built from, or one inside or beside it.
     pub fn open(package: &str, entry: &str) -> Result<Live<F>, LoadError> {
-        let program = std::env::current_exe().map_err(|error| LoadError::Missing(format!("the path of this program: {error}")))?;
+        let program =
+            std::env::current_exe().map_err(|error| LoadError::Missing(format!("the path of this program: {error}")))?;
         // PACKAGE/target/blaze/NAME, and one more folder for a test.
         let built = program.ancestors().find(|at| at.ends_with("target/blaze")).and_then(|at| at.ancestors().nth(2));
         let Some(home) = built else {
-            return Err(LoadError::Missing(format!("{} is not in the `target/blaze` of a package, so nothing says where `{package}` is", program.display())));
+            return Err(LoadError::Missing(format!(
+                "{} is not in the `target/blaze` of a package, so nothing says where `{package}` is",
+                program.display()
+            )));
         };
-        let places = [Some(home.to_owned()).filter(|own| own.ends_with(package)), Some(home.join(package)), home.parent().map(|up| up.join(package))];
+        let places = [
+            Some(home.to_owned()).filter(|own| own.ends_with(package)),
+            Some(home.join(package)),
+            home.parent().map(|up| up.join(package)),
+        ];
         let Some(folder) = places.into_iter().flatten().find(|at| at.join("Cargo.toml").is_file()) else {
             return Err(LoadError::Missing(format!("there is no package `{package}` in or beside {}", home.display())));
         };
@@ -99,7 +107,12 @@ impl Input {
     fn changed(&self) -> bool {
         let nanoseconds = |seconds: i64, rest: i64| i128::from(seconds) * 1_000_000_000 + i128::from(rest);
         let now = match fs::metadata(&self.path) {
-            Ok(m) => Some([m.size().into(), m.ino().into(), nanoseconds(m.mtime(), m.mtime_nsec()), nanoseconds(m.ctime(), m.ctime_nsec())]),
+            Ok(m) => Some([
+                m.size().into(),
+                m.ino().into(),
+                nanoseconds(m.mtime(), m.mtime_nsec()),
+                nanoseconds(m.ctime(), m.ctime_nsec()),
+            ]),
             Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => None,
             // Whatever it is, the compiler says it better.
             Err(_) => return true,
@@ -148,10 +161,21 @@ impl Source {
         })?;
         let inputs = self.built("inputs");
         match fs::read_to_string(&inputs) {
-            Ok(text) => self.inputs = text.lines().map(Input::parse).collect::<Option<_>>().ok_or_else(|| LoadError::Missing(format!("{} is damaged. Remove it", inputs.display())))?,
+            Ok(text) => {
+                self.inputs = text
+                    .lines()
+                    .map(Input::parse)
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| LoadError::Missing(format!("{} is damaged. Remove it", inputs.display())))?
+            }
             // The package was never read. The message of the compiler says why.
             Err(error) if error.kind() == ErrorKind::NotFound && !made.status.success() => {}
-            Err(error) => return Err(LoadError::Missing(format!("{}: {error}. Remove the folder that it is in", inputs.display()))),
+            Err(error) => {
+                return Err(LoadError::Missing(format!(
+                    "{}: {error}. Remove the folder that it is in",
+                    inputs.display()
+                )))
+            }
         }
         if made.status.success() {
             return Ok(());
@@ -191,7 +215,16 @@ mod tests {
         fs::write(&file, "one").unwrap();
         assert!(gone.changed());
         let m = fs::metadata(&file).unwrap();
-        let line = format!("{} {} {}{:09} {}{:09} {}", m.size(), m.ino(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), file.display());
+        let line = format!(
+            "{} {} {}{:09} {}{:09} {}",
+            m.size(),
+            m.ino(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+            file.display()
+        );
         let input = Input::parse(&line).unwrap();
         assert_eq!(input.path, file);
         assert!(!input.changed());

@@ -90,7 +90,8 @@ fn token(w: WorldRef<'_>, token: &str, alloc: blaze_own::Alloc<'_>) -> Option<Fi
 pub(super) fn fill_of<A: core::alloc::Allocator>(v: &blaze_data::Value<A>) -> Option<Fill> {
     let c = |k: &str| {
         let c = v.get(k)?;
-        let n = |m: &str| c.get(m).and_then(blaze_data::Value::as_f64).filter(|v| v.is_finite()).map(crate::app::scalar);
+        let n =
+            |m: &str| c.get(m).and_then(blaze_data::Value::as_f64).filter(|v| v.is_finite()).map(crate::app::scalar);
         Some(Rgba { r: n("r")?, g: n("g")?, b: n("b")?, a: n("a")? })
     };
     Some(Fill { dark: c("dark")?, light: c("light")? })
@@ -112,8 +113,7 @@ fn fills(w: WorldRef<'_>) -> Vec<(u64, Fill)> {
 /// one, down every chain of copies. A copy given its own Fill keeps it. False (and nothing changed) when the scene has no
 /// such `export mut` token.
 pub(super) fn retint(w: WorldRef<'_>, token: &str, f: Fill) -> bool {
-    let json =
-        |c: Rgba| format!("{{\"r\": {}, \"g\": {}, \"b\": {}, \"a\": {}}}", c.r, c.g, c.b, c.a);
+    let json = |c: Rgba| format!("{{\"r\": {}, \"g\": {}, \"b\": {}, \"a\": {}}}", c.r, c.g, c.b, c.a);
     let before = fills(w);
     if !w.set_mut_var(token, &format!("{{\"dark\": {}, \"light\": {}}}", json(f.dark), json(f.light))) {
         return false;
@@ -161,10 +161,8 @@ impl App {
         // the tints, which need all of `self`.
         let cfg = self.look.live.config();
         let blink = cfg.cursor_blink.unwrap_or(false);
-        self.look.themes = [
-            term::Theme::from_ghostty(&cfg.theme(false), blink),
-            term::Theme::from_ghostty(&cfg.theme(true), blink),
-        ];
+        self.look.themes =
+            [term::Theme::from_ghostty(&cfg.theme(false), blink), term::Theme::from_ghostty(&cfg.theme(true), blink)];
         let size = cfg.font_size.unwrap_or(TERM_SIZE);
         let (px, py) = (cfg.padding_x, cfg.padding_y);
         let [left, right, top, bottom] = DEFAULT_PAD;
@@ -211,17 +209,11 @@ impl App {
     /// scene's. Code in a chat keeps the app's theme (`code_ink`), as the chat does: only the terminal follows Ghostty.
     fn tint_tokens(&mut self, themed: [bool; 2]) {
         let (w, alloc) = (self.world.world_ref(), self.alloc);
-        let scene = self
-            .look
-            .scene
-            .get_or_insert_with(|| TOKENS.map(|t| token(w, t, alloc).unwrap_or_default()));
+        let scene = self.look.scene.get_or_insert_with(|| TOKENS.map(|t| token(w, t, alloc).unwrap_or_default()));
         let [l, d] = &self.look.themes;
         let [light, dark] = themed;
         for ((name, s), (dl, dd)) in TOKENS.iter().zip(scene.iter()).zip(derived(l).into_iter().zip(derived(d))) {
-            let f = Fill {
-                light: if light { rgba(dl) } else { s.light },
-                dark: if dark { rgba(dd) } else { s.dark },
-            };
+            let f = Fill { light: if light { rgba(dl) } else { s.light }, dark: if dark { rgba(dd) } else { s.dark } };
             if token(w, name, alloc) != Some(f) && !retint(w, name, f) {
                 eprintln!("harness-native: no scene token {name} to tint");
             }

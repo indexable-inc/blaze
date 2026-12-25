@@ -22,7 +22,7 @@
 use blaze_core::{DirName, FileName};
 
 use super::{path, root, world, write_synced};
-use crate::{Plant, Content, Dir, DirsPlant, Durable, FsError, FsKind, FsOp, ReadWrite, Unsynced};
+use crate::{Content, Dir, DirsPlant, Durable, FsError, FsKind, FsOp, Plant, ReadWrite, Unsynced};
 use blaze_runtime::io::Io;
 
 /// The seeds each test runs.
@@ -92,7 +92,8 @@ fn made_then_crashed(seed: u64, plant: Plant) -> Result<bool, Finding> {
         // clone: a finding's name, a refcount.
         return Err(Finding::WrongDir { seed, made: made.name().clone() });
     }
-    made.publish_unsynced(&cx, &path("torn"), Content::bytes(TORN), Unsynced::No).map_err(harness(seed, "publish a/torn"))?;
+    made.publish_unsynced(&cx, &path("torn"), Content::bytes(TORN), Unsynced::No)
+        .map_err(harness(seed, "publish a/torn"))?;
     if !io.crash() {
         return Err(Finding::NotSimulated);
     }
@@ -128,7 +129,10 @@ fn a_made_dir_survives_a_crash_when_synced() {
             Err(finding) => panic!("{finding:?}"),
         }
     }
-    assert!(torn > 0, "no seed of {SEEDS} lost or tore the unsynced file under a: the crash tore nothing, so it proves nothing");
+    assert!(
+        torn > 0,
+        "no seed of {SEEDS} lost or tore the unsynced file under a: the crash tore nothing, so it proves nothing"
+    );
 }
 
 /// Control of (1): a `_synced` make that skips its name sync is caught on every seed of
@@ -152,7 +156,10 @@ fn a_made_dir_test_catches_a_skipped_name_sync() {
         }
     }
     std::println!("skipped name sync: a lost on {lost} of {SEEDS} seeds, the first seed {first:?}");
-    assert!(lost > 0, "no seed of {SEEDS} lost the directory made without its parent's sync: the crash cannot lose a directory, so it proves nothing");
+    assert!(
+        lost > 0,
+        "no seed of {SEEDS} lost the directory made without its parent's sync: the crash cannot lose a directory, so it proves nothing"
+    );
 }
 
 /// One seed of (2).
@@ -213,6 +220,9 @@ fn remove_dir_of_a_full_dir_fails_naming_it() {
 fn remove_dir_test_catches_an_ignored_refusal() {
     for seed in 0..SEEDS {
         let found = full_then_emptied(seed, DirsPlant::RefusalIgnored);
-        assert!(matches!(found, Err(Finding::FullRemoved { .. })), "seed {seed}: the planted ignored refusal was not caught: {found:?}");
+        assert!(
+            matches!(found, Err(Finding::FullRemoved { .. })),
+            "seed {seed}: the planted ignored refusal was not caught: {found:?}"
+        );
     }
 }

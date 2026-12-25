@@ -63,7 +63,9 @@
 #![blaze::limit(io)]
 
 use blaze_cad_mesh::geom::{Aabb, P3, narrow, plus_zero, plus_zeros, round_even, unit, wide};
-use blaze_cad_mesh::{Columns, Dequantize, MaterialRole, MeshView, QuantError, QuantOpts, ShapeError, Within, quantize_positions};
+use blaze_cad_mesh::{
+    Columns, Dequantize, MaterialRole, MeshView, QuantError, QuantOpts, ShapeError, Within, quantize_positions,
+};
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, cap};
@@ -75,8 +77,8 @@ use crate::json::{Json, JsonFault};
 use crate::plant::GlbPlant;
 use crate::png::{Image as PngImage, PngKind, PngOpts, SIGNATURE as PNG_SIGNATURE, png_planted as encode_png};
 use crate::scene::{
-    Children, Collider, ImageData, ImageId, Material, MaterialTextures, Matrix, Part, Scene, TexturePack, TextureRef, Transform, Up, turn,
-    turn_extent, turn_rotation, turn_tensor,
+    Children, Collider, ImageData, ImageId, Material, MaterialTextures, Matrix, Part, Scene, TexturePack, TextureRef,
+    Transform, Up, turn, turn_extent, turn_rotation, turn_tensor,
 };
 use crate::sink::Bytes;
 
@@ -391,8 +393,7 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
     fn end_view(&mut self, start: u32, stride: u32, target: Option<u64>) -> Result<u32, GlbError> {
         let end = count32(self.bytes.len())?;
         with alloc = self.scratch {
-            self.views.try_push(ViewRec { offset: start, length: end - start, stride, target })
-                .map_err(|r| r.why)?;
+            self.views.try_push(ViewRec { offset: start, length: end - start, stride, target }).map_err(|r| r.why)?;
         };
         self.pad()?;
         count32(self.views.len() - 1)
@@ -543,8 +544,11 @@ fn put_mesh<P: Planted<GlbPlant>>(
                 Some(b) => Within::Box(b),
                 None => Within::OwnBounds,
             };
-            let q = quantize_positions(&qview, QuantOpts { within, alloc: s })
-                .map_err(|error| GlbError::Quant { part, mesh: slot, error })?;
+            let q = quantize_positions(&qview, QuantOpts { within, alloc: s }).map_err(|error| GlbError::Quant {
+                part,
+                mesh: slot,
+                error,
+            })?;
             let q = crate::guard(q, s);
             let start = bin.begin_view()?;
             let (mut lo, mut hi) = ([u16::MAX; 3], [0u16; 3]);
@@ -561,9 +565,7 @@ fn put_mesh<P: Planted<GlbPlant>>(
             let [sx, sy, sz] = wide(node_scale(q.dequantize));
             let start = bin.begin_view()?;
             for (v, &[x, y, z]) in units.iter().enumerate() {
-                let Some(w) = unit([x * sx, y * sy, z * sz])
-                    .filter(|v| finite3(*v))
-                else {
+                let Some(w) = unit([x * sx, y * sy, z * sz]).filter(|v| finite3(*v)) else {
                     return Err(GlbError::ZeroNormal { part, mesh: slot, vertex: count32(v)? });
                 };
                 match normals {
@@ -664,10 +666,8 @@ fn put_mesh<P: Planted<GlbPlant>>(
                     bin.put(&v.to_le_bytes())?;
                 } else {
                     // At most 65,535 vertices: every index fits in 16 bits.
-                    let index: u16 = crate::checked_int(v, GlbError::TooLarge {
-                        bytes: u64::from(v),
-                        most: u64::from(u16::MAX),
-                    })?;
+                    let index: u16 =
+                        crate::checked_int(v, GlbError::TooLarge { bytes: u64::from(v), most: u64::from(u16::MAX) })?;
                     bin.put(&index.to_le_bytes())?;
                 }
             }
@@ -685,7 +685,8 @@ fn put_mesh<P: Planted<GlbPlant>>(
     }
     let prims = (first_prim, count32(bin.prims.len())?);
     with alloc = s {
-        bin.meshes.try_push(MeshRec { part, slot, position, normal, texcoord, tangent, color, prims })
+        bin.meshes
+            .try_push(MeshRec { part, slot, position, normal, texcoord, tangent, color, prims })
             .map_err(|r| r.why)?;
     };
     Ok((count32(bin.meshes.len() - 1)?, dequant))
@@ -834,9 +835,12 @@ pub(super) fn check_material(m: &Material<'_>) -> Result<(), MaterialField> {
     }
     if let Some(t) = m.transmission {
         if !unit_range(t.factor)
-            || !t.ior.is_finite() || (t.ior != 0.0 && t.ior < 1.0)
-            || !t.thickness.is_finite() || t.thickness < 0.0
-            || !t.attenuation_distance.is_finite() || t.attenuation_distance < 0.0
+            || !t.ior.is_finite()
+            || (t.ior != 0.0 && t.ior < 1.0)
+            || !t.thickness.is_finite()
+            || t.thickness < 0.0
+            || !t.attenuation_distance.is_finite()
+            || t.attenuation_distance < 0.0
             || !t.attenuation_colour.iter().copied().all(unit_range)
         {
             return Err(MaterialField::Transmission);
@@ -1089,8 +1093,7 @@ fn write_glb<'a>(
         bin.put(img)?;
         let iv = bin.end_view(start, 0, None)?;
         with alloc = s {
-            image_views.try_push((iv, ImageMime::Png, png_alpha.get(i).copied().unwrap_or(false)))
-                .map_err(|r| r.why)?;
+            image_views.try_push((iv, ImageMime::Png, png_alpha.get(i).copied().unwrap_or(false))).map_err(|r| r.why)?;
         };
     }
     let scene_img_base = count32(textures.png_images.len())?;
@@ -1299,7 +1302,8 @@ impl Doc<'_> {
             j.key("materials").list();
             for (i, m) in scene.materials.iter().enumerate() {
                 let packed = self.material_textures.get(i).copied().unwrap_or(MaterialTextures::NONE);
-                let base = packed.base_colour.or_else(|| m.pbr_textures.base_colour.map(|r| self.scene_img_base + r.image.0));
+                let base =
+                    packed.base_colour.or_else(|| m.pbr_textures.base_colour.map(|r| self.scene_img_base + r.image.0));
                 // COLOR_0.a can pack surface height, so it cannot select blending.
                 let translucent = match base {
                     Some(image) => self.image_views.get(idx(image))?.2,
@@ -1562,25 +1566,26 @@ fn material_uses_tex_transform(m: &Material<'_>) -> bool {
 }
 
 fn material<W: Put>(j: &mut Json<'_, W>, m: &Material<'_>, packed: MaterialTextures, img_base: u32, translucent: bool) {
-    let texture = |j: &mut Json<'_, W>, key: &str, index: u32, scale: [f64; 2], offset: [f64; 2], factor: Option<(&str, f64)>| {
-        j.key(key).map().key("index").uint(u64::from(index));
-        if let Some((name, value)) = factor {
-            if value != 1.0 {
-                j.key(name).num(value);
+    let texture =
+        |j: &mut Json<'_, W>, key: &str, index: u32, scale: [f64; 2], offset: [f64; 2], factor: Option<(&str, f64)>| {
+            j.key(key).map().key("index").uint(u64::from(index));
+            if let Some((name, value)) = factor {
+                if value != 1.0 {
+                    j.key(name).num(value);
+                }
             }
-        }
-        if scale != [1.0; 2] || offset != [0.0; 2] {
-            j.key("extensions").map().key("KHR_texture_transform").map();
-            if offset != [0.0; 2] {
-                j.key("offset").nums(&offset);
+            if scale != [1.0; 2] || offset != [0.0; 2] {
+                j.key("extensions").map().key("KHR_texture_transform").map();
+                if offset != [0.0; 2] {
+                    j.key("offset").nums(&offset);
+                }
+                if scale != [1.0; 2] {
+                    j.key("scale").nums(&scale);
+                }
+                j.end_map().end_map();
             }
-            if scale != [1.0; 2] {
-                j.key("scale").nums(&scale);
-            }
-            j.end_map().end_map();
-        }
-        j.end_map();
-    };
+            j.end_map();
+        };
     let tex_ref = |j: &mut Json<'_, W>, key: &str, packed: Option<u32>, scene: Option<TextureRef>| {
         if let Some(index) = packed {
             texture(j, key, index, [1.0; 2], [0.0; 2], None);

@@ -67,38 +67,28 @@ pub mod world;
 #[cfg(test)]
 mod tests;
 
-pub use column::{
-    AnyColumn, AnySparseColumn, BinaryCodec, ComponentMeta, SnapshotCodec, SparseColumn,
-    TypedColumn,
-};
+pub use column::{AnyColumn, AnySparseColumn, BinaryCodec, ComponentMeta, SnapshotCodec, SparseColumn, TypedColumn};
 pub use defer::DeferGuard;
 pub use error::EcsError;
 pub use fetch::{FetchIds, QueryFetch, TypedQuery};
-pub use id::{
-    Builtins, ComponentId, Entity, Id, OnDeletePolicy, OnInstantiate, Parent, ParentDepth, Slots, TableId,
-};
-pub use observer::{
-    DEFAULT_OBSERVER_CAP, Event, EventKind, MonitorId, ObserverId,
-};
+pub use id::{Builtins, ComponentId, Entity, Id, OnDeletePolicy, OnInstantiate, Parent, ParentDepth, Slots, TableId};
+pub use observer::{DEFAULT_OBSERVER_CAP, Event, EventKind, MonitorId, ObserverId};
 pub use pipeline::{Batch, Batches, Phase, PhaseSchedule, Pipeline, SystemDesc, SystemFn};
 pub use prefab::{TreeInstance, TreeSpawner};
 pub use query::{CachedQuery, GroupedEntities, QueryGroup, QuerySpec, QueryTerm};
 pub use query_dsl::{
-    CachedDslQuery, CompiledEcsQuery, CompiledStep, CostTier, DslRow, DslSpan, EcsItemKind,
-    EcsQueryAst, EcsQueryClause, EcsQueryError, EcsQueryPlan, EcsQueryTerm, EcsSchema, PairElem,
-    PlanStep, SynthesizedEcsQueryRow, TermAccess, TermOper, TermPred, TermSubject, TermTraversal,
-    compile_ecs_query, compile_ecs_query_with_row, ecs_entity_type_key, ecs_query_row_fn_key,
-    format_ecs_row_type, parse_ecs_query, plan_ecs_query, synthesize_ecs_query_row,
-    validate_ecs_query,
+    CachedDslQuery, CompiledEcsQuery, CompiledStep, CostTier, DslRow, DslSpan, EcsItemKind, EcsQueryAst,
+    EcsQueryClause, EcsQueryError, EcsQueryPlan, EcsQueryTerm, EcsSchema, PairElem, PlanStep, SynthesizedEcsQueryRow,
+    TermAccess, TermOper, TermPred, TermSubject, TermTraversal, compile_ecs_query, compile_ecs_query_with_row,
+    ecs_entity_type_key, ecs_query_row_fn_key, format_ecs_row_type, parse_ecs_query, plan_ecs_query,
+    synthesize_ecs_query_row, validate_ecs_query,
 };
-pub use reactive::{
-    EffectId, IncrementalCount, IncrementalFilter, Memo, NodeId, ReactiveGraph, ReadCx, Signal,
-};
+pub use reactive::{EffectId, IncrementalCount, IncrementalFilter, Memo, NodeId, ReactiveGraph, ReadCx, Signal};
 pub use reflect::{FieldDesc, ReflectComponent, ReflectError, ReflectType, TypeReflect, TypeTag};
 pub use snapshot::SNAPSHOT_MAGIC;
 pub use table::Table;
 pub use typed::{
-    Bundle, ChildOf, CopyBundle, EntityMut, IsA, NoParent, Prefab, PrefabInit, PrefabParent,
-    Relation, SceneBuilder, short_type_name,
+    Bundle, ChildOf, CopyBundle, EntityMut, IsA, NoParent, Prefab, PrefabInit, PrefabParent, Relation, SceneBuilder,
+    short_type_name,
 };
 pub use world::World;

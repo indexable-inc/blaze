@@ -157,9 +157,7 @@ fn names_with_one_name_hash(n: usize) -> Vec<String> {
     const STATE: u64 = 0x0123_4567_89ab_cdef;
     // NAME_K's inverse mod 2^64, by Newton's iteration: each step doubles the bits that hold.
     let mut inverse = NAME_K;
-    (0..6).for_each(|_| {
-        inverse = inverse.wrapping_mul(2u64.wrapping_sub(NAME_K.wrapping_mul(inverse)))
-    });
+    (0..6).for_each(|_| inverse = inverse.wrapping_mul(2u64.wrapping_sub(NAME_K.wrapping_mul(inverse))));
     assert_eq!(NAME_K.wrapping_mul(inverse), 1);
     let before = STATE.rotate_right(26).wrapping_mul(inverse);
     let hex = |word: u64| -> [u8; 8] {
@@ -210,10 +208,7 @@ fn names_with_one_name_hash_take_bounded_probes() {
     let found = probes::take();
     let bound = 16 * u64::try_from(N).unwrap();
     for (what, probes) in [("interning", interned), ("finding", found)] {
-        assert!(
-            probes <= bound,
-            "{what} {N} names with one name_hash loaded {probes} control words, over {bound}"
-        );
+        assert!(probes <= bound, "{what} {N} names with one name_hash loaded {probes} control words, over {bound}");
     }
 }
 
@@ -250,16 +245,11 @@ fn misses_allocate_nothing() {
     let table = Table::new(shape());
     table.intern(b"warm");
     let ids = blaze_alloc_count::assert_at_most(0, "interning new values", || {
-        (0..20_000u32)
-            .map(|n| table.intern(&n.to_le_bytes()))
-            .fold(0u64, |sum, id| sum + u64::from(id))
+        (0..20_000u32).map(|n| table.intern(&n.to_le_bytes())).fold(0u64, |sum, id| sum + u64::from(id))
     });
     assert!(ids > 0);
     for n in 0..20_000u32 {
-        assert_eq!(
-            table.find(&n.to_le_bytes()).and_then(|id| table.get(id)),
-            Some(&n.to_le_bytes()[..])
-        );
+        assert_eq!(table.find(&n.to_le_bytes()).and_then(|id| table.get(id)), Some(&n.to_le_bytes()[..]));
     }
 }
 

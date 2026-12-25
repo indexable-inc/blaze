@@ -7,8 +7,8 @@ use std::{alloc::Global, cell::Cell};
 
 use blaze_sim::{Config, Tape};
 
-use blaze_int::Int;
 use crate::{Building, Frozen, Plant};
+use blaze_int::Int;
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -81,7 +81,11 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
         }
         if let Some(first) = handles.first() {
             if Frozen::handles(first) != handles.len() {
-                return Err(format!("step {step}: {} handles alive, the value counts {}", handles.len(), Frozen::handles(first)));
+                return Err(format!(
+                    "step {step}: {} handles alive, the value counts {}",
+                    handles.len(),
+                    Frozen::handles(first)
+                ));
             }
         }
         if !handles.is_empty() && drops.get() != 0 {

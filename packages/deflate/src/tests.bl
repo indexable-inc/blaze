@@ -14,8 +14,8 @@ use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Planted, Plants, Point, 
 
 use crate::{
     Adler32, Crc32, DeflatePlant, Error, Fed, Level, Limits, MAX_RATIO, PlantedDeflate, PlantedGzipDecoder,
-    PlantedInflate, PlantedInflateInto, RATIO_SLACK, Tree, Why, ZlibDecoder, ZlibInto, adler32, crc32, gunzip,
-    gzip, inflate, unzlib, unzlib_prefix, zlib,
+    PlantedInflate, PlantedInflateInto, RATIO_SLACK, Tree, Why, ZlibDecoder, ZlibInto, adler32, crc32, gunzip, gzip,
+    inflate, unzlib, unzlib_prefix, zlib,
 };
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -101,11 +101,8 @@ fn gzip_optional_fields_and_trailer_split_at_every_byte() {
         member[trailer + offset] = 1;
         let mut decoder = crate::GzipDecoder::new_in(limits, heap());
         let error = decoder.feed(&member, &mut out).expect_err("corrupt trailer");
-        let expected = if offset == 0 {
-            Why::Crc32 { stored: 1, computed: 0 }
-        } else {
-            Why::Size { stored: 1, computed: 0 }
-        };
+        let expected =
+            if offset == 0 { Why::Crc32 { stored: 1, computed: 0 } } else { Why::Size { stored: 1, computed: 0 } };
         assert_eq!(error.why, expected);
         assert_eq!(error.at, crate::byte_count(trailer + offset));
         assert_eq!(decoder.stream_len(), crate::byte_count(member.len()));
@@ -498,9 +495,9 @@ impl Plant<BombBroken> for BombPlant {
     fn breaks(self) -> Expect<BombBroken> {
         match self {
             Self::None => Expect::new("no invariant", |_| false),
-            Self::RatioUnchecked => Expect::new("BombBroken::NotRefused { .. }", |broken| {
-                matches!(broken, BombBroken::NotRefused { .. })
-            }),
+            Self::RatioUnchecked => {
+                Expect::new("BombBroken::NotRefused { .. }", |broken| matches!(broken, BombBroken::NotRefused { .. }))
+            }
         }
     }
 }
@@ -675,11 +672,8 @@ impl BoundPoint {
 
 impl Point for BoundPoint {
     const ALL: &'static [Self] = &[Self::OutputOver, Self::RatioOver, Self::GzipHeaderOver];
-    const IDS: &'static [PointId] = &[
-        Self::OutputOver.point_id(),
-        Self::RatioOver.point_id(),
-        Self::GzipHeaderOver.point_id(),
-    ];
+    const IDS: &'static [PointId] =
+        &[Self::OutputOver.point_id(), Self::RatioOver.point_id(), Self::GzipHeaderOver.point_id()];
 
     fn id(self) -> PointId {
         self.point_id()
@@ -774,8 +768,9 @@ fn zlib_round_trip_and_prefix() {
         let level = level(tape);
         let mut first = empty();
         zlib(&data, level, heap(), &mut first).map_err(harness)?;
-        let theirs = blaze_miniz::inflate::decompress_to_vec_zlib(&first)
-            .map_err(|e| Broken::Oracle(TripBroken::ReferenceRefuses { error: format(heap(), format_args!("{e:?}")) }))?;
+        let theirs = blaze_miniz::inflate::decompress_to_vec_zlib(&first).map_err(|e| {
+            Broken::Oracle(TripBroken::ReferenceRefuses { error: format(heap(), format_args!("{e:?}")) })
+        })?;
         if theirs[..] != data[..] {
             return Err(Broken::Oracle(TripBroken::ReferenceDiffers));
         }
@@ -882,9 +877,9 @@ impl Plant<GzipBroken> for GzipPlant {
     fn breaks(self) -> Expect<GzipBroken> {
         match self {
             Self::None => Expect::new("no invariant", |_| false),
-            Self::GzipCrcUnchecked => Expect::new("GzipBroken::CorruptAccepted", |broken| {
-                matches!(broken, GzipBroken::CorruptAccepted)
-            }),
+            Self::GzipCrcUnchecked => {
+                Expect::new("GzipBroken::CorruptAccepted", |broken| matches!(broken, GzipBroken::CorruptAccepted))
+            }
         }
     }
 }
@@ -976,7 +971,10 @@ fn gzip_header_fields_and_bounds() {
         gunzip(&[0x1f, 0x8c], LOOSE, heap(), &mut empty()).map_err(|e| e.why),
         Err(Why::GzipMagic { id1: 0x1f, id2: 0x8c })
     );
-    assert_eq!(gunzip(&[0x1f, 0x8b, 8, 0x20], LOOSE, heap(), &mut empty()).map_err(|e| e.why), Err(Why::GzipFlags(0x20)));
+    assert_eq!(
+        gunzip(&[0x1f, 0x8b, 8, 0x20], LOOSE, heap(), &mut empty()).map_err(|e| e.why),
+        Err(Why::GzipFlags(0x20))
+    );
 }
 
 #[test]
@@ -1148,7 +1146,13 @@ fn run_into(stream: &[u8], limits: Limits, room: usize, splits: &[usize], plant:
 
 /// `stream` inflated by [`PlantedInflate`], fed in pieces. The caller takes all output away after every feed, and
 /// leaves `before` bytes of its own in the vector.
-fn run_appended(stream: &[u8], limits: Limits, before: usize, splits: &[usize], plant: impl Planted<DeflatePlant>) -> Answer {
+fn run_appended(
+    stream: &[u8],
+    limits: Limits,
+    before: usize,
+    splits: &[usize],
+    plant: impl Planted<DeflatePlant>,
+) -> Answer {
     let mut i = PlantedInflate::new_planted(limits, heap(), plant);
     let mut all = empty();
     let fed = feed_all(stream, splits, |piece| {
@@ -1426,9 +1430,9 @@ impl Plant<InflateBroken> for InflatePlant {
     fn breaks(self) -> Expect<InflateBroken> {
         match self {
             Self::None => Expect::new("no invariant", |_| false),
-            Self::MatchOffByOne => Expect::new("InflateBroken::Bytes { .. }", |broken| {
-                matches!(broken, InflateBroken::Bytes { .. })
-            }),
+            Self::MatchOffByOne => {
+                Expect::new("InflateBroken::Bytes { .. }", |broken| matches!(broken, InflateBroken::Bytes { .. }))
+            }
         }
     }
 }
@@ -1473,8 +1477,12 @@ fn inflate_equals_reference(
 
 /// The streams the reference test reads: the crate's own source by every encoder at hand.
 fn corpus() -> Buffer<Buffer<u8>> {
-    let files: [&[u8]; 4] =
-        [include_bytes!("inflate.bl"), include_bytes!("deflate.bl"), include_bytes!("tables.bl"), include_bytes!("tests.bl")];
+    let files: [&[u8]; 4] = [
+        include_bytes!("inflate.bl"),
+        include_bytes!("deflate.bl"),
+        include_bytes!("tables.bl"),
+        include_bytes!("tests.bl"),
+    ];
     let mut streams = Vec::new_in(heap());
     for file in files {
         for level in [Level::Store, Level::Fast, Level::Default] {
@@ -1609,8 +1617,18 @@ fn short_repeats_cannot_cross_the_end_of_the_distance_table() {
     // Precode 0 is either 16 or 17, both repeating at least three.
     for (len16, len17, extra) in [(1, 0, 2), (0, 1, 3)] {
         let stream = pack_bits(&[
-            (5, 3), (0, 14), (len16, 3), (len17, 3), (1, 3), (0, 3),
-            (1, 1), (127, 7), (1, 1), (107, 7), (0, 1), (0, extra),
+            (5, 3),
+            (0, 14),
+            (len16, 3),
+            (len17, 3),
+            (1, 3),
+            (0, 3),
+            (1, 1),
+            (127, 7),
+            (1, 1),
+            (107, 7),
+            (0, 1),
+            (0, extra),
         ]);
         assert_eq!(decompress_into(&stream, &mut [], &[1; 6]).map_err(|e| e.why), Err(Why::RepeatPastEnd));
         assert_eq!(inflate(&stream, LOOSE, heap(), &mut empty()).map_err(|e| e.why), Err(Why::RepeatPastEnd));
@@ -1689,18 +1707,28 @@ fn vector_routines_equal_their_scalar_twins() {
 fn dynamic_distance_slots_and_missing_codes() {
     // Precode 0 sends length 1, precode 1 sends 11..138 zeros.
     for hdist in [30, 31] {
-        for (hlit, bit, bad) in [
-            (0, 0, None),
-            (0, 1, Some(Tree::Literals)),
-            (1, 1, Some(Tree::Distances)),
-        ] {
-            let mut fields = Vec::from_array_in([
-                (5, 3), (hlit, 5), (hdist, 5), (14, 4),
-                (0, 6), (1, 3), (0, 32), (0, 10), (1, 3),
-                (1, 1), (127, 7), (1, 1), (107, 7), // 256 zeros
-                (0, 1 + hlit), // end, optionally length 3
-                (1, 1), (hdist - 10, 7), // no distance codes
-            ], heap());
+        for (hlit, bit, bad) in [(0, 0, None), (0, 1, Some(Tree::Literals)), (1, 1, Some(Tree::Distances))] {
+            let mut fields = Vec::from_array_in(
+                [
+                    (5, 3),
+                    (hlit, 5),
+                    (hdist, 5),
+                    (14, 4),
+                    (0, 6),
+                    (1, 3),
+                    (0, 32),
+                    (0, 10),
+                    (1, 3),
+                    (1, 1),
+                    (127, 7),
+                    (1, 1),
+                    (107, 7),      // 256 zeros
+                    (0, 1 + hlit), // end, optionally length 3
+                    (1, 1),
+                    (hdist - 10, 7), // no distance codes
+                ],
+                heap(),
+            );
             fields.push((bit, 1));
             let stream = pack_bits(&fields);
             let expected = match bad {
@@ -1726,11 +1754,22 @@ fn two_full_distance_codes_leave_the_next_prefix_in_the_word() {
     for i in 0..32768u16 {
         stream.push(i.to_le_bytes()[1]);
     }
-    let mut fields = Vec::from_array_in([
-        (5, 3), (1, 5), (31, 5), (6, 4),
-        // Precode for 0, 5 and 6, in DEFLATE order.
-        (0, 9), (1, 3), (0, 9), (2, 3), (0, 3), (2, 3),
-    ], heap());
+    let mut fields = Vec::from_array_in(
+        [
+            (5, 3),
+            (1, 5),
+            (31, 5),
+            (6, 4),
+            // Precode for 0, 5 and 6, in DEFLATE order.
+            (0, 9),
+            (1, 3),
+            (0, 9),
+            (2, 3),
+            (0, 3),
+            (2, 3),
+        ],
+        heap(),
+    );
     fields.extend_from_slice(&[(3, 2); 62]);
     fields.extend_from_slice(&[(0, 1); 194]);
     fields.extend_from_slice(&[(3, 2); 2]);
@@ -1754,12 +1793,24 @@ fn joined_matches_on_both_sides_of_one_lane() {
     // symbols 267 and 268 have two-bit codes. Distance 9 alone has one bit.
     let mut stream = Vec::from_array_in([0, 32, 0, 223, 255], heap());
     stream.extend(0..32u8);
-    let mut fields = Vec::from_array_in([
-        (5, 3), (12, 5), (9, 5), (14, 4),
-        // Precode for 0, 2 and 1, in DEFLATE order.
-        (0, 9), (1, 3), (0, 18), (0, 15), (2, 3), (0, 3), (2, 3),
-        (3, 2),
-    ], heap());
+    let mut fields = Vec::from_array_in(
+        [
+            (5, 3),
+            (12, 5),
+            (9, 5),
+            (14, 4),
+            // Precode for 0, 2 and 1, in DEFLATE order.
+            (0, 9),
+            (1, 3),
+            (0, 18),
+            (0, 15),
+            (2, 3),
+            (0, 3),
+            (2, 3),
+            (3, 2),
+        ],
+        heap(),
+    );
     fields.extend_from_slice(&[(0, 1); 255]);
     fields.extend_from_slice(&[(3, 2), (0, 10), (3, 2), (3, 2), (0, 9), (1, 2)]);
     // Repeat lengths 15, 16, 17 and 16 at distance 32 until the table joins.

@@ -16,10 +16,7 @@ pub type Ask(
 )
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub type Step {
-    Field(String) |
-    Item(u64)
-}
+pub type Step { Field(String) | Item(u64) }
 
 /// Descriptions may read through the cell’s grants. They must never publish writes.
 pub trait Describe {
@@ -48,10 +45,7 @@ pub type Sample {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub type Field(
-    pub name: String,
-    pub value: Sample,
-)
+pub type Field(pub name: String, pub value: Sample)
 
 fn quote(mut out: impl core::fmt::Write, text: &str) -> core::fmt::Result {
     out.write_char('"')?;
@@ -64,7 +58,7 @@ fn quote(mut out: impl core::fmt::Write, text: &str) -> core::fmt::Result {
                 let hex = b"0123456789abcdef";
                 out.write_char(hex[(c as usize) >> 4] as char)?;
                 out.write_char(hex[(c as usize) & 15] as char)?;
-            },
+            }
             _ => out.write_char(c)?,
         }
     }
@@ -95,7 +89,9 @@ impl Sample {
                 out.write_str(&len.to_string())?;
                 out.write_str(",\"start\":[")?;
                 for (i, byte) in start.iter().enumerate() {
-                    if i != 0 { out.write_char(',')?; }
+                    if i != 0 {
+                        out.write_char(',')?;
+                    }
                     out.write_str(&byte.to_string())?;
                 }
                 out.write_str("]}}")
@@ -103,7 +99,9 @@ impl Sample {
             Sample::List { items, len } => {
                 out.write_str("{\"List\":{\"items\":[")?;
                 for (i, item) in items.iter().enumerate() {
-                    if i != 0 { out.write_char(',')?; }
+                    if i != 0 {
+                        out.write_char(',')?;
+                    }
                     item.report(mut out)?;
                 }
                 out.write_str("],\"len\":")?;
@@ -116,7 +114,9 @@ impl Sample {
             Sample::Record { fields, name, private, variant } => {
                 out.write_str("{\"Record\":{\"fields\":[")?;
                 for (i, field) in fields.iter().enumerate() {
-                    if i != 0 { out.write_char(',')?; }
+                    if i != 0 {
+                        out.write_char(',')?;
+                    }
                     out.write_str("{\"name\":")?;
                     quote(mut out, &field.name)?;
                     out.write_str(",\"value\":")?;

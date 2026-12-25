@@ -30,8 +30,7 @@ pub fn pidfd_open(pid: i32) -> Result<OwnedFd, Errno> {
 /// replaces libc::SYS_pidfd_send_signal (the call; the number as data stays nr::PIDFD_SEND_SIGNAL)
 pub fn pidfd_send_signal(pidfd: Fd, signal: u32) -> Result<(), Errno> {
     // SAFETY: a null `siginfo` and no flags: the kernel reads no memory.
-    raw::check(unsafe { raw::syscall4(nr::PIDFD_SEND_SIGNAL, arg(pidfd), raw::unsigned(signal), 0, 0) })
-        .map(|_| ())
+    raw::check(unsafe { raw::syscall4(nr::PIDFD_SEND_SIGNAL, arg(pidfd), raw::unsigned(signal), 0, 0) }).map(|_| ())
 }
 
 /// Which children a [`waitid`] looks at.
@@ -247,7 +246,8 @@ pub enum Cloned {
 /// i32 values. The parent must take ownership of any returned pidfd.
 pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
     if args.flags & (CLONE_VM | CLONE_FILES | CLONE_SETTLS | CLONE_CHILD_CLEARTID) != 0
-        || args.stack != 0 || args.stack_size != 0
+        || args.stack != 0
+        || args.stack_size != 0
     {
         return Err(Errno::Inval);
     }
@@ -503,7 +503,12 @@ pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), 
     // SAFETY: every byte of sock_fprog is initialized. Its checked length matches
     // the borrowed instruction array and the kernel copies both synchronously.
     filter_status(unsafe {
-        raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, raw::unsigned(flags.bits()), core::ptr::addr_of!(program).expose_provenance())
+        raw::syscall3(
+            nr::SECCOMP,
+            SET_MODE_FILTER,
+            raw::unsigned(flags.bits()),
+            core::ptr::addr_of!(program).expose_provenance(),
+        )
     })
 }
 
@@ -593,7 +598,13 @@ pub fn rt_sigaction(signal: u32, disposition: Disposition) -> Result<(), Errno> 
     // SAFETY: `action` is a live kernel `sigaction` the kernel reads; no old action is asked
     // for (null); the set's size is the kernel's own. With no handler, no restorer is needed.
     raw::check(unsafe {
-        raw::syscall4(nr::RT_SIGACTION, raw::unsigned(signal), core::ptr::addr_of!(action).expose_provenance(), 0, size_of::<SigSet>())
+        raw::syscall4(
+            nr::RT_SIGACTION,
+            raw::unsigned(signal),
+            core::ptr::addr_of!(action).expose_provenance(),
+            0,
+            size_of::<SigSet>(),
+        )
     })
     .map(|_| ())
 }

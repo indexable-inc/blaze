@@ -18,11 +18,12 @@
 //! iterative walks (Rule 18), deterministic (Rule 25).
 
 use super::{
-    decode::{IntMode::Narrow, const_i64},
+    at_u16, at_u32,
     bce_hoist::{AssumeRel, assumes_prove_ule},
     dce::NONE,
+    decode::{IntMode::Narrow, const_i64},
+    to_idx,
     value_info::ValueInfo,
-    at_u16, at_u32, to_idx,
 };
 use crate::{
     Block, Flags, IntCond, Op, Ty, View,
@@ -95,11 +96,7 @@ fn ptr_root_checked(view: &View<'_>, mut ptr: u32) -> Option<u32> {
             return None;
         }
         let data = *view.data.get(pi)?;
-        ptr = if indirect {
-            *view.extra.get(to_idx(data))?
-        } else {
-            data
-        };
+        ptr = if indirect { *view.extra.get(to_idx(data))? } else { data };
     }
     None
 }
@@ -115,9 +112,11 @@ pub fn base_obj_of_root(view: &View<'_>, root: u32) -> BaseObj {
         BaseObj::Slot(SlotId(at_u32(view.data, ri)))
     } else if op == Op::DataAddr {
         let r = at_u32(view.data, ri);
-        if view.refs.get(to_idx(r)).is_some_and(|rec| {
-            matches!(RefKind::from_word(rec.kind), Some(RefKind::Data | RefKind::Vtable))
-        }) {
+        if view
+            .refs
+            .get(to_idx(r))
+            .is_some_and(|rec| matches!(RefKind::from_word(rec.kind), Some(RefKind::Data | RefKind::Vtable)))
+        {
             BaseObj::DataAddr(RefId(r))
         } else {
             BaseObj::Unknown
@@ -132,9 +131,7 @@ pub fn base_obj_of_root(view: &View<'_>, root: u32) -> BaseObj {
         let Some(param) = sig.params.get(ri) else {
             return BaseObj::Unknown;
         };
-        let is_noalias = view
-            .facts(param)
-            .is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0);
+        let is_noalias = view.facts(param).is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0);
         BaseObj::Param { index: root, is_noalias }
     } else {
         BaseObj::Unknown
@@ -158,28 +155,23 @@ pub fn base_obj_of(view: &View<'_>, ptr: u32) -> BaseObj {
 /// - Distinct `BaseObj::Param`s (`p1 != p2`) when at least one carries `ParamFactsRec::NOALIAS`
 ///   -> `false`.
 #[inline]
-pub fn may_alias_base_objs(
-    a: BaseObj,
-    b: BaseObj,
-    is_slot_non_escaping: impl Fn(u32) -> bool,
-) -> bool {
+pub fn may_alias_base_objs(a: BaseObj, b: BaseObj, is_slot_non_escaping: impl Fn(u32) -> bool) -> bool {
     match (a, b) {
-        (BaseObj::DataAddr(_), BaseObj::DataAddr(_) | BaseObj::Unknown)
-        | (BaseObj::Unknown, BaseObj::DataAddr(_)) => true,
+        (BaseObj::DataAddr(_), BaseObj::DataAddr(_) | BaseObj::Unknown) | (BaseObj::Unknown, BaseObj::DataAddr(_)) => {
+            true
+        }
         (BaseObj::DataAddr(_), BaseObj::Param { is_noalias, .. })
         | (BaseObj::Param { is_noalias, .. }, BaseObj::DataAddr(_)) => !is_noalias,
         (BaseObj::DataAddr(_), BaseObj::Slot(_)) | (BaseObj::Slot(_), BaseObj::DataAddr(_)) => false,
         (BaseObj::Slot(s1), BaseObj::Slot(s2)) => s1 == s2,
         // A local select can derive from a slot without escaping it.
         (BaseObj::Slot(_), BaseObj::Unknown) | (BaseObj::Unknown, BaseObj::Slot(_)) => true,
-        (BaseObj::Slot(s), BaseObj::Param { .. })
-        | (BaseObj::Param { .. }, BaseObj::Slot(s)) => {
+        (BaseObj::Slot(s), BaseObj::Param { .. }) | (BaseObj::Param { .. }, BaseObj::Slot(s)) => {
             !is_slot_non_escaping(s.0)
         }
-        (
-            BaseObj::Param { index: p1, is_noalias: n1 },
-            BaseObj::Param { index: p2, is_noalias: n2 },
-        ) => p1 == p2 || (!n1 && !n2),
+        (BaseObj::Param { index: p1, is_noalias: n1 }, BaseObj::Param { index: p2, is_noalias: n2 }) => {
+            p1 == p2 || (!n1 && !n2)
+        }
         (BaseObj::Param { .. }, BaseObj::Unknown)
         | (BaseObj::Unknown, BaseObj::Param { .. })
         | (BaseObj::Unknown, BaseObj::Unknown) => true,
@@ -226,8 +218,15 @@ pub fn provably_noalias_bases_with_escape(
         op == Op::DataAddr
             || (matches!(
                 op,
-                Op::Load | Op::AtomicLoad | Op::Call | Op::CallIndirect | Op::Invoke
-                    | Op::InvokeIndirect | Op::FromExposed | Op::FuncAddr | Op::TlsAddr
+                Op::Load
+                    | Op::AtomicLoad
+                    | Op::Call
+                    | Op::CallIndirect
+                    | Op::Invoke
+                    | Op::InvokeIndirect
+                    | Op::FromExposed
+                    | Op::FuncAddr
+                    | Op::TlsAddr
                     | Op::DynAlloca
             ) && is_slot_non_escaping(slot.0))
     };
@@ -235,21 +234,17 @@ pub fn provably_noalias_bases_with_escape(
     let ob = base_obj_of_root(view, rb);
     match (oa, ob) {
         (BaseObj::DataAddr(d1), BaseObj::DataAddr(d2)) => {
-            d1 != d2 && view.refs.get(to_idx(d1.0)).zip(view.refs.get(to_idx(d2.0)))
-                .is_some_and(|(a, b)| a != b)
+            d1 != d2 && view.refs.get(to_idx(d1.0)).zip(view.refs.get(to_idx(d2.0))).is_some_and(|(a, b)| a != b)
         }
         (data @ BaseObj::DataAddr(_), other) | (other, data @ BaseObj::DataAddr(_)) => {
             !may_alias_base_objs(data, other, |_| false)
         }
         (BaseObj::Slot(s1), BaseObj::Slot(s2)) => s1 != s2,
         // Entry `Op::Param` SSA pointer existed before this frame's local stack slot was created.
-        (BaseObj::Slot(_), BaseObj::Param { .. }) | (BaseObj::Param { .. }, BaseObj::Slot(_)) => {
-            true
+        (BaseObj::Slot(_), BaseObj::Param { .. }) | (BaseObj::Param { .. }, BaseObj::Slot(_)) => true,
+        (BaseObj::Param { index: p1, is_noalias: n1 }, BaseObj::Param { index: p2, is_noalias: n2 }) => {
+            p1 != p2 && (n1 || n2)
         }
-        (
-            BaseObj::Param { index: p1, is_noalias: n1 },
-            BaseObj::Param { index: p2, is_noalias: n2 },
-        ) => p1 != p2 && (n1 || n2),
         (BaseObj::Slot(s), BaseObj::Unknown) => disjoint_from_slot(s, rb),
         (BaseObj::Unknown, BaseObj::Slot(s)) => disjoint_from_slot(s, ra),
         (BaseObj::Param { is_noalias: true, .. }, BaseObj::Unknown) => {
@@ -304,11 +299,7 @@ struct OffsetTerm {
 #[inline]
 fn unwrap_zext(view: &View<'_>, v: u32) -> u32 {
     let vi = to_idx(v);
-    if vi < view.len() && view.op(vi) == Op::Zext {
-        at_u32(view.data, vi)
-    } else {
-        v
-    }
+    if vi < view.len() && view.op(vi) == Op::Zext { at_u32(view.data, vi) } else { v }
 }
 
 /// Returns `true` if `v` is provably in `0..=u32::MAX` (an `<= 32`-bit scalar integer or `Zext`
@@ -357,12 +348,7 @@ fn decompose_offset_term(view: &View<'_>, val: u32, depth: usize) -> Option<Offs
         return None;
     }
     if let Some(c) = const_i64(view, vi) {
-        return Some(OffsetTerm {
-            const_off: c,
-            sym_var: None,
-            sym_coeff: 0,
-            arith_nowrap: true,
-        });
+        return Some(OffsetTerm { const_off: c, sym_var: None, sym_coeff: 0, arith_nowrap: true });
     }
     // A narrow PtrAdd operand is sign-extended. A Zext, in contrast, takes the
     // *result* of narrow arithmetic as unsigned, even when that arithmetic wrapped.
@@ -370,44 +356,25 @@ fn decompose_offset_term(view: &View<'_>, val: u32, depth: usize) -> Option<Offs
         return None;
     }
     if depth >= MAX_OFFSET_DEPTH {
-        return Some(OffsetTerm {
-            const_off: 0,
-            sym_var: Some(val),
-            sym_coeff: 1,
-            arith_nowrap: true,
-        });
+        return Some(OffsetTerm { const_off: 0, sym_var: Some(val), sym_coeff: 1, arith_nowrap: true });
     }
     let flags = view.flags(vi);
     let op = view.op(vi);
     if op == Op::Zext {
         let src = at_u32(view.data, vi);
-        Some(OffsetTerm {
-            const_off: 0,
-            sym_var: Some(src),
-            sym_coeff: 1,
-            arith_nowrap: true,
-        })
+        Some(OffsetTerm { const_off: 0, sym_var: Some(src), sym_coeff: 1, arith_nowrap: true })
     } else if matches!(op, Op::Shl | Op::Mul) {
         let at = to_idx(at_u32(view.data, vi));
         let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
         let (base_v, mult) = if op == Op::Shl {
             let k = Narrow.const_u64(view, to_idx(rhs)).filter(|&k| k < 31)?;
             (lhs, 1u64 << k)
-        } else if let Some(c) =
-            Narrow.const_u64(view, to_idx(rhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
-        {
+        } else if let Some(c) = Narrow.const_u64(view, to_idx(rhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF) {
             (lhs, c)
-        } else if let Some(c) =
-            Narrow.const_u64(view, to_idx(lhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
-        {
+        } else if let Some(c) = Narrow.const_u64(view, to_idx(lhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF) {
             (rhs, c)
         } else {
-            return Some(OffsetTerm {
-                const_off: 0,
-                sym_var: Some(val),
-                sym_coeff: 1,
-                arith_nowrap: true,
-            });
+            return Some(OffsetTerm { const_off: 0, sym_var: Some(val), sym_coeff: 1, arith_nowrap: true });
         };
         let inner = decompose_offset_term(view, base_v, depth + 1)?;
         let new_const = inner.const_off.checked_mul(i64::try_from(mult).ok()?)?;
@@ -432,12 +399,7 @@ fn decompose_offset_term(view: &View<'_>, val: u32, depth: usize) -> Option<Offs
         let new_const = t1.const_off.checked_add(t2.const_off)?;
         let op_nowrap = flags.contains(Flags::NUW);
         match (t1.sym_var, t2.sym_var) {
-            (None, None) => Some(OffsetTerm {
-                const_off: new_const,
-                sym_var: None,
-                sym_coeff: 0,
-                arith_nowrap: true,
-            }),
+            (None, None) => Some(OffsetTerm { const_off: new_const, sym_var: None, sym_coeff: 0, arith_nowrap: true }),
             (Some(v), None) => Some(OffsetTerm {
                 const_off: new_const,
                 sym_var: Some(v),
@@ -466,12 +428,7 @@ fn decompose_offset_term(view: &View<'_>, val: u32, depth: usize) -> Option<Offs
             (Some(_), Some(_)) => None,
         }
     } else {
-        Some(OffsetTerm {
-            const_off: 0,
-            sym_var: Some(val),
-            sym_coeff: 1,
-            arith_nowrap: true,
-        })
+        Some(OffsetTerm { const_off: 0, sym_var: Some(val), sym_coeff: 1, arith_nowrap: true })
     }
 }
 
@@ -499,8 +456,7 @@ pub fn decompose_slab_ptr(view: &View<'_>, ptr: u32, extra_const_off: i64) -> Sl
             let base = at_u32(view.extra, at);
             let by = at_u32(view.extra, at + 1);
             let ptr_flags = view.flags(pi);
-            let step_ptr_nowrap =
-                ptr_flags.contains(Flags::INBOUNDS) || ptr_flags.contains(Flags::NUW);
+            let step_ptr_nowrap = ptr_flags.contains(Flags::INBOUNDS) || ptr_flags.contains(Flags::NUW);
             if exact {
                 if let Some(term) = decompose_offset_term(view, by, 0) {
                     if let Some(next_const) = const_off.checked_add(term.const_off) {
@@ -515,9 +471,8 @@ pub fn decompose_slab_ptr(view: &View<'_>, ptr: u32, extra_const_off: i64) -> Sl
                                 sym_nowrap &= step_ptr_nowrap && term.arith_nowrap;
                             }
                             (Some(v1), Some(v2)) if same_sym_var(view, v1, v2) => {
-                                if let Some(next_coeff) = sym_coeff
-                                    .checked_add(term.sym_coeff)
-                                    .filter(|&c| c <= MAX_SYM_COEFF)
+                                if let Some(next_coeff) =
+                                    sym_coeff.checked_add(term.sym_coeff).filter(|&c| c <= MAX_SYM_COEFF)
                                 {
                                     const_off = next_const;
                                     sym_coeff = next_coeff;
@@ -545,21 +500,11 @@ pub fn decompose_slab_ptr(view: &View<'_>, ptr: u32, extra_const_off: i64) -> Sl
 
     let ri = to_idx(cur);
     if ri >= view.len()
-        || matches!(
-            view.op(ri),
-            Op::PtrAdd | Op::PtrWithAddr | Op::Freeze | Op::Bitcast | Op::AddrSpaceCast
-        )
+        || matches!(view.op(ri), Op::PtrAdd | Op::PtrWithAddr | Op::Freeze | Op::Bitcast | Op::AddrSpaceCast)
     {
         exact = false;
     }
-    SlabPtr {
-        root: cur,
-        const_off,
-        sym_var,
-        sym_coeff,
-        exact,
-        sym_nowrap,
-    }
+    SlabPtr { root: cur, const_off, sym_var, sym_coeff, exact, sym_nowrap }
 }
 
 /// Iteration-space bounds for a counted loop `iv in [iv_init, bound)`.
@@ -629,20 +574,15 @@ fn proves_ule(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> boo
     }
     // 1-hop transitivity: `lhs <=u mid` AND `mid <=u rhs` (e.g. `bound <= len && len <= cap`).
     for &f in assumes {
-        let mid_opt = if same_sym_var(view, f.a, lhs)
-            && matches!(f.cond, IntCond::Ult | IntCond::Ule | IntCond::Eq)
-        {
+        let mid_opt = if same_sym_var(view, f.a, lhs) && matches!(f.cond, IntCond::Ult | IntCond::Ule | IntCond::Eq) {
             Some(f.b)
-        } else if same_sym_var(view, f.b, lhs)
-            && matches!(f.cond, IntCond::Ugt | IntCond::Uge | IntCond::Eq)
-        {
+        } else if same_sym_var(view, f.b, lhs) && matches!(f.cond, IntCond::Ugt | IntCond::Uge | IntCond::Eq) {
             Some(f.a)
         } else {
             None
         };
-        if mid_opt.is_some_and(|mid| {
-            same_sym_var(view, mid, rhs) || assumes_prove_ule_direct(view, assumes, mid, rhs)
-        }) {
+        if mid_opt.is_some_and(|mid| same_sym_var(view, mid, rhs) || assumes_prove_ule_direct(view, assumes, mid, rhs))
+        {
             return true;
         }
     }
@@ -663,9 +603,7 @@ fn assumes_prove_ule_direct(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rh
             if matches!(f.cond, IntCond::Ult | IntCond::Ule | IntCond::Eq) {
                 return true;
             }
-            if matches!(f.cond, IntCond::Slt | IntCond::Sle)
-                && assumes_prove_nonneg_signed(view, assumes, f.a)
-            {
+            if matches!(f.cond, IntCond::Slt | IntCond::Sle) && assumes_prove_nonneg_signed(view, assumes, f.a) {
                 return true;
             }
         }
@@ -673,9 +611,7 @@ fn assumes_prove_ule_direct(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rh
             if matches!(f.cond, IntCond::Ugt | IntCond::Uge | IntCond::Eq) {
                 return true;
             }
-            if matches!(f.cond, IntCond::Sgt | IntCond::Sge)
-                && assumes_prove_nonneg_signed(view, assumes, f.b)
-            {
+            if matches!(f.cond, IntCond::Sgt | IntCond::Sge) && assumes_prove_nonneg_signed(view, assumes, f.b) {
                 return true;
             }
         }
@@ -734,14 +670,16 @@ fn proven_u64_upper_bound(
                 match f.cond {
                     IntCond::Ule | IntCond::Eq => tighten(c),
                     IntCond::Ult if c > 0 => tighten(c - 1),
-                    IntCond::Sle if signed >= 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
-                        tighten(c)
-                    }
-                    IntCond::Slt if signed > 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
-                        tighten(c - 1)
-                    }
-                    IntCond::Ne | IntCond::Ult | IntCond::Ugt | IntCond::Uge
-                    | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {}
+                    IntCond::Sle if signed >= 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => tighten(c),
+                    IntCond::Slt if signed > 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => tighten(c - 1),
+                    IntCond::Ne
+                    | IntCond::Ult
+                    | IntCond::Ugt
+                    | IntCond::Uge
+                    | IntCond::Slt
+                    | IntCond::Sle
+                    | IntCond::Sgt
+                    | IntCond::Sge => {}
                 }
             }
         } else if same_sym_var(view, f.b, val) {
@@ -750,14 +688,16 @@ fn proven_u64_upper_bound(
                 match f.cond {
                     IntCond::Uge | IntCond::Eq => tighten(c),
                     IntCond::Ugt if c > 0 => tighten(c - 1),
-                    IntCond::Sge if signed >= 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
-                        tighten(c)
-                    }
-                    IntCond::Sgt if signed > 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
-                        tighten(c - 1)
-                    }
-                    IntCond::Ne | IntCond::Ult | IntCond::Ule | IntCond::Ugt
-                    | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {}
+                    IntCond::Sge if signed >= 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => tighten(c),
+                    IntCond::Sgt if signed > 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => tighten(c - 1),
+                    IntCond::Ne
+                    | IntCond::Ult
+                    | IntCond::Ule
+                    | IntCond::Ugt
+                    | IntCond::Slt
+                    | IntCond::Sle
+                    | IntCond::Sgt
+                    | IntCond::Sge => {}
                 }
             }
         }
@@ -785,16 +725,7 @@ pub fn provably_noalias_loop_accesses(
     value_info: Option<&ValueInfo<'_>>,
     block: Block,
 ) -> bool {
-    provably_noalias_loop_accesses_with_escape(
-        view,
-        a,
-        b,
-        extent,
-        assumes,
-        value_info,
-        block,
-        |_| false,
-    )
+    provably_noalias_loop_accesses_with_escape(view, a, b, extent, assumes, value_info, block, |_| false)
 }
 
 /// Like [`provably_noalias_loop_accesses`], plus uses `is_slot_non_escaping(slot_id)` for
@@ -822,7 +753,8 @@ pub fn provably_noalias_loop_accesses_with_escape(
     }
     // Column arithmetic below assumes a 64-bit address space and scalar byte
     // strides small enough that even u64::MAX iterations fit in i128.
-    if view.head.ptr_bits != 64 || !(1..=MAX_SYM_COEFF).contains(&a.elem_bytes)
+    if view.head.ptr_bits != 64
+        || !(1..=MAX_SYM_COEFF).contains(&a.elem_bytes)
         || !(1..=MAX_SYM_COEFF).contains(&b.elem_bytes)
     {
         return false;
@@ -835,16 +767,13 @@ pub fn provably_noalias_loop_accesses_with_escape(
     }
 
     // Ensure non-negative start for signed loops.
-    if extent.is_signed
-        && (extent.iv_init == NONE || !assumes_prove_nonneg_signed(view, assumes, extent.iv_init))
-    {
+    if extent.is_signed && (extent.iv_init == NONE || !assumes_prove_nonneg_signed(view, assumes, extent.iv_init)) {
         return false;
     }
 
     // Case 1: Both offsets are purely constant relative to `pa.root` (`sym_var == None`).
     if pa.sym_var.is_none() && pb.sym_var.is_none() {
-        let Some(hi_i) = proven_u64_upper_bound(view, extent.bound, assumes, value_info, block)
-        else {
+        let Some(hi_i) = proven_u64_upper_bound(view, extent.bound, assumes, value_info, block) else {
             return false;
         };
         let lo_i = if extent.iv_init == NONE {
@@ -884,8 +813,7 @@ pub fn provably_noalias_loop_accesses_with_escape(
     if pa.sym_coeff == pb.sym_coeff {
         // Same symbolic column (`k1 == k2`): falls back to constant-offset disjointness only if
         // `bound` has a proven constant upper bound.
-        let Some(hi_i) = proven_u64_upper_bound(view, extent.bound, assumes, value_info, block)
-        else {
+        let Some(hi_i) = proven_u64_upper_bound(view, extent.bound, assumes, value_info, block) else {
             return false;
         };
         let lo_i = if extent.iv_init == NONE {
@@ -911,11 +839,7 @@ pub fn provably_noalias_loop_accesses_with_escape(
     }
 
     // Order columns so `lo_p.sym_coeff < hi_p.sym_coeff`.
-    let (lo_p, lo_acc, hi_p, hi_acc) = if pa.sym_coeff < pb.sym_coeff {
-        (pa, a, pb, b)
-    } else {
-        (pb, b, pa, a)
-    };
+    let (lo_p, lo_acc, hi_p, hi_acc) = if pa.sym_coeff < pb.sym_coeff { (pa, a, pb, b) } else { (pb, b, pa, a) };
 
     // Column geometry: `[lo_coeff * cap + lo_const, (lo_coeff + lo_elem) * cap + lo_const)`
     // must end at or before `hi_coeff * cap + hi_const`.
@@ -944,13 +868,12 @@ pub fn provably_noalias_loop_accesses_with_escape(
     let Some(max_total_coeff) = hi_p.sym_coeff.checked_add(hi_acc.elem_bytes) else {
         return false;
     };
-    proven_u64_upper_bound(view, cap, assumes, value_info, block)
-        .is_some_and(|cap_max| {
-            u128::from(max_total_coeff)
-                .checked_mul(u128::from(cap_max))
-                .and_then(|bytes| bytes.checked_add(const_span.unsigned_abs()))
-                .is_some_and(|total| total <= u128::from(i64::MAX.unsigned_abs()))
-        })
+    proven_u64_upper_bound(view, cap, assumes, value_info, block).is_some_and(|cap_max| {
+        u128::from(max_total_coeff)
+            .checked_mul(u128::from(cap_max))
+            .and_then(|bytes| bytes.checked_add(const_span.unsigned_abs()))
+            .is_some_and(|total| total <= u128::from(i64::MAX.unsigned_abs()))
+    })
 }
 
 #[cfg(test)]
@@ -958,12 +881,11 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::{
-        BaseObj, Block, Flags, IntCond, LoopExtent, LoopMemAccess, MAX_PTR_HOPS, NONE, Op, ParamFactsRec,
-        RefId, RefKind, Ty, View, decompose_slab_ptr, may_alias_base_objs, provably_noalias_bases,
+        BaseObj, Block, Flags, IntCond, LoopExtent, LoopMemAccess, MAX_PTR_HOPS, NONE, Op, ParamFactsRec, RefId,
+        RefKind, Ty, View, decompose_slab_ptr, may_alias_base_objs, provably_noalias_bases,
         provably_noalias_bases_with_escape, provably_noalias_loop_accesses, ptr_root, to_idx,
     };
     use crate::{
-        tests::must_ok_msg,
         BlockKind, Func,
         body::{Bodies, BodyId},
         builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
@@ -971,11 +893,8 @@ mod tests {
         eval::{Outcome, Val, run_calls_in},
         func::{Conv, SlotKind},
         legalize::{QuadRoutines, SoftFloat, legalize},
-        simplify::{
-            auto_vectorize_loops,
-            bce_hoist::collect_dominating_assumes,
-            fuse_adjacent_loops,
-        },
+        simplify::{auto_vectorize_loops, bce_hoist::collect_dominating_assumes, fuse_adjacent_loops},
+        tests::must_ok_msg,
         verify,
     };
 
@@ -1028,12 +947,7 @@ mod tests {
         col_b_coeff: u64,
     ) -> Func<TestHeap> {
         let mut b = Builder::<_, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[]);
         b.set_signature(sig);
         let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
@@ -1092,23 +1006,12 @@ mod tests {
     /// Evaluates a `fn(slab: ptr, len: i64, cap: i64)` on a fresh slab initialized with known
     /// `i32` values in column A and sentinel values in column B, returning the checksum over all
     /// `total_elems` `i32` words of the slab.
-    fn run_soa_driver(
-        callee: &Func<TestHeap>,
-        len: u64,
-        cap: u64,
-        total_elems: usize,
-        col_b_elem_start: usize,
-    ) -> i64 {
+    fn run_soa_driver(callee: &Func<TestHeap>, len: u64, cap: u64, total_elems: usize, col_b_elem_start: usize) -> i64 {
         let slab_bytes = must_ok_msg(u32::try_from(total_elems * 4), "slab bytes fit u32");
         let mut d = Builder::<_, Full>::new_in(64, TestHeap);
         let d_sig = d.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
         d.set_signature(d_sig);
-        let c_sig = d.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[],
-        );
+        let c_sig = d.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[]);
         let c_ref = d.reference(RefKind::Func, 0);
         let entry = d.create_block(BlockKind::Normal);
         d.begin(entry);
@@ -1142,17 +1045,22 @@ mod tests {
         let driver = must_ok_msg(d.finish_checked(), "valid driver");
 
         let eval_callee = prepare_for_eval(callee);
-        let outcome = must_ok_msg(run_calls_in(
-            driver.view(),
-            BodyId([1; 32]),
-            &[],
-            100_000,
-            &OneCallee { view: eval_callee.view() },
-            TestHeap,
-        ), "eval driver runs");
+        let outcome = must_ok_msg(
+            run_calls_in(
+                driver.view(),
+                BodyId([1; 32]),
+                &[],
+                100_000,
+                &OneCallee { view: eval_callee.view() },
+                TestHeap,
+            ),
+            "eval driver runs",
+        );
         match outcome {
             Outcome::Returned(vals) => match vals.first().copied() {
-                Some(Val::Int(bits)) => i64::from_ne_bytes(must_ok_msg(u64::try_from(bits), "i64 return bits").to_ne_bytes()),
+                Some(Val::Int(bits)) => {
+                    i64::from_ne_bytes(must_ok_msg(u64::try_from(bits), "i64 return bits").to_ne_bytes())
+                }
                 other => panic!("expected Int return, got {other:?}"),
             },
             other => panic!("expected Returned, got {other:?}"),
@@ -1187,10 +1095,7 @@ mod tests {
             let col_b_start = must_ok_msg(usize::try_from(cap), "fixture value fits");
             let s_res = run_soa_driver(&scalar, len, cap, total, col_b_start);
             let v_res = run_soa_driver(&out.func, len, cap, total, col_b_start);
-            assert_eq!(
-                v_res, s_res,
-                "vectorized SoA loop must match scalar eval bit-for-bit for len={len}, cap={cap}"
-            );
+            assert_eq!(v_res, s_res, "vectorized SoA loop must match scalar eval bit-for-bit for len={len}, cap={cap}");
         }
 
         // 2. Non-power-of-two `Mul(NUW, cap, 12)` column prefix (e.g. `{i64, i32, i32}` SoA layout):
@@ -1228,7 +1133,8 @@ mod tests {
 
         // 4. Negative control A: WITHOUT `Op::Assume(len <= cap)`, alias guard MUST still be emitted!
         let scalar_no_assume = build_soa_symbolic_loop(false, Some(1024), true, false, 4);
-        let out_no_assume = must_ok_msg(auto_vectorize_loops(scalar_no_assume.view(), TestHeap), "vectorize no-assume SoA");
+        let out_no_assume =
+            must_ok_msg(auto_vectorize_loops(scalar_no_assume.view(), TestHeap), "vectorize no-assume SoA");
         let vn = out_no_assume.func.view();
         must_ok_msg(verify(vn), "no-assume SoA verifies");
         assert!(
@@ -1257,12 +1163,7 @@ mod tests {
     fn soa_slab_constant_offset_columns_vectorize_zero_alias_guards_and_negative_control() {
         let build = |col_b_byte_off: u64, assumed_max_len: u64| -> Func<TestHeap> {
             let mut b = Builder::<_, Full>::new_in(64, TestHeap);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[]);
             b.set_signature(sig);
             let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
@@ -1312,10 +1213,7 @@ mod tests {
             0,
             "constant-offset disjoint columns (64 >= 16*4) must emit 0 Umin alias guards"
         );
-        assert_eq!(
-            run_soa_driver(&out_ok.func, 16, 16, 32, 16),
-            run_soa_driver(&f_ok, 16, 16, 32, 16)
-        );
+        assert_eq!(run_soa_driver(&out_ok.func, 16, 16, 32, 16), run_soa_driver(&f_ok, 16, 16, 32, 16));
 
         // Overlapping: `|64 - 0| < 17 * 4 = 68` -> MUST emit Umin alias guard!
         let f_ov = build(64, 17);
@@ -1334,12 +1232,7 @@ mod tests {
         //   `for i in 0..len { base[i + 1] = base[i] + 1 }`
         // reading `base + 4 * i + 0` and writing `base + 4 * i + 4`, even WITH `assume(len <= cap)`!
         let mut b = Builder::<_, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[]);
         b.set_signature(sig);
         let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
@@ -1381,20 +1274,8 @@ mod tests {
         assert!(
             !provably_noalias_loop_accesses(
                 &sv,
-                LoopMemAccess {
-                    base: base.0,
-                    row_idx_off: None,
-                    const_off: 4,
-                    elem_bytes: 4,
-                    inner_inbounds: true,
-                },
-                LoopMemAccess {
-                    base: base.0,
-                    row_idx_off: None,
-                    const_off: 0,
-                    elem_bytes: 4,
-                    inner_inbounds: true,
-                },
+                LoopMemAccess { base: base.0, row_idx_off: None, const_off: 4, elem_bytes: 4, inner_inbounds: true },
+                LoopMemAccess { base: base.0, row_idx_off: None, const_off: 0, elem_bytes: 4, inner_inbounds: true },
                 LoopExtent { iv_init: zero.0, bound: len.0, is_signed: false },
                 assumes.as_slice(),
                 None,
@@ -1416,12 +1297,7 @@ mod tests {
         // distinct SSA base pointers sharing one slab root, overlapping by 4 bytes -> MUST emit
         // runtime `Op::Umin` alias guard so runtime falls back to the scalar loop!
         let mut b2 = Builder::<_, Full>::new_in(64, TestHeap);
-        let sig2 = b2.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[],
-        );
+        let sig2 = b2.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[]);
         b2.set_signature(sig2);
         let [e2, h2, bd2, x2] = [(); 4].map(|_| b2.create_block(BlockKind::Normal));
         b2.begin(e2);
@@ -1454,7 +1330,8 @@ mod tests {
         b2.ret(&[]);
         let scalar_ptr_shift = must_ok_msg(b2.finish_checked(), "valid shifted same-col loop");
 
-        let out_ptr_shift = must_ok_msg(auto_vectorize_loops(scalar_ptr_shift.view(), TestHeap), "vectorize shifted same-col loop");
+        let out_ptr_shift =
+            must_ok_msg(auto_vectorize_loops(scalar_ptr_shift.view(), TestHeap), "vectorize shifted same-col loop");
         let ov2 = out_ptr_shift.func.view();
         must_ok_msg(verify(ov2), "shifted same-col output verifies");
         assert!(
@@ -1496,8 +1373,7 @@ mod tests {
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
-            let [entry, h1, b1, h2, b2, exit] =
-                [(); 6].map(|_| b.create_block(BlockKind::Normal));
+            let [entry, h1, b1, h2, b2, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
             let slab = b.param(Ty::PTR);
@@ -1591,7 +1467,13 @@ mod tests {
             let base = d.slot_addr(slot);
             for k in 0..10u64 {
                 let v = d.iconst(Ty::I64, u128::from(k * 3 + 2));
-                d.store(Flags::NONE, v, base, must_ok_msg(i32::try_from(k * 8), "fixture value fits"), MemAttrs::aligned(3));
+                d.store(
+                    Flags::NONE,
+                    v,
+                    base,
+                    must_ok_msg(i32::try_from(k * 8), "fixture value fits"),
+                    MemAttrs::aligned(3),
+                );
             }
             let vl = d.iconst(Ty::I64, u128::from(len));
             let vc = d.iconst(Ty::I64, u128::from(cap));
@@ -1599,17 +1481,21 @@ mod tests {
             d.ret(&[r]);
             let drv = must_ok_msg(d.finish_checked(), "valid fusion driver");
             let eval_callee = prepare_for_eval(callee);
-            match must_ok_msg(run_calls_in(
-                drv.view(),
-                BodyId([1; 32]),
-                &[],
-                50_000,
-                &OneCallee { view: eval_callee.view() },
-                TestHeap,
-            ), "eval runs")
-            {
+            match must_ok_msg(
+                run_calls_in(
+                    drv.view(),
+                    BodyId([1; 32]),
+                    &[],
+                    50_000,
+                    &OneCallee { view: eval_callee.view() },
+                    TestHeap,
+                ),
+                "eval runs",
+            ) {
                 Outcome::Returned(vals) => match vals.first().copied() {
-                    Some(Val::Int(bits)) => i64::from_ne_bytes(must_ok_msg(u64::try_from(bits), "i64 return bits").to_ne_bytes()),
+                    Some(Val::Int(bits)) => {
+                        i64::from_ne_bytes(must_ok_msg(u64::try_from(bits), "i64 return bits").to_ne_bytes())
+                    }
                     other => panic!("unexpected return: {other:?}"),
                 },
                 other => panic!("unexpected outcome: {other:?}"),
@@ -1683,12 +1569,8 @@ mod tests {
         let mut b = Builder::<_, Full>::new_in(64, TestHeap);
         let mut p_noalias = Param::of(Ty::PTR);
         p_noalias.facts = Facts { bits: ParamFactsRec::NOALIAS, ..Facts::default() };
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[p_noalias, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[],
-        );
+        let sig =
+            b.sig(Conv::C, Variadic::No, &[p_noalias, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)], &[]);
         b.set_signature(sig);
         let data_ref = b.data(&[1, 2, 3, 4, 5, 6, 7, 8], 3, &[]);
         let entry = b.create_block(BlockKind::Normal);

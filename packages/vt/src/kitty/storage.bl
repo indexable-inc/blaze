@@ -171,10 +171,8 @@ impl Placement {
         // A replacement image may be smaller than the original crop.
         let remaining_w = image.width.saturating_sub(self.source_x);
         let remaining_h = image.height.saturating_sub(self.source_y);
-        let width =
-            if self.source_width == 0 { remaining_w } else { self.source_width.min(remaining_w) };
-        let height =
-            if self.source_height == 0 { remaining_h } else { self.source_height.min(remaining_h) };
+        let width = if self.source_width == 0 { remaining_w } else { self.source_width.min(remaining_w) };
+        let height = if self.source_height == 0 { remaining_h } else { self.source_height.min(remaining_h) };
         if width == 0 || height == 0 {
             return PixelSize { width: 0, height: 0 };
         }
@@ -183,18 +181,12 @@ impl Placement {
         }
         let (cell_w, cell_h) = grid.cell_px();
         if self.columns > 0 && self.rows > 0 {
-            return PixelSize {
-                width: cell_w.saturating_mul(self.columns),
-                height: cell_h.saturating_mul(self.rows),
-            };
+            return PixelSize { width: cell_w.saturating_mul(self.columns), height: cell_h.saturating_mul(self.rows) };
         }
         let (wf, hf) = (f64::from(width), f64::from(height));
         if self.columns > 0 {
             let calc_width = cell_w.saturating_mul(self.columns);
-            return PixelSize {
-                width: calc_width,
-                height: round_u32(f64::from(calc_width) * (hf / wf)),
-            };
+            return PixelSize { width: calc_width, height: round_u32(f64::from(calc_width) * (hf / wf)) };
         }
         let calc_height = cell_h.saturating_mul(self.rows);
         PixelSize { width: round_u32(f64::from(calc_height) * (wf / hf)), height: calc_height }
@@ -223,10 +215,9 @@ impl Placement {
         let grid = screen.grid();
         let size = self.grid_size(image, grid);
         let tl = screen.locate(pin);
-        let br_row =
-            tl.row.saturating_add(u64::from(size.rows.saturating_sub(1))).min(screen.last_row());
-        let br_col = (u32::from(tl.col).saturating_add(size.cols.saturating_sub(1)))
-            .min(u32::from(grid.cols.saturating_sub(1)));
+        let br_row = tl.row.saturating_add(u64::from(size.rows.saturating_sub(1))).min(screen.last_row());
+        let br_col =
+            (u32::from(tl.col).saturating_add(size.cols.saturating_sub(1))).min(u32::from(grid.cols.saturating_sub(1)));
         let bottom_right = ScreenPoint { row: br_row, col: u16::try_from(br_col).ok()? };
         Some(Rect { top_left: tl, bottom_right })
     }
@@ -412,9 +403,7 @@ impl<'a> ImageStorage<'a> {
         screen: &mut impl GraphicsScreen,
         gens: &mut Generations,
     ) -> Result<(), OutOfMemory> {
-        if !self.enabled()
-            || (self.images.len() >= MAX_RECORDS && !self.images.contains_key(&img.id))
-        {
+        if !self.enabled() || (self.images.len() >= MAX_RECORDS && !self.images.contains_key(&img.id)) {
             return Err(OutOfMemory);
         }
         self.fit(Some(img), self.total_limit, screen, gens)
@@ -467,18 +456,11 @@ impl<'a> ImageStorage<'a> {
     }
 
     /// Run a delete (`delete`). A delete that removes nothing is no change.
-    pub fn delete(
-        &mut self,
-        cmd: Delete,
-        screen: &mut impl GraphicsScreen,
-        gens: &mut Generations,
-    ) {
+    pub fn delete(&mut self, cmd: Delete, screen: &mut impl GraphicsScreen, gens: &mut Generations) {
         let before = (self.placements.len(), self.images.len());
         match cmd {
             Delete::All(free) => {
-                self.remove_placements(screen, FreeImages::No, |_, _, _, p| {
-                    p.location != Location::Virtual
-                });
+                self.remove_placements(screen, FreeImages::No, |_, _, _, p| p.location != Location::Virtual);
                 if free == FreeImages::Yes {
                     let placements = &self.placements;
                     let total = &mut self.total_bytes;
@@ -493,9 +475,7 @@ impl<'a> ImageStorage<'a> {
                     };
                 }
             }
-            Delete::Id { free, image_id, placement_id } => {
-                self.delete_by_id(image_id, placement_id, free, screen)
-            }
+            Delete::Id { free, image_id, placement_id } => self.delete_by_id(image_id, placement_id, free, screen),
             Delete::Newest { free, image_number, placement_id } => {
                 if let Some(id) = self.image_by_number(image_number).map(|i| i.id) {
                     self.delete_by_id(id, placement_id, free, screen);
@@ -519,31 +499,24 @@ impl<'a> ImageStorage<'a> {
                 if x > 0 {
                     let x = x - 1;
                     self.remove_placements(screen, free, |s, img, _, p| {
-                        p.rect(img, s).is_some_and(|r| {
-                            u32::from(r.top_left.col) <= x && u32::from(r.bottom_right.col) >= x
-                        })
+                        p.rect(img, s)
+                            .is_some_and(|r| u32::from(r.top_left.col) <= x && u32::from(r.bottom_right.col) >= x)
                     });
                 }
             }
             Delete::Row { free, y } => {
                 let target = match y {
                     0 => None,
-                    y => u16::try_from(y - 1)
-                        .ok()
-                        .and_then(|row| screen.active(ActivePoint { row, col: 0 })),
+                    y => u16::try_from(y - 1).ok().and_then(|row| screen.active(ActivePoint { row, col: 0 })),
                 };
                 if let Some(target) = target {
                     self.remove_placements(screen, free, |s, img, _, p| {
-                        p.rect(img, s).is_some_and(|r| {
-                            r.contains(ScreenPoint { row: target.row, col: r.top_left.col })
-                        })
+                        p.rect(img, s).is_some_and(|r| r.contains(ScreenPoint { row: target.row, col: r.top_left.col }))
                     });
                 }
             }
             Delete::Z { free, z } => {
-                self.remove_placements(screen, free, |_, _, _, p| {
-                    p.location != Location::Virtual && p.z == z
-                });
+                self.remove_placements(screen, free, |_, _, _, p| p.location != Location::Virtual && p.z == z);
             }
             Delete::Range { free, first, last } => {
                 if first > 0 && last > 0 && first <= last {
@@ -566,13 +539,7 @@ impl<'a> ImageStorage<'a> {
         }
     }
 
-    fn delete_by_id(
-        &mut self,
-        image_id: u32,
-        placement_id: u32,
-        free: FreeImages,
-        screen: &mut impl GraphicsScreen,
-    ) {
+    fn delete_by_id(&mut self, image_id: u32, placement_id: u32, free: FreeImages, screen: &mut impl GraphicsScreen) {
         if placement_id == 0 {
             remove_image_placements(&mut self.placements, self.alloc, image_id, screen, |_| true);
         } else if let Some(p) = (with alloc = self.alloc {
@@ -623,10 +590,9 @@ impl<'a> ImageStorage<'a> {
         while let Some(id) = next {
             next = self.images.range((Excluded(id), Unbounded)).next().map(|(k, _)| *k);
             let Some(img) = self.images.get(&id) else { continue };
-            let removed =
-                remove_image_placements(&mut self.placements, self.alloc, id, screen, |args| {
-                    doomed(args.0, img, args.1, args.2)
-                });
+            let removed = remove_image_placements(&mut self.placements, self.alloc, id, screen, |args| {
+                doomed(args.0, img, args.1, args.2)
+            });
             if removed > 0 && free == FreeImages::Yes {
                 self.delete_if_unused(id);
             }
@@ -661,17 +627,14 @@ impl<'a> ImageStorage<'a> {
                 for img in self.images.values() {
                     if Some(img.id) != id && !img.data.as_slice().is_empty() {
                         let used = image_used(&self.placements, img.id);
-                        items
-                            .try_push(Candidate { id: img.id, generation: img.generation, used })
-                            .map_err(|r| r.why)?;
+                        items.try_push(Candidate { id: img.id, generation: img.generation, used }).map_err(|r| r.why)?;
                     }
                 }
             }
             items
         };
-        candidates.sort_unstable_by(|a, b| {
-            a.used.cmp(&b.used).then(a.generation.cmp(&b.generation)).then(a.id.cmp(&b.id))
-        });
+        candidates
+            .sort_unstable_by(|a, b| a.used.cmp(&b.used).then(a.generation.cmp(&b.generation)).then(a.id.cmp(&b.id)));
         let generation = gens.next();
         if let Some(mut img) = incoming {
             img.generation = generation;
@@ -696,10 +659,7 @@ impl<'a> ImageStorage<'a> {
 
 /// Whether any placement shows this image.
 fn image_used(placements: &BTreeMap<PlacementKey, Placement>, image_id: u32) -> bool {
-    placements
-        .range(PlacementKey::first_of(image_id)..)
-        .next()
-        .is_some_and(|(k, _)| k.image_id == image_id)
+    placements.range(PlacementKey::first_of(image_id)..).next().is_some_and(|(k, _)| k.image_id == image_id)
 }
 
 /// Remove the placements of one image `doomed` names, untracking their pins; returns how many.
@@ -725,7 +685,9 @@ fn remove_image_placements<S: GraphicsScreen>(
         }
         after = Some(key);
         if doomed((&*screen, &key, &p)) {
-            with alloc = owner { placements.remove(&key); };
+            with alloc = owner {
+                placements.remove(&key);
+            };
             if let Location::Pin(pin) = p.location {
                 screen.untrack(pin);
             }
@@ -806,11 +768,7 @@ pub(crate) mod tests {
             Ok(self.track(c.col, c.row))
         }
         fn untrack(&mut self, pin: PinId) {
-            let at = self
-                .pins
-                .iter()
-                .position(|(p, _)| *p == pin)
-                .expect("untrack of a pin not tracked");
+            let at = self.pins.iter().position(|(p, _)| *p == pin).expect("untrack of a pin not tracked");
             self.pins.remove(at);
         }
         fn locate(&self, pin: PinId) -> ScreenPoint {

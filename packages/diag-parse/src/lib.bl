@@ -53,9 +53,8 @@ impl<'a> DropWith<Alloc<'a>> for MdInline {
 
 /// Parse inline Markdown (`` `code` ``, `**bold**`, `*italic*`, `[label](url)`).
 /// Unmatched delimiters stay literal text. The guard owns the tokens and their strings.
-pub fn parse_inline_markdown_in<'a>(
-    input: &str,
-) -> LinearGuard<Vec<MdInline>, impl FnOnce(Vec<MdInline>) + 'a> using alloc: Alloc<'a> {
+pub fn parse_inline_markdown_in<'a>(input: &str) -> LinearGuard<Vec<MdInline>, impl FnOnce(Vec<MdInline>) + 'a>
+using alloc: Alloc<'a> {
     let mut out = LinearGuard::new(Vec::<MdInline>::new(), move |v| v.drop_with_alloc_elems(alloc));
     let bytes = input.as_bytes();
     let n = bytes.len();
@@ -96,9 +95,7 @@ pub fn parse_inline_markdown_in<'a>(
             // Match nested URL parentheses before the enclosing destination.
             url_end = closes.pop();
         } else if ch == ']' {
-            link = url_end
-                .filter(|&end| bytes.get(i + 1) == Some(&b'(') && i + 2 < end)
-                .map(|end| (i, end));
+            link = url_end.filter(|&end| bytes.get(i + 1) == Some(&b'(') && i + 2 < end).map(|end| (i, end));
         } else if ch == '[' {
             // Only the nearest opening bracket belongs to this label.
             if let Some((split, end)) = link.take() {
@@ -132,20 +129,14 @@ pub fn parse_inline_markdown_in<'a>(
         if let Some(&(_, middle, end)) = candidates.last().filter(|&&(start, _, _)| start == i) {
             if byte == b'`' {
                 let width = middle;
-                let Some(code) = input
-                    .get(i + width..end)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+                let Some(code) = input.get(i + width..end).map(str::trim).filter(|s| !s.is_empty()) else {
                     i += width;
                     continue;
                 };
                 flush_plain(&mut out);
                 out.push(MdInline::Code(String::from_str(code)));
                 i = end + width;
-            } else if let (Some(label), Some(url)) =
-                (input.get(i + 1..middle), input.get(middle + 2..end))
-            {
+            } else if let (Some(label), Some(url)) = (input.get(i + 1..middle), input.get(middle + 2..end)) {
                 flush_plain(&mut out);
                 let label = LinearGuard::new(String::from_str(label), move |s| s.drop_with(alloc));
                 let url = String::from_str(url);
@@ -168,9 +159,7 @@ pub fn parse_inline_markdown_in<'a>(
                 .and_then(|rest| rest.split_once(delimiter))
                 // A lone unmatched star must not steal the first star of
                 // **bold**. A triple run can close italic and open bold.
-                .filter(|(text, rest)| {
-                    !text.is_empty() && (bold || !rest.starts_with('*') || rest.starts_with("**"))
-                })
+                .filter(|(text, rest)| !text.is_empty() && (bold || !rest.starts_with('*') || rest.starts_with("**")))
             {
                 if !inner.starts_with(char::is_whitespace) && !inner.ends_with(char::is_whitespace) {
                     flush_plain(&mut out);
@@ -208,11 +197,7 @@ fn is_source_path(base: &str) -> bool {
     if let Some((prefix, tail)) = base.rsplit_once(':') {
         // A malformed coordinate after a source extension must not turn
         // into part of the filename just because a directory is present.
-        if has_source_extension(prefix)
-            && !tail.contains('/')
-            && !tail.contains('\\')
-            && !has_source_extension(tail)
-        {
+        if has_source_extension(prefix) && !tail.contains('/') && !tail.contains('\\') && !has_source_extension(tail) {
             return false;
         }
     }
@@ -225,20 +210,7 @@ fn is_source_path(base: &str) -> bool {
 fn has_source_extension(base: &str) -> bool {
     matches!(
         base.rsplit('.').next(),
-        Some(
-            "rs" | "toml"
-                | "json"
-                | "md"
-                | "ts"
-                | "tsx"
-                | "js"
-                | "py"
-                | "c"
-                | "h"
-                | "sh"
-                | "nix"
-                | "lock"
-        )
+        Some("rs" | "toml" | "json" | "md" | "ts" | "tsx" | "js" | "py" | "c" | "h" | "sh" | "nix" | "lock")
     ) && base.contains('.')
 }
 
@@ -266,21 +238,13 @@ pub enum ClassifiedLine<'a> {
         body: &'a str,
     },
     /// Indented `= note:`, `= help:`, `fix:`, `note:`, `help:` sub-annotation inside an existing card.
-    SubNote {
-        severity: DiagSeverity,
-        badge: &'a str,
-        body: &'a str,
-    },
+    SubNote { severity: DiagSeverity, badge: &'a str, body: &'a str },
     /// Compiler source arrow `--> path/to/file.rs:42:10`.
     Location(&'a str),
     /// Compiler code frame line (`42 | let x = ...` or `   | ^^^`).
     CodeFrame(&'a str),
     /// Build/check summary line (e.g. `0 errors, 1 warning, 1 fix: blaze check --fix u7eys`).
-    Summary {
-        has_errors: bool,
-        summary: &'a str,
-        command: Option<&'a str>,
-    },
+    Summary { has_errors: bool, summary: &'a str, command: Option<&'a str> },
     /// Plain line (body continuation or unstructured stderr).
     Plain(&'a str),
 }
@@ -292,15 +256,13 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
 fn is_short_tool_prefix(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 24
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         && s.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 fn is_blaze_diag_id(s: &str) -> bool {
     (3..=12).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         && s.bytes().any(|b| b.is_ascii_alphabetic())
         && !s.contains('.')
         && !s.contains(':')
@@ -331,17 +293,13 @@ fn looks_like_inline_location(tok: &str) -> bool {
 }
 
 fn parse_severity_token(tok: &str) -> Option<DiagSeverity> {
-    if tok.eq_ignore_ascii_case("error")
-        || (starts_with_ignore_ascii_case(tok, "error[") && tok.ends_with(']'))
-    {
+    if tok.eq_ignore_ascii_case("error") || (starts_with_ignore_ascii_case(tok, "error[") && tok.ends_with(']')) {
         Some(DiagSeverity::Error)
     } else if tok.eq_ignore_ascii_case("warning")
         || (starts_with_ignore_ascii_case(tok, "warning[") && tok.ends_with(']'))
     {
         Some(DiagSeverity::Warning)
-    } else if tok.eq_ignore_ascii_case("note")
-        || (starts_with_ignore_ascii_case(tok, "note[") && tok.ends_with(']'))
-    {
+    } else if tok.eq_ignore_ascii_case("note") || (starts_with_ignore_ascii_case(tok, "note[") && tok.ends_with(']')) {
         Some(DiagSeverity::Note)
     } else {
         None
@@ -386,11 +344,7 @@ fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
 
     // Optional inline `file:line:col` location token right after the severity badge.
     let (location, body) = if let Some((cand, rest)) = after_sev.split_once(char::is_whitespace) {
-        if looks_like_inline_location(cand) {
-            (Some(cand), rest.trim_start())
-        } else {
-            (None, after_sev)
-        }
+        if looks_like_inline_location(cand) { (Some(cand), rest.trim_start()) } else { (None, after_sev) }
     } else if looks_like_inline_location(after_sev) {
         (Some(after_sev), "")
     } else {
@@ -401,13 +355,7 @@ fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
     if id.is_none() && !badge.contains('[') && location.is_none() {
         return None;
     }
-    Some(ClassifiedLine::Header {
-        severity,
-        badge,
-        id,
-        location,
-        body,
-    })
+    Some(ClassifiedLine::Header { severity, badge, id, location, body })
 }
 
 fn split_badge(line: &str) -> Option<(&str, &str)> {
@@ -466,19 +414,13 @@ fn parse_summary_line(trimmed: &str) -> Option<ClassifiedLine<'_>> {
     if fields.next().is_some() {
         return None;
     }
-    Some(ClassifiedLine::Summary {
-        has_errors: failed || errors,
-        summary,
-        command,
-    })
+    Some(ClassifiedLine::Summary { has_errors: failed || errors, summary, command })
 }
 
 fn looks_like_code_frame(raw: &str) -> bool {
     let trimmed = raw.trim_start();
     if trimmed.starts_with('|')
-        || trimmed
-            .strip_prefix("...")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        || trimmed.strip_prefix("...").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
     {
         return true;
     }
@@ -496,10 +438,7 @@ pub fn classify_line(raw: &str, exit_code: i32) -> ClassifiedLine<'_> {
     let trimmed = raw.trim_start();
     let indent = raw.len() - trimmed.len();
 
-    if let Some(loc) = trimmed
-        .strip_prefix("-->")
-        .or_else(|| trimmed.strip_prefix(":::"))
-    {
+    if let Some(loc) = trimmed.strip_prefix("-->").or_else(|| trimmed.strip_prefix(":::")) {
         let loc = loc.trim();
         if !loc.is_empty() {
             return ClassifiedLine::Location(loc);
@@ -507,44 +446,21 @@ pub fn classify_line(raw: &str, exit_code: i32) -> ClassifiedLine<'_> {
     }
     if let Some(rest) = trimmed.strip_prefix("= ") {
         if let Some(body) = rest.strip_prefix("note:") {
-            return ClassifiedLine::SubNote {
-                severity: DiagSeverity::Note,
-                badge: "note",
-                body: body.trim_start(),
-            };
+            return ClassifiedLine::SubNote { severity: DiagSeverity::Note, badge: "note", body: body.trim_start() };
         }
         if let Some(body) = rest.strip_prefix("help:") {
-            return ClassifiedLine::SubNote {
-                severity: DiagSeverity::Help,
-                badge: "help",
-                body: body.trim_start(),
-            };
+            return ClassifiedLine::SubNote { severity: DiagSeverity::Help, badge: "help", body: body.trim_start() };
         }
     }
     if indent > 0 {
         if let Some(body) = trimmed.strip_prefix("fix:") {
-            return ClassifiedLine::SubNote {
-                severity: DiagSeverity::Help,
-                badge: "fix",
-                body: body.trim_start(),
-            };
+            return ClassifiedLine::SubNote { severity: DiagSeverity::Help, badge: "fix", body: body.trim_start() };
         }
-        if let Some(body) = trimmed
-            .strip_prefix("help:")
-            .or_else(|| trimmed.strip_prefix("hint:"))
-        {
-            return ClassifiedLine::SubNote {
-                severity: DiagSeverity::Help,
-                badge: "help",
-                body: body.trim_start(),
-            };
+        if let Some(body) = trimmed.strip_prefix("help:").or_else(|| trimmed.strip_prefix("hint:")) {
+            return ClassifiedLine::SubNote { severity: DiagSeverity::Help, badge: "help", body: body.trim_start() };
         }
         if let Some(body) = trimmed.strip_prefix("note:") {
-            return ClassifiedLine::SubNote {
-                severity: DiagSeverity::Note,
-                badge: "note",
-                body: body.trim_start(),
-            };
+            return ClassifiedLine::SubNote { severity: DiagSeverity::Note, badge: "note", body: body.trim_start() };
         }
     }
     if looks_like_code_frame(raw) {
@@ -584,13 +500,7 @@ pub fn classify_line(raw: &str, exit_code: i32) -> ClassifiedLine<'_> {
                 None
             };
             if let Some(severity) = severity {
-                return ClassifiedLine::Header {
-                    severity,
-                    badge: head,
-                    id: None,
-                    location: None,
-                    body,
-                };
+                return ClassifiedLine::Header { severity, badge: head, id: None, location: None, body };
             }
         }
         if trimmed.starts_with("thread '") && trimmed.contains("panicked") {
@@ -636,8 +546,8 @@ pub fn split_trailing_source_tag(body: &str) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClassifiedLine, DiagSeverity, MdInline, classify_line, looks_like_diagnostic_output,
-        looks_like_file_path, looks_like_inline_location, parse_inline_markdown_in, split_trailing_source_tag,
+        ClassifiedLine, DiagSeverity, MdInline, classify_line, looks_like_diagnostic_output, looks_like_file_path,
+        looks_like_inline_location, parse_inline_markdown_in, split_trailing_source_tag,
     };
 
     fn assert_spans(input: &str, expected: &[(&str, &str, &str)]) {
@@ -692,12 +602,7 @@ mod tests {
         assert_spans("raw `` ticks", &[("text", "raw `` ticks", "")]);
         assert_spans(
             "[a\n[b](c) [d](e\u{a0}f) `[x](y)`",
-            &[
-                ("text", "[a\n", ""),
-                ("link", "b", "c"),
-                ("text", " [d](e\u{a0}f) ", ""),
-                ("code", "[x](y)", ""),
-            ],
+            &[("text", "[a\n", ""), ("link", "b", "c"), ("text", " [d](e\u{a0}f) ", ""), ("code", "[x](y)", "")],
         );
     }
 
@@ -726,10 +631,7 @@ mod tests {
     #[test]
     fn classify_large_counts_and_preserve_locations_and_namespaced_badges() {
         let summary = "18446744073709551616 errors, 0 warnings";
-        assert_eq!(
-            classify_line(summary, 1),
-            ClassifiedLine::Summary { has_errors: true, summary, command: None }
-        );
+        assert_eq!(classify_line(summary, 1), ClassifiedLine::Summary { has_errors: true, summary, command: None });
         for (line, location) in [
             ("src/β.rs:1:8: warning[clippy::lint]: café", Some("src/β.rs:1:8")),
             ("warning[clippy::lint]: café", None),
@@ -762,12 +664,7 @@ mod tests {
     fn recognize_agent_closing_counts_in_order_and_reject_prose() {
         for (line, summary, command, has_errors) in [
             ("0 errors: blaze check", "0 errors", "blaze check", false),
-            (
-                "1 error, 1 fix: blaze check --fix e7k2q",
-                "1 error, 1 fix",
-                "blaze check --fix e7k2q",
-                true,
-            ),
+            ("1 error, 1 fix: blaze check --fix e7k2q", "1 error, 1 fix", "blaze check --fix e7k2q", true),
             (
                 "2 failures, 0 errors, 1 warning, 2 fixes: blaze check --fix all",
                 "2 failures, 0 errors, 1 warning, 2 fixes",
@@ -775,10 +672,7 @@ mod tests {
                 true,
             ),
         ] {
-            assert_eq!(
-                classify_line(line, 0),
-                ClassifiedLine::Summary { has_errors, summary, command: Some(command) }
-            );
+            assert_eq!(classify_line(line, 0), ClassifiedLine::Summary { has_errors, summary, command: Some(command) });
             assert!(looks_like_diagnostic_output(&[(1, line)], 0));
         }
         for line in [
@@ -863,10 +757,7 @@ mod tests {
     #[test]
     fn classify_blaze_check_diagnostics_with_id_location_fix_and_summary() {
         assert_eq!(
-            classify_line(
-                "u7eys  warning[unused-dependency]  Cargo.toml:69:1  dependency `serde` is declared",
-                0,
-            ),
+            classify_line("u7eys  warning[unused-dependency]  Cargo.toml:69:1  dependency `serde` is declared", 0,),
             ClassifiedLine::Header {
                 severity: DiagSeverity::Warning,
                 badge: "warning[unused-dependency]",
@@ -876,10 +767,7 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_line(
-                "warning[unused-dependency]  crates/foo/Cargo.toml:12:1  unused dep",
-                0,
-            ),
+            classify_line("warning[unused-dependency]  crates/foo/Cargo.toml:12:1  unused dep", 0,),
             ClassifiedLine::Header {
                 severity: DiagSeverity::Warning,
                 badge: "warning[unused-dependency]",
@@ -889,10 +777,7 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_line(
-                "  fix: delete `serde = \"1.0.77\"` (69:1-70:1): remove unused dependency `serde`",
-                0,
-            ),
+            classify_line("  fix: delete `serde = \"1.0.77\"` (69:1-70:1): remove unused dependency `serde`", 0,),
             ClassifiedLine::SubNote {
                 severity: DiagSeverity::Help,
                 badge: "fix",
@@ -909,11 +794,7 @@ mod tests {
         );
         assert_eq!(
             classify_line("2 errors, 0 warnings", 1),
-            ClassifiedLine::Summary {
-                has_errors: true,
-                summary: "2 errors, 0 warnings",
-                command: None,
-            }
+            ClassifiedLine::Summary { has_errors: true, summary: "2 errors, 0 warnings", command: None }
         );
     }
 
@@ -939,10 +820,7 @@ mod tests {
                 body: "unused variable: `x`",
             }
         );
-        assert_eq!(
-            classify_line("  --> src/main.rs:42:10", 1),
-            ClassifiedLine::Location("src/main.rs:42:10")
-        );
+        assert_eq!(classify_line("  --> src/main.rs:42:10", 1), ClassifiedLine::Location("src/main.rs:42:10"));
         assert_eq!(
             classify_line("  ::: crates/foo/src/lib.rs:10:5", 1),
             ClassifiedLine::Location("crates/foo/src/lib.rs:10:5")
@@ -1035,13 +913,8 @@ mod tests {
     #[test]
     fn split_trailing_source_tag_splits_only_trailing_file_paths() {
         assert_eq!(
-            split_trailing_source_tag(
-                "no unit checks this file when a `#[cfg]` is false (engine_body_plan.rs)"
-            ),
-            (
-                "no unit checks this file when a `#[cfg]` is false",
-                Some("engine_body_plan.rs"),
-            )
+            split_trailing_source_tag("no unit checks this file when a `#[cfg]` is false (engine_body_plan.rs)"),
+            ("no unit checks this file when a `#[cfg]` is false", Some("engine_body_plan.rs"),)
         );
         assert_eq!(
             split_trailing_source_tag("see details (crates/blaze-cli/src/main.rs)  "),
@@ -1051,23 +924,14 @@ mod tests {
             split_trailing_source_tag("not a file tag (plain prose here)"),
             ("not a file tag (plain prose here)", None)
         );
-        assert_eq!(
-            split_trailing_source_tag("no parenthetical at all"),
-            ("no parenthetical at all", None)
-        );
+        assert_eq!(split_trailing_source_tag("no parenthetical at all"), ("no parenthetical at all", None));
     }
 
     #[test]
     fn looks_like_diagnostic_output_accepts_diagnostics_and_rejects_plain_stdout() {
         let blaze_stdout = [
-            (
-                1i64,
-                "note: `crates/globset/src/serde_impl.rs`: no unit checks this file",
-            ),
-            (
-                2i64,
-                "u7eys  warning[unused-dependency]  Cargo.toml:69:1  dependency `serde` is declared",
-            ),
+            (1i64, "note: `crates/globset/src/serde_impl.rs`: no unit checks this file"),
+            (2i64, "u7eys  warning[unused-dependency]  Cargo.toml:69:1  dependency `serde` is declared"),
             (3i64, "  fix: delete `serde = \"1.0.77\"`"),
             (4i64, "0 errors, 1 warning, 1 fix: blaze check --fix u7eys"),
         ];

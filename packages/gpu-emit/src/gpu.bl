@@ -15,15 +15,13 @@ use blaze_ids::Hasher;
 use blaze_own::cap::{CompactString, CompactVec, Soa};
 use blaze_own::{Alloc, AllocFailure, DropWith};
 
-use crate::numeric::{
-    u8_to_usize, u32_to_usize, u64_from_u32, u64_low_u32, usize_to_u16_sat, usize_to_u32_sat,
-};
+use crate::numeric::{u8_to_usize, u32_to_usize, u64_from_u32, u64_low_u32, usize_to_u16_sat, usize_to_u32_sat};
 
 #[path = "gpu_compute.bl"]
 mod gpu_compute;
 pub use gpu_compute::{
-    ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, LoopletId, LoopletKind,
-    LoopletNode, LoopletProgram, LoopletSimplifyStats, VerifiedGraph,
+    ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, LoopletId, LoopletKind, LoopletNode,
+    LoopletProgram, LoopletSimplifyStats, VerifiedGraph,
 };
 
 /// Contiguous slice `[start .. start + len)` inside one of [`AirGpuModule`]'s flat side tables.
@@ -184,11 +182,8 @@ impl EventArray {
     }
 
     /// Allocates a fresh linear [`EventId`] and records `EventOp::Signal` for `producer_node`.
-    pub fn push_signal(
-        &mut self,
-        producer_node: NodeId,
-        proc_kind: ProcKind,
-    ) -> Result<EventId, AllocFailure> using alloc: Alloc<'_> {
+    pub fn push_signal(&mut self, producer_node: NodeId, proc_kind: ProcKind) -> Result<EventId, AllocFailure>
+    using alloc: Alloc<'_> {
         // The verifier reserves MAX as an invalid count. Publish the new count
         // only after the signal has been appended.
         if self.next_event >= u32::MAX - 1 {
@@ -285,17 +280,7 @@ impl ScalarTy {
 
     #[inline]
     pub const fn is_int(self) -> bool {
-        matches!(
-            self,
-            Self::I8
-                | Self::I16
-                | Self::I32
-                | Self::I64
-                | Self::U8
-                | Self::U16
-                | Self::U32
-                | Self::U64
-        )
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::U8 | Self::U16 | Self::U32 | Self::U64)
     }
 
     #[inline]
@@ -350,10 +335,7 @@ impl ScalarTy {
     /// Scalar formats accepted by the ANE tensor lowering, including formats it converts to FP16.
     #[inline]
     pub const fn is_ane_supported(self) -> bool {
-        matches!(
-            self,
-            Self::Bool | Self::I32 | Self::U32 | Self::Fp8 | Self::F16 | Self::Bf16 | Self::F32
-        )
+        matches!(self, Self::Bool | Self::I32 | Self::U32 | Self::Fp8 | Self::F16 | Self::Bf16 | Self::F32)
     }
 
     /// Whether arbitrary bits of the storage width represent a valid scalar.
@@ -393,24 +375,16 @@ impl IndexSpace {
     #[inline]
     pub const fn to_looplet(self) -> LoopletNode {
         match self {
-            Self::Dense { len } => LoopletNode {
-                lo: 0,
-                hi: len,
-                kind: LoopletKind::Lookup { buf_slot: 0, stride: 1, offset: 0 },
-            },
+            Self::Dense { len } => {
+                LoopletNode { lo: 0, hi: len, kind: LoopletKind::Lookup { buf_slot: 0, stride: 1, offset: 0 } }
+            }
             Self::Ragged { rows, max_row_len } => {
                 let bound = rows.saturating_mul(max_row_len);
                 let stride_hint = if max_row_len == 0 { 1 } else { max_row_len };
                 LoopletNode {
                     lo: 0,
                     hi: bound,
-                    kind: LoopletKind::Stepper {
-                        idx_slot: 1,
-                        val_slot: 0,
-                        pos: 0,
-                        nnz: bound,
-                        stride_hint,
-                    },
+                    kind: LoopletKind::Stepper { idx_slot: 1, val_slot: 0, pos: 0, nnz: bound, stride_hint },
                 }
             }
             Self::Sparse { rows, nnz } => {
@@ -423,13 +397,7 @@ impl IndexSpace {
                 LoopletNode {
                     lo: 0,
                     hi: rows,
-                    kind: LoopletKind::Jumper {
-                        idx_slot: 1,
-                        val_slot: 0,
-                        pos: 0,
-                        nnz,
-                        stride_hint,
-                    },
+                    kind: LoopletKind::Jumper { idx_slot: 1, val_slot: 0, pos: 0, nnz, stride_hint },
                 }
             }
         }
@@ -437,11 +405,7 @@ impl IndexSpace {
 
     /// Materializes a standalone [`LoopletProgram`] for this [`IndexSpace`] bound to `val_slot`
     /// and (for ragged/sparse spaces) coordinate index slot `idx_slot`.
-    pub fn to_looplet_program(
-        self,
-        val_slot: u16,
-        idx_slot: u16,
-    ) -> LoopletProgram using alloc: Alloc<'_> {
+    pub fn to_looplet_program(self, val_slot: u16, idx_slot: u16) -> LoopletProgram using alloc: Alloc<'_> {
         let mut prog = LoopletProgram::new();
         let mut node = self.to_looplet();
         match &mut node.kind {
@@ -887,44 +851,21 @@ pub enum AirGpuTy {
     /// Scalar boolean, integer, or floating-point value.
     Scalar(ScalarTy),
     /// SIMD vector with 2, 3, 4, 8, or 16 lanes (target support is checked during lowering).
-    VecN {
-        elem: ScalarTy,
-        lanes: u8,
-    },
+    VecN { elem: ScalarTy, lanes: u8 },
     /// Structured GPU/ANE tensor with an optional CuTe tile storage annotation.
-    Tensor {
-        elem: ScalarTy,
-        shape: Shape,
-        tile: Option<CuteTileAnnotation>,
-    },
+    Tensor { elem: ScalarTy, shape: Shape, tile: Option<CuteTileAnnotation> },
     /// Explicit RVSDG linear state/effect token threading memory & barrier order.
     State,
     /// Typed buffer/slice pointer in `space`.
-    Ptr {
-        elem: ScalarTy,
-        space: AddrSpace,
-    },
+    Ptr { elem: ScalarTy, space: AddrSpace },
     /// Ordered field types in the module's [`AirGpuModule::type_pool`].
-    Tuple {
-        fields: RangeU32,
-    },
+    Tuple { fields: RangeU32 },
     /// Structured zero-allocation element stream for functional combinator fusion.
-    Stream {
-        elem: ScalarTy,
-        len: u32,
-    },
+    Stream { elem: ScalarTy, len: u32 },
     /// Paired zipped stream produced by [`NodeKind::Zip`].
-    ZippedStream {
-        lhs: ScalarTy,
-        rhs: ScalarTy,
-        len: u32,
-    },
+    ZippedStream { lhs: ScalarTy, rhs: ScalarTy, len: u32 },
     /// 2D compute tile descriptor.
-    Tile {
-        elem: ScalarTy,
-        rows: u16,
-        cols: u16,
-    },
+    Tile { elem: ScalarTy, rows: u16, cols: u16 },
 }
 
 impl AirGpuTy {
@@ -1071,23 +1012,13 @@ pub struct NumericPolicy {
 
 impl NumericPolicy {
     /// Strict IEEE-754 contract: no reassociation, no FMA contraction, deterministic order.
-    pub const STRICT: Self = Self {
-        reassociate: false,
-        contract_fma: false,
-        fast_exp_ulp: 0,
-        deterministic: true,
-        accum: ScalarTy::F32,
-    };
+    pub const STRICT: Self =
+        Self { reassociate: false, contract_fma: false, fast_exp_ulp: 0, deterministic: true, accum: ScalarTy::F32 };
 
     /// FlashAttention `f32`-accumulation contract: permits tiled online-softmax reassociation,
     /// FMA contraction, and up to 2 ULP fast `exp` error.
-    pub const FLASH_F32: Self = Self {
-        reassociate: true,
-        contract_fma: true,
-        fast_exp_ulp: 2,
-        deterministic: false,
-        accum: ScalarTy::F32,
-    };
+    pub const FLASH_F32: Self =
+        Self { reassociate: true, contract_fma: true, fast_exp_ulp: 2, deterministic: false, accum: ScalarTy::F32 };
 
     /// Relaxed kernel arithmetic with the same f32 accumulation contract.
     pub const RELAXED: Self = Self::FLASH_F32;
@@ -1133,8 +1064,7 @@ impl NumericPolicy {
 
     #[inline]
     fn hash_into(self, h: &mut Hasher) {
-        h.update(&self.to_flags_bits().to_le_bytes())
-            .update(&[self.fast_exp_ulp, self.accum.compute_tag()]);
+        h.update(&self.to_flags_bits().to_le_bytes()).update(&[self.fast_exp_ulp, self.accum.compute_tag()]);
     }
 }
 
@@ -1378,14 +1308,7 @@ pub enum NodeKind {
     Switch { scrutinee: ValId, inputs: RangeU32, arms: RangeU32, default_region: RegionId },
     /// Structured counted Theta loop (`For`): `iv` iterates `[start, end)` by `step`; `body_region`
     /// takes `(iv, init_vals...)` and yields updated `(init_vals...)`.
-    For {
-        start: ValId,
-        end: ValId,
-        step: ValId,
-        init_vals: RangeU32,
-        body_region: RegionId,
-        unroll_hint: u8,
-    },
+    For { start: ValId, end: ValId, step: ValId, init_vals: RangeU32, body_region: RegionId, unroll_hint: u8 },
     /// Structured general Theta loop (`While`): `cond_region` takes loop-carried vals and yields
     /// `Bool`; `body_region` takes loop-carried vals and yields updated loop-carried vals.
     While { init_vals: RangeU32, cond_region: RegionId, body_region: RegionId },
@@ -1771,11 +1694,8 @@ impl AirGpuModule {
     /// Allocates a new region slot with formal parameters `(ty, uniformity, effects)`.
     ///
     /// Nodes and results are sealed via [`Self::seal_region`].
-    pub fn create_region(
-        &mut self,
-        kind: RegionKind,
-        param_specs: &[(AirGpuTy, Uniformity, EffectMask)],
-    ) -> RegionId using alloc: Alloc<'_> {
+    pub fn create_region(&mut self, kind: RegionKind, param_specs: &[(AirGpuTy, Uniformity, EffectMask)]) -> RegionId
+    using alloc: Alloc<'_> {
         if self.regions.try_reserve(1).is_err() || !self.reserve_ports(param_specs.len()) {
             return RegionId(u32::MAX);
         }
@@ -1783,9 +1703,7 @@ impl AirGpuModule {
         let p_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in param_specs.iter().enumerate() {
             let vid = ValId(usize_to_u32_sat(self.vals.len()));
-            self.vals.push(
-                (ty, unif, eff, ValDef::RegionParam { region: rid, index: usize_to_u16_sat(i) }),
-            );
+            self.vals.push((ty, unif, eff, ValDef::RegionParam { region: rid, index: usize_to_u16_sat(i) }));
             self.val_pool.push(vid);
         }
         let params = RangeU32::new(p_start, usize_to_u32_sat(param_specs.len()));
@@ -1794,12 +1712,7 @@ impl AirGpuModule {
     }
 
     /// Seals `region` with its ordered node list and result values.
-    pub fn seal_region(
-        &mut self,
-        region: RegionId,
-        nodes: &[NodeId],
-        results: &[ValId],
-    ) using alloc: Alloc<'_> {
+    pub fn seal_region(&mut self, region: RegionId, nodes: &[NodeId], results: &[ValId]) using alloc: Alloc<'_> {
         let node_range = self.push_node_list(nodes);
         let res_range = self.push_val_list(results);
         if let Some(slot) = self.regions.column_mut::<2>().get_mut(region.index()) {
@@ -1826,9 +1739,7 @@ impl AirGpuModule {
         let out_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in out_specs.iter().enumerate() {
             let vid = ValId(usize_to_u32_sat(self.vals.len()));
-            self.vals.push(
-                (ty, unif, eff, ValDef::NodeOutput { node: nid, output: usize_to_u16_sat(i) }),
-            );
+            self.vals.push((ty, unif, eff, ValDef::NodeOutput { node: nid, output: usize_to_u16_sat(i) }));
             self.val_pool.push(vid);
         }
         let outputs = RangeU32::new(out_start, usize_to_u32_sat(out_specs.len()));
@@ -1849,9 +1760,7 @@ impl AirGpuModule {
         }
         let name_range = self.push_name(name);
         let idx = self.funcs.len();
-        self.funcs.push(
-            AirGpuFunc { name: name_range, root_region, is_gpu_kernel, workgroup_size },
-        );
+        self.funcs.push(AirGpuFunc { name: name_range, root_region, is_gpu_kernel, workgroup_size });
         idx
     }
 
@@ -1863,11 +1772,8 @@ impl AirGpuModule {
 
     /// Declares and signals a fresh linear async [`EventId`] on [`Self::events`].
     #[inline]
-    pub fn signal_event(
-        &mut self,
-        producer_node: NodeId,
-        proc_kind: ProcKind,
-    ) -> Result<EventId, AllocFailure> using alloc: Alloc<'_> {
+    pub fn signal_event(&mut self, producer_node: NodeId, proc_kind: ProcKind) -> Result<EventId, AllocFailure>
+    using alloc: Alloc<'_> {
         self.events.push_signal(producer_node, proc_kind)
     }
 
@@ -1908,8 +1814,7 @@ impl AirGpuModule {
                 f(if_true);
                 f(if_false);
             }
-            NodeKind::Load { buf, idx, state }
-            | NodeKind::SoaField { base: buf, idx, state, .. } => {
+            NodeKind::Load { buf, idx, state } | NodeKind::SoaField { base: buf, idx, state, .. } => {
                 f(buf);
                 f(idx);
                 f(state);
@@ -1961,9 +1866,7 @@ impl AirGpuModule {
                 f(buf);
                 f(state);
             }
-            NodeKind::Map { input, .. }
-            | NodeKind::Filter { input, .. }
-            | NodeKind::Tile { input, .. } => f(input),
+            NodeKind::Map { input, .. } | NodeKind::Filter { input, .. } | NodeKind::Tile { input, .. } => f(input),
             NodeKind::MatMulTile { lhs, rhs, .. } | NodeKind::Zip { lhs, rhs } => {
                 f(lhs);
                 f(rhs);
@@ -2029,17 +1932,17 @@ impl<'a> DropWith<Alloc<'a>> for AirGpuModule {
 #[cfg(test)]
 #[test]
 fn shared_tile_lookup_distinguishes_sparse_bindings() {
-    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+    use blaze_own::{
+        Erased,
+        testing::{Counting, TestHeap},
+    };
 
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
         let mut module = AirGpuModule::new();
-        let tile = CuteTileAnnotation {
-            layout: CuteLayoutAnnotation::new_2d(1, 1, 1, 1),
-            swizzle: None,
-            shared_bytes: 4,
-        };
+        let tile =
+            CuteTileAnnotation { layout: CuteLayoutAnnotation::new_2d(1, 1, 1, 1), swizzle: None, shared_bytes: 4 };
         let padded = CuteTileAnnotation { shared_bytes: 16, ..tile };
         module.shared_tiles.push((ValId(1), tile));
         module.shared_tiles.push((ValId(7), padded));

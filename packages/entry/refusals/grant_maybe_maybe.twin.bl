@@ -1,8 +1,8 @@
 // The twin: one `Maybe`.
 
-use blaze_runtime::Cx;
-use blaze_grant::{grant::Maybe};
 use blaze_file_system::{Dir, ReadOnly};
+use blaze_grant::grant::Maybe;
+use blaze_runtime::Cx;
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, data: Maybe<Dir<ReadOnly>>) {

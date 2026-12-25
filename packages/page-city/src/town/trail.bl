@@ -1,87 +1,116 @@
 //! Each road remembers its painted length and direction while it fades.
 //! A detour keeps the common roads lit even before the new search reaches them.
-use super::{Town, Scene, Closures, N};
+use super::{Closures, N, Scene, Town};
 
 #[derive(Clone, Copy)]
-type Edge(fill:f64, glow:f64, tried:f64, reverse:bool)
-const EMPTY:Edge=Edge {fill:0.0,glow:0.0,tried:0.0,reverse:false};
-type Trail(edges:[Edge;128], soon:Closures, wave:f64, active:bool)
-const NEW:Trail=Trail {edges:[EMPTY;128],soon:[false;128],wave:0.0,active:false};
+type Edge(fill: f64, glow: f64, tried: f64, reverse: bool)
+const EMPTY: Edge = Edge { fill: 0.0, glow: 0.0, tried: 0.0, reverse: false };
+type Trail(edges: [Edge; 128], soon: Closures, wave: f64, active: bool)
+const NEW: Trail = Trail { edges: [EMPTY; 128], soon: [false; 128], wave: 0.0, active: false };
 
-fn fade(value:f64,target:f64,k:f64)->f64 {
-    if (target-value).abs()<0.004 {target} else {value+(target-value)*k}
+fn fade(value: f64, target: f64, k: f64) -> f64 {
+    if (target - value).abs() < 0.004 { target } else { value + (target - value) * k }
 }
 
 impl Town {
-    fn advance(mut self,scene:Scene,dt:f64,still:bool) -> core::fmt::Result {
-        let trail=&mut self.trail;
-        if self.built!=scene.revision {trail.wave=0.0;}
-        trail.wave=if still {f64::MAX} else {trail.wave+dt*110.0};
-        trail.active=trail.wave<self.search.visited as f64;
-        let mut budget=if still {f64::MAX} else if trail.wave>self.search.visited as f64*0.35 {dt*2.3} else {0.0};
-        let mut front=0;
-        let mut soon=scene.closed;
+    fn advance(mut self, scene: Scene, dt: f64, still: bool) -> core::fmt::Result {
+        let trail = &mut self.trail;
+        if self.built != scene.revision {
+            trail.wave = 0.0;
+        }
+        trail.wave = if still { f64::MAX } else { trail.wave + dt * 110.0 };
+        trail.active = trail.wave < self.search.visited as f64;
+        let mut budget = if still {
+            f64::MAX
+        } else if trail.wave > self.search.visited as f64 * 0.35 {
+            dt * 2.3
+        } else {
+            0.0
+        };
+        let mut front = 0;
+        let mut soon = scene.closed;
         self.search.reached.fill(false);
-        for i in 0..N-1 {
-            if i+1>=self.search.len {break;}
-            let id=self.search.path[i];
-            if id>=128 {return Err(core::fmt::Error);}
-            let edge=&mut trail.edges[id];
-            let (a,b)=(self.search.way[i],self.search.way[i+1]);
-            if a>=N || b>=N {return Err(core::fmt::Error);}
-            edge.reverse=scene.plan.links[id].a!=a;
-            if budget>0.0 {
-                front=i;
-                if edge.fill<1.0 {
-                    let length=scene.plan.world[a].distance(scene.plan.world[b]);
-                    let step=budget.min((1.0-edge.fill)*length);
-                    edge.fill=(edge.fill+step/length+1e-6).min(1.0);
-                    budget-=step;
+        for i in 0..N - 1 {
+            if i + 1 >= self.search.len {
+                break;
+            }
+            let id = self.search.path[i];
+            if id >= 128 {
+                return Err(core::fmt::Error);
+            }
+            let edge = &mut trail.edges[id];
+            let (a, b) = (self.search.way[i], self.search.way[i + 1]);
+            if a >= N || b >= N {
+                return Err(core::fmt::Error);
+            }
+            edge.reverse = scene.plan.links[id].a != a;
+            if budget > 0.0 {
+                front = i;
+                if edge.fill < 1.0 {
+                    let length = scene.plan.world[a].distance(scene.plan.world[b]);
+                    let step = budget.min((1.0 - edge.fill) * length);
+                    edge.fill = (edge.fill + step / length + 1e-6).min(1.0);
+                    budget -= step;
                 }
             }
-            if edge.fill<1.0 {trail.active=true;}
-            if i<=front+4 || edge.fill>0.0 {soon[id]=true;}
-            if edge.fill>0.0 {
-                self.search.reached[a]=true;
-                self.search.reached[b]=true;
+            if edge.fill < 1.0 {
+                trail.active = true;
+            }
+            if i <= front + 4 || edge.fill > 0.0 {
+                soon[id] = true;
+            }
+            if edge.fill > 0.0 {
+                self.search.reached[a] = true;
+                self.search.reached[b] = true;
             }
         }
-        let response=|rate|if still {1.0} else {physics::response(rate,dt)};
-        let (rise,fall,mark)=(response(30.0),response(9.0),response(12.0));
+        let response = |rate| if still { 1.0 } else { physics::response(rate, dt) };
+        let (rise, fall, mark) = (response(30.0), response(9.0), response(12.0));
         for id in 1..128 {
-            let e=&mut trail.edges[id];
-            let (target,k)=if self.search.lit[id] {(1.0,rise)} else {(0.0,fall)};
-            e.glow=fade(e.glow,target,k);
-            if e.glow==0.0 && !self.search.lit[id] {e.fill=0.0;}
-            let rank=self.search.order[id];
-            let tried=if rank==N || scene.closed[id] {0.0}
-                else if (rank as f64)<trail.wave {1.0} else {e.tried};
-            e.tried=fade(e.tried,tried,mark);
-            if e.tried!=tried || e.glow!=target {trail.active=true;}
+            let e = &mut trail.edges[id];
+            let (target, k) = if self.search.lit[id] { (1.0, rise) } else { (0.0, fall) };
+            e.glow = fade(e.glow, target, k);
+            if e.glow == 0.0 && !self.search.lit[id] {
+                e.fill = 0.0;
+            }
+            let rank = self.search.order[id];
+            let tried = if rank == N || scene.closed[id] {
+                0.0
+            } else if (rank as f64) < trail.wave {
+                1.0
+            } else {
+                e.tried
+            };
+            e.tried = fade(e.tried, tried, mark);
+            if e.tried != tried || e.glow != target {
+                trail.active = true;
+            }
         }
-        if trail.soon!=soon {
-            trail.soon=soon;
+        if trail.soon != soon {
+            trail.soon = soon;
             self.focus(scene);
         }
         Ok(())
     }
 
-    fn tracks(mut self,scene:Scene)->core::fmt::Result {
+    fn tracks(mut self, scene: Scene) -> core::fmt::Result {
         for id in 1..128 {
-            let s=scene.plan.links[id];
-            if s.width==0 || s.a>=N || s.b>=N {continue;}
-            let (p,q)=(scene.plan.world[s.a],scene.plan.world[s.b]);
-            let e=self.trail.edges[id];
-            if e.tried>0.0 && !self.search.lit[id] {
-                self.strip(p,q,1.0,0.0011,[0.0,e.tried as f32,0.0,0.0])?;
+            let s = scene.plan.links[id];
+            if s.width == 0 || s.a >= N || s.b >= N {
+                continue;
+            }
+            let (p, q) = (scene.plan.world[s.a], scene.plan.world[s.b]);
+            let e = self.trail.edges[id];
+            if e.tried > 0.0 && !self.search.lit[id] {
+                self.strip(p, q, 1.0, 0.0011, [0.0, e.tried as f32, 0.0, 0.0])?;
             }
             if scene.closed[id] {
-                let inset=0.016/p.distance(q);
-                self.strip(p.mix(q,inset),q.mix(p,inset),1.0,s.radius()*0.74,[0.0,0.0,1.0,0.0])?;
+                let inset = 0.016 / p.distance(q);
+                self.strip(p.mix(q, inset), q.mix(p, inset), 1.0, s.radius() * 0.74, [0.0, 0.0, 1.0, 0.0])?;
             }
-            if e.fill>0.0 && e.glow>0.0 {
-                let (a,b)=if e.reverse {(q,p)} else {(p,q)};
-                self.strip(a,b,e.fill,0.0074,[e.glow as f32,0.0,0.0,0.0])?;
+            if e.fill > 0.0 && e.glow > 0.0 {
+                let (a, b) = if e.reverse { (q, p) } else { (p, q) };
+                self.strip(a, b, e.fill, 0.0074, [e.glow as f32, 0.0, 0.0, 0.0])?;
             }
         }
         Ok(())

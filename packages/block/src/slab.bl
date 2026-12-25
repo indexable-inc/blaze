@@ -83,11 +83,7 @@ pub struct AppendSlab<P: Planted<StoragePlant> = NoPlant> {
 
 impl AppendSlab<NoPlant> {
     /// Opens the slab at the durable `committed_cursor` (from the alternating superblock).
-    pub fn open<B: BlockIo>(
-        io: &mut B,
-        config: SlabConfig,
-        committed_cursor: u64,
-    ) -> Result<Self, BlockError> {
+    pub fn open<B: BlockIo>(io: &mut B, config: SlabConfig, committed_cursor: u64) -> Result<Self, BlockError> {
         Self::open_planted(io, config, committed_cursor, NoPlant)
     }
 }
@@ -207,12 +203,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
     /// Zero-copy read slice from `io.mapped_slice` when the requested range is already flushed to
     /// the backing file and `io` provides a read-only memory mapping.
     #[inline]
-    pub fn read_mapped<'a, B: BlockIoExt>(
-        &self,
-        io: &'a B,
-        offset: SlabOffset,
-        len: usize,
-    ) -> Option<&'a [u8]> {
+    pub fn read_mapped<'a, B: BlockIoExt>(&self, io: &'a B, offset: SlabOffset, len: usize) -> Option<&'a [u8]> {
         let end = offset.0.checked_add(len.widen_to::<u64>())?;
         if end > self.write_cursor {
             return None;
@@ -255,7 +246,8 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
             .map_err(|stopped| core_error(BlockOp::Read, None, BlockKind::Stopped(stopped)))?;
 
         // Read every page from `io` except a dirty in-memory tail page (copied directly below).
-        let dirty_tail = self.tail_dirty && self.tail_loaded && self.tail_page_idx >= first_page && self.tail_page_idx <= last_page;
+        let dirty_tail =
+            self.tail_dirty && self.tail_loaded && self.tail_page_idx >= first_page && self.tail_page_idx <= last_page;
         if !dirty_tail {
             let lba = Lba(self.config.base_lba.0 + first_page);
             io.read_blocks(lba, buf.as_aligned_mut_reborrow())?;
@@ -265,10 +257,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
             // The frame already holds all page_count pages, including this tail.
             let prefix_bytes = prefix_pages.truncate_to::<usize>() * PAGE_BYTES;
             if prefix_bytes > 0 {
-                let prefix_aligned = AlignedMut {
-                    bytes: &mut buf.bytes_mut()[..prefix_bytes],
-                    size: BlockSize::PAGE,
-                };
+                let prefix_aligned = AlignedMut { bytes: &mut buf.bytes_mut()[..prefix_bytes], size: BlockSize::PAGE };
                 io.read_blocks(Lba(self.config.base_lba.0 + first_page), prefix_aligned)?;
             }
             buf.bytes_mut()[prefix_bytes..prefix_bytes + PAGE_BYTES].copy_from_slice(self.tail_page.as_slice());
@@ -321,12 +310,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         Ok(())
     }
 
-    fn write_chunk<B: BlockIo>(
-        &mut self,
-        io: &mut B,
-        cursor: &mut u64,
-        mut data: &[u8],
-    ) -> Result<(), BlockError> {
+    fn write_chunk<B: BlockIo>(&mut self, io: &mut B, cursor: &mut u64, mut data: &[u8]) -> Result<(), BlockError> {
         while !data.is_empty() {
             let page_idx = *cursor / BlockSize::PAGE.bytes();
             let in_page = (*cursor % BlockSize::PAGE.bytes()).truncate_to::<usize>();

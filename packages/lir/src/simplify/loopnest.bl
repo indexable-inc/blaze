@@ -18,22 +18,21 @@ use core::alloc::Allocator;
 use blaze_own::Alloc;
 
 use super::{
-    scratch_filled, scratch_vec,
-    decode::IntMode::Narrow,
     SimplifyError,
     alias::provably_noalias_bases,
+    at_u16, at_u32,
     bce_hoist::{AssumeRel, assumes_prove_ule, collect_dominating_assumes, proven_bounded_max},
     counted::{edge_args_in, else_edge_at, within_nest_budget},
     dce::{
-        EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, scratch_owners,
-        for_each_use, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
-        clear_code_columns, push_bin, push_iconst, push_inst,
+        EmitVal, NONE, ValFixup, apply_val_fixups, clear_code_columns, copy_remapped_with_fixups, dead, for_each_use,
+        push_bin, push_bin_emit, push_br_emit, push_icmp_emit, push_iconst, push_inst, push_jump_emit, scratch_owners,
     },
+    decode::IntMode::Narrow,
     licm::LoopPass,
-    at_u16, at_u32, set_at, to_idx, to_u32,
+    scratch_filled, scratch_vec, set_at, to_idx, to_u32,
 };
 use crate::{
-    GuardedVec, Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
+    Block, BlockKind, Flags, Func, GuardedVec, IntCond, Op, Ty, View,
     cfg::{AllPreds, CfgAnalysis},
     polyhedral::{ByteAccess, fusion_independent},
     verify,
@@ -165,28 +164,15 @@ fn parse_header_branch<'a>(
         IntCond::Sge => (false, true),
         IntCond::Eq | IntCond::Ne | IntCond::Ule | IntCond::Ugt | IntCond::Sle | IntCond::Sgt => return None,
     };
-    let (body_blk, body_argc, exit_blk, exit_start, exit_argc) = if body_is_then {
-        (t_blk, t_argc, e_blk, e_at + 2, e_argc)
-    } else {
-        (e_blk, e_argc, t_blk, at + 3, t_argc)
-    };
+    let (body_blk, body_argc, exit_blk, exit_start, exit_argc) =
+        if body_is_then { (t_blk, t_argc, e_blk, e_at + 2, e_argc) } else { (e_blk, e_argc, t_blk, at + 3, t_argc) };
     if body_argc != 0 {
         return None;
     }
 
     let exit_args = edge_args_in(view, exit_start, exit_argc, wave_alloc)?;
 
-    Some(HeaderBranch {
-        iv_inst,
-        iv_pos,
-        iv_ty,
-        bound,
-        is_signed,
-        body_blk,
-        exit_blk,
-        exit_args,
-        body_is_then,
-    })
+    Some(HeaderBranch { iv_inst, iv_pos, iv_ty, bound, is_signed, body_blk, exit_blk, exit_args, body_is_then })
 }
 
 // ---------------------------------------------------------------------------
@@ -222,8 +208,10 @@ struct IndexedAccess {
 
 impl IndexedAccess {
     fn same_location(self, other: Self) -> bool {
-        self.base == other.base && self.ty == other.ty
-            && self.bytes.stride == other.bytes.stride && self.bytes.offset == other.bytes.offset
+        self.base == other.base
+            && self.ty == other.ty
+            && self.bytes.stride == other.bytes.stride
+            && self.bytes.offset == other.bytes.offset
     }
 }
 
@@ -268,7 +256,8 @@ fn byte_stride(view: &View<'_>, mut cur: u32, iv: u32, last: u64) -> Option<i64>
         let op = view.op(i);
         if matches!(op, Op::Zext | Op::Sext) {
             let src_bits = Ty(at_u16(view.tys, to_idx(iv))).bits(view.head.ptr_bits);
-            if at_u32(view.data, i) != iv || !(1..bits).contains(&src_bits)
+            if at_u32(view.data, i) != iv
+                || !(1..bits).contains(&src_bits)
                 || (op == Op::Sext && last >= 1u64 << (src_bits - 1))
             {
                 return None;
@@ -298,8 +287,12 @@ fn byte_stride(view: &View<'_>, mut cur: u32, iv: u32, last: u64) -> Option<i64>
 }
 
 fn match_indexed_access(
-    view: &View<'_>, inst: usize, iv: u32, last: u64,
-    inst_block: &[u32], in_loop: impl Fn(u32) -> bool,
+    view: &View<'_>,
+    inst: usize,
+    iv: u32,
+    last: u64,
+    inst_block: &[u32],
+    in_loop: impl Fn(u32) -> bool,
 ) -> Option<IndexedAccess> {
     if view.flags(inst).contains(Flags::VOLATILE) {
         return None;
@@ -344,9 +337,7 @@ fn match_indexed_access(
 
 /// A symbolic column must start at a nonnegative, representable byte
 /// displacement. INBOUNDS alone permits negative deltas from interior bases.
-fn separate_columns(
-    view: &View<'_>, low: IndexedAccess, high: IndexedAccess, bound: u32, facts: &[AssumeRel],
-) -> bool {
+fn separate_columns(view: &View<'_>, low: IndexedAccess, high: IndexedAccess, bound: u32, facts: &[AssumeRel]) -> bool {
     if view.op(to_idx(high.base)) != Op::PtrAdd || low.bytes.offset != 0 || high.bytes.offset != 0 {
         return false;
     }
@@ -356,13 +347,14 @@ fn separate_columns(
     }
     let off = at_u32(view.extra, at + 1);
     if let Some(delta) = super::decode::const_i64(view, to_idx(off)) {
-        return bound_ceiling(view, bound, facts).is_some_and(|n| {
-            i128::from(n) * i128::from(low.bytes.stride) <= i128::from(delta)
-        });
+        return bound_ceiling(view, bound, facts)
+            .is_some_and(|n| i128::from(n) * i128::from(low.bytes.stride) <= i128::from(delta));
     }
     let slab = super::alias::decompose_slab_ptr(view, high.base, 0);
     let Some(cap) = slab.sym_var else { return false };
-    if !slab.exact || slab.root != low.base || slab.const_off != 0
+    if !slab.exact
+        || slab.root != low.base
+        || slab.const_off != 0
         || !(cap == bound || assumes_prove_ule(view, facts, bound, cap))
     {
         return false;
@@ -382,8 +374,10 @@ fn private_stream(view: &View<'_>, store: IndexedAccess, ptr_base: &[u32], forwa
     let slot = at_u32(view.data, base);
     let rec = view.slots.get(to_idx(slot))?;
     let bytes = store.bytes;
-    if !matches!(crate::func::SlotKind::from_byte(rec.kind), Some(crate::func::SlotKind::Temp | crate::func::SlotKind::Named))
-        || bytes.offset < 0
+    if !matches!(
+        crate::func::SlotKind::from_byte(rec.kind),
+        Some(crate::func::SlotKind::Temp | crate::func::SlotKind::Named)
+    ) || bytes.offset < 0
         || i128::from(bytes.stride) * i128::from(last) + i128::from(bytes.offset) + i128::from(bytes.width)
             > i128::from(rec.size)
     {
@@ -467,8 +461,11 @@ fn parse_simple_loop<'a, A: Allocator + Copy>(
     let hb = parse_header_branch(view, header, &h_params, wave_alloc)?;
     let iv_next = at_u32(&back_args, hb.iv_pos);
     let bound_b = at_u32(inst_block, to_idx(hb.bound));
-    if hb.body_blk != body || bound_b == header || bound_b == body
-        || at_u32(inst_block, to_idx(iv_next)) != body || !is_step_one(view, iv_next, hb.iv_inst)
+    if hb.body_blk != body
+        || bound_b == header
+        || bound_b == body
+        || at_u32(inst_block, to_idx(iv_next)) != body
+        || !is_step_one(view, iv_next, hb.iv_inst)
     {
         return None;
     }
@@ -506,7 +503,11 @@ struct FusionPlan<'a> {
     omit: GuardedVec<'a, bool>,
 }
 
-fn find_fusion_candidate<'a, A: Allocator + Copy>(view: &View<'_>, alloc: &A, wave_alloc: Alloc<'a>) -> Option<FusionPlan<'a>> {
+fn find_fusion_candidate<'a, A: Allocator + Copy>(
+    view: &View<'_>,
+    alloc: &A,
+    wave_alloc: Alloc<'a>,
+) -> Option<FusionPlan<'a>> {
     let blocks = view.blocks();
     let len = view.len();
     // At most eight rewrites, eight candidate pairs per scan, twelve
@@ -629,7 +630,8 @@ fn find_fusion_candidate<'a, A: Allocator + Copy>(view: &View<'_>, alloc: &A, wa
         if connector == Some(0) || header2 == loop1.header || header2 == loop1.body || header2 == pre1 {
             continue;
         }
-        let Some(loop2) = parse_simple_loop(view, header2, enter_pred2, pre2_args, &preds, &inst_block, wave_alloc) else {
+        let Some(loop2) = parse_simple_loop(view, header2, enter_pred2, pre2_args, &preds, &inst_block, wave_alloc)
+        else {
             continue;
         };
         if loop2.body == loop1.header || loop2.body == loop1.body || loop2.body == pre1 {
@@ -647,19 +649,15 @@ fn find_fusion_candidate<'a, A: Allocator + Copy>(view: &View<'_>, alloc: &A, wa
         }
 
         let in_either_loop = |b: u32| {
-            b == loop1.header
-                || b == loop1.body
-                || b == loop2.header
-                || b == loop2.body
-                || connector == Some(b)
+            b == loop1.header || b == loop1.body || b == loop2.header || b == loop2.body || connector == Some(b)
         };
         if in_either_loop(at_u32(&inst_block, to_idx(loop1.bound))) {
             continue;
         }
 
         // Analyze the enclosing [0, bound) even for a nonzero start.
-        if in_either_loop(loop2.exit) || (loop1.is_signed
-            && !super::decode::const_i64(view, to_idx(loop1.iv_init)).is_some_and(|c| c >= 0))
+        if in_either_loop(loop2.exit)
+            || (loop1.is_signed && !super::decode::const_i64(view, to_idx(loop1.iv_init)).is_some_and(|c| c >= 0))
         {
             continue;
         }
@@ -770,16 +768,12 @@ fn find_fusion_candidate<'a, A: Allocator + Copy>(view: &View<'_>, alloc: &A, wa
         // A consumer fault must not skip later producer writes, and an
         // early consumer write must not precede a producer fault. If the
         // consumer still touches memory, cross only bounded private stores.
-        let crosses_memory = last != 0 && accesses.iter().any(|&a| {
-            !producer(a) && at_u32(&forward, to_idx(a.inst)) == NONE
-        });
+        let crosses_memory =
+            last != 0 && accesses.iter().any(|&a| !producer(a) && at_u32(&forward, to_idx(a.inst)) == NONE);
         for &a in accesses.iter() {
             if producer(a) {
-                let private = if a.store_val == NONE {
-                    None
-                } else {
-                    private_stream(view, a, &ptr_base, &forward, last)
-                };
+                let private =
+                    if a.store_val == NONE { None } else { private_stream(view, a, &ptr_base, &forward, last) };
                 if crosses_memory && private.is_none() {
                     legal = false;
                     break;
@@ -791,14 +785,7 @@ fn find_fusion_candidate<'a, A: Allocator + Copy>(view: &View<'_>, alloc: &A, wa
             continue;
         }
 
-        return Some(FusionPlan {
-            pre1,
-            loop1,
-            connector,
-            loop2,
-            forward,
-            omit,
-        });
+        return Some(FusionPlan { pre1, loop1, connector, loop2, forward, omit });
     }
 
     None
@@ -818,10 +805,7 @@ fn find_fusion_candidate<'a, A: Allocator + Copy>(view: &View<'_>, alloc: &A, wa
 /// Fusion considers 64-bit functions with 5–128 blocks, at most 2,048
 /// instructions and 8,192 extra words. Up to eight scans each consider
 /// eight pairs, 32 dominating facts and 12 memory accesses per pair.
-pub fn fuse_adjacent_loops<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<LoopNestOutput<A>, SimplifyError> {
+pub fn fuse_adjacent_loops<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<LoopNestOutput<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let mut cur = view.to_func_in(alloc);
@@ -879,11 +863,15 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                 if let Some(conn) = plan.connector {
                     let cr = v.block(Block(conn));
                     for inst in cr.start..(cr.end - 1) {
-                        let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                        let mapped =
+                            copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                 }
-                let mut fused_pre_args: GuardedVec<'_, EmitVal> = scratch_vec(plan.loop1.pre_args.len().saturating_add(plan.loop2.pre_args.len()).min(len), wave_alloc);
+                let mut fused_pre_args: GuardedVec<'_, EmitVal> = scratch_vec(
+                    plan.loop1.pre_args.len().saturating_add(plan.loop2.pre_args.len()).min(len),
+                    wave_alloc,
+                );
                 for &a in plan.loop1.pre_args.iter() {
                     with alloc = wave_alloc { fused_pre_args.push(EmitVal::resolve(&val_map, a)) };
                 }
@@ -948,11 +936,15 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                         continue;
                     }
                     if at_u32(&plan.forward, inst) == NONE {
-                        let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                        let mapped =
+                            copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                 }
-                let mut fused_back_args: GuardedVec<'_, EmitVal> = scratch_vec(plan.loop1.back_args.len().saturating_add(plan.loop2.back_args.len()).min(len), wave_alloc);
+                let mut fused_back_args: GuardedVec<'_, EmitVal> = scratch_vec(
+                    plan.loop1.back_args.len().saturating_add(plan.loop2.back_args.len()).min(len),
+                    wave_alloc,
+                );
                 for &a in plan.loop1.back_args.iter() {
                     with alloc = wave_alloc { fused_back_args.push(EmitVal::resolve(&val_map, a)) };
                 }
@@ -988,11 +980,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
 
     Ok(LoopNestOutput {
         func: cur,
-        stats: LoopNestStats {
-            loops_fused: fused_count,
-            loops_interchanged: 0,
-            loops_tiled: 0,
-        },
+        stats: LoopNestStats { loops_fused: fused_count, loops_interchanged: 0, loops_tiled: 0 },
     })
 }
 
@@ -1235,8 +1223,7 @@ fn find_interchange_candidate<'a, A: Allocator + Copy>(
         let Some(oh_preds) = preds.get(oh) else {
             continue;
         };
-        if view.block_kind(Block(outer_hdr)) != BlockKind::Normal || oh_preds.len() != 2
-            || !cfg.is_reachable(outer_hdr)
+        if view.block_kind(Block(outer_hdr)) != BlockKind::Normal || oh_preds.len() != 2 || !cfg.is_reachable(outer_hdr)
         {
             continue;
         }
@@ -1370,7 +1357,8 @@ fn find_interchange_candidate<'a, A: Allocator + Copy>(
         set_at(&mut in_nest, to_idx(outer_latch), true);
 
         // Bounds & initial IVs must be invariant outside the ENTIRE loop nest (rectangular space!).
-        if at_bool(&in_nest, to_idx(exit)) || at_bool(&in_nest, to_idx(preheader))
+        if at_bool(&in_nest, to_idx(exit))
+            || at_bool(&in_nest, to_idx(preheader))
             || at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(outer_bound))))
             || at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(inner_loop.bound))))
             || at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(outer_init))))
@@ -1417,7 +1405,8 @@ fn find_interchange_candidate<'a, A: Allocator + Copy>(
             let upd = at_u32(&inner_loop.back_args, ipos);
             let ui = to_idx(upd);
             // One update cannot serve two accumulators: it would read both.
-            if at_u32(&inst_block, ui) != inner_body || at_bool(&is_red_update, ui)
+            if at_u32(&inst_block, ui) != inner_body
+                || at_bool(&is_red_update, ui)
                 || !is_assoc_comm_reduction(view.op(ui), view.flags(ui))
             {
                 red_ok = false;
@@ -1432,13 +1421,15 @@ fn find_interchange_candidate<'a, A: Allocator + Copy>(
                 break;
             }
             set_at(&mut is_red_update, ui, true);
-            with alloc = wave_alloc { reductions.push(NestReduction {
-                outer_param_inst: outer_p,
-                inner_param_inst: inner_p,
-                init_val,
-                update_inst: upd,
-                ty: Ty(at_u16(view.tys, to_idx(outer_p))),
-            }) };
+            with alloc = wave_alloc {
+                reductions.push(NestReduction {
+                    outer_param_inst: outer_p,
+                    inner_param_inst: inner_p,
+                    init_val,
+                    update_inst: upd,
+                    ty: Ty(at_u16(view.tys, to_idx(outer_p))),
+                })
+            };
         }
         if !red_ok || reductions.is_empty() {
             continue;
@@ -1469,9 +1460,11 @@ fn find_interchange_candidate<'a, A: Allocator + Copy>(
             for_each_use(view, inst, |v| {
                 let vi = to_idx(v);
                 let owner = at_u32(&inst_block, vi);
-                if v == inner_loop.iv_next || at_bool(&is_red_update, vi)
+                if v == inner_loop.iv_next
+                    || at_bool(&is_red_update, vi)
                     || (owner == outer_hdr && v != outer_iv)
-                    || (owner == inner_hdr && v != inner_loop.iv_inst
+                    || (owner == inner_hdr
+                        && v != inner_loop.iv_inst
                         && (!ih_params.contains(&vi)
                             || at_u32(&inner_loop.back_args, vi - ih_params.start) != to_u32(inst)))
                 {
@@ -1488,19 +1481,17 @@ fn find_interchange_candidate<'a, A: Allocator + Copy>(
         // must be checked separately from uses in surviving blocks.
         // Every non-IV header parameter passed the reduction checks above.
         let is_reduction = |v| v != outer_iv && oh_params.contains(&to_idx(v));
-        let mut escape_ok = outer_hb.exit_args.iter().all(|&v| {
-            !at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(v))))
-                || is_reduction(v)
-        });
+        let mut escape_ok = outer_hb
+            .exit_args
+            .iter()
+            .all(|&v| !at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(v)))) || is_reduction(v));
         for b in 0..blocks {
             if at_bool(&in_nest, b) {
                 continue;
             }
             for inst in view.block(Block(to_u32(b))) {
                 for_each_use(view, inst, |v| {
-                    if at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(v))))
-                        && !is_reduction(v)
-                    {
+                    if at_bool(&in_nest, to_idx(at_u32(&inst_block, to_idx(v)))) && !is_reduction(v) {
                         escape_ok = false;
                     }
                 });
@@ -1528,7 +1519,10 @@ fn find_interchange_candidate<'a, A: Allocator + Copy>(
                     any_regressed |= ci > 0 && co > ci;
                 }
                 (Stride::Dynamic, Stride::Dynamic)
-                | (Stride::Zero | Stride::Complex, Stride::Zero | Stride::Complex | Stride::Const(_) | Stride::Dynamic)
+                | (
+                    Stride::Zero | Stride::Complex,
+                    Stride::Zero | Stride::Complex | Stride::Const(_) | Stride::Dynamic,
+                )
                 | (Stride::Const(_) | Stride::Dynamic, Stride::Zero | Stride::Complex) => {}
             }
         }
@@ -1624,10 +1618,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let Some(plan) = find_interchange_candidate(&view, &alloc, wave_alloc) else {
-        return Ok(LoopNestOutput {
-            func: view.to_func_in(alloc),
-            stats: LoopNestStats::default(),
-        });
+        return Ok(LoopNestOutput { func: view.to_func_in(alloc), stats: LoopNestStats::default() });
     };
 
     let blocks = view.blocks();
@@ -1776,7 +1767,8 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
             if let Some(ip) = plan.inner_pre {
                 let ip_r = view.block(Block(ip));
                 for inst in ip_r.start..(ip_r.end - 1) {
-                    let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                    let mapped =
+                        copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
             }
@@ -1818,17 +1810,8 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 push_br_emit(&mut func, EmitVal::New(c_j), j_body_blk, &[], exit_new, &exit_args_new, &mut fixups);
 
                 emit_hoisted_and_inner(
-                    &mut func,
-                    &mut val_map,
-                    &mut fixups,
-                    outer_init_emit,
-                    outer_bound_emit,
-                    j_hdr_blk,
-                    j_param,
-                    &j_accs,
-                    i_hdr_blk,
-                    i_body_blk,
-                    j_latch_blk,
+                    &mut func, &mut val_map, &mut fixups, outer_init_emit, outer_bound_emit, j_hdr_blk, j_param,
+                    &j_accs, i_hdr_blk, i_body_blk, j_latch_blk,
                 );
             } else {
                 // 8 blocks: `tile_hdr` (0), `tile_body` (1), `j_hdr` (2), `j_body` (3),
@@ -1874,7 +1857,15 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                     with alloc = wave_alloc { exit_args_new.push(EmitVal::resolve(&val_map, ea)) };
                 }
                 let c_tile = push_icmp_emit(&mut func, cmp_cond, EmitVal::New(ii_param), outer_bound_emit, &mut fixups);
-                push_br_emit(&mut func, EmitVal::New(c_tile), tile_body_blk, &[], exit_new, &exit_args_new, &mut fixups);
+                push_br_emit(
+                    &mut func,
+                    EmitVal::New(c_tile),
+                    tile_body_blk,
+                    &[],
+                    exit_new,
+                    &exit_args_new,
+                    &mut fixups,
+                );
 
                 // `tile_body`: `i_end = min(sat_add(ii, T), M)`, jump to `j_hdr(j_init, acc_tile...)`.
                 func.block_starts.push(to_u32(func.ops.len()));
@@ -1883,7 +1874,15 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let sat_op = if plan.is_signed { Op::SaddSat } else { Op::UaddSat };
                 let min_op = if plan.is_signed { Op::Smin } else { Op::Umin };
                 let ii_sat = push_bin(&mut func, sat_op, Flags::NONE, plan.iv_ty, ii_param, k_tile);
-                let i_end = push_bin_emit(&mut func, min_op, Flags::NONE, plan.iv_ty, EmitVal::New(ii_sat), outer_bound_emit, &mut fixups);
+                let i_end = push_bin_emit(
+                    &mut func,
+                    min_op,
+                    Flags::NONE,
+                    plan.iv_ty,
+                    EmitVal::New(ii_sat),
+                    outer_bound_emit,
+                    &mut fixups,
+                );
                 let mut j_entry_args = blaze_own::LinearGuard::new(
                     with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
                     move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
@@ -1959,22 +1958,20 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     let cleaned = dead(func.view(), alloc)?;
     Ok(LoopNestOutput {
         func: cleaned,
-        stats: LoopNestStats {
-            loops_fused: 0,
-            loops_interchanged: 1,
-            loops_tiled: u32::from(do_tile),
-        },
+        stats: LoopNestStats { loops_fused: 0, loops_interchanged: 1, loops_tiled: u32::from(do_tile) },
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{DropWith, LinearGuard, testing::{TestHeap, heap}};
+    use blaze_own::{
+        DropWith, LinearGuard,
+        testing::{TestHeap, heap},
+    };
 
     use super::{
-        Block, BlockKind, Flags, Func, IntCond, NONE, Op, Stride, Ty, View, analyze_iv_stride,
-        fuse_adjacent_loops, interchange_and_tile_loops, scratch_filled, scratch_owners, to_idx,
-        to_u32, verify,
+        Block, BlockKind, Flags, Func, IntCond, NONE, Op, Stride, Ty, View, analyze_iv_stride, fuse_adjacent_loops,
+        interchange_and_tile_loops, scratch_filled, scratch_owners, to_idx, to_u32, verify,
     };
     use crate::tests::{must_ok, must_ok_msg};
     use crate::{
@@ -2346,8 +2343,7 @@ mod tests {
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
-        let [entry, o_hdr, i_pre, i_hdr, i_body, o_latch, exit] =
-            [(); 7].map(|_| b.create_block(BlockKind::Normal));
+        let [entry, o_hdr, i_pre, i_hdr, i_body, o_latch, exit] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
         let mat = b.param(Ty::PTR);
         let m = b.param(Ty::I64);
@@ -2438,12 +2434,7 @@ mod tests {
 
         // Build harness allocating an `8 * 64 = 512`-byte matrix filled with `k * 13 + 1`, calling `col_sum(mat, m, n)`.
         let mut hb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let h_sig = hb.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let h_sig = hb.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         let k_sig = hb.sig(
             Conv::C,
             Variadic::No,

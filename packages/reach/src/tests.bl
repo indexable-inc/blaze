@@ -1,5 +1,5 @@
-use blaze_cell::Token;
 use crate::{Acyclic, AnyCell, NoCapability, Shares, none};
+use blaze_cell::Token;
 
 struct Tree {
     kids: Vec<Tree>,

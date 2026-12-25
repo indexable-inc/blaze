@@ -24,9 +24,9 @@ use std::{
     time::Duration,
 };
 
+use crate::lock::Lock;
 use blaze_mem::scratch;
 use blaze_queue::ArrayQueue;
-use crate::lock::Lock;
 
 use crate::wait::{Clock as _, Deadline};
 
@@ -44,7 +44,7 @@ static READYING: Lock<()> = Lock::new("core.cgroup.readying", ());
 /// The paths of cgroups that ended, each taken by one made after: a spawn's cgroup allocates
 /// nothing once as many have ended as run at once.
 // alloc: the queue's `SPARES` slots, once a process
-static SPARE: LazyLock<ArrayQueue<Vec<u8>, std::alloc::Global>> =LazyLock::new(|| ArrayQueue::new(SPARES));
+static SPARE: LazyLock<ArrayQueue<Vec<u8>, std::alloc::Global>> = LazyLock::new(|| ArrayQueue::new(SPARES));
 
 /// The most paths kept in [`SPARE`].
 const SPARES: usize = 64;
@@ -76,20 +76,17 @@ impl Cgroup {
         path.extend_from_slice(parent.as_os_str().as_bytes());
         write!(path, "/blaze-{}-{n}", blaze_sys::posix::thread::getpid())?;
         path.extend_from_slice(PROCS);
-        let path = CString::from_vec_with_nul(path)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let at = Path::new(OsStr::from_bytes(path.as_bytes_with_nul().strip_suffix(PROCS)
-            .ok_or(io::ErrorKind::InvalidInput)?));
+        let path =
+            CString::from_vec_with_nul(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let at = Path::new(OsStr::from_bytes(
+            path.as_bytes_with_nul().strip_suffix(PROCS).ok_or(io::ErrorKind::InvalidInput)?,
+        ));
         if let Err(error) = std::fs::create_dir(at) {
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(named(
                     &error,
                     // alloc: an error's message, made as it fails.
-                    &format!(
-                        "making {} (is {} delegated to this process?)",
-                        at.display(),
-                        parent.display()
-                    ),
+                    &format!("making {} (is {} delegated to this process?)", at.display(), parent.display()),
                 ));
             }
             // Left by a process of this pid that is gone; it holds nothing once it is empty.
@@ -128,21 +125,18 @@ impl Cgroup {
         self.file("memory.peak", |path| {
             let mut bytes = [0u8; 32];
             match read_into(path, &mut bytes) {
-                Ok(text) => core::str::from_utf8(text)
-                    .ok()
-                    .and_then(|it| it.trim().parse().ok())
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
+                Ok(text) => core::str::from_utf8(text).ok().and_then(|it| it.trim().parse().ok()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        // alloc: an error's message, made as it fails.
+                        format!(
+                            "{}: {:?} is not a number of bytes",
+                            path.display(),
                             // alloc: an error's message, made as it fails.
-                            format!(
-                                "{}: {:?} is not a number of bytes",
-                                path.display(),
-                                // alloc: an error's message, made as it fails.
-                                String::from_utf8_lossy(text)
-                            ),
-                        )
-                    }),
+                            String::from_utf8_lossy(text)
+                        ),
+                    )
+                }),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     // alloc: an error's message, made as it fails.
@@ -163,10 +157,7 @@ impl Cgroup {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 // alloc: an error's message, made as it fails.
-                format!(
-                    "{} has no memory.max: the memory controller is not enabled for it",
-                    self.dir().display()
-                ),
+                format!("{} has no memory.max: the memory controller is not enabled for it", self.dir().display()),
             )
         };
         // The kernel and the parent's controllers are the same for every cgroup made, so the
@@ -193,9 +184,8 @@ impl Cgroup {
         // Room for u64::MAX's 20 digits.
         let mut digits = [0u8; 20];
         let value = decimal(limit, &mut digits)?;
-        self.file("memory.max", |it| write(it, value)).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound { not_enabled() } else { error }
-        })?;
+        self.file("memory.max", |it| write(it, value))
+            .map_err(|error| if error.kind() == io::ErrorKind::NotFound { not_enabled() } else { error })?;
         match self.file("memory.swap.max", |it| write(it, b"0")) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => match swap_in_use()? {
@@ -331,8 +321,7 @@ pub fn hold_own(ceiling: u64, throttle: Option<u64>) -> io::Result<OwnHeld> {
     }
     let cgroups = read(Path::new("/proc/self/cgroup"))?;
     let mountinfo = read(Path::new("/proc/self/mountinfo"))?;
-    let own = own_dir(&cgroups, &mountinfo)
-        .map_err(|why| io::Error::new(io::ErrorKind::Unsupported, why))?;
+    let own = own_dir(&cgroups, &mountinfo).map_err(|why| io::Error::new(io::ErrorKind::Unsupported, why))?;
     // alloc: once a ceiling is set
     let max = own.join("memory.max");
     if !max.exists() {
@@ -403,7 +392,8 @@ fn wait_empty(events: &Path, deadline: Deadline, clock: &crate::wait::Monotonic)
         // failed wait reads them again, as a timeout does.
         let next = Deadline::after(clock.now(), Duration::from_millis(100)).min(deadline);
         let what = "a cgroup to be empty (cgroup.events)";
-        if crate::wait::pollable(what, file.as_raw_fd(), blaze_sys::linux::PollEvents::PRI.bits(), Some(next), clock).is_err()
+        if crate::wait::pollable(what, file.as_raw_fd(), blaze_sys::linux::PollEvents::PRI.bits(), Some(next), clock)
+            .is_err()
             && deadline.passed(clock.now())
         {
             return;
@@ -426,8 +416,7 @@ fn parent() -> io::Result<&'static Path> {
     }
     let cgroups = read(Path::new("/proc/self/cgroup"))?;
     let mountinfo = read(Path::new("/proc/self/mountinfo"))?;
-    let own = own_dir(&cgroups, &mountinfo)
-        .map_err(|why| io::Error::new(io::ErrorKind::Unsupported, why))?;
+    let own = own_dir(&cgroups, &mountinfo).map_err(|why| io::Error::new(io::ErrorKind::Unsupported, why))?;
     ready(&own)?;
     Ok(PARENT.get_or_init(|| own).as_path())
 }
@@ -637,8 +626,7 @@ fn unescape(field: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len().min(4096));
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
-        let octal =
-            bytes.get(at + 1..at + 4).filter(|it| it.iter().all(|b| (b'0'..=b'7').contains(b)));
+        let octal = bytes.get(at + 1..at + 4).filter(|it| it.iter().all(|b| (b'0'..=b'7').contains(b)));
         match (byte, octal) {
             (b'\\', Some(digits)) => {
                 out.push(digits.iter().fold(0u8, |n, d| n.wrapping_mul(8).wrapping_add(d - b'0')));
@@ -676,22 +664,16 @@ pub(crate) fn kernel() -> String {
 
 fn read(path: &Path) -> io::Result<String> {
     // alloc: once per process, finding and readying the parent cgroup.
-    std::fs::read_to_string(path)
-        .map_err(|error| named(&error, &format!("reading {}", path.display())))
+    std::fs::read_to_string(path).map_err(|error| named(&error, &format!("reading {}", path.display())))
 }
 
 /// `value` written to a file of the cgroup file system, which is never made: a file that is
 /// not there is `NotFound`.
 fn write(path: &Path, value: &[u8]) -> io::Result<()> {
-    OpenOptions::new().write(true).open(path).and_then(|mut file| file.write_all(value)).map_err(
-        |error| {
-            // alloc: an error's message, made as it fails.
-            named(
-                &error,
-                &format!("writing {:?} to {}", String::from_utf8_lossy(value), path.display()),
-            )
-        },
-    )
+    OpenOptions::new().write(true).open(path).and_then(|mut file| file.write_all(value)).map_err(|error| {
+        // alloc: an error's message, made as it fails.
+        named(&error, &format!("writing {:?} to {}", String::from_utf8_lossy(value), path.display()))
+    })
 }
 
 /// What the file at `path` holds, read into `bytes`; an error where it holds more.
@@ -719,8 +701,7 @@ mod tests {
     use std::io::Read as _;
 
     use super::{
-        Cgroup, Path, PathBuf, PressureSource, cgroup2_mounts, io, own_dir, populated,
-        pressure_source, unified_path,
+        Cgroup, Path, PathBuf, PressureSource, cgroup2_mounts, io, own_dir, populated, pressure_source, unified_path,
     };
     use crate::{Command, Sandbox};
 
@@ -738,8 +719,7 @@ mod tests {
             unified_path(systemd),
             Some("/user.slice/user-1000.slice/user@1000.service/app.slice/blaze.service")
         );
-        let hybrid =
-            "12:memory:/user.slice\n1:name=systemd:/user.slice/s.scope\n0::/user.slice/s.scope\n";
+        let hybrid = "12:memory:/user.slice\n1:name=systemd:/user.slice/s.scope\n0::/user.slice/s.scope\n";
         assert_eq!(unified_path(hybrid), Some("/user.slice/s.scope"));
         assert_eq!(unified_path("0::/gone (deleted)\n"), Some("/gone"));
         assert_eq!(unified_path("12:memory:/user.slice\n1:name=systemd:/x\n"), None);
@@ -748,17 +728,11 @@ mod tests {
 
     #[test]
     fn the_cgroup2_mount_is_found_past_optional_fields() {
-        assert_eq!(
-            cgroup2_mounts(MOUNTINFO),
-            vec![("/".to_owned(), PathBuf::from("/sys/fs/cgroup"))]
-        );
+        assert_eq!(cgroup2_mounts(MOUNTINFO), vec![("/".to_owned(), PathBuf::from("/sys/fs/cgroup"))]);
         let none = "28 1 259:2 / / rw,relatime shared:1 master:3 - ext4 /dev/root rw\n";
         assert!(cgroup2_mounts(none).is_empty());
         let escaped = "40 23 0:40 /a\\040b /mnt/my\\040cgroups rw - cgroup2 none rw\n";
-        assert_eq!(
-            cgroup2_mounts(escaped),
-            vec![("/a b".to_owned(), PathBuf::from("/mnt/my cgroups"))]
-        );
+        assert_eq!(cgroup2_mounts(escaped), vec![("/a b".to_owned(), PathBuf::from("/mnt/my cgroups"))]);
     }
 
     #[test]
@@ -770,10 +744,7 @@ mod tests {
         assert_eq!(own_dir("0::/\n", MOUNTINFO), Ok(PathBuf::from("/sys/fs/cgroup")));
         // A mount that shows only part of the tree.
         let partial = "40 23 0:40 /system.slice /mnt/cg rw - cgroup2 none rw\n";
-        assert_eq!(
-            own_dir("0::/system.slice/blaze.service\n", partial),
-            Ok(PathBuf::from("/mnt/cg/blaze.service"))
-        );
+        assert_eq!(own_dir("0::/system.slice/blaze.service\n", partial), Ok(PathBuf::from("/mnt/cg/blaze.service")));
         assert!(own_dir("0::/user.slice/x\n", partial).unwrap_err().contains("/user.slice/x"));
         assert!(own_dir("0::/system.slicex/y\n", partial).is_err());
         assert!(own_dir("1:name=systemd:/x\n", MOUNTINFO).unwrap_err().contains("cgroup v1"));
@@ -805,8 +776,7 @@ mod tests {
         let v1 = crate::ok(pressure_source("1:name=systemd:/x\n", MOUNTINFO, |_: &Path| unreachable!()));
         assert!(matches!(&v1, PressureSource::System { why } if why.contains("cgroup v1")), "{v1:?}");
         assert_eq!(v1.path(), Path::new("/proc/pressure/memory"));
-        let refused =
-            |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let refused = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
         let error = pressure_source(cgroups, MOUNTINFO, refused).expect_err("a refused read");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }

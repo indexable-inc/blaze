@@ -184,9 +184,8 @@ impl<'a> ControlParser<'a> {
                 if byte == b'\n' {
                     let line_at = self.buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
                     if let Some(guard) = self.buf.get(line_at..).and_then(block_terminator) {
-                        let end = self.buf.iter().take(line_at)
-                            .rposition(|&b| b != b'\r' && b != b'\n')
-                            .map_or(0, |i| i + 1);
+                        let end =
+                            self.buf.iter().take(line_at).rposition(|&b| b != b'\r' && b != b'\n').map_or(0, |i| i + 1);
                         // The buffer is kept: the notification is a view of it.
                         self.state = State::Idle;
                         return Ok(Some(Event::Block(guard, end)));
@@ -223,10 +222,9 @@ impl<'a> ControlParser<'a> {
         // ghostty clears the buffer for the notifications that borrow nothing from it, and for
         // a line it does not know (the next `%` clears it anyway).
         match parsed {
-            None
-            | Some(
-                Parsed::SessionsChanged | Parsed::WindowAdd(_) | Parsed::WindowPaneChanged(..),
-            ) => self.buf.clear(),
+            None | Some(Parsed::SessionsChanged | Parsed::WindowAdd(_) | Parsed::WindowPaneChanged(..)) => {
+                self.buf.clear()
+            }
             Some(
                 Parsed::Output(..)
                 | Parsed::SessionChanged(..)
@@ -256,9 +254,7 @@ impl<'a> ControlParser<'a> {
         };
         Some(match parsed {
             Parsed::Output(id, data) => Notification::Output { pane: PaneId(id), data: s(data)? },
-            Parsed::SessionChanged(id, name) => {
-                Notification::SessionChanged { session: SessionId(id), name: s(name)? }
-            }
+            Parsed::SessionChanged(id, name) => Notification::SessionChanged { session: SessionId(id), name: s(name)? },
             Parsed::SessionsChanged => Notification::SessionsChanged,
             Parsed::LayoutChange(id, l, v, f) => Notification::LayoutChange {
                 window: WindowId(id),
@@ -267,18 +263,12 @@ impl<'a> ControlParser<'a> {
                 raw_flags: s(f)?,
             },
             Parsed::WindowAdd(id) => Notification::WindowAdd { window: WindowId(id) },
-            Parsed::WindowRenamed(id, name) => {
-                Notification::WindowRenamed { window: WindowId(id), name: s(name)? }
-            }
-            Parsed::WindowPaneChanged(w, p) => {
-                Notification::WindowPaneChanged { window: WindowId(w), pane: PaneId(p) }
-            }
+            Parsed::WindowRenamed(id, name) => Notification::WindowRenamed { window: WindowId(id), name: s(name)? },
+            Parsed::WindowPaneChanged(w, p) => Notification::WindowPaneChanged { window: WindowId(w), pane: PaneId(p) },
             Parsed::ClientDetached(c) => Notification::ClientDetached { client: s(c)? },
-            Parsed::ClientSessionChanged(c, id, name) => Notification::ClientSessionChanged {
-                client: s(c)?,
-                session: SessionId(id),
-                name: s(name)?,
-            },
+            Parsed::ClientSessionChanged(c, id, name) => {
+                Notification::ClientSessionChanged { client: s(c)?, session: SessionId(id), name: s(name)? }
+            }
         })
     }
 }
@@ -421,9 +411,7 @@ fn parse_line(cmd: &[u8], line: &[u8]) -> Option<Parsed> {
             (at == line.len()).then_some(Parsed::WindowPaneChanged(w, p))
         }
         // ^%client-detached (.+)$
-        b"%client-detached" => {
-            Some(Parsed::ClientDetached(rest(line, b"%client-detached ".len())?))
-        }
+        b"%client-detached" => Some(Parsed::ClientDetached(rest(line, b"%client-detached ".len())?)),
         // ^%client-session-changed (.+) \$([0-9]+) (.+)$
         b"%client-session-changed" => {
             let start = b"%client-session-changed ".len();

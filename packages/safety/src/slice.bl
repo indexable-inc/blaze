@@ -42,19 +42,11 @@ pub trait SliceSafeExt<T> {
 
 impl<T> SliceSafeExt<T> for [T] {
     fn try_split(&self, mid: usize) -> Option<(&[T], &[T])> {
-        if mid <= self.len() {
-            Some(self.split_at(mid))
-        } else {
-            None
-        }
+        if mid <= self.len() { Some(self.split_at(mid)) } else { None }
     }
 
     fn try_split_mut(&mut self, mid: usize) -> Option<(&mut [T], &mut [T])> {
-        if mid <= self.len() {
-            Some(self.split_at_mut(mid))
-        } else {
-            None
-        }
+        if mid <= self.len() { Some(self.split_at_mut(mid)) } else { None }
     }
 
     fn try_copy_from(&mut self, src: &[T]) -> Result<(), LenMismatch>
@@ -69,19 +61,11 @@ impl<T> SliceSafeExt<T> for [T] {
     }
 
     fn try_subslice(&self, start: usize, end: usize) -> Option<&[T]> {
-        if start <= end {
-            self.get(start..end)
-        } else {
-            None
-        }
+        if start <= end { self.get(start..end) } else { None }
     }
 
     fn try_subslice_mut(&mut self, start: usize, end: usize) -> Option<&mut [T]> {
-        if start <= end {
-            self.get_mut(start..end)
-        } else {
-            None
-        }
+        if start <= end { self.get_mut(start..end) } else { None }
     }
 }
 

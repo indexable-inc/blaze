@@ -31,8 +31,7 @@ pub(crate) const INT32_BYTES: usize = size_of::<i32>();
 pub(crate) const NONCE_BYTES: usize = 18;
 
 /// The characters of the client nonce as base64.
-pub(crate) const NONCE_CHARS: usize =
-    (NONCE_BYTES / 3 + if NONCE_BYTES % 3 == 0 { 0 } else { 1 }) * 4;
+pub(crate) const NONCE_CHARS: usize = (NONCE_BYTES / 3 + if NONCE_BYTES % 3 == 0 { 0 } else { 1 }) * 4;
 
 /// The base 10 that counts are written and read in.
 pub(crate) const DECIMAL: u64 = 10;
@@ -194,10 +193,7 @@ pub(crate) fn finish<A: Allocator>(out: &mut Vec<u8, A>, at: usize) -> Result<()
     let Ok(field) = u32::try_from(len) else {
         return Err(len);
     };
-    let slot = out
-        .get_mut(at..)
-        .and_then(|tail| tail.get_mut(..INT32_BYTES))
-        .ok_or(len)?;
+    let slot = out.get_mut(at..).and_then(|tail| tail.get_mut(..INT32_BYTES)).ok_or(len)?;
     slot.copy_from_slice(&field.to_be_bytes());
     Ok(())
 }

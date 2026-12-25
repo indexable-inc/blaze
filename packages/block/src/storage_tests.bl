@@ -57,10 +57,9 @@ impl fmt::Display for StorageBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::NoHeadAfterCrash => f.write_str("alternating superblock returned NoHead after crash"),
-            Self::GenerationOutOfRange { got, min_durable, max_attempted } => write!(
-                f,
-                "recovered generation {got} outside [{min_durable}..={max_attempted}]"
-            ),
+            Self::GenerationOutOfRange { got, min_durable, max_attempted } => {
+                write!(f, "recovered generation {got} outside [{min_durable}..={max_attempted}]")
+            }
             Self::SuperblockPayloadTorn { generation } => {
                 write!(f, "superblock generation {generation} accepted a 512 B torn payload")
             }
@@ -315,9 +314,7 @@ fn verify_and_reopen(
 
     // Every WAL record that was synced after `watermark.head_seq` MUST have survived.
     if model.synced_wal_seq >= meta.watermark.head_seq && expected_seq <= model.synced_wal_seq {
-        return Err(Broken::Oracle(StorageBroken::LostSyncedWalRecord {
-            expected_seq: model.synced_wal_seq,
-        }));
+        return Err(Broken::Oracle(StorageBroken::LostSyncedWalRecord { expected_seq: model.synced_wal_seq }));
     }
 
     // Sync model durable generation to what actually survived the crash.
@@ -335,8 +332,8 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
     let (sim_seed, steps) = draw_plan(tape);
     let mut io = SimBlockIo::new_4k(TOTAL_PAGES, sim_seed, System)
         .map_err(|e| Broken::Harness(format!("SimBlockIo::new_4k: {e}")))?;
-    let mut frame = Frame::with_reserve(1 << 20, Tag::Store)
-        .map_err(|e| Broken::Harness(format!("Frame::with_reserve: {e}")))?;
+    let mut frame =
+        Frame::with_reserve(1 << 20, Tag::Store).map_err(|e| Broken::Harness(format!("Frame::with_reserve: {e}")))?;
     let mut model = Model::new();
 
     let mut sb = AlternatingSuperblock::open_planted(&mut io, TEST_MAGIC, TEST_VERSION, plant)
@@ -391,8 +388,7 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
                     Err(err) if matches!(err.kind, BlockKind::Past { .. }) => continue,
                     Err(err) => return Err(Broken::Harness(format!("slab append: {err}"))),
                 };
-                slab.flush_tail(&mut io)
-                    .map_err(|e| Broken::Harness(format!("slab flush_tail: {e}")))?;
+                slab.flush_tail(&mut io).map_err(|e| Broken::Harness(format!("slab flush_tail: {e}")))?;
                 next_entries.push((off, data));
 
                 let next_gen = sb.generation() + 1;
@@ -401,12 +397,8 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
                 let slab_count = blaze_int::Cast::<usize, u64>::widen(next_entries.len());
                 model.record_gen_attempt(next_gen, next_entries);
 
-                let meta = MetaPayload {
-                    watermark: wal.watermark(),
-                    slab_cursor: slab.cursor(),
-                    slab_count,
-                    state_tag: tag,
-                };
+                let meta =
+                    MetaPayload { watermark: wal.watermark(), slab_cursor: slab.cursor(), slab_count, state_tag: tag };
                 let encoded = meta.encode();
 
                 if let Some(ops) = cut_at {
@@ -440,8 +432,7 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
                     Err(err) => return Err(Broken::Harness(format!("compact_to_slab: {err}"))),
                 };
                 let compacted = LinearGuard::new(compacted, move |v| v.drop_with(handle));
-                slab.flush_tail(&mut io)
-                    .map_err(|e| Broken::Harness(format!("compact flush_tail: {e}")))?;
+                slab.flush_tail(&mut io).map_err(|e| Broken::Harness(format!("compact flush_tail: {e}")))?;
 
                 let mut next_entries = model.current_slab_entries();
                 for entry in compacted.as_slice() {
@@ -455,12 +446,7 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
                 let slab_count = blaze_int::Cast::<usize, u64>::widen(next_entries.len());
                 model.record_gen_attempt(next_gen, next_entries);
 
-                let meta = MetaPayload {
-                    watermark: next_wm,
-                    slab_cursor: slab.cursor(),
-                    slab_count,
-                    state_tag: tag,
-                };
+                let meta = MetaPayload { watermark: next_wm, slab_cursor: slab.cursor(), slab_count, state_tag: tag };
                 let encoded = meta.encode();
 
                 if let Some(ops) = cut_at {
@@ -470,8 +456,7 @@ fn run_storage_dst(tape: &Tape, plant: StoragePlant) -> Result<(), Broken<Storag
                     Ok(committed) => {
                         io.disarm_power_cut();
                         debug_assert_eq!(committed, next_gen);
-                        wal.commit_compaction(next_wm)
-                            .map_err(|e| Broken::Harness(format!("commit_compaction: {e}")))?;
+                        wal.commit_compaction(next_wm).map_err(|e| Broken::Harness(format!("commit_compaction: {e}")))?;
                         model.durable_gen = next_gen;
                     }
                     Err(err) if matches!(err.kind, BlockKind::PowerLoss) => {
@@ -531,14 +516,15 @@ fn both_corrupt_superblock_slots_fail_loudly_with_no_head() {
 
     // Corrupt slot 1 as well: open MUST refuse with `BlockKind::NoHead` (never silent empty!).
     io.corrupt_byte(Lba(1), 100, 0xFF).expect("corrupt slot 1");
-    let err = AlternatingSuperblock::open(&mut io, TEST_MAGIC, TEST_VERSION)
-        .err()
-        .expect("both slots corrupt must fail");
+    let err =
+        AlternatingSuperblock::open(&mut io, TEST_MAGIC, TEST_VERSION).err().expect("both slots corrupt must fail");
     assert!(matches!(err.kind, BlockKind::NoHead), "expected NoHead, got {err}");
 
     // Oversized payload is refused cleanly.
     let too_big = vec![0xAAu8; SUPERBLOCK_MAX_PAYLOAD + 1];
-    let mut sb_fresh = AlternatingSuperblock::open(&mut SimBlockIo::new_4k(Blocks(4), 1, System).unwrap(), TEST_MAGIC, TEST_VERSION).unwrap();
+    let mut sb_fresh =
+        AlternatingSuperblock::open(&mut SimBlockIo::new_4k(Blocks(4), 1, System).unwrap(), TEST_MAGIC, TEST_VERSION)
+            .unwrap();
     let err = sb_fresh.commit_flip(&mut SimBlockIo::new_4k(Blocks(4), 1, System).unwrap(), 0, &too_big).unwrap_err();
     assert!(matches!(err.kind, BlockKind::InvalidArg { .. }));
 }
@@ -610,11 +596,7 @@ fn mapped_file_io_preallocate_zero_copy_and_reopen() {
 
     use super::mapped_file::MappedFileIo;
 
-    let tmp_path = format!(
-        "/tmp/blaze-bstd-block-mapped-{}-{}.db",
-        std::process::id(),
-        7777u32
-    );
+    let tmp_path = format!("/tmp/blaze-bstd-block-mapped-{}-{}.db", std::process::id(), 7777u32);
     let _ = std::fs::remove_file(&tmp_path);
     let cpath = CString::new(tmp_path.as_str()).expect("cstring");
     let sys_path = blaze_sys::Path::new(&cpath);

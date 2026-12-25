@@ -25,15 +25,15 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_int::idx;
-use blaze_own::cap::{String, Vec};
 use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 
 use crate::cic_ir::{
-    CicBinOp, CicExpr, CicFn, CicTy, Counterexample, bool_expr_to_prop, check_vacuity,
-    cic_congr_arg, cic_ctor_ne_false, cic_eq, cic_eq_refl, cic_eq_subst, cic_eq_symm,
-    cic_eq_trans, cic_false_elim, cic_nat, cic_outcome_ok, cic_outcome_refines, cic_refines_refl,
-    cic_refines_ub, cic_word_lit, falsify_fn, falsify_refinement, lower_expr_to_cic,
-    lower_fn_to_outcome_cic, lower_fn_to_prop_cic, lower_params, lower_ty_to_cic,
+    CicBinOp, CicExpr, CicFn, CicTy, Counterexample, bool_expr_to_prop, check_vacuity, cic_congr_arg,
+    cic_ctor_ne_false, cic_eq, cic_eq_refl, cic_eq_subst, cic_eq_symm, cic_eq_trans, cic_false_elim, cic_nat,
+    cic_outcome_ok, cic_outcome_refines, cic_refines_refl, cic_refines_ub, cic_word_lit, falsify_fn,
+    falsify_refinement, lower_expr_to_cic, lower_fn_to_outcome_cic, lower_fn_to_prop_cic, lower_params,
+    lower_ty_to_cic,
 };
 use crate::cic_prelude::Prelude;
 use crate::guarded::{Guarded, format_scratch, guard};
@@ -62,13 +62,7 @@ impl ProveOpts {
     /// Fast deterministic defaults with vacuity checks and fresh-kernel `.export` round-trip.
     #[must_use]
     pub const fn default_fast() -> Self {
-        Self {
-            fuel: 8_000,
-            seed: 0,
-            check_vacuity: true,
-            round_trip_export: true,
-            falsify_samples: 256,
-        }
+        Self { fuel: 8_000, seed: 0, check_vacuity: true, round_trip_export: true, falsify_samples: 256 }
     }
 }
 
@@ -209,10 +203,13 @@ pub fn prove_refinement<'a>(
     for func in [before, after] {
         if !func.refinement_well_formed() {
             return ProveVerdict::Refused {
-                reason: format_scratch(alloc, format_args!(
-                    "refinement `{name}` has malformed or over-budget expressions in `{}`",
-                    func.name.as_str()
-                )),
+                reason: format_scratch(
+                    alloc,
+                    format_args!(
+                        "refinement `{name}` has malformed or over-budget expressions in `{}`",
+                        func.name.as_str()
+                    ),
+                ),
             };
         }
     }
@@ -223,13 +220,7 @@ pub fn prove_refinement<'a>(
         && !(with alloc = alloc { check_vacuity(before, opts.falsify_samples, opts.seed) })
     {
         return ProveVerdict::Vacuous {
-            reason: format_scratch(
-                alloc,
-                format_args!(
-                    "preconditions of refinement `{}` appear unsatisfiable",
-                    name
-                ),
-            ),
+            reason: format_scratch(alloc, format_args!("preconditions of refinement `{}` appear unsatisfiable", name)),
         };
     }
 
@@ -245,9 +236,10 @@ pub fn prove_refinement<'a>(
     for func in [before, after] {
         if !func.refinement_supported(source_ub) {
             return ProveVerdict::Refused {
-                reason: format_scratch(alloc, format_args!(
-                    "refinement `{name}` uses unsupported machine semantics in `{}`", func.name.as_str()
-                )),
+                reason: format_scratch(
+                    alloc,
+                    format_args!("refinement `{name}` uses unsupported machine semantics in `{}`", func.name.as_str()),
+                ),
             };
         }
     }
@@ -266,15 +258,16 @@ pub fn prove_refinement<'a>(
     // Build parameter FVars.
     let params = match lower_params(&mut env, &prelude, before) {
         Ok(params) => params,
-        Err(e) => return ProveVerdict::Refused {
-            reason: format_scratch(alloc, format_args!("failed to bind refinement parameters: {e}")),
-        },
+        Err(e) => {
+            return ProveVerdict::Refused {
+                reason: format_scratch(alloc, format_args!("failed to bind refinement parameters: {e}")),
+            }
+        }
     };
     let fvar_exprs = params.exprs();
 
     let val_ty = lower_ty_to_cic(&mut env, &prelude, before.ret_ty);
-    let before_out = match lower_fn_to_outcome_cic(&mut env, &prelude, before, fvar_exprs)
-    {
+    let before_out = match lower_fn_to_outcome_cic(&mut env, &prelude, before, fvar_exprs) {
         Ok(o) => o,
         Err(e) => {
             return ProveVerdict::Refused {
@@ -296,15 +289,14 @@ pub fn prove_refinement<'a>(
             }
         }
     };
-    let refines_body =
-        match cic_outcome_refines(&mut env, &prelude, val_ty, after_out, before_out) {
-            Ok(r) => r,
-            Err(e) => {
-                return ProveVerdict::Refused {
-                    reason: format_scratch(alloc, format_args!("failed to construct Outcome.Refines: {e}")),
-                };
-            }
-        };
+    let refines_body = match cic_outcome_refines(&mut env, &prelude, val_ty, after_out, before_out) {
+        Ok(r) => r,
+        Err(e) => {
+            return ProveVerdict::Refused {
+                reason: format_scratch(alloc, format_args!("failed to construct Outcome.Refines: {e}")),
+            };
+        }
+    };
 
     // Wrap `before.requires` implications.
     let mut goal_open = if source_ub {
@@ -318,8 +310,7 @@ pub fn prove_refinement<'a>(
     };
     let req_props = req_storage.get_mut();
     for &req in before.requires.as_slice() {
-        let req_b = match lower_expr_to_cic(&mut env, &prelude, before, req, fvar_exprs, None)
-        {
+        let req_b = match lower_expr_to_cic(&mut env, &prelude, before, req, fvar_exprs, None) {
             Ok(b) => b,
             Err(e) => {
                 return ProveVerdict::Refused {
@@ -346,12 +337,16 @@ pub fn prove_refinement<'a>(
             .and_then(|b| bool_expr_to_prop(&mut env, &prelude, b));
         match prop {
             Ok(p) if req_props.as_slice().contains(&p) => {}
-            Ok(_) => return ProveVerdict::Refused {
-                reason: format_scratch(alloc, format_args!("refinement `{name}` adds a precondition")),
-            },
-            Err(e) => return ProveVerdict::Refused {
-                reason: format_scratch(alloc, format_args!("failed to lower target precondition: {e}")),
-            },
+            Ok(_) => {
+                return ProveVerdict::Refused {
+                    reason: format_scratch(alloc, format_args!("refinement `{name}` adds a precondition")),
+                }
+            }
+            Err(e) => {
+                return ProveVerdict::Refused {
+                    reason: format_scratch(alloc, format_args!("failed to lower target precondition: {e}")),
+                }
+            }
         }
     }
     for &req_p in req_props.as_slice().iter().rev() {
@@ -402,7 +397,13 @@ pub fn prove_refinement<'a>(
     ) {
         if verify_term_matches(&mut env, proof, goal_ty) {
             return finalize_verified_theorem(
-                &mut env, thm_name, goal_ty, proof, budget.steps, opts.fuel - budget.fuel, opts,
+                &mut env,
+                thm_name,
+                goal_ty,
+                proof,
+                budget.steps,
+                opts.fuel - budget.fuel,
+                opts,
             );
         }
     }
@@ -449,14 +450,16 @@ pub fn prove_param_refinement<'a>(
     let ty = param.ty;
     let valid = match kind {
         ParamFactKind::NonZero => ty.is_word() || ty == CicTy::Nat,
-        ParamFactKind::InRange { lo, hi } => ty.is_unsigned() && lo <= hi
-            && ty.bit_width().map_or(true, |w| hi <= crate::cic_ir::mask_u64(w)),
+        ParamFactKind::InRange { lo, hi } => {
+            ty.is_unsigned() && lo <= hi && ty.bit_width().map_or(true, |w| hi <= crate::cic_ir::mask_u64(w))
+        }
     };
     if !valid || !func.exact_preconditions() {
         return ProveVerdict::Refused {
-            reason: format_scratch(alloc, format_args!(
-                "unsupported parameter predicate or preconditions in `{}`", func.name.as_str()
-            )),
+            reason: format_scratch(
+                alloc,
+                format_args!("unsupported parameter predicate or preconditions in `{}`", func.name.as_str()),
+            ),
         };
     }
 
@@ -465,10 +468,7 @@ pub fn prove_param_refinement<'a>(
         return ProveVerdict::Vacuous {
             reason: format_scratch(
                 alloc,
-                format_args!(
-                    "preconditions of `{}` appear unsatisfiable",
-                    func.name.as_str()
-                ),
+                format_args!("preconditions of `{}` appear unsatisfiable", func.name.as_str()),
             ),
         };
     }
@@ -495,17 +495,18 @@ pub fn prove_param_refinement<'a>(
 
     let params = match lower_params(&mut env, &prelude, func) {
         Ok(params) => params,
-        Err(e) => return ProveVerdict::Refused {
-            reason: format_scratch(alloc, format_args!("failed to bind predicate parameters: {e}")),
-        },
+        Err(e) => {
+            return ProveVerdict::Refused {
+                reason: format_scratch(alloc, format_args!("failed to bind predicate parameters: {e}")),
+            }
+        }
     };
-    let (Some(&target_fv), Some(&(_, target_ty))) =
-        (params.exprs().get(index), params.binders().get(index))
-    else {
+    let (Some(&target_fv), Some(&(_, target_ty))) = (params.exprs().get(index), params.binders().get(index)) else {
         return ProveVerdict::Refused {
-            reason: format_scratch(alloc, format_args!(
-                "missing lowered binding for parameter {param_idx} of `{}`", func.name.as_str()
-            )),
+            reason: format_scratch(
+                alloc,
+                format_args!("missing lowered binding for parameter {param_idx} of `{}`", func.name.as_str()),
+            ),
         };
     };
     let conclusion = match build_param_pred_prop(&mut env, &prelude, target_fv, target_ty, kind) {
@@ -519,8 +520,7 @@ pub fn prove_param_refinement<'a>(
 
     let mut goal_ty = conclusion;
     for &req in func.requires.as_slice().iter().rev() {
-        let req_b = match lower_expr_to_cic(&mut env, &prelude, func, req, params.exprs(), None)
-        {
+        let req_b = match lower_expr_to_cic(&mut env, &prelude, func, req, params.exprs(), None) {
             Ok(b) => b,
             Err(e) => {
                 return ProveVerdict::Refused {
@@ -562,13 +562,10 @@ pub fn prove_param_refinement<'a>(
         let ident = sanitize_ident(func.name.as_str());
         let base = ident.as_str();
         let name = match kind {
-            ParamFactKind::NonZero => {
-                format_scratch(alloc, format_args!("Blaze.Param.{base}.p{param_idx}_non_zero"))
+            ParamFactKind::NonZero => format_scratch(alloc, format_args!("Blaze.Param.{base}.p{param_idx}_non_zero")),
+            ParamFactKind::InRange { lo, hi } => {
+                format_scratch(alloc, format_args!("Blaze.Param.{base}.p{param_idx}_in_range_{lo}_{hi}"))
             }
-            ParamFactKind::InRange { lo, hi } => format_scratch(
-                alloc,
-                format_args!("Blaze.Param.{base}.p{param_idx}_in_range_{lo}_{hi}"),
-            ),
         };
         env.intern_name(name.as_str())
     };
@@ -584,11 +581,8 @@ pub fn prove_param_refinement<'a>(
     }
 }
 
-fn build_param_fact_check_fn<'a>(
-    func: &CicFn<'a>,
-    param_idx: u32,
-    kind: ParamFactKind,
-) -> CicFn<'a> using alloc: Alloc<'a> {
+fn build_param_fact_check_fn<'a>(func: &CicFn<'a>, param_idx: u32, kind: ParamFactKind) -> CicFn<'a>
+using alloc: Alloc<'a> {
     let mut synth = CicFn::new_in(func.name.as_str(), crate::cic_ir::CicTy::Bool, alloc);
     for p in func.params.as_slice() {
         synth.add_param(p.name, p.ty);
@@ -669,11 +663,7 @@ pub(crate) struct OpenGoal {
 
 impl fmt::Display for OpenGoal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            out,
-            "goal remained open ({:?}, fuel_used={}/{})",
-            self.reason, self.fuel_used, self.fuel_limit
-        )
+        write!(out, "goal remained open ({:?}, fuel_used={}/{})", self.reason, self.fuel_used, self.fuel_limit)
     }
 }
 
@@ -690,15 +680,14 @@ pub(crate) fn finalize_verified_theorem<'a>(
     opts: ProveOpts,
 ) -> ProveVerdict<'a> {
     let alloc = env.alloc();
-    if let Err(e) = env.check_decl(Decl::Def {
-        name: thm_name,
-        level_params: &[],
-        ty: goal_ty,
-        value: proof,
-        is_theorem: true,
-    }) {
+    if let Err(e) =
+        env.check_decl(Decl::Def { name: thm_name, level_params: &[], ty: goal_ty, value: proof, is_theorem: true })
+    {
         return ProveVerdict::Refused {
-            reason: format_scratch(alloc, format_args!("kernel rejected proof term for `{}`: {e}", env.name_str(thm_name))),
+            reason: format_scratch(
+                alloc,
+                format_args!("kernel rejected proof term for `{}`: {e}", env.name_str(thm_name)),
+            ),
         };
     }
 
@@ -708,10 +697,7 @@ pub(crate) fn finalize_verified_theorem<'a>(
             return ProveVerdict::Refused {
                 reason: format_scratch(
                     alloc,
-                    format_args!(
-                        "kernel theorem/axiom audit failed for `{}`: {e}",
-                        env.name_str(thm_name)
-                    ),
+                    format_args!("kernel theorem/axiom audit failed for `{}`: {e}", env.name_str(thm_name)),
                 ),
             };
         }
@@ -721,7 +707,10 @@ pub(crate) fn finalize_verified_theorem<'a>(
         Ok(txt) => txt,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_scratch(alloc, format_args!("failed to export certificate for `{}`: {e}", env.name_str(thm_name))),
+                reason: format_scratch(
+                    alloc,
+                    format_args!("failed to export certificate for `{}`: {e}", env.name_str(thm_name)),
+                ),
             };
         }
     };
@@ -732,23 +721,14 @@ pub(crate) fn finalize_verified_theorem<'a>(
         let mut fresh = KernelEnv::new_in(alloc);
         if let Err(e) = fresh.load_export(export_text.as_str()) {
             return ProveVerdict::Refused {
-                reason: format_scratch(
-                    alloc,
-                    format_args!(
-                        "fresh-kernel .export load failed for `{}`: {e}",
-                        thm_str
-                    ),
-                ),
+                reason: format_scratch(alloc, format_args!("fresh-kernel .export load failed for `{}`: {e}", thm_str)),
             };
         }
         let Some(fresh_name) = fresh.lookup_name(thm_str) else {
             return ProveVerdict::Refused {
                 reason: format_scratch(
                     alloc,
-                    format_args!(
-                        "fresh-kernel .export did not define theorem `{}`",
-                        thm_str
-                    ),
+                    format_args!("fresh-kernel .export did not define theorem `{}`", thm_str),
                 ),
             };
         };
@@ -756,10 +736,7 @@ pub(crate) fn finalize_verified_theorem<'a>(
             return ProveVerdict::Refused {
                 reason: format_scratch(
                     alloc,
-                    format_args!(
-                        "fresh-kernel .export verification failed for `{}`: {e}",
-                        thm_str
-                    ),
+                    format_args!("fresh-kernel .export verification failed for `{}`: {e}", thm_str),
                 ),
             };
         }
@@ -861,31 +838,33 @@ fn cmp_expr(env: &KernelEnv<'_>, a: ExprId, b: ExprId, depth: u32) -> Ordering {
         (_, Expr::FVar { .. }) => Ordering::Greater,
         (Expr::Const { name: n1, .. }, Expr::Const { name: n2, .. }) => n1.cmp(&n2),
         (Expr::Lit(l1), Expr::Lit(l2)) => l1.cmp(&l2),
-        (Expr::App(f1, a1), Expr::App(f2, a2)) => cmp_expr(env, f1, f2, depth + 1)
-            .then_with(|| cmp_expr(env, a1, a2, depth + 1)),
-        (Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::App(..)
-        | Expr::Lam { .. } | Expr::ForallE { .. } | Expr::LetE { .. } | Expr::Lit(_)
-        | Expr::Proj { .. }, _) => a.0.cmp(&b.0),
+        (Expr::App(f1, a1), Expr::App(f2, a2)) => {
+            cmp_expr(env, f1, f2, depth + 1).then_with(|| cmp_expr(env, a1, a2, depth + 1))
+        }
+        (
+            Expr::BVar(_)
+            | Expr::Sort(_)
+            | Expr::Const { .. }
+            | Expr::App(..)
+            | Expr::Lam { .. }
+            | Expr::ForallE { .. }
+            | Expr::LetE { .. }
+            | Expr::Lit(_)
+            | Expr::Proj { .. },
+            _,
+        ) => a.0.cmp(&b.0),
     }
 }
 
 /// Decompose `Eq ty lhs rhs` (unfolding `whnf` if needed).
-fn decompose_eq_expr<'a>(
-    env: &mut KernelEnv<'a>,
-    prelude: &Prelude,
-    prop: ExprId,
-) -> Option<(ExprId, ExprId, ExprId)> {
+fn decompose_eq_expr<'a>(env: &mut KernelEnv<'a>, prelude: &Prelude, prop: ExprId) -> Option<(ExprId, ExprId, ExprId)> {
     env.match_const_app(prop, prelude.eq, |_, args| match args {
         [ty, lhs, rhs] => Some((*ty, *lhs, *rhs)),
         _ => None,
     })
 }
 
-fn decompose_and_expr<'a>(
-    env: &mut KernelEnv<'a>,
-    prelude: &Prelude,
-    prop: ExprId,
-) -> Option<(ExprId, ExprId)> {
+fn decompose_and_expr<'a>(env: &mut KernelEnv<'a>, prelude: &Prelude, prop: ExprId) -> Option<(ExprId, ExprId)> {
     env.match_const_app(prop, prelude.prop_and, |_, args| match args {
         [lhs, rhs] => Some((*lhs, *rhs)),
         _ => None,
@@ -971,8 +950,7 @@ fn normalize_with_proof<'a>(
                 for &rest_arg in rest {
                     next_expr = env.mk_app(next_expr, rest_arg);
                 }
-                cur_pf = cic_eq_trans(env, prelude, orig_ty, expr, cur, next_expr, cur_pf, step_pf)
-                    .ok()?;
+                cur_pf = cic_eq_trans(env, prelude, orig_ty, expr, cur, next_expr, cur_pf, step_pf).ok()?;
                 cur = next_expr;
                 *cur_args.as_mut_slice().get_mut(i)? = norm_i;
                 budget.steps = budget.steps.saturating_add(1);
@@ -1019,11 +997,7 @@ fn normalize_with_proof<'a>(
     Some((cur, cur_pf))
 }
 
-fn try_single_root_rewrite<'a>(
-    env: &mut KernelEnv<'a>,
-    prelude: &Prelude,
-    cur: ExprId,
-) -> Option<(ExprId, ExprId)> {
+fn try_single_root_rewrite<'a>(env: &mut KernelEnv<'a>, prelude: &Prelude, cur: ExprId) -> Option<(ExprId, ExprId)> {
     let (head, args) = env.unpack_app_spine(cur);
     let args = args.as_slice();
     let Expr::Const { name, .. } = env.expr(head) else {
@@ -1041,19 +1015,13 @@ fn try_single_root_rewrite<'a>(
     if let &[a] = args {
         let (ah, aargs) = env.unpack_app_spine(a);
         let &[inner] = aargs.as_slice() else { return None };
-        if name == prelude.bool_not
-            && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.bool_not)
-        {
+        if name == prelude.bool_not && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.bool_not) {
             return apply_eq_lemma(env, prelude, cur, prelude.thm_bool_not_not, &[inner]);
         }
-        if name == prelude.word_neg
-            && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_neg)
-        {
+        if name == prelude.word_neg && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_neg) {
             return apply_eq_lemma(env, prelude, cur, prelude.thm_word_neg_neg, &[inner]);
         }
-        if name == prelude.word_not
-            && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_not)
-        {
+        if name == prelude.word_not && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_not) {
             return apply_eq_lemma(env, prelude, cur, prelude.thm_word_not_not, &[inner]);
         }
         return None;
@@ -1061,7 +1029,6 @@ fn try_single_root_rewrite<'a>(
 
     // Binary rewrites
     if let &[a, b] = args {
-
         // Bool binary rules
         if name == prelude.bool_and {
             if env.is_def_eq(b, b_true).unwrap_or(false) {
@@ -1122,16 +1089,10 @@ fn try_single_root_rewrite<'a>(
             }
             let (ah, aargs) = env.unpack_app_spine(a);
             let aargs = aargs.as_slice();
-            if let (&[x, y], true) = (aargs,
-                matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.nat_add))
+            if let (&[x, y], true) =
+                (aargs, matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.nat_add))
             {
-                return apply_eq_lemma(
-                    env,
-                    prelude,
-                    cur,
-                    prelude.thm_nat_add_assoc,
-                    &[x, y, b],
-                );
+                return apply_eq_lemma(env, prelude, cur, prelude.thm_nat_add_assoc, &[x, y, b]);
             }
             if cmp_expr(env, a, b, 0) == Ordering::Greater {
                 return apply_eq_lemma(env, prelude, cur, prelude.thm_nat_add_comm, &[a, b]);
@@ -1164,16 +1125,10 @@ fn try_single_root_rewrite<'a>(
             }
             let (ah, aargs) = env.unpack_app_spine(a);
             let aargs = aargs.as_slice();
-            if let (&[x, y], true) = (aargs,
-                matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_add))
+            if let (&[x, y], true) =
+                (aargs, matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_add))
             {
-                return apply_eq_lemma(
-                    env,
-                    prelude,
-                    cur,
-                    prelude.thm_word_add_assoc,
-                    &[x, y, b],
-                );
+                return apply_eq_lemma(env, prelude, cur, prelude.thm_word_add_assoc, &[x, y, b]);
             }
             if cmp_expr(env, a, b, 0) == Ordering::Greater {
                 return apply_eq_lemma(env, prelude, cur, prelude.thm_word_add_comm, &[a, b]);
@@ -1278,75 +1233,54 @@ fn try_prove_refinement_direct<'a>(
             budget.steps = 1;
             cic_refines_refl(env, prelude, val_ty, before_out).ok()?
         }
-        (Some(CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
-            | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::IntLit(_) | CicExpr::UintLit(_)
-            | CicExpr::Trap) | None, _) => {
+        (
+            Some(
+                CicExpr::Param(_)
+                | CicExpr::Result
+                | CicExpr::BoolLit(_)
+                | CicExpr::UnOp { .. }
+                | CicExpr::BinOp { .. }
+                | CicExpr::Select { .. }
+                | CicExpr::IntLit(_)
+                | CicExpr::UintLit(_)
+                | CicExpr::Trap,
+            )
+            | None,
+            _,
+        ) => {
             if env.is_def_eq(after_out, before_out).unwrap_or(false) {
                 budget.steps = 1;
                 cic_refines_refl(env, prelude, val_ty, after_out).ok()?
             } else {
-                let v_before =
-                    lower_expr_to_cic(env, prelude, before, before.body, fvar_exprs, None).ok()?;
-                let v_after =
-                    lower_expr_to_cic(env, prelude, after, after.body, fvar_exprs, None).ok()?;
+                let v_before = lower_expr_to_cic(env, prelude, before, before.body, fvar_exprs, None).ok()?;
+                let v_after = lower_expr_to_cic(env, prelude, after, after.body, fvar_exprs, None).ok()?;
                 let (nb, pf_b) = normalize_with_proof(env, prelude, v_before, budget, 0)?;
                 let (na, pf_a) = normalize_with_proof(env, prelude, v_after, budget, 0)?;
                 if !env.is_def_eq(na, nb).unwrap_or(false) {
                     return None;
                 }
                 let actual_v_ty = env.infer_type(v_after).ok()?;
-                let pf_b_sym =
-                    cic_eq_symm(env, prelude, actual_v_ty, v_before, nb, pf_b).ok()?;
-                let eq_after_before = cic_eq_trans(
-                    env,
-                    prelude,
-                    actual_v_ty,
-                    v_after,
-                    na,
-                    v_before,
-                    pf_a,
-                    pf_b_sym,
-                )
-                .ok()?;
+                let pf_b_sym = cic_eq_symm(env, prelude, actual_v_ty, v_before, nb, pf_b).ok()?;
+                let eq_after_before =
+                    cic_eq_trans(env, prelude, actual_v_ty, v_after, na, v_before, pf_a, pf_b_sym).ok()?;
 
                 // Lift `Eq v_after v_before` through `Outcome.ok` and transport `refines_refl`.
                 let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(actual_v_ty) else { return None };
                 let ok_x = cic_outcome_ok(env, prelude, val_ty, x_fv).ok()?;
                 let ok_x_abs = env.abstract_fvar(ok_x, x_id).ok()?;
                 let ok_fn = env.mk_lam(actual_v_ty, ok_x_abs);
-                let eq_out = cic_congr_arg(
-                    env,
-                    prelude,
-                    actual_v_ty,
-                    ok_fn,
-                    v_after,
-                    v_before,
-                    eq_after_before,
-                )
-                .ok()?;
+                let eq_out = cic_congr_arg(env, prelude, actual_v_ty, ok_fn, v_after, v_before, eq_after_before).ok()?;
 
                 // Transport `refines_refl before_out` along `symm eq_out : Eq before_out after_out`.
                 let out_ty = env.infer_type(before_out).ok()?;
-                let eq_before_after =
-                    cic_eq_symm(env, prelude, out_ty, after_out, before_out, eq_out).ok()?;
+                let eq_before_after = cic_eq_symm(env, prelude, out_ty, after_out, before_out, eq_out).ok()?;
                 let Ok((o_id, o_fv)) = env.try_mk_fresh_fvar(out_ty) else { return None };
-                let ref_o_before =
-                    cic_outcome_refines(env, prelude, val_ty, o_fv, before_out).ok()?;
+                let ref_o_before = cic_outcome_refines(env, prelude, val_ty, o_fv, before_out).ok()?;
                 let motive_abs = env.abstract_fvar(ref_o_before, o_id).ok()?;
                 let motive_fn = env.mk_lam(out_ty, motive_abs);
                 let refl_before = cic_refines_refl(env, prelude, val_ty, before_out).ok()?;
                 budget.steps = budget.steps.saturating_add(3);
-                cic_eq_subst(
-                    env,
-                    prelude,
-                    out_ty,
-                    before_out,
-                    after_out,
-                    eq_before_after,
-                    motive_fn,
-                    refl_before,
-                )
-                .ok()?
+                cic_eq_subst(env, prelude, out_ty, before_out, after_out, eq_before_after, motive_fn, refl_before).ok()?
             }
         }
     };
@@ -1404,11 +1338,7 @@ fn prove_goal_with_budget<'a>(
     if let Some(pf) = direct {
         if verify_term_matches(env, pf, goal_ty) {
             let fuel_used = opts.fuel.saturating_sub(budget.fuel).max(1);
-            return InternalProve::Proved {
-                proof: pf,
-                steps: budget.steps.max(1),
-                fuel_used,
-            };
+            return InternalProve::Proved { proof: pf, steps: budget.steps.max(1), fuel_used };
         }
     }
 
@@ -1477,14 +1407,12 @@ fn prove_open_goal<'a>(
     if let Some((eq_ty, lhs, rhs)) = decompose_eq_expr(env, prelude, goal_w) {
         let bool_ty = env.mk_const(prelude.ty_bool, &[]);
         let b_true = prelude.mk_bool(env, true);
-        if env.is_def_eq(eq_ty, bool_ty).unwrap_or(false)
-            && env.is_def_eq(rhs, b_true).unwrap_or(false)
-        {
+        if env.is_def_eq(eq_ty, bool_ty).unwrap_or(false) && env.is_def_eq(rhs, b_true).unwrap_or(false) {
             let lw = env.whnf(lhs).ok()?;
             let (lh, largs) = env.unpack_app_spine(lw);
             let largs = largs.as_slice();
-            if let (&[a, b], true) = (largs,
-                matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.bool_and))
+            if let (&[a, b], true) =
+                (largs, matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.bool_and))
             {
                 let ga = cic_eq(env, prelude, bool_ty, a, b_true).ok()?;
                 let gb = cic_eq(env, prelude, bool_ty, b, b_true).ok()?;
@@ -1501,9 +1429,7 @@ fn prove_open_goal<'a>(
                     let f_lam = env.mk_lam(bool_ty, f_abs);
                     let step1 = cic_congr_arg(env, prelude, bool_ty, f_lam, a, b_true, pa).ok()?;
                     let mid = prelude.mk_app2(env, prelude.bool_and, b_true, b);
-                    if let Ok(full) =
-                        cic_eq_trans(env, prelude, bool_ty, lhs, mid, b_true, step1, pb)
-                    {
+                    if let Ok(full) = cic_eq_trans(env, prelude, bool_ty, lhs, mid, b_true, step1, pb) {
                         budget.steps = budget.steps.saturating_add(2);
                         return Some(full);
                     }
@@ -1518,8 +1444,7 @@ fn prove_open_goal<'a>(
     }
 
     // 5. Bounded `Nat.rec` peeling & 1-step `Nat.rec` structural induction on `Nat`-typed local variables!
-    if let Some(pf) = try_nat_peel_or_induction(env, prelude, hyps, goal, budget, depth, bool_splits)
-    {
+    if let Some(pf) = try_nat_peel_or_induction(env, prelude, hyps, goal, budget, depth, bool_splits) {
         return Some(pf);
     }
 
@@ -1592,14 +1517,12 @@ fn try_close_directly<'a>(
             budget.steps = budget.steps.saturating_add(1);
             return cic_eq_refl(env, prelude, eq_ty, lhs).ok();
         }
-        if let Some(pf) = try_close_euclidean_div(env, prelude, hyps, eq_ty, lhs, rhs, goal, budget)
-        {
+        if let Some(pf) = try_close_euclidean_div(env, prelude, hyps, eq_ty, lhs, rhs, goal, budget) {
             return Some(pf);
         }
-        if let (Some((nl, pf_l)), Some((nr, pf_r))) = (
-            normalize_with_proof(env, prelude, lhs, budget, 0),
-            normalize_with_proof(env, prelude, rhs, budget, 0),
-        ) {
+        if let (Some((nl, pf_l)), Some((nr, pf_r))) =
+            (normalize_with_proof(env, prelude, lhs, budget, 0), normalize_with_proof(env, prelude, rhs, budget, 0))
+        {
             if !env.is_def_eq(nl, nr).unwrap_or(false) {
                 return None;
             }
@@ -1631,16 +1554,13 @@ fn try_close_euclidean_div<'a>(
     let bool_ty = env.mk_const(prelude.ty_bool, &[]);
     let b_true = prelude.mk_bool(env, true);
     let w_zero = cic_word_lit(env, prelude, 0);
-    if !env.is_def_eq(eq_ty, bool_ty).unwrap_or(false)
-        || !env.is_def_eq(rhs, b_true).unwrap_or(false)
-    {
+    if !env.is_def_eq(eq_ty, bool_ty).unwrap_or(false) || !env.is_def_eq(rhs, b_true).unwrap_or(false) {
         return None;
     }
 
     let (lh, largs) = env.unpack_app_spine(lhs);
     let &[left, right] = largs.as_slice() else { return None };
-    if !matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.word_eq)
-    {
+    if !matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.word_eq) {
         return None;
     }
 
@@ -1648,8 +1568,7 @@ fn try_close_euclidean_div<'a>(
     let mut match_mul_div = |mul_side: ExprId, a_side: ExprId| -> Option<(ExprId, ExprId)> {
         let (mh, margs) = env.unpack_app_spine(mul_side);
         let &[div, factor] = margs.as_slice() else { return None };
-        if !matches!(env.expr(mh), Expr::Const { name, .. } if name == prelude.word_mul)
-        {
+        if !matches!(env.expr(mh), Expr::Const { name, .. } if name == prelude.word_mul) {
             return None;
         }
         let (dh, dargs) = env.unpack_app_spine(div);
@@ -1676,15 +1595,12 @@ fn try_close_euclidean_div<'a>(
         let Some((h_eq_ty, h_lhs, h_rhs)) = decompose_eq_expr(env, prelude, h.ty) else {
             continue;
         };
-        if !env.is_def_eq(h_eq_ty, bool_ty).unwrap_or(false)
-            || !env.is_def_eq(h_rhs, b_true).unwrap_or(false)
-        {
+        if !env.is_def_eq(h_eq_ty, bool_ty).unwrap_or(false) || !env.is_def_eq(h_rhs, b_true).unwrap_or(false) {
             continue;
         }
         let (hh, hargs) = env.unpack_app_spine(h_lhs);
         let &[lhs_arg, rhs_arg] = hargs.as_slice() else { continue };
-        if !matches!(env.expr(hh), Expr::Const { name, .. } if name == prelude.word_eq)
-        {
+        if !matches!(env.expr(hh), Expr::Const { name, .. } if name == prelude.word_eq) {
             continue;
         }
 
@@ -1768,20 +1684,15 @@ fn try_bool_case_split<'a>(
 
     let mut base_hyps = collect_split_base_hyps(hyps.as_slice(), tail_hyps, hyp_idx);
 
-    let pf_false =
-        prove_open_goal(env, prelude, base_hyps.get_mut(), g_false, budget, depth + 1, bool_splits + 1)?;
-    let pf_true =
-        prove_open_goal(env, prelude, base_hyps.get_mut(), g_true, budget, depth + 1, bool_splits + 1)?;
+    let pf_false = prove_open_goal(env, prelude, base_hyps.get_mut(), g_false, budget, depth + 1, bool_splits + 1)?;
+    let pf_true = prove_open_goal(env, prelude, base_hyps.get_mut(), g_true, budget, depth + 1, bool_splits + 1)?;
 
     let prop_lvl = env.level_zero();
     let rec_c = match env.decl_level_params(prelude.bool_rec).len() {
         1 => env.mk_const(prelude.bool_rec, &[prop_lvl]),
         _ => env.mk_const(prelude.bool_rec, &[]),
     };
-    let false_is_first = matches!(
-        env.decl_kind(prelude.bool_false),
-        Some(DeclKind::Ctor { ctor_idx: 0, .. })
-    );
+    let false_is_first = matches!(env.decl_kind(prelude.bool_false), Some(DeclKind::Ctor { ctor_idx: 0, .. }));
     let (m0, m1) = if false_is_first { (pf_false, pf_true) } else { (pf_true, pf_false) };
     let mut pf = env.mk_apps(rec_c, &[motive, m0, m1, fv_expr]);
     for &(_, h_expr) in tail_hyps {
@@ -1849,8 +1760,7 @@ fn try_unpack_word_var<'a>(
     let mut base_hyps = collect_split_base_hyps(hyps.as_slice(), tail_hyps, hyp_idx);
     base_hyps.get_mut().push(LocalHyp { fvar_id: Some(n_id), expr: n_fv, ty: nat_ty });
 
-    let sub_pf =
-        prove_open_goal(env, prelude, base_hyps.get_mut(), sub_goal, budget, depth + 1, bool_splits)?;
+    let sub_pf = prove_open_goal(env, prelude, base_hyps.get_mut(), sub_goal, budget, depth + 1, bool_splits)?;
     let minor_abs = env.abstract_fvar(sub_pf, n_id).ok()?;
     let minor = env.mk_lam(nat_ty, minor_abs);
 
@@ -1983,16 +1893,7 @@ fn peel_nat_proof<'a>(
 
     // Recursively build `tail_fn : ∀ (m : Nat), body_abs[0 := Nat.succ m]`.
     // Keep search `depth` unchanged across linear peel steps (`peel_k` is bounded by `MAX_PEEL_BOUND`).
-    let tail_fn = peel_nat_proof(
-        env,
-        prelude,
-        base_hyps,
-        body_succ_abs,
-        peel_k - 1,
-        budget,
-        depth,
-        bool_splits,
-    )?;
+    let tail_fn = peel_nat_proof(env, prelude, base_hyps, body_succ_abs, peel_k - 1, budget, depth, bool_splits)?;
 
     // Build `succ_minor : ∀ (m : Nat) (_ih : motive m), motive (Nat.succ m) := fun m _ => tail_fn m`
     let motive = env.mk_lam(nat_ty, body_abs);
@@ -2059,12 +1960,7 @@ fn try_nat_structural_induction<'a>(
 }
 
 /// Inspect hypotheses to detect a concrete small `Nat` peel bound (`<= MAX_PEEL_BOUND`) for `fv_id`.
-fn detect_nat_peel_bound<'a>(
-    env: &mut KernelEnv<'a>,
-    prelude: &Prelude,
-    hyps: &[LocalHyp],
-    fv_id: u32,
-) -> Option<u32> {
+fn detect_nat_peel_bound<'a>(env: &mut KernelEnv<'a>, prelude: &Prelude, hyps: &[LocalHyp], fv_id: u32) -> Option<u32> {
     let mut best: Option<u32> = None;
     for &h in hyps {
         if let Some(k) = detect_nat_peel_bound_in_expr(env, prelude, h.ty, fv_id) {
@@ -2109,12 +2005,25 @@ fn extract_concrete_nat(env: &KernelEnv<'_>, mut e: ExprId, prelude: &Prelude) -
                 Expr::Const { name, .. } if name == prelude.word_mk => {
                     e = a;
                 }
-                Expr::BVar(_) | Expr::FVar { .. } | Expr::Sort(_) | Expr::Const { .. } | Expr::App(..)
-                | Expr::Lam { .. } | Expr::ForallE { .. } | Expr::LetE { .. } | Expr::Lit(_)
+                Expr::BVar(_)
+                | Expr::FVar { .. }
+                | Expr::Sort(_)
+                | Expr::Const { .. }
+                | Expr::App(..)
+                | Expr::Lam { .. }
+                | Expr::ForallE { .. }
+                | Expr::LetE { .. }
+                | Expr::Lit(_)
                 | Expr::Proj { .. } => return None,
             },
-            Expr::BVar(_) | Expr::FVar { .. } | Expr::Sort(_) | Expr::Const { .. } | Expr::Lam { .. }
-            | Expr::ForallE { .. } | Expr::LetE { .. } | Expr::Lit(Literal::Str(_))
+            Expr::BVar(_)
+            | Expr::FVar { .. }
+            | Expr::Sort(_)
+            | Expr::Const { .. }
+            | Expr::Lam { .. }
+            | Expr::ForallE { .. }
+            | Expr::LetE { .. }
+            | Expr::Lit(Literal::Str(_))
             | Expr::Proj { .. } => return None,
         }
     }
@@ -2131,8 +2040,14 @@ fn is_var_or_word_of(env: &KernelEnv<'_>, e: ExprId, fv_id: u32, prelude: &Prelu
             matches!(env.expr(f), Expr::Const { name, .. } if name == prelude.word_mk || name == prelude.word_val)
                 && is_var_or_word_of(env, a, fv_id, prelude, depth + 1)
         }
-        Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::Lam { .. } | Expr::ForallE { .. }
-        | Expr::LetE { .. } | Expr::Lit(_) | Expr::Proj { .. } => false,
+        Expr::BVar(_)
+        | Expr::Sort(_)
+        | Expr::Const { .. }
+        | Expr::Lam { .. }
+        | Expr::ForallE { .. }
+        | Expr::LetE { .. }
+        | Expr::Lit(_)
+        | Expr::Proj { .. } => false,
     }
 }
 
@@ -2185,8 +2100,13 @@ fn scan_bound_expr<'a>(
             scan_bound_expr(env, prelude, binder_ty, fv_id, best, depth + 1);
             scan_bound_expr(env, prelude, body, fv_id, best, depth + 1);
         }
-        Expr::BVar(_) | Expr::FVar { .. } | Expr::Sort(_) | Expr::Const { .. } | Expr::LetE { .. }
-        | Expr::Lit(_) | Expr::Proj { .. } => {}
+        Expr::BVar(_)
+        | Expr::FVar { .. }
+        | Expr::Sort(_)
+        | Expr::Const { .. }
+        | Expr::LetE { .. }
+        | Expr::Lit(_)
+        | Expr::Proj { .. } => {}
     }
 }
 
@@ -2229,11 +2149,7 @@ fn collect_split_base_hyps<'a>(
     out
 }
 
-fn abstract_tail_hyps<'a>(
-    env: &mut KernelEnv<'a>,
-    tail: &[(usize, ExprId)],
-    mut goal: ExprId,
-) -> Option<ExprId> {
+fn abstract_tail_hyps<'a>(env: &mut KernelEnv<'a>, tail: &[(usize, ExprId)], mut goal: ExprId) -> Option<ExprId> {
     for &(_, h_expr) in tail.iter().rev() {
         let Expr::FVar { id, ty } = env.expr(h_expr) else { return None };
         let body = env.abstract_fvar(goal, id).ok()?;
@@ -2264,8 +2180,10 @@ mod tests {
                 assert!(f.refinement_well_formed() && f.refinement_supported(false));
             }
         }
-        assert!(matches!(prove_refinement("shared", &f, &f, ProveOpts::default_fast(), a),
-            ProveVerdict::Refused { .. }));
+        assert!(matches!(
+            prove_refinement("shared", &f, &f, ProveOpts::default_fast(), a),
+            ProveVerdict::Refused { .. }
+        ));
     }
 
     #[test]
@@ -2283,14 +2201,18 @@ mod tests {
         ] {
             let id = target.push_expr(expr);
             target.set_body(id);
-            assert!(matches!(prove_refinement("ub", &source, &target, ProveOpts::default_fast(), a),
-                ProveVerdict::Refused { .. }));
+            assert!(matches!(
+                prove_refinement("ub", &source, &target, ProveOpts::default_fast(), a),
+                ProveVerdict::Refused { .. }
+            ));
         }
         let valid = target.push_expr(CicExpr::UintLit(255));
         target.set_body(valid);
         source.add_requires(CicExprId(u32::MAX));
-        assert!(matches!(prove_refinement("ub", &source, &target, ProveOpts::default_fast(), a),
-            ProveVerdict::Refused { .. }));
+        assert!(matches!(
+            prove_refinement("ub", &source, &target, ProveOpts::default_fast(), a),
+            ProveVerdict::Refused { .. }
+        ));
     }
 
     #[test]
@@ -2314,13 +2236,11 @@ mod tests {
         f.add_requires(lt);
         assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_ok());
         let range = ParamFactKind::InRange { lo: 0, hi: 256 };
-        assert!(matches!(prove_param_refinement(&f, 0, range, opts, a),
-            ProveVerdict::Refused { .. }));
+        assert!(matches!(prove_param_refinement(&f, 0, range, opts, a), ProveVerdict::Refused { .. }));
         // A premise cannot borrow an overflow bound from another premise.
         f.add_requires(le);
         assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_err());
-        assert!(matches!(prove_param_refinement(&f, 0, ParamFactKind::NonZero, opts, a),
-            ProveVerdict::Refused { .. }));
+        assert!(matches!(prove_param_refinement(&f, 0, ParamFactKind::NonZero, opts, a), ProveVerdict::Refused { .. }));
     }
 
     #[test]
@@ -2361,8 +2281,10 @@ mod tests {
             let sub = f.push_expr(CicExpr::BinOp { op: CicBinOp::Sub, lhs, rhs });
             f.set_body(sub);
         }
-        assert!(matches!(prove_refinement("sub", &before, &after, ProveOpts::default_fast(), a),
-            ProveVerdict::Refuted(_)));
+        assert!(matches!(
+            prove_refinement("sub", &before, &after, ProveOpts::default_fast(), a),
+            ProveVerdict::Refuted(_)
+        ));
     }
 
     #[test]
@@ -2384,8 +2306,15 @@ mod tests {
             assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_err());
             assert!(lower_fn_to_outcome_cic(&mut env, &prelude, &f, &[]).is_err());
         }
-        for op in [CicBinOp::Add, CicBinOp::Sub, CicBinOp::Mul, CicBinOp::Div,
-            CicBinOp::Rem, CicBinOp::Shl, CicBinOp::Shr] {
+        for op in [
+            CicBinOp::Add,
+            CicBinOp::Sub,
+            CicBinOp::Mul,
+            CicBinOp::Div,
+            CicBinOp::Rem,
+            CicBinOp::Shl,
+            CicBinOp::Shr,
+        ] {
             let bad = f.push_expr(CicExpr::BinOp { op, lhs: cond, rhs: cond });
             assert!(lower_expr_to_cic(&mut env, &prelude, &f, bad, &[], None).is_err());
         }
@@ -2402,8 +2331,10 @@ mod tests {
         let mut before = CicFn::new_in("before", CicTy::Bool, a);
         let mut after = CicFn::new_in("after", CicTy::Bool, a);
         let refused = |b: &CicFn<'static>, t: &CicFn<'static>| {
-            assert!(matches!(prove_refinement("bad", b, t, ProveOpts::default_fast(), a),
-                ProveVerdict::Refused { .. }));
+            assert!(matches!(
+                prove_refinement("bad", b, t, ProveOpts::default_fast(), a),
+                ProveVerdict::Refused { .. }
+            ));
         };
         before.add_param("x", CicTy::Bool);
         let x = before.push_expr(CicExpr::Param(0));
@@ -2450,8 +2381,10 @@ mod tests {
             let bad = before.push_expr(expr);
             let select = before.push_expr(CicExpr::Select { cond, then_val: bad, else_val: zero });
             before.set_body(select);
-            assert!(matches!(prove_refinement("bad", &before, &before, ProveOpts::default_fast(), a),
-                ProveVerdict::Refused { .. }));
+            assert!(matches!(
+                prove_refinement("bad", &before, &before, ProveOpts::default_fast(), a),
+                ProveVerdict::Refused { .. }
+            ));
         }
     }
 
@@ -2467,8 +2400,10 @@ mod tests {
                 let lhs = if ty.is_signed() { x } else { value };
                 let cmp = f.push_expr(CicExpr::BinOp { op: CicBinOp::Lt, lhs, rhs: x });
                 f.set_body(cmp);
-                assert!(matches!(prove_refinement("bad", &f, &f, ProveOpts::default_fast(), a),
-                    ProveVerdict::Refused { .. }));
+                assert!(matches!(
+                    prove_refinement("bad", &f, &f, ProveOpts::default_fast(), a),
+                    ProveVerdict::Refused { .. }
+                ));
             }
         }
     }
@@ -2664,8 +2599,7 @@ mod tests {
         f_nz.add_requires(ge1);
         f_nz.set_body(px);
 
-        match prove_param_refinement(&f_nz, 0, ParamFactKind::NonZero, ProveOpts::default_fast(), a)
-        {
+        match prove_param_refinement(&f_nz, 0, ParamFactKind::NonZero, ProveOpts::default_fast(), a) {
             ProveVerdict::Proved(c) => {
                 assert!(c.round_trip_verified);
                 assert!(c.axioms.is_empty());
@@ -2685,13 +2619,8 @@ mod tests {
         f_rng.add_requires(both);
         f_rng.set_body(px2);
 
-        match prove_param_refinement(
-            &f_rng,
-            0,
-            ParamFactKind::InRange { lo: 1, hi: 20 },
-            ProveOpts::default_fast(),
-            a,
-        ) {
+        match prove_param_refinement(&f_rng, 0, ParamFactKind::InRange { lo: 1, hi: 20 }, ProveOpts::default_fast(), a)
+        {
             ProveVerdict::Proved(c) => {
                 assert!(c.round_trip_verified);
                 assert!(c.axioms.is_empty());

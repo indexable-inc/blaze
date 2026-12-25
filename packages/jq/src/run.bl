@@ -51,7 +51,9 @@ impl Filter {
         let record = if quiet { planned(mut compiler, &ast)? } else { None };
         let rest = items_of(&ast);
         let items = match rest {
-            Some(rest) if quiet => Some(Items { code: compiler.code(&rest, &top())?, record: planned(mut compiler, &rest)? }),
+            Some(rest) if quiet => {
+                Some(Items { code: compiler.code(&rest, &top())?, record: planned(mut compiler, &rest)? })
+            }
             Some(_) | None => None,
         };
         Ok(Filter { whole, record, items, program: compiler.program })
@@ -90,7 +92,14 @@ type Ended {
     Unread
 }
 
-type Job<'f>(filter: &'f Filter, input: RefCell<Input>, labels: Cell<usize>, depth: Cell<usize>, patterns: crate::matches::Patterns, unbuffered: bool)
+type Job<'f>(
+    filter: &'f Filter,
+    input: RefCell<Input>,
+    labels: Cell<usize>,
+    depth: Cell<usize>,
+    patterns: crate::matches::Patterns,
+    unbuffered: bool,
+)
 
 /// The inputs that a filter asks for itself, and what it says besides its results.
 impl Host for Job<'_> {
@@ -148,14 +157,28 @@ fn write_out(mut out: Output) -> bool {
 /// Runs a step of the program. What is returned ends the run.
 impl Job<'_> {
     fn with(self, record: &dyn Record, body: &mut dyn FnMut(Cx<'_>) -> Result<(), Stop>) -> Result<(), Stop> {
-        let run = Run { program: &self.filter.program, record, host: &self, labels: &self.labels, depth: &self.depth, patterns: &self.patterns };
+        let run = Run {
+            program: &self.filter.program,
+            record,
+            host: &self,
+            labels: &self.labels,
+            depth: &self.depth,
+            patterns: &self.patterns,
+        };
         let env = Env::None;
         body(Cx { env: &env, run: &run })
     }
 
     /// Tells of an error, which is about what was read of `text` up to `at`. A stop for another
     /// reason ends the run.
-    fn after(self, move done: Result<(), Stop>, text: &str, at: usize, mut failed: bool, mut out: Output) -> Option<Ended> {
+    fn after(
+        self,
+        move done: Result<(), Stop>,
+        text: &str,
+        at: usize,
+        mut failed: bool,
+        mut out: Output,
+    ) -> Option<Ended> {
         failed = done.is_err();
         match move done {
             Ok(()) => {}
@@ -163,7 +186,8 @@ impl Job<'_> {
                 let place = self.input.borrow().place(text, at);
                 match error.as_str() {
                     Some(text) => self.note(&format!("jq: error (at {place}): {text}\n")),
-                    None => self.note(&format!("jq: error (at {place}) (not a string): {}\n", crate::write::compact(&error))),
+                    None => self
+                        .note(&format!("jq: error (at {place}) (not a string): {}\n", crate::write::compact(&error))),
                 }
             }
             Err(Stop::Break(_)) => self.note("jq: error (at <unknown>): break\n"),
@@ -176,7 +200,8 @@ impl Job<'_> {
     }
 
     fn whole(self, value: Value, mut failed: bool, mut out: Output) -> Option<Ended> {
-        let done = self.with(&NoRecord {}, &mut |cx| self.filter.whole.run(cx, value.clone(), &mut |value| out.put(&value)));
+        let done =
+            self.with(&NoRecord {}, &mut |cx| self.filter.whole.run(cx, value.clone(), &mut |value| out.put(&value)));
         let (text, at) = {
             let input = self.input.borrow();
             // The text is only read to say where an error was.
@@ -431,7 +456,14 @@ impl Filter {
     /// All results for one input, up to the first error. The error is a value too, mostly a text.
     fn results(self, input: Value) -> (Vec<Value>, Option<Value>) {
         let (labels, depth, patterns) = (Cell::new(0), Cell::new(0), crate::matches::Patterns::default());
-        let run = Run { program: &self.program, record: &NoRecord {}, host: &Alone {}, labels: &labels, depth: &depth, patterns: &patterns };
+        let run = Run {
+            program: &self.program,
+            record: &NoRecord {},
+            host: &Alone {},
+            labels: &labels,
+            depth: &depth,
+            patterns: &patterns,
+        };
         let env = Env::None;
         let mut results = Vec::new();
         let done = self.whole.run(Cx { env: &env, run: &run }, input.clone(), &mut |value| {

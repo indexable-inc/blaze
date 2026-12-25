@@ -161,11 +161,7 @@ impl<T: ?Sized> Mutex<T> {
         MutexGuard { mutex: self, guard: Some(guard), model }
     }
 
-    fn wrap<'a>(
-        &'a self,
-        got: LockResult<std::sync::MutexGuard<'a, T>>,
-        model: bool,
-    ) -> LockResult<MutexGuard<'a, T>> {
+    fn wrap<'a>(&'a self, got: LockResult<std::sync::MutexGuard<'a, T>>, model: bool) -> LockResult<MutexGuard<'a, T>> {
         match got {
             Ok(guard) => Ok(self.guard(guard, model)),
             Err(poison) => Err(PoisonError::new(self.guard(poison.into_inner(), model))),
@@ -176,9 +172,7 @@ impl<T: ?Sized> Mutex<T> {
     fn held(&self) -> LockResult<MutexGuard<'_, T>> {
         match self.lock.try_lock() {
             Ok(guard) => Ok(self.guard(guard, true)),
-            Err(TryLockError::Poisoned(poison)) => {
-                Err(PoisonError::new(self.guard(poison.into_inner(), true)))
-            }
+            Err(TryLockError::Poisoned(poison)) => Err(PoisonError::new(self.guard(poison.into_inner(), true))),
             Err(TryLockError::WouldBlock) => uncontended(),
         }
     }
@@ -198,9 +192,9 @@ impl<T: ?Sized> Mutex<T> {
             Some(false) => Err(TryLockError::WouldBlock),
             None => match self.lock.try_lock() {
                 Ok(guard) => Ok(self.guard(guard, false)),
-                Err(TryLockError::Poisoned(poison)) => Err(TryLockError::Poisoned(
-                    PoisonError::new(self.guard(poison.into_inner(), false)),
-                )),
+                Err(TryLockError::Poisoned(poison)) => {
+                    Err(TryLockError::Poisoned(PoisonError::new(self.guard(poison.into_inner(), false))))
+                }
                 Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
             },
         }
@@ -249,15 +243,13 @@ impl<T: ?Sized> Deref for MutexGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.guard.as_deref()
-            .unwrap_or_else(|| rt::stop("mutex guard still waiting".into()))
+        self.guard.as_deref().unwrap_or_else(|| rt::stop("mutex guard still waiting".into()))
     }
 }
 
 impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.guard.as_deref_mut()
-            .unwrap_or_else(|| rt::stop("mutex guard still waiting".into()))
+        self.guard.as_deref_mut().unwrap_or_else(|| rt::stop("mutex guard still waiting".into()))
     }
 }
 
@@ -328,34 +320,18 @@ impl<T> RwLock<T> {
 }
 
 impl<T: ?Sized> RwLock<T> {
-    fn reader<'a>(
-        &'a self,
-        guard: std::sync::RwLockReadGuard<'a, T>,
-        model: bool,
-    ) -> RwLockReadGuard<'a, T> {
-        RwLockReadGuard {
-            guard,
-            _release: RwRelease { id: model.then_some(&self.id), write: false },
-        }
+    fn reader<'a>(&'a self, guard: std::sync::RwLockReadGuard<'a, T>, model: bool) -> RwLockReadGuard<'a, T> {
+        RwLockReadGuard { guard, _release: RwRelease { id: model.then_some(&self.id), write: false } }
     }
 
-    fn writer<'a>(
-        &'a self,
-        guard: std::sync::RwLockWriteGuard<'a, T>,
-        model: bool,
-    ) -> RwLockWriteGuard<'a, T> {
-        RwLockWriteGuard {
-            guard,
-            _release: RwRelease { id: model.then_some(&self.id), write: true },
-        }
+    fn writer<'a>(&'a self, guard: std::sync::RwLockWriteGuard<'a, T>, model: bool) -> RwLockWriteGuard<'a, T> {
+        RwLockWriteGuard { guard, _release: RwRelease { id: model.then_some(&self.id), write: true } }
     }
 
     fn held_read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
         match self.lock.try_read() {
             Ok(guard) => Ok(self.reader(guard, true)),
-            Err(TryLockError::Poisoned(poison)) => {
-                Err(PoisonError::new(self.reader(poison.into_inner(), true)))
-            }
+            Err(TryLockError::Poisoned(poison)) => Err(PoisonError::new(self.reader(poison.into_inner(), true))),
             Err(TryLockError::WouldBlock) => uncontended(),
         }
     }
@@ -363,9 +339,7 @@ impl<T: ?Sized> RwLock<T> {
     fn held_write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
         match self.lock.try_write() {
             Ok(guard) => Ok(self.writer(guard, true)),
-            Err(TryLockError::Poisoned(poison)) => {
-                Err(PoisonError::new(self.writer(poison.into_inner(), true)))
-            }
+            Err(TryLockError::Poisoned(poison)) => Err(PoisonError::new(self.writer(poison.into_inner(), true))),
             Err(TryLockError::WouldBlock) => uncontended(),
         }
     }
@@ -399,9 +373,9 @@ impl<T: ?Sized> RwLock<T> {
             Some(false) => Err(TryLockError::WouldBlock),
             None => match self.lock.try_read() {
                 Ok(guard) => Ok(self.reader(guard, false)),
-                Err(TryLockError::Poisoned(poison)) => Err(TryLockError::Poisoned(
-                    PoisonError::new(self.reader(poison.into_inner(), false)),
-                )),
+                Err(TryLockError::Poisoned(poison)) => {
+                    Err(TryLockError::Poisoned(PoisonError::new(self.reader(poison.into_inner(), false))))
+                }
                 Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
             },
         }
@@ -414,9 +388,9 @@ impl<T: ?Sized> RwLock<T> {
             Some(false) => Err(TryLockError::WouldBlock),
             None => match self.lock.try_write() {
                 Ok(guard) => Ok(self.writer(guard, false)),
-                Err(TryLockError::Poisoned(poison)) => Err(TryLockError::Poisoned(
-                    PoisonError::new(self.writer(poison.into_inner(), false)),
-                )),
+                Err(TryLockError::Poisoned(poison)) => {
+                    Err(TryLockError::Poisoned(PoisonError::new(self.writer(poison.into_inner(), false))))
+                }
                 Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
             },
         }
@@ -513,13 +487,7 @@ impl Condvar {
     }
 
     /// Releases the guard's model lock and waits: `true` if it timed out (only `timed`).
-    fn model_wait<'a, T>(
-        &self,
-        guard: &mut MutexGuard<'a, T>,
-        at: At,
-        timed: bool,
-        spurious: bool,
-    ) -> bool {
+    fn model_wait<'a, T>(&self, guard: &mut MutexGuard<'a, T>, at: At, timed: bool, spurious: bool) -> bool {
         // `std`'s lock goes first, as in `MutexGuard::drop`.
         drop(guard.take_for_wait());
         let lock: &'a Mutex<T> = guard.mutex;
@@ -545,13 +513,10 @@ impl Condvar {
         let timed_out = match waits {
             // A timed waiter stays runnable at its timeout event. A notify
             // first removes it from the queue, cancelling the timeout.
-            Some(obj) if timed => rt::op(
-                at,
-                "Condvar::timeout",
-                |_| Ok(Op { obj, kind: Kind::Opaque }),
-                |rt| Ok(rt.condvar_timeout(obj)),
-            )
-            .unwrap_or_else(|| rt::stop("a timed waiter left its model".into())),
+            Some(obj) if timed => {
+                rt::op(at, "Condvar::timeout", |_| Ok(Op { obj, kind: Kind::Opaque }), |rt| Ok(rt.condvar_timeout(obj)))
+                    .unwrap_or_else(|| rt::stop("a timed waiter left its model".into()))
+            }
             Some(condvar) => {
                 if !rt::block(Wait::Notify(condvar)) {
                     rt::with(|rt| rt.condvar_timeout(condvar));
@@ -585,11 +550,7 @@ impl Condvar {
     }
 
     #[track_caller]
-    pub fn wait_while<'a, T, F>(
-        &self,
-        mut guard: MutexGuard<'a, T>,
-        mut condition: F,
-    ) -> LockResult<MutexGuard<'a, T>>
+    pub fn wait_while<'a, T, F>(&self, mut guard: MutexGuard<'a, T>, mut condition: F) -> LockResult<MutexGuard<'a, T>>
     where
         F: FnMut(&mut T) -> bool,
     {
@@ -612,9 +573,7 @@ impl Condvar {
             let timed_out = self.model_wait(&mut guard, Location::caller(), true, true);
             return match poisoned(guard) {
                 Ok(guard) => Ok((guard, WaitTimeoutResult(timed_out))),
-                Err(poison) => {
-                    Err(PoisonError::new((poison.into_inner(), WaitTimeoutResult(timed_out))))
-                }
+                Err(poison) => Err(PoisonError::new((poison.into_inner(), WaitTimeoutResult(timed_out)))),
             };
         }
         let mutex = guard.mutex;
@@ -624,10 +583,7 @@ impl Condvar {
             Ok((inner, out)) => Ok((mutex.guard(inner, false), WaitTimeoutResult(out.timed_out()))),
             Err(poison) => {
                 let (inner, out) = poison.into_inner();
-                Err(PoisonError::new((
-                    mutex.guard(inner, false),
-                    WaitTimeoutResult(out.timed_out()),
-                )))
+                Err(PoisonError::new((mutex.guard(inner, false), WaitTimeoutResult(out.timed_out()))))
             }
         }
     }
@@ -647,15 +603,10 @@ impl Condvar {
             let inner = guard.take_for_wait();
             drop(guard);
             return match self.condvar.wait_timeout_while(inner, dur, condition) {
-                Ok((inner, out)) => {
-                    Ok((mutex.guard(inner, false), WaitTimeoutResult(out.timed_out())))
-                }
+                Ok((inner, out)) => Ok((mutex.guard(inner, false), WaitTimeoutResult(out.timed_out()))),
                 Err(poison) => {
                     let (inner, out) = poison.into_inner();
-                    Err(PoisonError::new((
-                        mutex.guard(inner, false),
-                        WaitTimeoutResult(out.timed_out()),
-                    )))
+                    Err(PoisonError::new((mutex.guard(inner, false), WaitTimeoutResult(out.timed_out()))))
                 }
             };
         }

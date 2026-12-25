@@ -23,8 +23,8 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_text::{Put, Writes};
 
-use super::{Caps, Counts, Coverage, Edit, Output, Position, edition_fix_box, fix_box_into};
 use super::text::Sink;
+use super::{Caps, Counts, Coverage, Edit, Output, Position, edition_fix_box, fix_box_into};
 use crate::{PatchRef, Severity, WitnessKind, WitnessStepRef};
 
 /// Which view a command prints its findings in (`--view person|agent|json`).
@@ -112,7 +112,10 @@ impl core::fmt::Display for PlainError {
                 write!(f, "blaze_report::frame::plain: a fix's edit starting at byte {start}: {source}")
             }
             PlainError::OverlappingEdits { first_start, first_end, second_start, second_end } => {
-                write!(f, "blaze_report::frame::plain: overlapping edits {first_start}..{first_end} and {second_start}..{second_end}")
+                write!(
+                    f,
+                    "blaze_report::frame::plain: overlapping edits {first_start}..{first_end} and {second_start}..{second_end}"
+                )
             }
         }
     }
@@ -180,8 +183,10 @@ fn check_edits<'a, I>(
         if let Some(first) = previous {
             if crate::witness::edits_overlap(first.start, first.end, edit.start, edit.end) {
                 return Err(PlainError::OverlappingEdits {
-                    first_start: first.start, first_end: first.end,
-                    second_start: edit.start, second_end: edit.end,
+                    first_start: first.start,
+                    first_end: first.end,
+                    second_start: edit.start,
+                    second_end: edit.end,
                 });
             }
         }
@@ -201,7 +206,8 @@ fn check_edits<'a, I>(
 }
 
 impl<'a> PlainReport<'a> {
-    fn check_patches(&self, patches: &mut Vec<(usize, CheckedFix<'a>)>) -> Result<CheckedPlain<'a>, PlainError> using alloc: Alloc<'_> {
+    fn check_patches(&self, patches: &mut Vec<(usize, CheckedFix<'a>)>) -> Result<CheckedPlain<'a>, PlainError>
+    using alloc: Alloc<'_> {
         let mut order = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
         if let Some((edit, reason)) = self.plain.fix {
             order.push((None, edit, reason));
@@ -212,10 +218,8 @@ impl<'a> PlainReport<'a> {
         }
         // Insertions sort before replacements sharing their start.
         order.sort_unstable_by_key(|(_, edit, _)| (edit.start, edit.end));
-        let checked = check_edits(&self.plain, order.iter().copied(), |i, edit| {
-            with alloc = alloc {
-                patches.push((i, edit));
-            }
+        let checked = check_edits(&self.plain, order.iter().copied(), |i, edit| with alloc = alloc {
+            patches.push((i, edit));
         })?;
         patches.sort_unstable_by_key(|(i, _)| *i);
         Ok(checked)
@@ -391,7 +395,14 @@ fn json_fields(out: &mut impl Put, plain: &Plain<'_>, checked: CheckedPlain<'_>)
     out.json_str(plain.path);
     match checked.location {
         Some(((line, col), (end_line, end_col))) => {
-            out.str(",\"line\":").int(line).str(",\"col\":").int(col).str(",\"end_line\":").int(end_line).str(",\"end_col\":").int(end_col);
+            out.str(",\"line\":")
+                .int(line)
+                .str(",\"col\":")
+                .int(col)
+                .str(",\"end_line\":")
+                .int(end_line)
+                .str(",\"end_col\":")
+                .int(end_col);
         }
         None => {
             out.str(",\"line\":null,\"col\":null,\"end_line\":null,\"end_col\":null");
@@ -433,7 +444,14 @@ fn json_fields(out: &mut impl Put, plain: &Plain<'_>, checked: CheckedPlain<'_>)
 
 fn json_edit(out: &mut impl Put, fix: CheckedFix<'_>) {
     let CheckedFix { edit, reason, old, start: (sl, sc), end: (el, ec) } = fix;
-    out.str("{\"start_line\":").int(sl).str(",\"start_col\":").int(sc).str(",\"end_line\":").int(el).str(",\"end_col\":").int(ec);
+    out.str("{\"start_line\":")
+        .int(sl)
+        .str(",\"start_col\":")
+        .int(sc)
+        .str(",\"end_line\":")
+        .int(el)
+        .str(",\"end_col\":")
+        .int(ec);
     out.str(",\"replace\":");
     out.json_str(old);
     out.str(",\"with\":");

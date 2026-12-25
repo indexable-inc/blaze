@@ -107,11 +107,8 @@ impl SyntaxTreeBuilder {
     }
 
     fn finish_as<T>(self) -> Parse<T> {
-        let (tree, errors) = self.finish_raw(
-            parser::Edition::CURRENT,
-            parser::Extensions::NONE,
-            parser::VerificationEnabled::Disabled,
-        );
+        let (tree, errors) =
+            self.finish_raw(parser::Edition::CURRENT, parser::Extensions::NONE, parser::VerificationEnabled::Disabled);
         let tree = Tree(Arc::new(tree)); // alloc: the tree's one shared box, once per parse
         Parse::new(tree, errors)
     }

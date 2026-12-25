@@ -10,16 +10,8 @@ use crate::{Arc, Bytes, String, Text, ascii_prefix, check, text_of};
 #[test]
 fn the_check_matches_core() {
     const PIECES: [&[u8]; 10] = [
-        b"a",
-        b"fn x() {}\n",
-        b"\xc3\xa9",
-        b"\xe2\x82\xac",
-        b"\xf0\x9f\xa6\x80",
-        b"\x80",
-        b"\xc3",
-        b"\xff",
-        b"\xc0\x80",
-        b"\xed\xa0\x80",
+        b"a", b"fn x() {}\n", b"\xc3\xa9", b"\xe2\x82\xac", b"\xf0\x9f\xa6\x80", b"\x80", b"\xc3", b"\xff",
+        b"\xc0\x80", b"\xed\xa0\x80",
     ];
     const MAX_INITIAL: usize = 299;
     const MAX_INSERTIONS: usize = 3;
@@ -219,10 +211,7 @@ fn kept_bytes_hold_what_was_written_and_a_failed_write_frees_its_block() {
         Ok::<(), ()>(())
     })
     .expect("the write succeeds");
-    assert!(
-        written.iter().enumerate().all(|(at, &byte)| byte == at.to_le_bytes()[0]),
-        "the bytes as written"
-    );
+    assert!(written.iter().enumerate().all(|(at, &byte)| byte == at.to_le_bytes()[0]), "the bytes as written");
     assert!(written.shared().is_none(), "not a global-heap `Arc<[u8]>`");
     assert!(live() >= before + 5000, "counted to the tag");
     let failed = Bytes::kept(Tag::Vfs, 4000, |_| Err("short read"));

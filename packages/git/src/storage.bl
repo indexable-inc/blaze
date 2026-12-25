@@ -193,7 +193,7 @@ pub trait ObjectStore<'a> {
 
     /// Reads object `oid` into `out` (cleared first). Returns `Ok(None)` if absent.
     fn read_object_into(&self, oid: &Oid, out: &mut CapVec<u8>) -> Result<Option<ObjectKind>, GitError>
-        using alloc: Alloc<'a>;
+    using alloc: Alloc<'a>;
 
     /// Returns the raw (uncompressed) byte length of `oid` without necessarily reading or
     /// decompressing its payload. Stores like `.bgit` `BGIX` answer in O(log N) with zero
@@ -244,7 +244,7 @@ pub trait RefStore<'a> {
     fn resolve_ref(&self, name: &str) -> Result<Option<Oid>, GitError>;
     /// Replace the output with the matching references in name order.
     fn list_refs_into(&self, prefix: &str, out: &mut CapVec<RefEntry<'a>>) -> Result<(), GitError>
-        using alloc: Alloc<'a>;
+    using alloc: Alloc<'a>;
     fn apply_ref_updates(
         &mut self,
         updates: &[RefUpdate<'_>],
@@ -289,15 +289,15 @@ pub fn encode_tree<'a>(
 ) -> Result<(), GitError> {
     out.clear();
     with alloc = alloc {
-        write_tree(entries, crate::valid_git_entry, |bytes| out.try_extend_from_slice(bytes)
-            .map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why)))?;
+        write_tree(entries, crate::valid_git_entry, |bytes| {
+            out.try_extend_from_slice(bytes).map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why))
+        })?;
     }
     Ok(())
 }
 
 pub fn encode_tree_into(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) -> Result<(), GitError>
-    using alloc: Alloc<'_>
-{
+using alloc: Alloc<'_> {
     out.clear();
     write_tree(entries, crate::valid_git_entry, |bytes| {
         with alloc = alloc { out.try_extend_from_slice(bytes) }
@@ -307,8 +307,7 @@ pub fn encode_tree_into(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) ->
 
 /// Encode an object without imposing the checkout host's path restrictions.
 pub fn encode_raw_tree(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) -> Result<(), GitError>
-    using alloc: Alloc<'_>
-{
+using alloc: Alloc<'_> {
     out.clear();
     write_tree(entries, crate::object_entry, |bytes| {
         with alloc = alloc { out.try_extend_from_slice(bytes) }
@@ -316,20 +315,21 @@ pub fn encode_raw_tree(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) -> 
     })
 }
 
-fn write_tree(entries: &[TreeBuildEntry<'_>], valid: impl Fn(&[u8], u32) -> bool, mut write: impl FnMut(&[u8]) -> Result<(), GitError>) -> Result<(), GitError>
-    using alloc: Alloc<'_>
-{
+fn write_tree(
+    entries: &[TreeBuildEntry<'_>],
+    valid: impl Fn(&[u8], u32) -> bool,
+    mut write: impl FnMut(&[u8]) -> Result<(), GitError>,
+) -> Result<(), GitError> using alloc: Alloc<'_> {
     if entries.len() > crate::index32(crate::Limits::SHIPPED.most_worktree_entries) {
         return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::BudgetExceeded });
     }
     let mut order = Scratch::new();
     order.try_reserve(entries.len()).map_err(|why| GitError::allocation(GitFile::Worktree, 0, why))?;
     let mut remaining = crate::slab::MAX_OBJECT_BYTES;
-    let bad = |i: usize| GitError {
-        file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::Malformed,
-    };
+    let bad = |i: usize| GitError { file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::Malformed };
     for (i, entry) in entries.iter().enumerate() {
-        if !valid(entry.name, entry.mode) || entry.oid == ZERO_OID
+        if !valid(entry.name, entry.mode)
+            || entry.oid == ZERO_OID
             || !matches!(entry.mode, 0o040000 | 0o100644 | 0o100755 | 0o120000 | 0o160000)
         {
             return Err(bad(i));
@@ -337,7 +337,9 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], valid: impl Fn(&[u8], u32) -> bool
         // Six mode digits (five for directories), space, name, NUL, raw OID.
         let overhead = if entry.mode == 0o040000 { 27 } else { 28 };
         remaining = remaining.checked_sub(overhead).and_then(|n| n.checked_sub(entry.name.len())).ok_or(GitError {
-            file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::BudgetExceeded,
+            file: GitFile::Worktree,
+            at: crate::offset(i),
+            kind: ErrorKind::BudgetExceeded,
         })?;
         order.push((i, entry));
     }
@@ -353,7 +355,8 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], valid: impl Fn(&[u8], u32) -> bool
     }
     blaze_sort::sort_stable_by_in(alloc, &mut order, |&(_, ea), &(_, eb)| {
         git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000).is_lt()
-    }).map_err(allocation)?;
+    })
+    .map_err(allocation)?;
     for &(idx, e) in order.iter() {
         write(match e.mode {
             0o040000 => b"40000",
@@ -403,10 +406,8 @@ pub fn encode_commit_into(
     out: &mut CapVec<u8>,
 ) using alloc: Alloc<'_> {
     out.clear();
-    write_commit(tree, parents, author, committer, message, |bytes| {
-        with alloc = alloc {
-            out.extend_from_slice(bytes);
-        }
+    write_commit(tree, parents, author, committer, message, |bytes| with alloc = alloc {
+        out.extend_from_slice(bytes);
     });
 }
 
@@ -516,7 +517,8 @@ pub(crate) fn parse_tag_body(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, Git
             });
         } else if let Some(rest) = line.strip_prefix(b"tag ") {
             // The tag header stores a suffix. Only a standalone ref named "@" is invalid.
-            if target_kind.is_none() || name.is_some()
+            if target_kind.is_none()
+                || name.is_some()
                 || (rest != b"@" && !core::str::from_utf8(rest).is_ok_and(ref_name_safe))
             {
                 return Err(bad(pos));
@@ -552,16 +554,15 @@ pub fn peel_tag<'a, S: ObjectStore<'a> + ?Sized>(
         for depth in 0..=max_depth {
             let Some(kind) = read_verified(store, &cur, &mut buf)? else {
                 if expected.is_some() {
-                    return Err(GitError {
-                        file: GitFile::TagObject(oid), at: 0, kind: ErrorKind::ObjectMissing(cur),
-                    });
+                    return Err(GitError { file: GitFile::TagObject(oid), at: 0, kind: ErrorKind::ObjectMissing(cur) });
                 }
                 return Ok(None);
             };
             if let Some(want) = expected {
                 if kind != want {
                     return Err(GitError {
-                        file: GitFile::TagObject(oid), at: 0,
+                        file: GitFile::TagObject(oid),
+                        at: 0,
                         kind: ErrorKind::WrongObjectKind { want, got: kind },
                     });
                 }
@@ -577,7 +578,8 @@ pub fn peel_tag<'a, S: ObjectStore<'a> + ?Sized>(
             expected = Some(tag.target_kind);
         }
         Err(GitError {
-            file: GitFile::TagObject(cur), at: 0,
+            file: GitFile::TagObject(cur),
+            at: 0,
             kind: ErrorKind::DepthExceeded { most: u16::from(max_depth) },
         })
     }
@@ -629,11 +631,7 @@ impl<'a> MemStore<'a> {
     /// Resolves a ref name (including `"HEAD"`) following up to 16 symbolic hops.
     fn resolve_internal(&self, start: &str) -> Result<Option<Oid>, GitError> {
         resolve_symbolic(start, GitFile::Ref, |current| {
-            let target = if current == "HEAD" {
-                self.head.as_ref()
-            } else {
-                self.refs.0.get(current)
-            };
+            let target = if current == "HEAD" { self.head.as_ref() } else { self.refs.0.get(current) };
             Ok(target.map(|target| match target {
                 RefTarget::Direct(oid) => BorrowedRefTarget::Direct(*oid),
                 RefTarget::Symbolic(next) => BorrowedRefTarget::Symbolic(next.as_str()),
@@ -648,14 +646,12 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
     }
 
     fn read_object_into(&self, oid: &Oid, out: &mut CapVec<u8>) -> Result<Option<ObjectKind>, GitError>
-        using alloc: Alloc<'a>
-    {
+    using alloc: Alloc<'a> {
         out.clear();
         let Some(obj) = self.objects.0.get(oid) else {
             return Ok(None);
         };
-        out.try_extend_from_slice(&obj.body.0)
-            .map_err(|why| GitError::allocation(GitFile::LooseObject(*oid), 0, why))?;
+        out.try_extend_from_slice(&obj.body.0).map_err(|why| GitError::allocation(GitFile::LooseObject(*oid), 0, why))?;
         Ok(Some(obj.kind))
     }
 
@@ -670,17 +666,17 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
         let oid = oid_of(kind, body);
         if let Some(existing) = self.objects.0.get(&oid) {
             if existing.kind != kind || existing.body.0.as_slice() != body {
-                return Err(GitError {
-                    file: GitFile::LooseObject(oid), at: 0, kind: ErrorKind::ChecksumMismatch,
-                });
+                return Err(GitError { file: GitFile::LooseObject(oid), at: 0, kind: ErrorKind::ChecksumMismatch });
             }
             return Ok(oid);
         }
         with alloc = self.objects.1 {
-            let bytes = CapVec::try_from_slice(body)
-                .map_err(|why| GitError::allocation(GitFile::LooseObject(oid), 0, why))?;
+            let bytes =
+                CapVec::try_from_slice(body).map_err(|why| GitError::allocation(GitFile::LooseObject(oid), 0, why))?;
             let body = guard(bytes, alloc);
-            self.objects.0.try_insert(oid, StoredObject { kind, body })
+            self.objects
+                .0
+                .try_insert(oid, StoredObject { kind, body })
                 .map_err(|err| GitError::allocation(GitFile::LooseObject(oid), 0, err.why))?;
         }
         Ok(oid)
@@ -688,14 +684,13 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
 
     fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a> {
         let start = out.len();
-        out.try_reserve(self.objects.0.len())
-            .map_err(|why| GitError::allocation(GitFile::SlabIndex, start, why))?;
+        out.try_reserve(self.objects.0.len()).map_err(|why| GitError::allocation(GitFile::SlabIndex, start, why))?;
         for oid in self.objects.0.keys() {
             out.push(*oid);
         }
-        out.get_mut(start..).ok_or(GitError {
-            file: GitFile::SlabIndex, at: crate::offset(start), kind: ErrorKind::Malformed,
-        })?.sort_unstable();
+        out.get_mut(start..)
+            .ok_or(GitError { file: GitFile::SlabIndex, at: crate::offset(start), kind: ErrorKind::Malformed })?
+            .sort_unstable();
         Ok(())
     }
 }
@@ -728,8 +723,7 @@ impl<'a> RefStore<'a> for MemStore<'a> {
     }
 
     fn list_refs_into(&self, prefix: &str, out: &mut CapVec<RefEntry<'a>>) -> Result<(), GitError>
-        using alloc: Alloc<'a>
-    {
+    using alloc: Alloc<'a> {
         out.clear();
         for (name, target) in self.refs.0.iter() {
             if name.as_str().starts_with(prefix) {
@@ -783,11 +777,7 @@ impl<'a> MemStore<'a> {
             }
             let actual = self.resolve_internal(u.name.as_str())?;
             if let Some(expected) = u.old {
-                let matches = if expected == ZERO_OID {
-                    actual.is_none()
-                } else {
-                    actual == Some(expected)
-                };
+                let matches = if expected == ZERO_OID { actual.is_none() } else { actual == Some(expected) };
                 if !matches {
                     statuses.push(RefUpdateStatus::CasMismatch { expected, actual });
                     all_ok = false;

@@ -35,17 +35,22 @@
 //! through a coinductive trait, even when the derivation shares nested steps.
 
 use blaze_int::{Int, idx, len32};
-use blaze_own::cap::Vec as CapVec;
 use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
 use blaze_solve::SolveError;
 use blaze_solve::assembly::Clause;
 use blaze_solve::canon::Decode;
 use blaze_solve::error::{Limit, Malformed, Met, Stop};
-use blaze_solve::term::CONST_SLOT;
-use blaze_solve::facts::{AdtFlags, Ask, Facts, ImplFlags, ImplHeader, ImplPolarity, Log, Portable, Question, Read, TraitFlags};
+use blaze_solve::facts::{
+    AdtFlags, Ask, Facts, ImplFlags, ImplHeader, ImplPolarity, Log, Portable, Question, Read, TraitFlags,
+};
 use blaze_solve::fold::{self, Inst, Scratch};
 use blaze_solve::object_shape::{shape_of_ty, shape_with_principal};
-use blaze_solve::term::{AliasKind, Children, Def, Lang, List, Mutbl, Polarity, Pred, Rigid, Shape, Ty, TyKind, UintTy, Var, VarKind, children, is_region};
+use blaze_solve::term::CONST_SLOT;
+use blaze_solve::term::{
+    AliasKind, Children, Def, Lang, List, Mutbl, Polarity, Pred, Rigid, Shape, Ty, TyKind, UintTy, Var, VarKind,
+    children, is_region,
+};
 use blaze_solve::tys::Tys;
 
 use crate::derivation::{Builtin, RowEncoder, Step, StepId, View};
@@ -245,7 +250,6 @@ pub enum RowRule {
     AliasBound(u32),
 }
 
-
 impl<'a> Checker<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Checker<'a> {
         Checker {
@@ -272,7 +276,13 @@ impl<'a> Checker<'a> {
     /// `Env` step's index names; the certificate is keyed by it). The goals are decoded into
     /// `tys`; a caller that wants the arena back takes a snapshot first. Every fact is read
     /// through the solver's recorder, so the check's reads are recorded as the solver's are.
-    pub fn check<'d, T: Tys, F: Facts>(&mut self, view: View<'d>, tys: &mut T, facts: &F, env: &[Clause]) -> Result<Checked<'d, 'a>, CheckError> {
+    pub fn check<'d, T: Tys, F: Facts>(
+        &mut self,
+        view: View<'d>,
+        tys: &mut T,
+        facts: &F,
+        env: &[Clause],
+    ) -> Result<Checked<'d, 'a>, CheckError> {
         let ask = Ask::new(facts);
         let mut reads = FactReads::new(self.alloc);
         let mut cost = Cost::default();
@@ -343,7 +353,9 @@ impl<'a> Checker<'a> {
         if matches!(rule, RowRule::Builtin(_) | RowRule::Object(_) | RowRule::Auto | RowRule::Normalize(_)) {
             if !(with alloc = self.alloc {
                 same_pred(tys, goal, goal, self.work.pairs.get_mut(), cost)
-            }).map_err(solve(step))? {
+            })
+            .map_err(solve(step))?
+            {
                 return Err(CheckError::GoalWords { step });
             }
         }
@@ -352,32 +364,47 @@ impl<'a> Checker<'a> {
             for &arg in self.terms.iter() {
                 if !(with alloc = self.alloc {
                     same(tys, arg, arg, self.work.pairs.get_mut(), cost)
-                }).map_err(solve(step))? {
+                })
+                .map_err(solve(step))?
+                {
                     return Err(CheckError::GoalWords { step });
                 }
             }
         }
         match rule {
             RowRule::Impl(impl_) => {
-                let Pred::Trait { trait_, args: gargs, polarity } = goal else { return Err(CheckError::NotTrait { step }) };
+                let Pred::Trait { trait_, args: gargs, polarity } = goal else {
+                    return Err(CheckError::NotTrait { step })
+                };
                 let h = ask.impl_header(reads, impl_).map_err(|s| stop(step, s))?;
                 cost.headers += 1;
                 check_impl_header(step, impl_, trait_, h)?;
-                if !matches!((h.polarity, polarity), (ImplPolarity::Positive, Polarity::Positive) | (ImplPolarity::Negative, Polarity::Negative)) {
+                if !matches!(
+                    (h.polarity, polarity),
+                    (ImplPolarity::Positive, Polarity::Positive) | (ImplPolarity::Negative, Polarity::Negative)
+                ) {
                     return Err(CheckError::Polarity { step, impl_ });
                 }
                 if len32(self.terms.len()) != Ok(h.generics) {
                     return Err(CheckError::ArgCount { step, want: h.generics, have: self.terms.len() });
                 }
                 let w = &mut self.work;
-                let header = with alloc = self.alloc { import_list(tys, &mut w.scratch, h.portable, h.args, self.terms.as_slice(), w.list.get_mut()) }.map_err(solve(step))?;
+                let header = with alloc = self.alloc {
+                    import_list(tys, &mut w.scratch, h.portable, h.args, self.terms.as_slice(), w.list.get_mut())
+                }
+                .map_err(solve(step))?;
                 if !(with alloc = self.alloc {
                     same_list(tys, header, gargs, w.pairs.get_mut(), cost)
-                }).map_err(solve(step))? {
+                })
+                .map_err(solve(step))?
+                {
                     return Err(CheckError::HeaderMismatch { step, impl_ });
                 }
                 for &p in h.where_clauses {
-                    let p = with alloc = self.alloc { import_pred(tys, &mut w.scratch, h.portable, p, self.terms.as_slice(), w.list.get_mut()) }.map_err(solve(step))?;
+                    let p = with alloc = self.alloc {
+                        import_pred(tys, &mut w.scratch, h.portable, p, self.terms.as_slice(), w.list.get_mut())
+                    }
+                    .map_err(solve(step))?;
                     with alloc = self.alloc {
                         self.expected.get_mut().push(p);
                     }
@@ -385,13 +412,17 @@ impl<'a> Checker<'a> {
             }
             RowRule::Normalize(impl_) => self.by_normalize(tys, ask, reads, step, goal, impl_, cost)?,
             RowRule::Env(clause) => {
-                let Some(c) = env.get(idx(clause)) else { return Err(CheckError::EnvIndex { step, index: clause, len: env.len() }) };
+                let Some(c) = env.get(idx(clause)) else {
+                    return Err(CheckError::EnvIndex { step, index: clause, len: env.len() })
+                };
                 if c.bound != 0 {
                     return Err(CheckError::HigherRanked { step });
                 }
                 if !(with alloc = self.alloc {
                     same_pred(tys, c.pred, goal, self.work.pairs.get_mut(), cost)
-                }).map_err(solve(step))? {
+                })
+                .map_err(solve(step))?
+                {
                     return Err(CheckError::EnvMismatch { step, index: clause });
                 }
             }
@@ -431,7 +462,13 @@ impl<'a> Checker<'a> {
         self.decode.run(tys, self.words.as_slice()).map_err(|error| CheckError::Goal { step, error })
     }
 
-    fn decode_goal<T: Tys>(&mut self, tys: &mut T, view: View<'_>, step: StepId, cost: &mut Cost) -> Result<Pred, CheckError> {
+    fn decode_goal<T: Tys>(
+        &mut self,
+        tys: &mut T,
+        view: View<'_>,
+        step: StepId,
+        cost: &mut Cost,
+    ) -> Result<Pred, CheckError> {
         let p = self.decode_words(tys, view.goal(step), step, cost)?;
         let goal = p.ok_or(CheckError::GoalWords { step })?;
         if self.decode.take_ty().is_some() {
@@ -448,7 +485,13 @@ impl<'a> Checker<'a> {
     }
 
     /// The row's argument terms into `self.terms`, in order.
-    fn decode_args<T: Tys>(&mut self, tys: &mut T, args: crate::derivation::Words<'_>, step: StepId, cost: &mut Cost) -> Result<(), CheckError> {
+    fn decode_args<T: Tys>(
+        &mut self,
+        tys: &mut T,
+        args: crate::derivation::Words<'_>,
+        step: StepId,
+        cost: &mut Cost,
+    ) -> Result<(), CheckError> {
         let p = self.decode_words(tys, args, step, cost)?;
         self.terms.get_mut().clear();
         while let Some(t) = self.decode.take_ty() {
@@ -479,12 +522,15 @@ impl<'a> Checker<'a> {
             let &got = self.goals.as_slice().get(idx(child.0)).ok_or(CheckError::NestedMismatch { step, clause })?;
             // Erasure is not transitive. A recursive assumption must match
             // exactly throughout its use, including shared intermediate rows.
-            let &recursive = self.cycle_marks.as_slice().get(idx(child.0)).ok_or(CheckError::NestedMismatch { step, clause })?;
+            let &recursive =
+                self.cycle_marks.as_slice().get(idx(child.0)).ok_or(CheckError::NestedMismatch { step, clause })?;
             mark |= recursive;
             let regions = if recursive == 0 { RegionEq::ErasedWildcard } else { RegionEq::Exact };
             if !(with alloc = self.alloc {
                 same_pred_with(tys, want, got, regions, self.work.pairs.get_mut(), cost)
-            }).map_err(solve(step))? {
+            })
+            .map_err(solve(step))?
+            {
                 return Err(CheckError::NestedMismatch { step, clause });
             }
         }
@@ -498,7 +544,12 @@ impl<'a> Checker<'a> {
     /// the projection-only graph, including other back-edges: a return path there
     /// is an unguarded cycle. A coinductive sibling in the interval proves nothing.
     fn reaches_back(
-        &mut self, view: View<'_>, target: StepId, back: StepId, projections_only: bool, fuel: &mut usize,
+        &mut self,
+        view: View<'_>,
+        target: StepId,
+        back: StepId,
+        projections_only: bool,
+        fuel: &mut usize,
     ) -> Result<bool, CheckError> {
         let bad = CheckError::InductiveCycle { step: back };
         // Two distinct nonzero stamps per row, bounded by 2 * MAX_ROWS.
@@ -515,9 +566,9 @@ impl<'a> Checker<'a> {
                 None
             };
             for child in view.nested(here).chain(jump) {
-                *fuel = (*fuel).checked_sub(1).ok_or(CheckError::Solve {
-                    step: back, error: SolveError::Limit(Limit::Walk),
-                })?;
+                *fuel = (*fuel)
+                    .checked_sub(1)
+                    .ok_or(CheckError::Solve { step: back, error: SolveError::Limit(Limit::Walk) })?;
                 if child == back {
                     return Ok(true);
                 }
@@ -565,7 +616,9 @@ impl<'a> Checker<'a> {
             let &t = self.goals.as_slice().get(idx(target.0)).ok_or(bad)?;
             if !(with alloc = self.alloc {
                 same_pred_with(tys, g, t, RegionEq::Exact, self.work.pairs.get_mut(), cost)
-            }).map_err(solve(step))? {
+            })
+            .map_err(solve(step))?
+            {
                 return Err(CheckError::BackEdgeGoal { step, target });
             }
             let (lo, hi) = (idx(row) + 1, idx(target.0) + 1);
@@ -593,10 +646,19 @@ impl<'a> Checker<'a> {
     ) -> Result<(), CheckError> {
         let (alias, term) = match goal {
             Pred::Projection { alias, term } | Pred::NormalizesTo { alias, term } => (alias, term),
-            Pred::Trait { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
-            | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
-            | Pred::DynCompatible(_) | Pred::HostEffect { .. } | Pred::ConstHolds { .. }
-            | Pred::ForFields { .. } | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => {
+            Pred::Trait { .. }
+            | Pred::TypeOutlives { .. }
+            | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_)
+            | Pred::ConstEvaluatable(_)
+            | Pred::Subtype { .. }
+            | Pred::Coerce { .. }
+            | Pred::DynCompatible(_)
+            | Pred::HostEffect { .. }
+            | Pred::ConstHolds { .. }
+            | Pred::ForFields { .. }
+            | Pred::ConstArgHasType { .. }
+            | Pred::Eq { .. } => {
                 return Err(CheckError::NotProjection { step });
             }
         };
@@ -618,7 +680,10 @@ impl<'a> Checker<'a> {
             return Err(CheckError::Assoc { step, item });
         }
         let w = &mut self.work;
-        let header = with alloc = self.alloc { import_list(tys, &mut w.scratch, h.portable, h.args, self.terms.as_slice(), w.list.get_mut()) }.map_err(solve(step))?;
+        let header = with alloc = self.alloc {
+            import_list(tys, &mut w.scratch, h.portable, h.args, self.terms.as_slice(), w.list.get_mut())
+        }
+        .map_err(solve(step))?;
         if header.len != ad.parent_generics {
             return Err(CheckError::HeaderMismatch { step, impl_ });
         }
@@ -626,11 +691,15 @@ impl<'a> Checker<'a> {
             let (x, y) = (tys.list_get(header, i), tys.list_get(aargs, i));
             if !(with alloc = self.alloc {
                 same(tys, x, y, w.pairs.get_mut(), cost)
-            }).map_err(solve(step))? {
+            })
+            .map_err(solve(step))?
+            {
                 return Err(CheckError::HeaderMismatch { step, impl_ });
             }
         }
-        let Some(ia) = h.assoc.iter().find(|a| a.trait_item == item) else { return Err(CheckError::Assoc { step, item }) };
+        let Some(ia) = h.assoc.iter().find(|a| a.trait_item == item) else {
+            return Err(CheckError::Assoc { step, item })
+        };
         if ia.is_default || ia.own_generics != ad.own_generics {
             return Err(CheckError::Assoc { step, item });
         }
@@ -644,14 +713,21 @@ impl<'a> Checker<'a> {
                 w.cons.get_mut().push(tys.list_get(aargs, i));
             }
         }
-        let value = fold::import(tys, &mut w.scratch, h.portable, ia.value, Inst { args: w.cons.as_slice(), bound: &[] }).map_err(solve(step))?;
+        let value =
+            fold::import(tys, &mut w.scratch, h.portable, ia.value, Inst { args: w.cons.as_slice(), bound: &[] })
+                .map_err(solve(step))?;
         if !(with alloc = self.alloc {
             same(tys, value, term, w.pairs.get_mut(), cost)
-        }).map_err(solve(step))? {
+        })
+        .map_err(solve(step))?
+        {
             return Err(CheckError::Projection { step });
         }
         for &p in h.where_clauses {
-            let p = with alloc = self.alloc { import_pred(tys, &mut w.scratch, h.portable, p, self.terms.as_slice(), w.list.get_mut()) }.map_err(solve(step))?;
+            let p = with alloc = self.alloc {
+                import_pred(tys, &mut w.scratch, h.portable, p, self.terms.as_slice(), w.list.get_mut())
+            }
+            .map_err(solve(step))?;
             with alloc = self.alloc {
                 self.expected.get_mut().push(p);
             }
@@ -694,13 +770,18 @@ impl<'a> Checker<'a> {
             Builtin::Sized | Builtin::MetaSized => {
                 let meta = rule == Builtin::MetaSized;
                 let lang = if meta { Lang::MetaSized } else { Lang::Sized };
-                td.lang == Some(lang) && (with alloc = self.alloc {
-                    sizedness(tys, ask, reads, w, k, meta, cost)
-                }).map_err(|s| stop(step, s))?
+                td.lang == Some(lang)
+                    && (with alloc = self.alloc {
+                        sizedness(tys, ask, reads, w, k, meta, cost)
+                    })
+                    .map_err(|s| stop(step, s))?
             }
-            Builtin::CopyClone => matches!(td.lang, Some(Lang::Copy | Lang::Clone)) && (with alloc = self.alloc {
-                copy_clone(tys, k, w.cons.get_mut())
-            }),
+            Builtin::CopyClone => {
+                matches!(td.lang, Some(Lang::Copy | Lang::Clone))
+                    && (with alloc = self.alloc {
+                        copy_clone(tys, k, w.cons.get_mut())
+                    })
+            }
             Builtin::Tuple => td.lang == Some(Lang::Tuple) && matches!(k, TyKind::Tuple(_)),
             Builtin::FnPtr => td.lang == Some(Lang::FnPtrTrait) && matches!(k, TyKind::FnPtr(..)),
             Builtin::PointeeSized => td.lang == Some(Lang::PointeeSized),
@@ -735,7 +816,8 @@ impl<'a> Checker<'a> {
         // Opaques use their own bounds instead of the rigid type's impl exclusion.
         if !matches!(k, TyKind::Alias(_, AliasKind::Opaque, ..)) {
             let shape = shape_of_ty(tys, self_ty).ok_or(refuse)?;
-            if matches!(shape, Shape::AnyInt | Shape::AnyFloat | Shape::Blanket | Shape::Dynamic(_) | Shape::Foreign(_)) {
+            if matches!(shape, Shape::AnyInt | Shape::AnyFloat | Shape::Blanket | Shape::Dynamic(_) | Shape::Foreign(_))
+            {
                 return Err(refuse);
             }
             let base = if let TyKind::Pat(b, _) = k { shape_of_ty(tys, b) } else { None };
@@ -757,7 +839,9 @@ impl<'a> Checker<'a> {
         };
         if !(with alloc = self.alloc {
             auto_constituents(tys, ask, reads, &mut self.work, k, trait_, td.lang, cost)
-        }).map_err(|s| stop(step, s))? {
+        })
+        .map_err(|s| stop(step, s))?
+        {
             return Err(refuse);
         }
         self.constituent_goals(tys, step, constituent)
@@ -781,7 +865,8 @@ impl<'a> Checker<'a> {
             let ad = ask.assoc(reads, item).map_err(|s| stop(step, s))?;
             let Some(trait_) = ad.trait_ else { return Err(CheckError::Assoc { step, item }) };
             let parent = args.len.checked_sub(ad.own_generics).ok_or(refuse)?;
-            if ad.kind != blaze_solve::facts::AssocKind::Type || ad.parent_generics == 0 || parent < ad.parent_generics {
+            if ad.kind != blaze_solve::facts::AssocKind::Type || ad.parent_generics == 0 || parent < ad.parent_generics
+            {
                 return Err(refuse);
             }
             let self_ty = tys.shallow_resolve(tys.list_get(args, 0));
@@ -809,21 +894,30 @@ impl<'a> Checker<'a> {
                 }
                 let matches = with alloc = self.alloc {
                     object_args(tys, args, slots, 0, None, w.pairs.get_mut(), cost)
-                }.map_err(solve(step))?.is_some();
-                if matches && !(with alloc = self.alloc {
-                    same_with(tys, output, value, RegionEq::Exact, w.pairs.get_mut(), cost)
-                }).map_err(solve(step))? {
+                }
+                .map_err(solve(step))?
+                .is_some();
+                if matches
+                    && !(with alloc = self.alloc {
+                        same_with(tys, output, value, RegionEq::Exact, w.pairs.get_mut(), cost)
+                    })
+                    .map_err(solve(step))?
+                {
                     return Err(bad);
                 }
             }
             let start = with alloc = self.alloc {
                 object_args(tys, args, binding, 0, None, w.pairs.get_mut(), cost)
-            }.map_err(solve(step))?.ok_or(bad)?;
+            }
+            .map_err(solve(step))?
+            .ok_or(bad)?;
             let extra = parent - ad.parent_generics;
             let principal = tys.kind(tys.list_get(preds, 0));
             if extra != 0 {
                 let TyKind::ExTrait(pd, slots) = principal else { return Err(bad) };
-                if pd != trait_ || slots.len != parent - 1 || lifetime_prefix(tys, slots) != extra
+                if pd != trait_
+                    || slots.len != parent - 1
+                    || lifetime_prefix(tys, slots) != extra
                     || !(1..=extra).all(|i| is_region(tys.kind(tys.list_get(args, i))))
                 {
                     return Err(bad);
@@ -838,7 +932,9 @@ impl<'a> Checker<'a> {
                     for i in 0..n {
                         if !(with alloc = self.alloc {
                             same(tys, tys.list_get(slots, i), tys.list_get(binding, i), w.pairs.get_mut(), cost)
-                        }).map_err(solve(step))? {
+                        })
+                        .map_err(solve(step))?
+                        {
                             return Err(bad);
                         }
                     }
@@ -909,7 +1005,10 @@ impl<'a> Checker<'a> {
             // `step_object`: the trait's supertraits, then its non-generic associated types' bounds,
             // over the assumption's arguments.
             for &p in td.supertraits {
-                let p = with alloc = self.alloc { import_pred(tys, &mut w.scratch, td.portable, p, w.list.as_slice(), w.cons.get_mut()) }.map_err(solve(step))?;
+                let p = with alloc = self.alloc {
+                    import_pred(tys, &mut w.scratch, td.portable, p, w.list.as_slice(), w.cons.get_mut())
+                }
+                .map_err(solve(step))?;
                 with alloc = self.alloc {
                     self.expected.get_mut().push(p);
                 }
@@ -920,9 +1019,14 @@ impl<'a> Checker<'a> {
                 }
                 let s = idx(at.bounds_start);
                 let e = idx(at.bounds_start.checked_add(at.bounds_len).ok_or(refuse)?);
-                let Some(bs) = td.item_bounds.get(s..e) else { return Err(CheckError::Solve { step, error: SolveError::Malformed(bad_pred()) }) };
+                let Some(bs) = td.item_bounds.get(s..e) else {
+                    return Err(CheckError::Solve { step, error: SolveError::Malformed(bad_pred()) })
+                };
                 for &p in bs {
-                    let p = with alloc = self.alloc { import_pred(tys, &mut w.scratch, td.portable, p, w.list.as_slice(), w.cons.get_mut()) }.map_err(solve(step))?;
+                    let p = with alloc = self.alloc {
+                        import_pred(tys, &mut w.scratch, td.portable, p, w.list.as_slice(), w.cons.get_mut())
+                    }
+                    .map_err(solve(step))?;
                     with alloc = self.alloc {
                         self.expected.get_mut().push(p);
                     }
@@ -939,9 +1043,12 @@ impl<'a> Checker<'a> {
                             if !is_region(tys.kind(slot)) {
                                 break;
                             }
-                            if i >= args.len || !(with alloc = self.alloc {
-                                same(tys, slot, tys.list_get(args, i), w.pairs.get_mut(), cost)
-                            }).map_err(solve(step))? {
+                            if i >= args.len
+                                || !(with alloc = self.alloc {
+                                    same(tys, slot, tys.list_get(args, i), w.pairs.get_mut(), cost)
+                                })
+                                .map_err(solve(step))?
+                            {
                                 return Err(CheckError::ObjectProjections { step });
                             }
                         }
@@ -963,7 +1070,9 @@ impl<'a> Checker<'a> {
                 for (&a, &b) in first.iter().zip(next) {
                     if !(with alloc = self.alloc {
                         same_pred_with(tys, a, b, RegionEq::Exact, w.pairs.get_mut(), cost)
-                    }).map_err(solve(step))? {
+                    })
+                    .map_err(solve(step))?
+                    {
                         return Err(refuse);
                     }
                 }
@@ -1004,7 +1113,10 @@ impl<'a> Checker<'a> {
                 let Some(&p) = td.item_bounds.get(idx(offset)) else { return Err(refuse) };
                 with alloc = self.alloc { list_into(tys, aargs, w.list.get_mut()) };
                 cost.headers += 1;
-                with alloc = self.alloc { import_pred(tys, &mut w.scratch, td.portable, p, w.list.as_slice(), w.cons.get_mut()) }.map_err(solve(step))?
+                with alloc = self.alloc {
+                    import_pred(tys, &mut w.scratch, td.portable, p, w.list.as_slice(), w.cons.get_mut())
+                }
+                .map_err(solve(step))?
             }
             (_, AliasKind::Opaque) => {
                 let op = ask.opaque(reads, def).map_err(|s| stop(step, s))?;
@@ -1015,14 +1127,20 @@ impl<'a> Checker<'a> {
                 let Some(&p) = op.bounds.get(idx(bound)) else { return Err(refuse) };
                 with alloc = self.alloc { list_into(tys, args, w.list.get_mut()) };
                 cost.headers += 1;
-                with alloc = self.alloc { import_pred(tys, &mut w.scratch, op.portable, p, w.list.as_slice(), w.cons.get_mut()) }.map_err(solve(step))?
+                with alloc = self.alloc {
+                    import_pred(tys, &mut w.scratch, op.portable, p, w.list.as_slice(), w.cons.get_mut())
+                }
+                .map_err(solve(step))?
             }
-            (Rigid::No, AliasKind::Projection)
-            | (_, AliasKind::Inherent | AliasKind::Free | AliasKind::Const) => return Err(refuse),
+            (Rigid::No, AliasKind::Projection) | (_, AliasKind::Inherent | AliasKind::Free | AliasKind::Const) => {
+                return Err(refuse)
+            }
         };
         if !(with alloc = self.alloc {
             same_pred(tys, want, goal, w.pairs.get_mut(), cost)
-        }).map_err(solve(step))? {
+        })
+        .map_err(solve(step))?
+        {
             return Err(refuse);
         }
         Ok(())
@@ -1030,16 +1148,39 @@ impl<'a> Checker<'a> {
 }
 
 fn unary_lang(lang: Option<Lang>) -> bool {
-    matches!(lang, Some(
-        Lang::Sized | Lang::MetaSized | Lang::PointeeSized | Lang::Copy | Lang::Clone
-        | Lang::Send | Lang::Sync | Lang::Unpin | Lang::Tuple | Lang::FnPtrTrait
-        | Lang::Pointee | Lang::DiscriminantKind | Lang::Destruct | Lang::Future
-        | Lang::Enum | Lang::UnitEnum | Lang::Eq | Lang::Hash | Lang::Debug
-    ))
+    matches!(
+        lang,
+        Some(
+            Lang::Sized
+                | Lang::MetaSized
+                | Lang::PointeeSized
+                | Lang::Copy
+                | Lang::Clone
+                | Lang::Send
+                | Lang::Sync
+                | Lang::Unpin
+                | Lang::Tuple
+                | Lang::FnPtrTrait
+                | Lang::Pointee
+                | Lang::DiscriminantKind
+                | Lang::Destruct
+                | Lang::Future
+                | Lang::Enum
+                | Lang::UnitEnum
+                | Lang::Eq
+                | Lang::Hash
+                | Lang::Debug
+        )
+    )
 }
 
 fn object_predicates<T: Tys, F: Facts>(
-    tys: &T, ask: &Ask<'_, F>, reads: &mut FactReads<'_>, step: StepId, self_ty: Ty, bound: u32,
+    tys: &T,
+    ask: &Ask<'_, F>,
+    reads: &mut FactReads<'_>,
+    step: StepId,
+    self_ty: Ty,
+    bound: u32,
     cost: &mut Cost,
 ) -> Result<List, CheckError> {
     let refuse = CheckError::ObjectBound { step, index: bound };
@@ -1053,7 +1194,9 @@ fn object_predicates<T: Tys, F: Facts>(
             let td = ask.trait_def(reads, d).map_err(|s| stop(step, s))?;
             cost.headers += 1;
             let n = lifetime_prefix(tys, l);
-            if i != 0 || !td.flags.has(TraitFlags::DYN_COMPATIBLE) || td.flags.has(TraitFlags::DYN_UNDECIDED)
+            if i != 0
+                || !td.flags.has(TraitFlags::DYN_COMPATIBLE)
+                || td.flags.has(TraitFlags::DYN_UNDECIDED)
                 || td.generics.checked_sub(1) != Some(l.len - n)
                 || (n..l.len).any(|j| is_region(tys.kind(tys.list_get(l, j))))
             {
@@ -1087,15 +1230,22 @@ fn object_at_depth<T: Tys>(tys: &mut T, scratch: &mut Scratch<'_>, t: Ty, depth:
 /// A query includes Self. A trait witness starts at 1 and a projection binding at 0.
 /// The only implicit arguments allowed by the object rule are a complete lifetime prefix.
 fn object_args<T: Tys>(
-    tys: &mut T, query: List, witness: List, first: u32, mut scope: Option<(&mut Scratch<'_>, u32)>,
-    pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost,
+    tys: &mut T,
+    query: List,
+    witness: List,
+    first: u32,
+    mut scope: Option<(&mut Scratch<'_>, u32)>,
+    pairs: &mut CapVec<(Ty, Ty)>,
+    cost: &mut Cost,
 ) -> Result<Option<u32>, SolveError> using alloc: Alloc<'_> {
     let Some(count) = query.len.checked_sub(1) else { return Ok(None) };
     let Some(start) = witness.len.checked_sub(count) else { return Ok(None) };
     let region = |list, i| is_region(tys.kind(tys.list_get(list, i)));
-    if start != first && (start < first || (1..query.len).any(|i| region(query, i))
-        || !(first..start).all(|i| region(witness, i))
-        || (start < witness.len && region(witness, start)))
+    if start != first
+        && (start < first
+            || (1..query.len).any(|i| region(query, i))
+            || !(first..start).all(|i| region(witness, i))
+            || (start < witness.len && region(witness, start)))
     {
         return Ok(None);
     }
@@ -1122,8 +1272,15 @@ fn object_args<T: Tys>(
 
 /// Collect every matching assumption, deduplicating diamonds by complete trait ref.
 fn object_supertraits<T: Tys, F: Facts>(
-    tys: &mut T, ask: &Ask<'_, F>, reads: &mut FactReads<'_>, step: StepId, w: &mut Work<'_>,
-    principal: (Def, List), query: (Def, List), witnesses: &mut CapVec<List>, cost: &mut Cost,
+    tys: &mut T,
+    ask: &Ask<'_, F>,
+    reads: &mut FactReads<'_>,
+    step: StepId,
+    w: &mut Work<'_>,
+    principal: (Def, List),
+    query: (Def, List),
+    witnesses: &mut CapVec<List>,
+    cost: &mut Cost,
 ) -> Result<(), CheckError> using alloc: Alloc<'_> {
     let self_ty = tys.list_get(principal.1, 0);
     let mut queue = guard(CapVec::new(), alloc);
@@ -1132,7 +1289,9 @@ fn object_supertraits<T: Tys, F: Facts>(
     let mut next = 0;
     while let Some(&(d, args)) = queue.as_slice().get(next) {
         next += 1;
-        if d == query.0 && object_args(tys, query.1, args, 1, None, w.pairs.get_mut(), cost).map_err(solve(step))?.is_some() {
+        if d == query.0
+            && object_args(tys, query.1, args, 1, None, w.pairs.get_mut(), cost).map_err(solve(step))?.is_some()
+        {
             witnesses.push(args);
         }
         let td = ask.trait_def(reads, d).map_err(|s| stop(step, s))?;
@@ -1143,10 +1302,15 @@ fn object_supertraits<T: Tys, F: Facts>(
         list_into(tys, args, w.list.get_mut());
         for &p in td.supertraits {
             let Pred::Trait { polarity: Polarity::Positive, .. } = p else { continue };
-            let imported = import_pred(tys, &mut w.scratch, td.portable, p, w.list.as_slice(), w.cons.get_mut()).map_err(solve(step))?;
-            let Pred::Trait { trait_, args, .. } = imported else { return Err(solve(step)(SolveError::Malformed(bad_pred()))) };
-            if args.len == 0 || tys.list_get(args, 0) != self_ty
-                || (trait_, args) == principal || !seen.get_mut().insert((trait_, args))
+            let imported = import_pred(tys, &mut w.scratch, td.portable, p, w.list.as_slice(), w.cons.get_mut())
+                .map_err(solve(step))?;
+            let Pred::Trait { trait_, args, .. } = imported else {
+                return Err(solve(step)(SolveError::Malformed(bad_pred())))
+            };
+            if args.len == 0
+                || tys.list_get(args, 0) != self_ty
+                || (trait_, args) == principal
+                || !seen.get_mut().insert((trait_, args))
             {
                 continue;
             }
@@ -1180,7 +1344,9 @@ fn uncertain_object_args<T: Tys>(tys: &T, query: List, slots: List) -> bool {
 /// The public fold visits nodes in preorder and skips the children of replacements.
 /// Record the number of pending siblings outside each binder to recover its exit.
 fn fold_object<T: Tys>(
-    tys: &mut T, scratch: &mut Scratch<'_>, root: Ty,
+    tys: &mut T,
+    scratch: &mut Scratch<'_>,
+    root: Ty,
     mut replace: impl FnMut(&mut T, Ty, u32) -> Result<Option<Ty>, SolveError>,
 ) -> Result<Ty, SolveError> using alloc: Alloc<'_> {
     use blaze_solve::term::Flags;
@@ -1220,8 +1386,13 @@ fn fold_object<T: Tys>(
 /// Fold only type positions. A Projection or NormalizesTo predicate keeps its outer alias.
 /// Refuse competing bindings instead of probing or inferring a value for an argument.
 fn replace_object_projections<T: Tys>(
-    tys: &mut T, w: &mut Work<'_>, self_ty: Ty, bindings: &[(Def, List, Ty)], p: &mut Pred,
-    cost: &mut Cost, step: StepId,
+    tys: &mut T,
+    w: &mut Work<'_>,
+    self_ty: Ty,
+    bindings: &[(Def, List, Ty)],
+    p: &mut Pred,
+    cost: &mut Cost,
+    step: StepId,
 ) -> Result<(), CheckError> using alloc: Alloc<'_> {
     let mut shift = Scratch::new_in(alloc);
     let mut replace = |tys: &mut T, root: Ty, preserve_head: bool| {
@@ -1249,7 +1420,9 @@ fn replace_object_projections<T: Tys>(
             }
             let mut hit = None;
             for &(_, slots, value) in bucket {
-                probes = probes.checked_sub(1).and_then(|left| left.checked_sub(idx(slots.len)))
+                probes = probes
+                    .checked_sub(1)
+                    .and_then(|left| left.checked_sub(idx(slots.len)))
                     .ok_or(SolveError::Limit(Limit::Walk))?;
                 if bucket.len() > 1 && uncertain_object_args(tys, args, slots) {
                     refused = true;
@@ -1270,7 +1443,8 @@ fn replace_object_projections<T: Tys>(
                 return Ok(Some(t));
             };
             Ok(Some(object_at_depth(tys, &mut shift, value, depth)?))
-        }).map_err(solve(step))?;
+        })
+        .map_err(solve(step))?;
         if refused { Err(CheckError::ObjectProjections { step }) } else { Ok(result) }
     };
     let list = match p {
@@ -1284,8 +1458,12 @@ fn replace_object_projections<T: Tys>(
             *term = replace(tys, *term, false)?;
             return Ok(());
         }
-        Pred::Subtype { a, b } | Pred::Coerce { a, b } | Pred::Eq { a, b } | Pred::RegionOutlives { a, b }
-        | Pred::TypeOutlives { ty: a, region: b } | Pred::ConstArgHasType { ct: a, ty: b } => {
+        Pred::Subtype { a, b }
+        | Pred::Coerce { a, b }
+        | Pred::Eq { a, b }
+        | Pred::RegionOutlives { a, b }
+        | Pred::TypeOutlives { ty: a, region: b }
+        | Pred::ConstArgHasType { ct: a, ty: b } => {
             *a = replace(tys, *a, false)?;
             *b = replace(tys, *b, false)?;
             return Ok(());
@@ -1338,10 +1516,16 @@ fn object_projection_shifts_free_slots_only_under_enclosing_binders() {
     let mut pred = Pred::Eq { a: outer, b: alias };
     with alloc = alloc {
         replace_object_projections(
-            &mut tys, &mut checker.work, self_ty, &[(item, List::EMPTY, binding)],
-            &mut pred, &mut Cost::default(), StepId(0),
+            &mut tys,
+            &mut checker.work,
+            self_ty,
+            &[(item, List::EMPTY, binding)],
+            &mut pred,
+            &mut Cost::default(),
+            StepId(0),
         )
-    }.expect("substitution");
+    }
+    .expect("substitution");
     let twice = value(&mut tys, 2);
     let once = value(&mut tys, 1);
     let inner = pointer(&mut tys, &[twice]);
@@ -1358,8 +1542,13 @@ fn object_projection_shifts_free_slots_only_under_enclosing_binders() {
         let mut pred = Pred::WellFormed(pointer(&mut tys, &[projection]));
         let result = with alloc = alloc {
             replace_object_projections(
-                &mut tys, &mut checker.work, local, &[(item, slots, local)],
-                &mut pred, &mut Cost::default(), StepId(0),
+                &mut tys,
+                &mut checker.work,
+                local,
+                &[(item, slots, local)],
+                &mut pred,
+                &mut Cost::default(),
+                StepId(0),
             )
         };
         if argument == lifted {
@@ -1378,8 +1567,13 @@ fn object_projection_shifts_free_slots_only_under_enclosing_binders() {
     let mut pred = Pred::WellFormed(pointer(&mut tys, &[projection]));
     let result = with alloc = alloc {
         replace_object_projections(
-            &mut tys, &mut checker.work, self_ty, &[(item, matching, self_ty), (item, competing, self_ty)],
-            &mut pred, &mut Cost::default(), StepId(0),
+            &mut tys,
+            &mut checker.work,
+            self_ty,
+            &[(item, matching, self_ty), (item, competing, self_ty)],
+            &mut pred,
+            &mut Cost::default(),
+            StepId(0),
         )
     };
     assert_eq!(result, Err(CheckError::Solve { step: StepId(0), error: SolveError::Limit(Limit::Walk) }));
@@ -1387,8 +1581,13 @@ fn object_projection_shifts_free_slots_only_under_enclosing_binders() {
     let mut pred = Pred::WellFormed(pointer(&mut tys, &[alias]));
     let result = with alloc = alloc {
         replace_object_projections(
-            &mut tys, &mut checker.work, self_ty, &[(item, List::EMPTY, overflow)],
-            &mut pred, &mut Cost::default(), StepId(0),
+            &mut tys,
+            &mut checker.work,
+            self_ty,
+            &[(item, List::EMPTY, overflow)],
+            &mut pred,
+            &mut Cost::default(),
+            StepId(0),
         )
     };
     assert_eq!(result, Err(CheckError::Solve { step: StepId(0), error: SolveError::Limit(Limit::Walk) }));
@@ -1411,17 +1610,26 @@ fn class_of<F: Facts>(ask: &Ask<'_, F>, reads: &mut FactReads<'_>, goal: Pred) -
     Ok(match goal {
         Pred::Trait { trait_, polarity, .. } => {
             let d = ask.trait_def(reads, trait_)?;
-            if polarity == Polarity::Positive && (d.flags.has(TraitFlags::AUTO) || d.flags.has(TraitFlags::COINDUCTIVE)) {
+            if polarity == Polarity::Positive && (d.flags.has(TraitFlags::AUTO) || d.flags.has(TraitFlags::COINDUCTIVE))
+            {
                 COINDUCTIVE
             } else {
                 FORCED
             }
         }
         Pred::Projection { .. } | Pred::NormalizesTo { .. } => PROJECTION,
-        Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. } | Pred::WellFormed(_)
-        | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. } | Pred::DynCompatible(_)
-        | Pred::HostEffect { .. } | Pred::ConstHolds { .. } | Pred::ForFields { .. }
-        | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => FORCED,
+        Pred::TypeOutlives { .. }
+        | Pred::RegionOutlives { .. }
+        | Pred::WellFormed(_)
+        | Pred::ConstEvaluatable(_)
+        | Pred::Subtype { .. }
+        | Pred::Coerce { .. }
+        | Pred::DynCompatible(_)
+        | Pred::HostEffect { .. }
+        | Pred::ConstHolds { .. }
+        | Pred::ForFields { .. }
+        | Pred::ConstArgHasType { .. }
+        | Pred::Eq { .. } => FORCED,
     })
 }
 
@@ -1479,16 +1687,28 @@ fn sizedness<T: Tys, F: Facts>(
             cost.headers += 1;
             if let Some(t) = adt.sized_tail {
                 list_into(tys, args, w.list.get_mut());
-                let tail = fold::import(tys, &mut w.scratch, adt.portable, t, Inst { args: w.list.as_slice(), bound: &[] })?;
+                let tail =
+                    fold::import(tys, &mut w.scratch, adt.portable, t, Inst { args: w.list.as_slice(), bound: &[] })?;
                 w.cons.get_mut().push(tail);
             }
             true
         }
         TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Region | VarKind::Const, .. })
-        | TyKind::Foreign(_) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::Placeholder(..)
-        | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::ReStatic | TyKind::ReParam(_)
-        | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..)
-        | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExAuto(_) | TyKind::ExTrait(..)
+        | TyKind::Foreign(_)
+        | TyKind::Alias(..)
+        | TyKind::Param(_)
+        | TyKind::Placeholder(..)
+        | TyKind::Bound(..)
+        | TyKind::Canonical(_)
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_)
+        | TyKind::ExTrait(..)
         | TyKind::ExProj(..) => false,
     })
 }
@@ -1516,14 +1736,39 @@ fn copy_clone<T: Tys>(tys: &T, k: TyKind, out: &mut CapVec<Ty>) -> bool using al
             out.push(env);
             true
         }
-        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-        | TyKind::Str | TyKind::Never | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..)
-        | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Adt(..) | TyKind::Foreign(_)
-        | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Dynamic(..) | TyKind::Alias(..)
-        | TyKind::Param(_) | TyKind::Placeholder(..) | TyKind::Bound(..) | TyKind::Canonical(_)
-        | TyKind::Infer(_) | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased
-        | TyKind::ReBound(..) | TyKind::RePlaceholder(..) | TyKind::ConstValue(..)
-        | TyKind::ConstParam(_) | TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => false,
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Str
+        | TyKind::Never
+        | TyKind::Ref(..)
+        | TyKind::OutRef(..)
+        | TyKind::RawPtr(..)
+        | TyKind::Array(..)
+        | TyKind::Slice(_)
+        | TyKind::Adt(..)
+        | TyKind::Foreign(_)
+        | TyKind::Closure(..)
+        | TyKind::Coroutine(..)
+        | TyKind::Dynamic(..)
+        | TyKind::Alias(..)
+        | TyKind::Param(_)
+        | TyKind::Placeholder(..)
+        | TyKind::Bound(..)
+        | TyKind::Canonical(_)
+        | TyKind::Infer(_)
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_)
+        | TyKind::ExTrait(..)
+        | TyKind::ExProj(..) => false,
     }
 }
 
@@ -1609,7 +1854,12 @@ fn auto_constituents<T: Tys, F: Facts>(
             w.cons.get_mut().push(tys.mk(TyKind::Slice(u8_))?);
             true
         }
-        TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) | TyKind::OutRef(_, e) | TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Pat(e, _) => {
+        TyKind::RawPtr(e, _)
+        | TyKind::Ref(_, e, _)
+        | TyKind::OutRef(_, e)
+        | TyKind::Array(e, _)
+        | TyKind::Slice(e)
+        | TyKind::Pat(e, _) => {
             w.cons.get_mut().push(e);
             true
         }
@@ -1645,7 +1895,13 @@ fn auto_constituents<T: Tys, F: Facts>(
             } else {
                 list_into(tys, args, w.list.get_mut());
                 for &f in adt.fields {
-                    let t = fold::import(tys, &mut w.scratch, adt.portable, f, Inst { args: w.list.as_slice(), bound: &[] })?;
+                    let t = fold::import(
+                        tys,
+                        &mut w.scratch,
+                        adt.portable,
+                        f,
+                        Inst { args: w.list.as_slice(), bound: &[] },
+                    )?;
                     w.cons.get_mut().push(t);
                 }
             }
@@ -1660,7 +1916,13 @@ fn auto_constituents<T: Tys, F: Facts>(
             match op.hidden {
                 Some(h) => {
                     list_into(tys, args, w.list.get_mut());
-                    let t = fold::import(tys, &mut w.scratch, op.portable, h, Inst { args: w.list.as_slice(), bound: &[] })?;
+                    let t = fold::import(
+                        tys,
+                        &mut w.scratch,
+                        op.portable,
+                        h,
+                        Inst { args: w.list.as_slice(), bound: &[] },
+                    )?;
                     w.cons.get_mut().push(t);
                     true
                 }
@@ -1668,12 +1930,26 @@ fn auto_constituents<T: Tys, F: Facts>(
             }
         }
         TyKind::Alias(_, AliasKind::Projection | AliasKind::Inherent | AliasKind::Free | AliasKind::Const, ..)
-        | TyKind::Infer(_) | TyKind::Error
-        | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Dynamic(..) | TyKind::Foreign(_)
-        | TyKind::Param(_) | TyKind::Placeholder(..) | TyKind::Bound(..) | TyKind::Canonical(_)
-        | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-        | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
-        | TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => false,
+        | TyKind::Infer(_)
+        | TyKind::Error
+        | TyKind::Closure(..)
+        | TyKind::Coroutine(..)
+        | TyKind::Dynamic(..)
+        | TyKind::Foreign(_)
+        | TyKind::Param(_)
+        | TyKind::Placeholder(..)
+        | TyKind::Bound(..)
+        | TyKind::Canonical(_)
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_)
+        | TyKind::ExTrait(..)
+        | TyKind::ExProj(..) => false,
     })
 }
 
@@ -1688,7 +1964,10 @@ pub(crate) fn import_list<T: Tys>(
 ) -> Result<List, SolveError> using alloc: Alloc<'_> {
     out.clear();
     for i in 0..l.len {
-        let bad = SolveError::Malformed(Malformed::PortableIndex { node: l.start, len: len32(p.lists.len()).unwrap_or(u32::MAX) });
+        let bad = SolveError::Malformed(Malformed::PortableIndex {
+            node: l.start,
+            len: len32(p.lists.len()).unwrap_or(u32::MAX),
+        });
         let at = l.start.checked_add(i).ok_or(bad)?;
         let Some(&x) = p.lists.get(idx(at)) else { return Err(bad) };
         out.push(fold::import(tys, s, p, x, Inst { args, bound: &[] })?);
@@ -1708,23 +1987,44 @@ fn import_pred<T: Tys>(
 ) -> Result<Pred, SolveError> using alloc: Alloc<'_> {
     let inst = Inst { args, bound: &[] };
     Ok(match pred {
-        Pred::Trait { trait_, args: a, polarity } => Pred::Trait { trait_, args: import_list(tys, s, p, a, args, out)?, polarity },
+        Pred::Trait { trait_, args: a, polarity } => {
+            Pred::Trait { trait_, args: import_list(tys, s, p, a, args, out)?, polarity }
+        }
         Pred::ForFields { container, trait_, args_after_self: a } => Pred::ForFields {
             container: fold::import(tys, s, p, container, inst)?,
             trait_,
             args_after_self: import_list(tys, s, p, a, args, out)?,
         },
-        Pred::HostEffect { trait_, args: a, constness } => Pred::HostEffect { trait_, args: import_list(tys, s, p, a, args, out)?, constness },
+        Pred::HostEffect { trait_, args: a, constness } => {
+            Pred::HostEffect { trait_, args: import_list(tys, s, p, a, args, out)?, constness }
+        }
         Pred::ConstHolds { cond, args: a } => Pred::ConstHolds { cond, args: import_list(tys, s, p, a, args, out)? },
-        Pred::Projection { alias, term } => Pred::Projection { alias: fold::import(tys, s, p, alias, inst)?, term: fold::import(tys, s, p, term, inst)? },
-        Pred::NormalizesTo { alias, term } => Pred::NormalizesTo { alias: fold::import(tys, s, p, alias, inst)?, term: fold::import(tys, s, p, term, inst)? },
-        Pred::TypeOutlives { ty, region } => Pred::TypeOutlives { ty: fold::import(tys, s, p, ty, inst)?, region: fold::import(tys, s, p, region, inst)? },
-        Pred::RegionOutlives { a, b } => Pred::RegionOutlives { a: fold::import(tys, s, p, a, inst)?, b: fold::import(tys, s, p, b, inst)? },
+        Pred::Projection { alias, term } => Pred::Projection {
+            alias: fold::import(tys, s, p, alias, inst)?,
+            term: fold::import(tys, s, p, term, inst)?,
+        },
+        Pred::NormalizesTo { alias, term } => Pred::NormalizesTo {
+            alias: fold::import(tys, s, p, alias, inst)?,
+            term: fold::import(tys, s, p, term, inst)?,
+        },
+        Pred::TypeOutlives { ty, region } => Pred::TypeOutlives {
+            ty: fold::import(tys, s, p, ty, inst)?,
+            region: fold::import(tys, s, p, region, inst)?,
+        },
+        Pred::RegionOutlives { a, b } => {
+            Pred::RegionOutlives { a: fold::import(tys, s, p, a, inst)?, b: fold::import(tys, s, p, b, inst)? }
+        }
         Pred::WellFormed(x) => Pred::WellFormed(fold::import(tys, s, p, x, inst)?),
         Pred::ConstEvaluatable(x) => Pred::ConstEvaluatable(fold::import(tys, s, p, x, inst)?),
-        Pred::Subtype { a, b } => Pred::Subtype { a: fold::import(tys, s, p, a, inst)?, b: fold::import(tys, s, p, b, inst)? },
-        Pred::Coerce { a, b } => Pred::Coerce { a: fold::import(tys, s, p, a, inst)?, b: fold::import(tys, s, p, b, inst)? },
-        Pred::ConstArgHasType { ct, ty } => Pred::ConstArgHasType { ct: fold::import(tys, s, p, ct, inst)?, ty: fold::import(tys, s, p, ty, inst)? },
+        Pred::Subtype { a, b } => {
+            Pred::Subtype { a: fold::import(tys, s, p, a, inst)?, b: fold::import(tys, s, p, b, inst)? }
+        }
+        Pred::Coerce { a, b } => {
+            Pred::Coerce { a: fold::import(tys, s, p, a, inst)?, b: fold::import(tys, s, p, b, inst)? }
+        }
+        Pred::ConstArgHasType { ct, ty } => {
+            Pred::ConstArgHasType { ct: fold::import(tys, s, p, ct, inst)?, ty: fold::import(tys, s, p, ty, inst)? }
+        }
         Pred::DynCompatible(d) => Pred::DynCompatible(d),
         // A where-clause is never an `Eq` (coherence.rs `import_pred`, the same refusal).
         Pred::Eq { .. } => return Err(SolveError::Malformed(bad_pred())),
@@ -1761,11 +2061,28 @@ fn bare(k: TyKind) -> TyKind {
         TyKind::Alias(r, a, d, l) => TyKind::Alias(r, a, d, l0(l)),
         TyKind::ExTrait(d, l) => TyKind::ExTrait(d, l0(l)),
         TyKind::ExProj(d, l, _) => TyKind::ExProj(d, l0(l), Z),
-        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-        | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
-        | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
-        | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-        | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExAuto(_) => k,
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Str
+        | TyKind::Never
+        | TyKind::Foreign(_)
+        | TyKind::Param(_)
+        | TyKind::Placeholder(..)
+        | TyKind::Bound(..)
+        | TyKind::Canonical(_)
+        | TyKind::Infer(_)
+        | TyKind::Error
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_) => k,
     }
 }
 
@@ -1780,8 +2097,13 @@ fn non_type(k: TyKind) -> Option<Met> {
     if is_region(k) {
         Some(Met::Region)
     } else if matches!(k, TyKind::Bound(_, i) | TyKind::Placeholder(_, i) if i & CONST_SLOT != 0)
-        || matches!(k, TyKind::ConstParam(_) | TyKind::ConstValue(..)
-            | TyKind::Alias(_, AliasKind::Const, ..) | TyKind::Infer(Var { kind: VarKind::Const, .. }))
+        || matches!(
+            k,
+            TyKind::ConstParam(_)
+                | TyKind::ConstValue(..)
+                | TyKind::Alias(_, AliasKind::Const, ..)
+                | TyKind::Infer(Var { kind: VarKind::Const, .. })
+        )
     {
         Some(Met::Const)
     } else if matches!(k, TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_)) {
@@ -1801,14 +2123,20 @@ enum RegionEq {
     Projection(u32),
 }
 
-fn same<T: Tys>(tys: &T, a: Ty, b: Ty, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost) -> Result<bool, SolveError> using alloc: Alloc<'_> {
+fn same<T: Tys>(tys: &T, a: Ty, b: Ty, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost) -> Result<bool, SolveError>
+using alloc: Alloc<'_> {
     same_with(tys, a, b, RegionEq::ErasedWildcard, pairs, cost)
 }
 
 /// Match and validate in one walk. Even identical handles can contain a malformed
 /// signature in an arena that does not check the sort and binder at construction.
 fn same_with<T: Tys>(
-    tys: &T, a: Ty, b: Ty, regions: RegionEq, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost,
+    tys: &T,
+    a: Ty,
+    b: Ty,
+    regions: RegionEq,
+    pairs: &mut CapVec<(Ty, Ty)>,
+    cost: &mut Cost,
 ) -> Result<bool, SolveError> using alloc: Alloc<'_> {
     pairs.clear();
     pairs.push((a, b));
@@ -1848,7 +2176,11 @@ fn same_with<T: Tys>(
                     }
                     if index >= u32::from(n) {
                         return Err(SolveError::Malformed(Malformed::Param {
-                            index, args: u32::from(n), at: core::panic::Location::caller(), goal: None, head: None,
+                            index,
+                            args: u32::from(n),
+                            at: core::panic::Location::caller(),
+                            goal: None,
+                            head: None,
                         }));
                     }
                 }
@@ -1866,8 +2198,8 @@ fn same_with<T: Tys>(
             continue;
         }
         // The index can be indirect in the arena. Its sort bit remains on the slot.
-        if let (TyKind::Bound(d, i), TyKind::Bound(e, j))
-            | (TyKind::Placeholder(d, i), TyKind::Placeholder(e, j)) = (kx, ky)
+        if let (TyKind::Bound(d, i), TyKind::Bound(e, j)) | (TyKind::Placeholder(d, i), TyKind::Placeholder(e, j)) =
+            (kx, ky)
         {
             if d != e || (i ^ j) & CONST_SLOT != 0 || tys.slot_index(x, i) != tys.slot_index(y, j) {
                 return Ok(false);
@@ -1894,14 +2226,20 @@ fn same_with<T: Tys>(
             }
             if io.len == 0 {
                 return Err(SolveError::Malformed(Malformed::Sort {
-                    term: io.start, met: Met::List, at: core::panic::Location::caller(), goal: None,
+                    term: io.start,
+                    met: Met::List,
+                    at: core::panic::Location::caller(),
+                    goal: None,
                 }));
             }
             for i in 0..io.len {
                 let t = tys.shallow_resolve(tys.list_get(io, i));
                 if let Some(met) = non_type(tys.kind(t)) {
                     return Err(SolveError::Malformed(Malformed::Sort {
-                        term: t.0, met, at: core::panic::Location::caller(), goal: None,
+                        term: t.0,
+                        met,
+                        at: core::panic::Location::caller(),
+                        goal: None,
                     }));
                 }
             }
@@ -1931,12 +2269,23 @@ fn same_with<T: Tys>(
     Ok(true)
 }
 
-fn same_list<T: Tys>(tys: &T, l: List, m: List, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost) -> Result<bool, SolveError> using alloc: Alloc<'_> {
+fn same_list<T: Tys>(
+    tys: &T,
+    l: List,
+    m: List,
+    pairs: &mut CapVec<(Ty, Ty)>,
+    cost: &mut Cost,
+) -> Result<bool, SolveError> using alloc: Alloc<'_> {
     same_list_with(tys, l, m, RegionEq::ErasedWildcard, pairs, cost)
 }
 
 fn same_list_with<T: Tys>(
-    tys: &T, l: List, m: List, regions: RegionEq, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost,
+    tys: &T,
+    l: List,
+    m: List,
+    regions: RegionEq,
+    pairs: &mut CapVec<(Ty, Ty)>,
+    cost: &mut Cost,
 ) -> Result<bool, SolveError> using alloc: Alloc<'_> {
     if l.len != m.len {
         return Ok(false);
@@ -1950,24 +2299,41 @@ fn same_list_with<T: Tys>(
 }
 
 /// Whether two predicates are the same (terms by [`same`]).
-fn same_pred<T: Tys>(tys: &T, a: Pred, b: Pred, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost) -> Result<bool, SolveError> using alloc: Alloc<'_> {
+fn same_pred<T: Tys>(
+    tys: &T,
+    a: Pred,
+    b: Pred,
+    pairs: &mut CapVec<(Ty, Ty)>,
+    cost: &mut Cost,
+) -> Result<bool, SolveError> using alloc: Alloc<'_> {
     same_pred_with(tys, a, b, RegionEq::ErasedWildcard, pairs, cost)
 }
 
 fn same_pred_with<T: Tys>(
-    tys: &T, a: Pred, b: Pred, regions: RegionEq, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost,
+    tys: &T,
+    a: Pred,
+    b: Pred,
+    regions: RegionEq,
+    pairs: &mut CapVec<(Ty, Ty)>,
+    cost: &mut Cost,
 ) -> Result<bool, SolveError> using alloc: Alloc<'_> {
     // Two-term predicates of one variant: their terms, pairwise.
     let two = match (a, b) {
         (Pred::Trait { trait_: t1, args: a1, polarity: p1 }, Pred::Trait { trait_: t2, args: a2, polarity: p2 }) => {
             return Ok(t1 == t2 && p1 == p2 && same_list_with(tys, a1, a2, regions, pairs, cost)?);
         }
-        (Pred::ForFields { container: x, trait_: t1, args_after_self: a1 },
-         Pred::ForFields { container: y, trait_: t2, args_after_self: a2 }) => {
-            return Ok(t1 == t2 && same_with(tys, x, y, regions, pairs, cost)?
+        (
+            Pred::ForFields { container: x, trait_: t1, args_after_self: a1 },
+            Pred::ForFields { container: y, trait_: t2, args_after_self: a2 },
+        ) => {
+            return Ok(t1 == t2
+                && same_with(tys, x, y, regions, pairs, cost)?
                 && same_list_with(tys, a1, a2, regions, pairs, cost)?);
         }
-        (Pred::HostEffect { trait_: t1, args: a1, constness: c1 }, Pred::HostEffect { trait_: t2, args: a2, constness: c2 }) => {
+        (
+            Pred::HostEffect { trait_: t1, args: a1, constness: c1 },
+            Pred::HostEffect { trait_: t2, args: a2, constness: c2 },
+        ) => {
             return Ok(t1 == t2 && c1 == c2 && same_list_with(tys, a1, a2, regions, pairs, cost)?);
         }
         (Pred::ConstHolds { cond: c1, args: a1 }, Pred::ConstHolds { cond: c2, args: a2 }) => {
@@ -1985,11 +2351,24 @@ fn same_pred_with<T: Tys>(
         | (Pred::Coerce { a: x1, b: y1 }, Pred::Coerce { a: x2, b: y2 })
         | (Pred::Eq { a: x1, b: y1 }, Pred::Eq { a: x2, b: y2 })
         | (Pred::ConstArgHasType { ct: x1, ty: y1 }, Pred::ConstArgHasType { ct: x2, ty: y2 }) => ((x1, x2), (y1, y2)),
-        (Pred::Trait { .. } | Pred::Projection { .. } | Pred::NormalizesTo { .. }
-        | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. } | Pred::WellFormed(_)
-        | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. } | Pred::DynCompatible(_)
-        | Pred::HostEffect { .. } | Pred::ConstHolds { .. } | Pred::ForFields { .. }
-        | Pred::ConstArgHasType { .. } | Pred::Eq { .. }, _) => return Ok(false),
+        (
+            Pred::Trait { .. }
+            | Pred::Projection { .. }
+            | Pred::NormalizesTo { .. }
+            | Pred::TypeOutlives { .. }
+            | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_)
+            | Pred::ConstEvaluatable(_)
+            | Pred::Subtype { .. }
+            | Pred::Coerce { .. }
+            | Pred::DynCompatible(_)
+            | Pred::HostEffect { .. }
+            | Pred::ConstHolds { .. }
+            | Pred::ForFields { .. }
+            | Pred::ConstArgHasType { .. }
+            | Pred::Eq { .. },
+            _,
+        ) => return Ok(false),
     };
     Ok(same_with(tys, two.0.0, two.0.1, regions, pairs, cost)?
         && same_with(tys, two.1.0, two.1.1, regions, pairs, cost)?)

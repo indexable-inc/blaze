@@ -1,92 +1,117 @@
 //! Solve each limb once and emit directly to the caller's sink.
-use crate::{Attachments,Body,Clothing,Color,Hat,Material,Part,Pose,HEAD};
+use crate::{Attachments, Body, Clothing, Color, HEAD, Hat, Material, Part, Pose};
 use math::Vec3;
 
-const LEFT: Vec3 = Vec3::new(0.0,1.0,0.0);
-const AHEAD: Vec3 = Vec3::new(1.0,0.0,0.0);
-const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
-const LEATHER: Color = [0.048,0.022,0.013];
-const DARK: Color = [0.027,0.016,0.010];
-const BRASS: Color = [0.75,0.39,0.08];
+const LEFT: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+const AHEAD: Vec3 = Vec3::new(1.0, 0.0, 0.0);
+const UP: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+const LEATHER: Color = [0.048, 0.022, 0.013];
+const DARK: Color = [0.027, 0.016, 0.010];
+const BRASS: Color = [0.75, 0.39, 0.08];
 
 /// Height of the ankle above the sole target in reference metres.
 pub const ANKLE: f64 = 0.08;
 /// Upper and outsole relative to the solved ankle in reference metres.
 /// Scale endpoints and radii by Body::scale(). The distant view omits
 /// the outsole but contact uses both layers at every viewing distance.
-pub const SHOE: [Part;2] = [
-    Part { a:Vec3::new(-0.014,0.0,-0.026),b:Vec3::new(0.136,0.0,-0.042),
-        r:0.058,s:0.054,color:LEATHER,side:UP,flat:0.59,kind:Material::Shoe },
-    Part { a:Vec3::new(-0.023,0.0,-0.064),b:Vec3::new(0.137,0.0,-0.064),
-        r:0.059,s:0.056,color:DARK,side:UP,flat:0.22,kind:Material::Shoe },
+pub const SHOE: [Part; 2] = [
+    Part {
+        a: Vec3::new(-0.014, 0.0, -0.026),
+        b: Vec3::new(0.136, 0.0, -0.042),
+        r: 0.058,
+        s: 0.054,
+        color: LEATHER,
+        side: UP,
+        flat: 0.59,
+        kind: Material::Shoe,
+    },
+    Part {
+        a: Vec3::new(-0.023, 0.0, -0.064),
+        b: Vec3::new(0.137, 0.0, -0.064),
+        r: 0.059,
+        s: 0.056,
+        color: DARK,
+        side: UP,
+        flat: 0.22,
+        kind: Material::Shoe,
+    },
 ];
 
 // Shirt front, two scarf tails and the second half of the yoke.
 // Each side adds collar, elbow, knee, lapel, facing, armhole, buttons and cuff.
-pub const TAILORING: usize = 4+2*9;
+pub const TAILORING: usize = 4 + 2 * 9;
 
-fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
+fn unit(v: Vec3) -> Vec3 {
+    v.normalized().unwrap_or(Vec3::ZERO)
+}
 
 // Cut the long panels back from a hinge and span the bend with a taper.
 // On a tight fold keep the outer cloth near the joint instead of taking
 // a chord deep through the inside of the bend.
-#[derive(Clone,Copy,Default)]
-type Seam(a:Vec3, b:Vec3, side:Vec3, r:f64, s:f64, flat:f64)
+#[derive(Clone, Copy, Default)]
+type Seam(a: Vec3, b: Vec3, side: Vec3, r: f64, s: f64, flat: f64)
 
-fn seam(start:Vec3, joint:Vec3, end:Vec3, detailed:bool, r:f64, s:f64, flat:f64) -> Seam {
-    let upper = unit(joint-start);
-    let lower = unit(end-joint);
+fn seam(start: Vec3, joint: Vec3, end: Vec3, detailed: bool, r: f64, s: f64, flat: f64) -> Seam {
+    let upper = unit(joint - start);
+    let lower = unit(end - joint);
     // The hinge axis is transverse to all three panels. Sharing it keeps
     // their elliptical sections aligned while the limb turns.
     let side = upper.cross(lower).normalized().unwrap_or(LEFT);
-    if !detailed { return Seam { a:joint,b:joint,side,r,s,flat }; }
-    let open = (upper+lower).length()*0.5;
-    Seam { a:joint-upper*(0.045*open), b:joint+lower*(0.020+0.043*open),side,r,s,flat }
+    if !detailed {
+        return Seam { a: joint, b: joint, side, r, s, flat };
+    }
+    let open = (upper + lower).length() * 0.5;
+    Seam { a: joint - upper * (0.045 * open), b: joint + lower * (0.020 + 0.043 * open), side, r, s, flat }
 }
 
 // A fixed endpoint leaves one freedom: the hinge moves on a circle in
 // the plane normal to the reach. The pole chooses a point on that circle.
-#[derive(Clone,Copy)]
-type Hinge(axis:Vec3, center:Vec3, radius:f64, end:Vec3)
+#[derive(Clone, Copy)]
+type Hinge(axis: Vec3, center: Vec3, radius: f64, end: Vec3)
 
 impl Hinge {
-    fn new(root:Vec3, target:Vec3, upper:f64, lower:f64, reach:f64) -> Self {
-        let axis = (target-root).normalized().unwrap_or(UP);
-        let along = (reach*reach+upper*upper-lower*lower)/(2.0*reach);
-        let radius = math::sqrt((upper*upper-along*along).max(0.0));
-        Self { axis,center:root+axis*along,radius,end:root+axis*reach }
+    fn new(root: Vec3, target: Vec3, upper: f64, lower: f64, reach: f64) -> Self {
+        let axis = (target - root).normalized().unwrap_or(UP);
+        let along = (reach * reach + upper * upper - lower * lower) / (2.0 * reach);
+        let radius = math::sqrt((upper * upper - along * along).max(0.0));
+        Self { axis, center: root + axis * along, radius, end: root + axis * reach }
     }
 
-    fn plane(self, v:Vec3) -> Vec3 { v-self.axis*v.dot(self.axis) }
+    fn plane(self, v: Vec3) -> Vec3 {
+        v - self.axis * v.dot(self.axis)
+    }
 
-    fn at(self, pole:Vec3) -> Vec3 { self.center+unit(self.plane(pole))*self.radius }
+    fn at(self, pole: Vec3) -> Vec3 {
+        self.center + unit(self.plane(pole)) * self.radius
+    }
 }
 
 const KNEE: f64 = 0.073;
 
-fn leg(root: Vec3, target: Vec3, scale: f64, sign: f64) -> (Vec3,Vec3) {
-    let upper = 0.425*scale;
-    let lower = 0.420*scale;
-    let reach = (target-root).length().max(0.05).min(upper+lower-0.005);
-    if reach<=0.0 { return (root,root); }
-    let hinge = Hinge::new(root,target,upper,lower,reach);
+fn leg(root: Vec3, target: Vec3, scale: f64, sign: f64) -> (Vec3, Vec3) {
+    let upper = 0.425 * scale;
+    let lower = 0.420 * scale;
+    let reach = (target - root).length().max(0.05).min(upper + lower - 0.005);
+    if reach <= 0.0 {
+        return (root, root);
+    }
+    let hinge = Hinge::new(root, target, upper, lower, reach);
     // A raised trailing heel can swivel the knee through the other leg.
     // Clip the bend circle against the body's midplane, leaving room
     // for the trouser seam. Only the knee moves, never the planted foot.
-    let pole = Vec3::new(1.0,sign*0.12,0.15);
+    let pole = Vec3::new(1.0, sign * 0.12, 0.15);
     let projected = hinge.plane(pole);
-    let knee = hinge.at(if projected.dot(projected)<1e-16 { UP } else { pole });
-    (hinge.clear(knee,LEFT*sign,KNEE-knee.y*sign),hinge.end)
+    let knee = hinge.at(if projected.dot(projected) < 1e-16 { UP } else { pole });
+    (hinge.clear(knee, LEFT * sign, KNEE - knee.y * sign), hinge.end)
 }
-
 
 // Index to little finger: distance from the midline, knuckle projection,
 // length, pad radius and resting curl, in reference metres.
-const DIGITS: [(f64,f64,f64,f64,f64);4] = [
-    (0.030,0.005,0.065,0.0108,0.013),
-    (0.009,0.009,0.071,0.0112,0.019),
-    (-0.011,0.005,0.066,0.0103,0.024),
-    (-0.029,-0.005,0.051,0.0090,0.026),
+const DIGITS: [(f64, f64, f64, f64, f64); 4] = [
+    (0.030, 0.005, 0.065, 0.0108, 0.013),
+    (0.009, 0.009, 0.071, 0.0112, 0.019),
+    (-0.011, 0.005, 0.066, 0.0103, 0.024),
+    (-0.029, -0.005, 0.051, 0.0090, 0.026),
 ];
 
 impl Body {
@@ -95,88 +120,104 @@ impl Body {
     /// on both sides of the anchor before a bend or a fitting.
     pub fn grip_extent(self) -> f64 {
         let mut extent = 0.0f64;
-        for (offset,_,_,radius,_) in DIGITS { extent = extent.max(offset.abs()+radius); }
-        extent*self.scale()
+        for (offset, _, _, radius, _) in DIGITS {
+            extent = extent.max(offset.abs() + radius);
+        }
+        extent * self.scale()
     }
 }
 
 /// The palm, thumb and all four fingers share a frame. A tangent supplied by
 /// the pose runs along the object in hand. Otherwise let the arm hang loose.
-#[derive(Clone,Copy,Default)]
-type Hand(palm:Vec3, arm:Vec3, span:Vec3, fingers:Vec3, normal:Vec3, guided:bool, radius:f64, opening:f64)
+#[derive(Clone, Copy, Default)]
+type Hand(palm: Vec3, arm: Vec3, span: Vec3, fingers: Vec3, normal: Vec3, guided: bool, radius: f64, opening: f64)
 
-const PAD:f64 = 0.010;
+const PAD: f64 = 0.010;
 
 impl Hand {
     // A closed grip anchors the centre of the shaft. Set each wrist
     // surface back along its normal. Measuring along the forearm loses
     // clearance as the forearm turns parallel to the shaft.
-    fn wrist(self, depth:f64) -> Vec3 {
-        if self.radius>0.0 { self.palm-self.normal*(self.radius+depth) }
-        else { self.palm-self.arm*0.043 }
+    fn wrist(self, depth: f64) -> Vec3 {
+        if self.radius > 0.0 { self.palm - self.normal * (self.radius + depth) } else { self.palm - self.arm * 0.043 }
     }
 
     // Keep the heel of the palm on the target while the knuckles rotate
     // along the rail. The four fingers can then close beside a spoke.
-    fn knuckles(self, side:f64) -> Vec3 {
-        if self.radius>0.0 { self.palm+self.fingers*(self.radius+0.009)-self.normal*0.006 }
-        else if self.guided { self.palm+self.fingers*0.031-self.span*(side*0.060) }
-        else { self.palm+self.fingers*0.032 }
+    fn knuckles(self, side: f64) -> Vec3 {
+        if self.radius > 0.0 {
+            self.palm + self.fingers * (self.radius + 0.009) - self.normal * 0.006
+        } else if self.guided {
+            self.palm + self.fingers * 0.031 - self.span * (side * 0.060)
+        } else {
+            self.palm + self.fingers * 0.032
+        }
     }
 
-    fn flex(self) -> (Vec3,Vec3) {
-        let (sn,cs) = math::sin_cos(self.opening*1.97);
-        (self.normal*cs+self.fingers*sn,self.normal*sn-self.fingers*cs)
+    fn flex(self) -> (Vec3, Vec3) {
+        let (sn, cs) = math::sin_cos(self.opening * 1.97);
+        (self.normal * cs + self.fingers * sn, self.normal * sn - self.fingers * cs)
     }
 
-    fn guided_digit(self, side:f64, index:f64, direction:Vec3) -> (Vec3,Vec3) {
-        let length = 0.076-0.006*index.abs();
-        let base = self.knuckles(side)+self.span*(index*0.021);
-        let base = base+self.fingers*0.020-self.span*(side*0.010);
-        (base,base+direction*length-self.span*(side*0.011))
+    fn guided_digit(self, side: f64, index: f64, direction: Vec3) -> (Vec3, Vec3) {
+        let length = 0.076 - 0.006 * index.abs();
+        let base = self.knuckles(side) + self.span * (index * 0.021);
+        let base = base + self.fingers * 0.020 - self.span * (side * 0.010);
+        (base, base + direction * length - self.span * (side * 0.011))
     }
 
-    fn new(palm:Vec3, elbow:Vec3, tangent:Vec3, side:f64, radius:f64) -> Self {
-        let arm = unit(palm-elbow);
+    fn new(palm: Vec3, elbow: Vec3, tangent: Vec3, side: f64, radius: f64) -> Self {
+        let arm = unit(palm - elbow);
         if let Some(span) = tangent.normalized() {
-            if radius>0.0 && radius<=0.030 {
+            if radius > 0.0 && radius <= 0.030 {
                 // Both thumbs point up a line, or inwards on a bar. Use
                 // the approach of the forearm to find the far side, even
                 // when a caller supplies the cylinder axis in reverse.
-                let toward = if span.z.abs()>span.y.abs() { span.z }
-                    else if span.y!=0.0 { -side*span.y } else { span.x };
-                let span = if toward<0.0 { span*(-1.0) } else { span };
-                let approach = arm+AHEAD*0.35;
-                let across = approach-span*span.dot(approach);
-                let cross = if span.z.abs()<0.8 { UP } else { LEFT };
+                let toward = if span.z.abs() > span.y.abs() {
+                    span.z
+                } else if span.y != 0.0 {
+                    -side * span.y
+                } else {
+                    span.x
+                };
+                let span = if toward < 0.0 { span * (-1.0) } else { span };
+                let approach = arm + AHEAD * 0.35;
+                let across = approach - span * span.dot(approach);
+                let cross = if span.z.abs() < 0.8 { UP } else { LEFT };
                 let normal = across.normalized().unwrap_or(unit(span.cross(cross)));
-                let fingers = span.cross(normal)*side;
-                return Self { palm, arm, span, fingers, normal, guided:true, radius, opening:0.0 };
+                let fingers = span.cross(normal) * side;
+                return Self { palm, arm, span, fingers, normal, guided: true, radius, opening: 0.0 };
             }
             let fingers = AHEAD.cross(span).normalized().unwrap_or(UP);
             let normal = span.cross(fingers);
-            Self { palm, arm, span, fingers, normal, guided:true, radius:0.0, opening:0.0 }
+            Self { palm, arm, span, fingers, normal, guided: true, radius: 0.0, opening: 0.0 }
         } else {
             let span = arm.cross(LEFT).normalized().unwrap_or(UP);
-            let normal = arm.cross(span)*side;
-            Self { palm, arm, span, fingers:arm, normal, guided:false, radius:0.0, opening:0.0 }
+            let normal = arm.cross(span) * side;
+            Self { palm, arm, span, fingers: arm, normal, guided: false, radius: 0.0, opening: 0.0 }
         }
     }
 }
 
-
 /// Emit parts in local metres and return the anchors after solving reach.
 /// The detailed view adds hair, fingers, soles, cuffs and fastenings.
 /// Each call emits at most MAX_PARTS. No scratch allocation is required.
-pub fn parts(body:Body, clothing:Clothing, pose:Pose, detail:bool, move emit:impl FnMut(Part)) -> Attachments {
-    crate::HairPose::default().parts(body,clothing,pose,detail,move emit)
+pub fn parts(body: Body, clothing: Clothing, pose: Pose, detail: bool, move emit: impl FnMut(Part)) -> Attachments {
+    crate::HairPose::default().parts(body, clothing, pose, detail, move emit)
 }
 
 impl crate::HairPose {
     /// Render the same frozen guide in any number of views.
-    pub fn parts(self, body:Body, clothing:Clothing, pose:Pose, detail:bool, move emit:impl FnMut(Part)) -> Attachments {
-        let mut model = Model { scale:body.scale(), close:detail, emit };
-        model.draw(body,clothing,pose,self)
+    pub fn parts(
+        self,
+        body: Body,
+        clothing: Clothing,
+        pose: Pose,
+        detail: bool,
+        move emit: impl FnMut(Part),
+    ) -> Attachments {
+        let mut model = Model { scale: body.scale(), close: detail, emit };
+        model.draw(body, clothing, pose, self)
     }
 }
 
@@ -184,288 +225,442 @@ impl Pose {
     /// From the palm anchor to the two central fingertip pads on a broad
     /// support, in reference metres. Subtract from the contact point to
     /// place the palm. Free hands and round handles have no fixed offset.
-    pub fn pad_offset(self, index:usize, normal:Vec3) -> Option<Vec3> {
-        if index>=2 || self.grip_radius[index]!=0.0 { return None; }
-        let side = if index==0 { 1.0 } else { -1.0 };
-        let mut hand = Hand::new(Vec3::ZERO,Vec3::ZERO,self.tangent[index],side,0.0);
-        if !hand.guided { return None; }
-        hand.opening = (self.opening[index] as f64).clamp(0.0,1.0);
-        let (direction,_) = hand.flex();
-        let (_,a) = hand.guided_digit(side,-0.5,direction);
-        let (_,b) = hand.guided_digit(side,0.5,direction);
-        Some((a+b)*0.5-normal.normalized()?*PAD)
+    pub fn pad_offset(self, index: usize, normal: Vec3) -> Option<Vec3> {
+        if index >= 2 || self.grip_radius[index] != 0.0 {
+            return None;
+        }
+        let side = if index == 0 { 1.0 } else { -1.0 };
+        let mut hand = Hand::new(Vec3::ZERO, Vec3::ZERO, self.tangent[index], side, 0.0);
+        if !hand.guided {
+            return None;
+        }
+        hand.opening = (self.opening[index] as f64).clamp(0.0, 1.0);
+        let (direction, _) = hand.flex();
+        let (_, a) = hand.guided_digit(side, -0.5, direction);
+        let (_, b) = hand.guided_digit(side, 0.5, direction);
+        Some((a + b) * 0.5 - normal.normalized()? * PAD)
     }
 
     /// Test a solved palm in reference metres. A narrow handle needs
     /// actual contact to close the fingers. A broad grip specifies
     /// only the orientation of the hand.
-    pub fn holds(self, index:usize, palm:Vec3) -> bool {
-        if index>=2 || self.tangent[index]==Vec3::ZERO || self.opening[index]>0.0 {
+    pub fn holds(self, index: usize, palm: Vec3) -> bool {
+        if index >= 2 || self.tangent[index] == Vec3::ZERO || self.opening[index] > 0.0 {
             return false;
         }
-        self.grip_radius[index]==0.0 || (palm-self.hands[index]).length()<1e-6
+        self.grip_radius[index] == 0.0 || (palm - self.hands[index]).length() < 1e-6
     }
 
-    fn axes(self) -> [Vec3;3] {
-        let (s,c) = math::sin_cos(self.yaw);
-        let (dip,rise) = math::sin_cos(self.lean*0.42);
-        [Vec3::new(c*rise,s*rise,-dip),Vec3::new(-s,c,0.0),Vec3::new(c*dip,s*dip,rise)]
+    fn axes(self) -> [Vec3; 3] {
+        let (s, c) = math::sin_cos(self.yaw);
+        let (dip, rise) = math::sin_cos(self.lean * 0.42);
+        [Vec3::new(c * rise, s * rise, -dip), Vec3::new(-s, c, 0.0), Vec3::new(c * dip, s * dip, rise)]
     }
 
-    fn skull(self, neck:Vec3) -> [Vec3;4] {
-        let [look,ear,crown] = self.axes().map(|v| v*HEAD);
-        [neck+crown*0.137+look*0.022,look,ear,crown]
+    fn skull(self, neck: Vec3) -> [Vec3; 4] {
+        let [look, ear, crown] = self.axes().map(|v| v * HEAD);
+        [neck + crown * 0.137 + look * 0.022, look, ear, crown]
     }
 
-    fn head_frame(self) -> [Vec3;4] {
-        let (s,c) = math::sin_cos(self.lean);
-        self.skull(Vec3::new(s*0.5,0.0,self.hip+c*0.5))
+    fn head_frame(self) -> [Vec3; 4] {
+        let (s, c) = math::sin_cos(self.lean);
+        self.skull(Vec3::new(s * 0.5, 0.0, self.hip + c * 0.5))
     }
 
     /// Centre of the head in reference metres before body scaling.
-    pub fn head(self) -> Vec3 { self.head_frame()[0] }
+    pub fn head(self) -> Vec3 {
+        self.head_frame()[0]
+    }
 
     /// The tied point at the nape, in reference metres before body scaling.
     pub fn hair_root(self) -> Vec3 {
-        let [head,look,_,crown] = self.head_frame();
-        head-look*0.128-crown*0.023
+        let [head, look, _, crown] = self.head_frame();
+        head - look * 0.128 - crown * 0.023
     }
 }
 
 impl crate::Proportions {
-    fn armhole(self) -> f64 { self.shoulder()*0.86 }
+    fn armhole(self) -> f64 {
+        self.shoulder() * 0.86
+    }
 }
 
-type Model<F>(scale:f64, close:bool, emit:F)
+type Model<F>(scale: f64, close: bool, emit: F)
 
-impl<F:FnMut(Part)> Model<F> {
-    fn limb(mut self, a:Vec3, b:Vec3, r:f64, s:f64, color:Color, side:Vec3, flat:f64, kind:Material) {
+impl<F: FnMut(Part)> Model<F> {
+    fn limb(mut self, a: Vec3, b: Vec3, r: f64, s: f64, color: Color, side: Vec3, flat: f64, kind: Material) {
         let k = self.scale;
-        (self.emit)(Part { a:a*k, b:b*k, r:r*k, s:s*k, color, side, flat, kind });
+        (self.emit)(Part { a: a * k, b: b * k, r: r * k, s: s * k, color, side, flat, kind });
     }
 
-    fn tube(mut self, a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
-        self.limb(a,b,r,s,color,LEFT,1.0,Material::Plain);
+    fn tube(mut self, a: Vec3, b: Vec3, r: f64, s: f64, color: Color) {
+        self.limb(a, b, r, s, color, LEFT, 1.0, Material::Plain);
     }
 
-    fn shoe(mut self, ankle:Vec3, p:Part) {
-        self.limb(ankle+p.a,ankle+p.b,p.r,p.s,p.color,p.side,p.flat,p.kind);
+    fn shoe(mut self, ankle: Vec3, p: Part) {
+        self.limb(ankle + p.a, ankle + p.b, p.r, p.s, p.color, p.side, p.flat, p.kind);
     }
 
-    fn join(mut self, joint:Seam, color:Color, kind:Material) {
+    fn join(mut self, joint: Seam, color: Color, kind: Material) {
         // The fold must cover the corners of both panels when the joint
         // rotates. A ten-sided section loses 4.9% of its radius at a flat.
-        self.limb(joint.a,joint.b,joint.r*1.06,joint.s*1.06,color,joint.side,joint.flat,kind);
+        self.limb(joint.a, joint.b, joint.r * 1.06, joint.s * 1.06, color, joint.side, joint.flat, kind);
     }
 
-    fn flesh(mut self, a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
-        self.limb(a,b,r,s,color,LEFT,1.0,Material::Skin);
+    fn flesh(mut self, a: Vec3, b: Vec3, r: f64, s: f64, color: Color) {
+        self.limb(a, b, r, s, color, LEFT, 1.0, Material::Skin);
     }
 
-    fn palm(mut self, hand:Hand, side:f64, skin:Color) {
+    fn palm(mut self, hand: Hand, side: f64, skin: Color) {
         let end = hand.knuckles(side);
-        let axis = unit(end-hand.palm);
-        let dorsal = unit(axis*axis.dot(hand.normal)-hand.normal);
+        let axis = unit(end - hand.palm);
+        let dorsal = unit(axis * axis.dot(hand.normal) - hand.normal);
         // The projected length carries handedness. Use the remaining
         // axial component for the grip radius as a fraction of the
         // full heel envelope, including the hollow around the shaft.
-        let marker = if axis.cross(dorsal).dot(hand.span)<0.0 { 1.1 } else { 1.0 };
-        let radius = 0.036+hand.radius;
-        let guide = dorsal*marker+axis*(hand.radius/radius);
-        self.limb(hand.palm,end,radius,0.043,skin,guide,if hand.radius>0.0 {0.79} else {0.76},Material::Palm);
+        let marker = if axis.cross(dorsal).dot(hand.span) < 0.0 { 1.1 } else { 1.0 };
+        let radius = 0.036 + hand.radius;
+        let guide = dorsal * marker + axis * (hand.radius / radius);
+        self.limb(
+            hand.palm,
+            end,
+            radius,
+            0.043,
+            skin,
+            guide,
+            if hand.radius > 0.0 { 0.79 } else { 0.76 },
+            Material::Palm,
+        );
     }
 
-    fn fingers(mut self, hand:Hand, side:f64, skin:Color) {
+    fn fingers(mut self, hand: Hand, side: f64, skin: Color) {
         let Hand { palm, span, fingers, normal, guided, opening, .. } = hand;
-        if hand.radius>0.0 {
-            let root = palm+span*0.026-normal*0.030-fingers*0.006;
-            let tip = palm+span*0.006+normal*0.011-fingers*(hand.radius+0.023);
+        if hand.radius > 0.0 {
+            let root = palm + span * 0.026 - normal * 0.030 - fingers * 0.006;
+            let tip = palm + span * 0.006 + normal * 0.011 - fingers * (hand.radius + 0.023);
             // Flex toward the shaft. The knuckle bows away from it on
             // either hand and the pad flattens against the handle.
-            let inward = unit((tip-root).cross(span))*(-side);
-            self.limb(root,tip,0.019,0.0115,skin,inward,0.82,Material::Thumb);
-            for (offset,arch,length,r,_) in DIGITS {
+            let inward = unit((tip - root).cross(span)) * (-side);
+            self.limb(root, tip, 0.019, 0.0115, skin, inward, 0.82, Material::Thumb);
+            for (offset, arch, length, r, _) in DIGITS {
                 // The pad compresses against the handle. Measure usable
                 // arc at the bone, then stop when the fingertip runs out
                 // of reach or meets the opposing thumb.
-                let center = palm+span*offset;
-                let sweep = (length/(hand.radius+0.76*r)).min(core::f64::consts::PI);
-                let (sn,cs) = math::sin_cos(-(0.5*arch+0.0035)/(hand.radius+r));
-                let outward = fingers*cs+normal*sn;
-                let base = center+outward*(hand.radius+r);
-                let pad = r*(0.80+4.0*(length-0.060));
-                let opposite = center-outward*(hand.radius+pad);
-                self.limb(base,opposite,r,pad,skin,(normal*cs-fingers*sn)*sweep,1.0,Material::Curl);
+                let center = palm + span * offset;
+                let sweep = (length / (hand.radius + 0.76 * r)).min(core::f64::consts::PI);
+                let (sn, cs) = math::sin_cos(-(0.5 * arch + 0.0035) / (hand.radius + r));
+                let outward = fingers * cs + normal * sn;
+                let base = center + outward * (hand.radius + r);
+                let pad = r * (0.80 + 4.0 * (length - 0.060));
+                let opposite = center - outward * (hand.radius + pad);
+                self.limb(base, opposite, r, pad, skin, (normal * cs - fingers * sn) * sweep, 1.0, Material::Curl);
             }
             return;
         }
         if !guided {
             let bend = hand.knuckles(side);
-            let root = palm+span*0.022-fingers*0.012+normal*0.007;
-            let tip = palm+span*0.055+fingers*0.041+normal*0.021;
-            self.limb(root,tip,0.019,0.0115,skin,span*(-1.0),1.0,Material::Thumb);
-            for (offset,arch,length,r,curl) in DIGITS {
-                let base = bend+span*offset+fingers*arch;
-                let tip = base+fingers*length+normal*curl+span*(offset*0.14);
-                self.limb(base,tip,r,r*0.78,skin,normal,1.0,Material::Finger);
+            let root = palm + span * 0.022 - fingers * 0.012 + normal * 0.007;
+            let tip = palm + span * 0.055 + fingers * 0.041 + normal * 0.021;
+            self.limb(root, tip, 0.019, 0.0115, skin, span * (-1.0), 1.0, Material::Thumb);
+            for (offset, arch, length, r, curl) in DIGITS {
+                let base = bend + span * offset + fingers * arch;
+                let tip = base + fingers * length + normal * curl + span * (offset * 0.14);
+                self.limb(base, tip, r, r * 0.78, skin, normal, 1.0, Material::Finger);
             }
             return;
         }
         // Unroll about the rail, keeping the bases fixed beside the spoke.
         // Travel beyond straight draws the fingertips behind the palm.
-        let (direction,guide) = hand.flex();
-        let thumb = palm-span*(side*0.030)-fingers*0.008;
-        let tip = palm-fingers*0.043+normal*(0.029-0.055*opening)-span*(side*0.047);
-        self.limb(thumb,tip,0.021,0.013,skin,normal,1.0,Material::Thumb);
+        let (direction, guide) = hand.flex();
+        let thumb = palm - span * (side * 0.030) - fingers * 0.008;
+        let tip = palm - fingers * 0.043 + normal * (0.029 - 0.055 * opening) - span * (side * 0.047);
+        self.limb(thumb, tip, 0.021, 0.013, skin, normal, 1.0, Material::Thumb);
         for digit in 0..4 {
-            let (base,tip) = hand.guided_digit(side,digit as f64-1.5,direction);
-            self.limb(base,tip,0.012,PAD,skin,guide,1.0,Material::Finger);
+            let (base, tip) = hand.guided_digit(side, digit as f64 - 1.5, direction);
+            self.limb(base, tip, 0.012, PAD, skin, guide, 1.0, Material::Finger);
         }
     }
 
-    fn tailor(mut self, o:Clothing, waist:Vec3, front:Vec3, up:Vec3, p:crate::Proportions) -> (Vec3,Vec3) {
-        let chest = |height:f64, depth:f64| waist+up*height+front*depth;
+    fn tailor(mut self, o: Clothing, waist: Vec3, front: Vec3, up: Vec3, p: crate::Proportions) -> (Vec3, Vec3) {
+        let chest = |height: f64, depth: f64| waist + up * height + front * depth;
         let jacket = o.vest.is_some() || o.coat;
-        let linen = if o.coat { [0.92,0.82,0.63] } else { o.shirt };
+        let linen = if o.coat { [0.92, 0.82, 0.63] } else { o.shirt };
         // Fit the same shoulder ellipse as the shirt. The underlayer
         // adds depth down the centre of a jacket, tapering to the waist.
-        let ease = 0.208*0.66*(p.shoulders-1.0);
+        let ease = 0.208 * 0.66 * (p.shoulders - 1.0);
         let bib = if jacket { 0.012 } else { 0.0 };
         if jacket {
             // The shirt front opens into a V just inside both lapels.
-            self.limb(chest(0.205,0.115+0.25*ease),chest(0.444,0.118+ease),
-                0.019,0.104,linen,front,0.26,Material::Fold);
+            self.limb(
+                chest(0.205, 0.115 + 0.25 * ease),
+                chest(0.444, 0.118 + ease),
+                0.019,
+                0.104,
+                linen,
+                front,
+                0.26,
+                Material::Fold,
+            );
         }
         // A rolled square gathers at an off-centre knot. The two loose
         // corners start inside its lower fold and lie against the chest.
-        let turn = chest(0.465,0.115+ease+bib);
-        let knot = chest(0.376,0.144+ease+bib)-LEFT*0.006;
-        let tuck = knot-up*0.024+LEFT*0.006-front*0.004;
+        let turn = chest(0.465, 0.115 + ease + bib);
+        let knot = chest(0.376, 0.144 + ease + bib) - LEFT * 0.006;
+        let tuck = knot - up * 0.024 + LEFT * 0.006 - front * 0.004;
         let cloth = o.scarf;
-        self.limb(tuck+LEFT*0.005,chest(0.268,0.122+0.50*ease+bib)+LEFT*0.030,
-            0.019,0.003,cloth,front,0.25,Material::Fold);
-        self.limb(tuck-LEFT*0.006,chest(0.299,0.125+0.63*ease+bib)-LEFT*0.042,
-            0.017,0.004,cloth,front,0.29,Material::Fold);
+        self.limb(
+            tuck + LEFT * 0.005,
+            chest(0.268, 0.122 + 0.50 * ease + bib) + LEFT * 0.030,
+            0.019,
+            0.003,
+            cloth,
+            front,
+            0.25,
+            Material::Fold,
+        );
+        self.limb(
+            tuck - LEFT * 0.006,
+            chest(0.299, 0.125 + 0.63 * ease + bib) - LEFT * 0.042,
+            0.017,
+            0.004,
+            cloth,
+            front,
+            0.29,
+            Material::Fold,
+        );
         for i in 0..2 {
-            let side = if i==0 {LEFT} else {LEFT*(-1.0)};
-            self.limb(chest(0.477,0.100+ease)+side*0.067,chest(0.395,0.131+ease)+side*0.079,
-                0.037,0.005,linen,front,0.22,Material::Fold);
+            let side = if i == 0 { LEFT } else { LEFT * (-1.0) };
+            self.limb(
+                chest(0.477, 0.100 + ease) + side * 0.067,
+                chest(0.395, 0.131 + ease) + side * 0.079,
+                0.037,
+                0.005,
+                linen,
+                front,
+                0.22,
+                Material::Fold,
+            );
             if jacket {
                 let cloth = o.vest.unwrap_or(o.shirt);
-                let face = cloth.map(|v|v*0.67);
-                let edge = if o.coat { BRASS } else { cloth.map(|v|v*1.34) };
-                let shoulder = chest(0.455,0.109+ease)+side*(0.117*p.shoulders);
-                let hem = chest(0.180,0.115)+side*0.023;
-                self.limb(shoulder,hem,0.049,0.012,face,front,0.29,Material::Fold);
-                self.limb(shoulder+front*0.014,hem+front*0.004,0.004,0.002,edge,LEFT,1.0,Material::Plain);
+                let face = cloth.map(|v| v * 0.67);
+                let edge = if o.coat { BRASS } else { cloth.map(|v| v * 1.34) };
+                let shoulder = chest(0.455, 0.109 + ease) + side * (0.117 * p.shoulders);
+                let hem = chest(0.180, 0.115) + side * 0.023;
+                self.limb(shoulder, hem, 0.049, 0.012, face, front, 0.29, Material::Fold);
+                self.limb(
+                    shoulder + front * 0.014,
+                    hem + front * 0.004,
+                    0.004,
+                    0.002,
+                    edge,
+                    LEFT,
+                    1.0,
+                    Material::Plain,
+                );
                 // Bind the whole armhole at the sleeve root. Both layers
                 // meet inside the facing, including when the arm lifts.
-                let seat = chest(0.429,0.0)+side*p.armhole();
-                self.limb(seat-side*0.018,seat-side*0.003,
-                    0.098,0.097,face,front,1.03,Material::Band);
+                let seat = chest(0.429, 0.0) + side * p.armhole();
+                self.limb(seat - side * 0.018, seat - side * 0.003, 0.098, 0.097, face, front, 1.03, Material::Band);
                 for j in 0..2 {
-                    let button = chest(0.192+0.062*j as f64,0.108+0.30*ease)+side*(0.067+0.022*j as f64);
-                    self.limb(button,button+front*0.008,0.011,0.010,BRASS,LEFT,1.0,Material::Metal);
+                    let button =
+                        chest(0.192 + 0.062 * j as f64, 0.108 + 0.30 * ease) + side * (0.067 + 0.022 * j as f64);
+                    self.limb(button, button + front * 0.008, 0.011, 0.010, BRASS, LEFT, 1.0, Material::Metal);
                 }
             }
         }
         // Keep the nape under the yoke as the chest broadens. Only
         // the front of the rolled cloth moves with the shirt front.
         let back = 0.069;
-        let throat = 0.143+ease;
-        let center = (throat-back)*0.5;
-        self.limb(chest(0.457,center),chest(0.508,center),
-            0.099,0.078,cloth,front,(throat+back)/(2.0*0.099),Material::Fold);
-        self.limb(knot,tuck,0.022,0.016,cloth,front,0.63,Material::Fold);
-        (turn,knot)
+        let throat = 0.143 + ease;
+        let center = (throat - back) * 0.5;
+        self.limb(
+            chest(0.457, center),
+            chest(0.508, center),
+            0.099,
+            0.078,
+            cloth,
+            front,
+            (throat + back) / (2.0 * 0.099),
+            Material::Fold,
+        );
+        self.limb(knot, tuck, 0.022, 0.016, cloth, front, 0.63, Material::Fold);
+        (turn, knot)
     }
 
-
-    fn draw(mut self, body:Body, o:Clothing, z:Pose, hair:crate::HairPose) -> Attachments {
+    fn draw(mut self, body: Body, o: Clothing, z: Pose, hair: crate::HairPose) -> Attachments {
         let p = body.proportions;
-        let (sn,cs) = math::sin_cos(z.lean);
-        let spine = |d:f64| Vec3::new(sn*d,0.0,z.hip+cs*d);
-        let front = Vec3::new(cs,0.0,-sn);
+        let (sn, cs) = math::sin_cos(z.lean);
+        let spine = |d: f64| Vec3::new(sn * d, 0.0, z.hip + cs * d);
+        let front = Vec3::new(cs, 0.0, -sn);
         let sh = spine(crate::SHOULDER_HEIGHT);
         let neck = spine(0.50);
-        let [head,look,ear,crown] = z.skull(neck);
-        let nape = head-look*0.019-crown*0.045;
+        let [head, look, ear, crown] = z.skull(neck);
+        let nape = head - look * 0.019 - crown * 0.045;
         // Tuck the fork up between the rounded tops of the trouser
         // legs. Widen the cloth at the hips while the belt stays fitted.
-        let seat = 0.165+0.06*(p.hips-1.0);
-        self.limb(spine(0.035),spine(0.081),seat,0.151,o.legs,front,0.73,Material::Fold);
+        let seat = 0.165 + 0.06 * (p.hips - 1.0);
+        self.limb(spine(0.035), spine(0.081), seat, 0.151, o.legs, front, 0.73, Material::Fold);
         let outer = o.vest.unwrap_or(o.shirt);
-        self.limb(spine(0.070),spine(0.393),0.145,0.208*p.shoulders,outer,front,0.66,Material::Shirt(o.pattern));
-        self.flesh(spine(0.406),nape,0.062,0.052,body.skin);
-        self.limb(head-crown*0.032,head+crown*0.027,HEAD*0.075,HEAD*0.088,body.skin,look,1.14,Material::Face);
+        self.limb(
+            spine(0.070),
+            spine(0.393),
+            0.145,
+            0.208 * p.shoulders,
+            outer,
+            front,
+            0.66,
+            Material::Shirt(o.pattern),
+        );
+        self.flesh(spine(0.406), nape, 0.062, 0.052, body.skin);
+        self.limb(
+            head - crown * 0.032,
+            head + crown * 0.027,
+            HEAD * 0.075,
+            HEAD * 0.088,
+            body.skin,
+            look,
+            1.14,
+            Material::Face,
+        );
         // Start beneath the forehead and let the bridge broaden as it
         // slopes out of the face. Both views share the same rounded tip.
-        let tip = head+look*0.096-crown*0.0105;
-        self.limb(head+look*0.083+crown*0.023,tip,
-            HEAD*0.009,HEAD*0.012,body.skin,ear,0.92,Material::Nose);
+        let tip = head + look * 0.096 - crown * 0.0105;
+        self.limb(
+            head + look * 0.083 + crown * 0.023,
+            tip,
+            HEAD * 0.009,
+            HEAD * 0.012,
+            body.skin,
+            ear,
+            0.92,
+            Material::Nose,
+        );
         if o.coat {
-            self.limb(spine(0.12),Vec3::new(sn*0.1-0.05,0.0,z.hip-0.27),
-                0.149,0.198,o.shirt,front,0.80,Material::Fold);
-            self.limb(spine(0.16),spine(0.18),0.158,0.158,BRASS,front,0.78,Material::Band);
+            self.limb(
+                spine(0.12),
+                Vec3::new(sn * 0.1 - 0.05, 0.0, z.hip - 0.27),
+                0.149,
+                0.198,
+                o.shirt,
+                front,
+                0.80,
+                Material::Fold,
+            );
+            self.limb(spine(0.16), spine(0.18), 0.158, 0.158, BRASS, front, 0.78, Material::Band);
         }
-        let cap = head+crown*0.054-look*0.007;
+        let cap = head + crown * 0.054 - look * 0.007;
         if o.hat == Hat::Bandana {
-            self.limb(cap,cap+crown*0.032-look*0.022,HEAD*0.097,HEAD*0.086,o.cap,look,1.08,Material::Fold);
-            self.tube(cap-look*0.095,cap-look*0.117+ear*0.034-crown*0.072,HEAD*0.026,HEAD*0.014,o.cap);
+            self.limb(
+                cap,
+                cap + crown * 0.032 - look * 0.022,
+                HEAD * 0.097,
+                HEAD * 0.086,
+                o.cap,
+                look,
+                1.08,
+                Material::Fold,
+            );
+            self.tube(
+                cap - look * 0.095,
+                cap - look * 0.117 + ear * 0.034 - crown * 0.072,
+                HEAD * 0.026,
+                HEAD * 0.014,
+                o.cap,
+            );
         } else if o.hat == Hat::None {
             // Keep the close crown parallel to the skull. Tilting the
             // lower ring forward exposed patches above both temples.
             // Sink the hairline behind the brows and allow for the
             // inradius of the ten-sided sections between vertices.
-            let (root,tip,r,s) = if self.close {
-                (head+crown*0.049-look*0.009,head+crown*0.074-look*0.009,0.097,0.087)
+            let (root, tip, r, s) = if self.close {
+                (head + crown * 0.049 - look * 0.009, head + crown * 0.074 - look * 0.009, 0.097, 0.087)
             } else {
-                (head+crown*0.067,head+crown*0.083-look*0.030,0.083,0.078)
+                (head + crown * 0.067, head + crown * 0.083 - look * 0.030, 0.083, 0.078)
             };
-            self.limb(root,tip,
-                HEAD*r,HEAD*s,body.hair,look,1.12,Material::Hair);
+            self.limb(root, tip, HEAD * r, HEAD * s, body.hair, look, 1.12, Material::Hair);
             let occiput = if self.close { 0.068 } else { 0.063 };
-            self.limb(head-look*0.064+crown*0.025,nape-look*0.072,
-                HEAD*occiput,HEAD*0.035,body.hair,ear,1.18,Material::Hair);
+            self.limb(
+                head - look * 0.064 + crown * 0.025,
+                nape - look * 0.072,
+                HEAD * occiput,
+                HEAD * 0.035,
+                body.hair,
+                ear,
+                1.18,
+                Material::Hair,
+            );
         } else {
             let hat = o.cap;
-            let rim = HEAD*if o.hat == Hat::Tricorn { 0.16 } else { 0.185 };
-            self.limb(cap+crown*0.013,cap+crown*0.019,rim,rim,hat,look,1.10,
-                if o.hat == Hat::Tricorn { Material::Tricorn } else { Material::Band });
-            self.limb(cap+crown*0.021,cap+crown*0.085,HEAD*0.101,HEAD*0.085,hat,look,1.09,Material::Fold);
+            let rim = HEAD * if o.hat == Hat::Tricorn { 0.16 } else { 0.185 };
+            self.limb(
+                cap + crown * 0.013,
+                cap + crown * 0.019,
+                rim,
+                rim,
+                hat,
+                look,
+                1.10,
+                if o.hat == Hat::Tricorn { Material::Tricorn } else { Material::Band },
+            );
+            self.limb(
+                cap + crown * 0.021,
+                cap + crown * 0.085,
+                HEAD * 0.101,
+                HEAD * 0.085,
+                hat,
+                look,
+                1.09,
+                Material::Fold,
+            );
         }
-        let mut hands = [Hand::default();2];
-        let mut elbows = [Seam::default();2];
-        let mut ankles = [Vec3::ZERO;2];
-        let mut knees = [Seam::default();2];
+        let mut hands = [Hand::default(); 2];
+        let mut elbows = [Seam::default(); 2];
+        let mut ankles = [Vec3::ZERO; 2];
+        let mut knees = [Seam::default(); 2];
         // Seat the sleeve head inside the outer garment. The bone pivot
         // remains at the anatomical shoulder used by the reach solver.
-        let armhole = |side:f64| sh+LEFT*(side*p.armhole());
+        let armhole = |side: f64| sh + LEFT * (side * p.armhole());
         for i in 0..2 {
             let sign = if i == 0 { 1.0 } else { -1.0 };
-            let hip = Vec3::new(0.0,sign*0.085*p.hips,z.hip-0.02);
-            let foot = z.feet[i]+UP*ANKLE;
-            let (knee,ankle) = leg(hip,foot,p.legs,sign);
-            let (elbow,palm) = crate::arm::solve(p,sh,front,sign,head,z.hands[i]);
-            let broad = z.grip_radius[i]==0.0;
-            let tangent = if broad || z.holds(i,palm) { z.tangent[i] } else { Vec3::ZERO };
-            let mut hand = Hand::new(palm,elbow,tangent,sign,z.grip_radius[i]);
-            hand.opening = (z.opening[i] as f64).clamp(0.0,1.0);
-            let depth = if o.coat {0.039} else {0.038};
+            let hip = Vec3::new(0.0, sign * 0.085 * p.hips, z.hip - 0.02);
+            let foot = z.feet[i] + UP * ANKLE;
+            let (knee, ankle) = leg(hip, foot, p.legs, sign);
+            let (elbow, palm) = crate::arm::solve(p, sh, front, sign, head, z.hands[i]);
+            let broad = z.grip_radius[i] == 0.0;
+            let tangent = if broad || z.holds(i, palm) { z.tangent[i] } else { Vec3::ZERO };
+            let mut hand = Hand::new(palm, elbow, tangent, sign, z.grip_radius[i]);
+            hand.opening = (z.opening[i] as f64).clamp(0.0, 1.0);
+            let depth = if o.coat { 0.039 } else { 0.038 };
             let wrist = hand.wrist(depth);
-            let leg = seam(hip,knee,ankle,self.close,KNEE,0.066,0.93);
+            let leg = seam(hip, knee, ankle, self.close, KNEE, 0.066, 0.93);
             // The inner seams overlap at the back. The bones still
             // pivot at the hip sockets, independent of the cut.
-            let inseam = hip-AHEAD*0.016-LEFT*(sign*0.012*p.hips);
-            self.limb(inseam,leg.a,0.099,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
-            self.limb(leg.b,ankle,leg.s,0.046,o.legs,leg.side,leg.flat,Material::Trousers);
-            self.shoe(ankle,SHOE[0]);
-            let sleeve = seam(armhole(sign),elbow,wrist,self.close,0.066,0.058,0.97);
-            self.limb(armhole(sign),sleeve.a,0.084,sleeve.r,o.shirt,sleeve.side,sleeve.flat,Material::Sleeve(o.pattern));
-            self.limb(sleeve.b,wrist,if o.coat {sleeve.s} else {0.053},depth,
-                if o.coat { o.shirt } else { body.skin },sleeve.side,sleeve.flat,
-                if o.coat { Material::Plain } else { Material::Skin });
-            self.palm(hand,sign,body.skin);
+            let inseam = hip - AHEAD * 0.016 - LEFT * (sign * 0.012 * p.hips);
+            self.limb(inseam, leg.a, 0.099, leg.r, o.legs, leg.side, leg.flat, Material::Trousers);
+            self.limb(leg.b, ankle, leg.s, 0.046, o.legs, leg.side, leg.flat, Material::Trousers);
+            self.shoe(ankle, SHOE[0]);
+            let sleeve = seam(armhole(sign), elbow, wrist, self.close, 0.066, 0.058, 0.97);
+            self.limb(
+                armhole(sign),
+                sleeve.a,
+                0.084,
+                sleeve.r,
+                o.shirt,
+                sleeve.side,
+                sleeve.flat,
+                Material::Sleeve(o.pattern),
+            );
+            self.limb(
+                sleeve.b,
+                wrist,
+                if o.coat { sleeve.s } else { 0.053 },
+                depth,
+                if o.coat { o.shirt } else { body.skin },
+                sleeve.side,
+                sleeve.flat,
+                if o.coat { Material::Plain } else { Material::Skin },
+            );
+            self.palm(hand, sign, body.skin);
             hands[i] = hand;
             elbows[i] = sleeve;
             knees[i] = leg;
@@ -475,66 +670,122 @@ impl<F:FnMut(Part)> Model<F> {
             // These parts do not affect the silhouette in the distant camera.
             let scarf = o.scarf;
             // Set each wing into the cheek and bury its inner end in the tip.
-            for side in [-1.0,1.0] {
-                let wing = tip+ear*(side*0.008)-look*0.006-crown*0.004;
-                let cheek = wing-look*0.012;
-                self.limb(cheek,wing,HEAD*0.005,HEAD*0.008,body.skin,crown,0.72,Material::NasalWing);
+            for side in [-1.0, 1.0] {
+                let wing = tip + ear * (side * 0.008) - look * 0.006 - crown * 0.004;
+                let cheek = wing - look * 0.012;
+                self.limb(cheek, wing, HEAD * 0.005, HEAD * 0.008, body.skin, crown, 0.72, Material::NasalWing);
             }
-            self.hair(body,o.hat,head,look,ear,crown,hair);
-            if o.hat!=Hat::None {
-                let band = if o.hat==Hat::Bandana { cap } else { cap+crown*0.032 };
-                let trim = if o.hat==Hat::Bandana { o.cap } else { DARK };
-                self.limb(band,band+crown*0.019,HEAD*0.103,HEAD*0.102,trim,look,1.12,Material::Band);
+            self.hair(body, o.hat, head, look, ear, crown, hair);
+            if o.hat != Hat::None {
+                let band = if o.hat == Hat::Bandana { cap } else { cap + crown * 0.032 };
+                let trim = if o.hat == Hat::Bandana { o.cap } else { DARK };
+                self.limb(band, band + crown * 0.019, HEAD * 0.103, HEAD * 0.102, trim, look, 1.12, Material::Band);
             }
-            let (turn,knot) = self.tailor(o,spine(0.0),front,Vec3::new(sn,0.0,cs),p);
-            self.limb(spine(0.074),spine(0.124),0.161,0.164,LEATHER,front,0.76,Material::Band);
-            let buckle = spine(0.099)+front*0.125;
-            self.limb(buckle-LEFT*0.028,buckle+LEFT*0.028,0.026,0.026,BRASS,front,0.43,Material::Metal);
+            let (turn, knot) = self.tailor(o, spine(0.0), front, Vec3::new(sn, 0.0, cs), p);
+            self.limb(spine(0.074), spine(0.124), 0.161, 0.164, LEATHER, front, 0.76, Material::Band);
+            let buckle = spine(0.099) + front * 0.125;
+            self.limb(buckle - LEFT * 0.028, buckle + LEFT * 0.028, 0.026, 0.026, BRASS, front, 0.43, Material::Metal);
             // Hide the centre seam under the domed back. Carry the
             // outer end into the armhole just below the sleeve crown.
-            let yoke = spine(0.414+0.060*(p.shoulders-1.0));
+            let yoke = spine(0.414 + 0.060 * (p.shoulders - 1.0));
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
-                self.limb(yoke+LEFT*(0.008*side),spine(0.425)+LEFT*((p.armhole()-0.014)*side),
-                    0.080,0.076,outer,front,1.14,Material::Fold);
-                self.join(knees[i],o.legs,Material::Trousers);
-                self.join(elbows[i],o.shirt,Material::Fold);
+                self.limb(
+                    yoke + LEFT * (0.008 * side),
+                    spine(0.425) + LEFT * ((p.armhole() - 0.014) * side),
+                    0.080,
+                    0.076,
+                    outer,
+                    front,
+                    1.14,
+                    Material::Fold,
+                );
+                self.join(knees[i], o.legs, Material::Trousers);
+                self.join(elbows[i], o.shirt, Material::Fold);
                 if o.coat {
                     // A long sleeve closes over the wrist under its narrow braid.
                     let reach = hands[i].arm;
-                    let wrist = hands[i].wrist(0.048+0.007);
-                    self.limb(wrist-reach*0.055,wrist+reach*0.007,0.052,0.048,o.shirt,LEFT,1.0,Material::Fold);
+                    let wrist = hands[i].wrist(0.048 + 0.007);
+                    self.limb(
+                        wrist - reach * 0.055,
+                        wrist + reach * 0.007,
+                        0.052,
+                        0.048,
+                        o.shirt,
+                        LEFT,
+                        1.0,
+                        Material::Fold,
+                    );
                 }
             }
             // Keep the last ten parts of each side in their fixed order so
             // the grip can be located independently of the wardrobe.
             for i in 0..2 {
                 let side = if i == 0 { 1.0 } else { -1.0 };
-                let outward = ear*side;
-                let lobe = head+outward*0.083-crown*0.026-look*0.003;
-                let rim = head+outward*0.090+crown*0.006-look*0.012;
-                self.limb(lobe,rim,HEAD*0.010,HEAD*0.014,body.skin,outward,0.90,Material::Ear);
-                self.limb(turn+LEFT*(side*0.043),knot+LEFT*(side*0.007),
-                    0.025,0.014,scarf,front,0.31,Material::Fold);
+                let outward = ear * side;
+                let lobe = head + outward * 0.083 - crown * 0.026 - look * 0.003;
+                let rim = head + outward * 0.090 + crown * 0.006 - look * 0.012;
+                self.limb(lobe, rim, HEAD * 0.010, HEAD * 0.014, body.skin, outward, 0.90, Material::Ear);
+                self.limb(
+                    turn + LEFT * (side * 0.043),
+                    knot + LEFT * (side * 0.007),
+                    0.025,
+                    0.014,
+                    scarf,
+                    front,
+                    0.31,
+                    Material::Fold,
+                );
                 let ankle = ankles[i];
-                let shaft = unit(knees[i].b-ankle);
-                self.limb(ankle-shaft*0.025,ankle+shaft*0.16,0.060,0.063,LEATHER,LEFT,1.0,Material::Fold);
-                self.shoe(ankle,SHOE[1]);
+                let shaft = unit(knees[i].b - ankle);
+                self.limb(
+                    ankle - shaft * 0.025,
+                    ankle + shaft * 0.16,
+                    0.060,
+                    0.063,
+                    LEATHER,
+                    LEFT,
+                    1.0,
+                    Material::Fold,
+                );
+                self.shoe(ankle, SHOE[1]);
                 let elbow = elbows[i];
                 let reach = hands[i].arm;
                 if o.coat {
-                    let wrist = hands[i].wrist(0.048+0.007);
-                    self.limb(wrist-reach*0.024,wrist-reach*0.012,0.052,0.051,BRASS,LEFT,1.0,Material::Band);
+                    let wrist = hands[i].wrist(0.048 + 0.007);
+                    self.limb(
+                        wrist - reach * 0.024,
+                        wrist - reach * 0.012,
+                        0.052,
+                        0.051,
+                        BRASS,
+                        LEFT,
+                        1.0,
+                        Material::Band,
+                    );
                 } else {
-                    self.limb(elbow.b-reach*0.018,elbow.b+reach*0.021,0.064,0.057,o.shirt,elbow.side,elbow.flat,Material::Band);
+                    self.limb(
+                        elbow.b - reach * 0.018,
+                        elbow.b + reach * 0.021,
+                        0.064,
+                        0.057,
+                        o.shirt,
+                        elbow.side,
+                        elbow.flat,
+                        Material::Band,
+                    );
                 }
-                self.fingers(hands[i],side,body.skin);
+                self.fingers(hands[i], side, body.skin);
             }
         }
 
         let k = self.scale;
-        Attachments { head:head*k, neck:neck*k, hands:hands.map(|h|h.palm*k),
-            feet:ankles.map(|ankle|(ankle-UP*ANKLE)*k) }
+        Attachments {
+            head: head * k,
+            neck: neck * k,
+            hands: hands.map(|h| h.palm * k),
+            feet: ankles.map(|ankle| (ankle - UP * ANKLE) * k),
+        }
     }
 }
 
@@ -542,28 +793,28 @@ test both_shoe_layers_follow_the_solved_ankle_at_every_scale {
     let mut pose = Pose::default();
     // Beyond reach, so using the requested contact would detach the boot.
     pose.feet[1].x = 1.3;
-    for scale in [0.85,1.0,1.12] {
-        let body = Body { height:scale*crate::HEIGHT, ..Body::default() };
-        for detail in [false,true] {
-            let mut actual = [Part::default();4];
+    for scale in [0.85, 1.0, 1.12] {
+        let body = Body { height: scale * crate::HEIGHT, ..Body::default() };
+        for detail in [false, true] {
+            let mut actual = [Part::default(); 4];
             let mut n = 0;
-            let solved = parts(body,Clothing::default(),pose,detail,|p| {
-                if p.kind==Material::Shoe {
+            let solved = parts(body, Clothing::default(), pose, detail, |p| {
+                if p.kind == Material::Shoe {
                     *actual.get_mut(n).expect("one pair per shoe layer") = p;
                     n += 1;
                 }
             });
-            assert_eq!(n,if detail { 2*crate::SHOE.len() } else { 2 });
-            assert!(solved.feet[1].x<pose.feet[1].x*scale);
-            for (pair,layer) in actual[..n].chunks_exact(2).zip(crate::SHOE) {
-                for (p,foot) in pair.iter().zip(solved.feet) {
-                    let ankle = foot+UP*(crate::ANKLE*scale);
-                    assert!((p.a-ankle-layer.a*scale).length()<1e-12);
-                    assert!((p.b-ankle-layer.b*scale).length()<1e-12);
-                    assert!((p.r-layer.r*scale).abs()+(p.s-layer.s*scale).abs()<1e-12);
-                    assert_eq!(p.side,layer.side);
-                    assert_eq!(p.flat,layer.flat);
-                    assert_eq!(p.color,layer.color);
+            assert_eq!(n, if detail { 2 * crate::SHOE.len() } else { 2 });
+            assert!(solved.feet[1].x < pose.feet[1].x * scale);
+            for (pair, layer) in actual[..n].chunks_exact(2).zip(crate::SHOE) {
+                for (p, foot) in pair.iter().zip(solved.feet) {
+                    let ankle = foot + UP * (crate::ANKLE * scale);
+                    assert!((p.a - ankle - layer.a * scale).length() < 1e-12);
+                    assert!((p.b - ankle - layer.b * scale).length() < 1e-12);
+                    assert!((p.r - layer.r * scale).abs() + (p.s - layer.s * scale).abs() < 1e-12);
+                    assert_eq!(p.side, layer.side);
+                    assert_eq!(p.flat, layer.flat);
+                    assert_eq!(p.color, layer.color);
                 }
             }
         }
@@ -571,215 +822,233 @@ test both_shoe_layers_follow_the_solved_ankle_at_every_scale {
 }
 
 test the_seat_tucks_between_both_thighs_below_the_belt {
-    for lean in [0.0,0.23,0.42] {
-        let mut pose = Pose { hip:0.81,lean,..Pose::default() };
+    for lean in [0.0, 0.23, 0.42] {
+        let mut pose = Pose { hip: 0.81, lean, ..Pose::default() };
         pose.feet[0].x = 0.18;
         pose.feet[1].x = -0.16;
-        let (sn,cs) = math::sin_cos(lean);
-        let up = Vec3::new(sn,0.0,cs);
-        let front = Vec3::new(cs,0.0,-sn);
+        let (sn, cs) = math::sin_cos(lean);
+        let up = Vec3::new(sn, 0.0, cs);
+        let front = Vec3::new(cs, 0.0, -sn);
         let clothes = Clothing::default();
-        for detail in [false,true] {
+        for detail in [false, true] {
             let mut seat = Part::default();
             let mut thighs = 0;
-            parts(Body::default(),clothes,pose,detail,|part| {
-                if part.kind==Material::Fold && part.color==clothes.legs { seat=part; }
-                if part.kind!=Material::Trousers || part.r<0.09 { return; }
+            parts(Body::default(), clothes, pose, detail, |part| {
+                if part.kind == Material::Fold && part.color == clothes.legs {
+                    seat = part;
+                }
+                if part.kind != Material::Trousers || part.r < 0.09 {
+                    return;
+                }
                 thighs += 1;
-                let root = part.a-seat.a;
+                let root = part.a - seat.a;
                 // Fold caps extend 38% of their radius along the axis.
                 // At the fork the centre panel must be behind both
                 // thigh surfaces, even on the short axis of the ellipse.
-                let h = -root.dot(up)/(seat.r*0.38);
-                let back = seat.flat*seat.r*math::sqrt((1.0-h*h).max(0.0));
-                let r = part.r*part.flat;
-                let thigh = math::sqrt(r*r-root.y*root.y)-root.dot(front);
-                assert!(h>0.0 && back<=thigh);
-                assert!(seat.r>root.y.abs() && seat.r<root.y.abs()+part.r);
+                let h = -root.dot(up) / (seat.r * 0.38);
+                let back = seat.flat * seat.r * math::sqrt((1.0 - h * h).max(0.0));
+                let r = part.r * part.flat;
+                let thigh = math::sqrt(r * r - root.y * root.y) - root.dot(front);
+                assert!(h > 0.0 && back <= thigh);
+                assert!(seat.r > root.y.abs() && seat.r < root.y.abs() + part.r);
             });
-            assert_eq!(thighs,2);
+            assert_eq!(thighs, 2);
         }
     }
 }
 
 test the_yoke_covers_the_back_of_the_scarf_and_binds_each_sleeve {
-    let vest = [0.13,0.21,0.36];
-    let clothes = Clothing { vest:Some(vest), ..Clothing::default() };
-    for shoulders in [0.88,1.0,1.12] {
+    let vest = [0.13, 0.21, 0.36];
+    let clothes = Clothing { vest: Some(vest), ..Clothing::default() };
+    for shoulders in [0.88, 1.0, 1.12] {
         let proportions = crate::Proportions { shoulders, ..crate::Proportions::default() };
         let body = Body { proportions, ..Body::default() };
         let mut bindings = 0;
         let mut roll = Part::default();
         let mut yoke = Part::default();
         let mut crown = 0.0;
-        parts(body,clothes,Pose::default(),true,|p| {
-            if let Material::Shirt(_) = p.kind { crown=p.b.z+0.52*p.s; }
-            if p.color==clothes.scarf && p.r>0.08 { roll=p; }
-            if p.color==vest && p.kind==Material::Fold {
-                yoke=p;
-                // The two panels meet under the continuous shirt dome.
-                assert!(p.a.z+p.r<=crown);
+        parts(body, clothes, Pose::default(), true, |p| {
+            if let Material::Shirt(_) = p.kind {
+                crown = p.b.z + 0.52 * p.s;
             }
-            if p.kind==Material::Band && p.flat>1.0 {
-                assert!(p.a.y.abs()<p.b.y.abs());
-                assert!((p.b.y.abs()-proportions.armhole()).abs()<0.005);
-                assert!(p.s*math::cos(core::f64::consts::PI/10.0)>0.092);
+            if p.color == clothes.scarf && p.r > 0.08 {
+                roll = p;
+            }
+            if p.color == vest && p.kind == Material::Fold {
+                yoke = p;
+                // The two panels meet under the continuous shirt dome.
+                assert!(p.a.z + p.r <= crown);
+            }
+            if p.kind == Material::Band && p.flat > 1.0 {
+                assert!(p.a.y.abs() < p.b.y.abs());
+                assert!((p.b.y.abs() - proportions.armhole()).abs() < 0.005);
+                assert!(p.s * math::cos(core::f64::consts::PI / 10.0) > 0.092);
                 bindings += 1;
             }
         });
-        assert_eq!(bindings,2);
-        assert!(roll.r>0.0 && yoke.r>0.0);
-        assert!(roll.a.x-roll.r*roll.flat>yoke.a.x-yoke.r*0.90);
-        assert!(roll.a.x+roll.r*roll.flat>yoke.a.x+yoke.r*yoke.flat);
+        assert_eq!(bindings, 2);
+        assert!(roll.r > 0.0 && yoke.r > 0.0);
+        assert!(roll.a.x - roll.r * roll.flat > yoke.a.x - yoke.r * 0.90);
+        assert!(roll.a.x + roll.r * roll.flat > yoke.a.x + yoke.r * yoke.flat);
     }
 }
 
 test both_wings_of_the_nose_share_the_head_frame {
-    for yaw in [-0.9,0.0,1.2] {
-        let pose = Pose { yaw, lean:0.57, ..Pose::default() };
-        let [head,front,left,up] = pose.head_frame();
+    for yaw in [-0.9, 0.0, 1.2] {
+        let pose = Pose { yaw, lean: 0.57, ..Pose::default() };
+        let [head, front, left, up] = pose.head_frame();
         let mut bridge = 0;
         let mut wings = 0;
-        parts(Body::default(),Clothing::default(),pose,true,|p| {
-            if p.kind==Material::Nose {
-                assert_eq!(p.instance()[15],-3.0625);
-                assert!(p.side.dot(left)>0.0 && (p.b-p.a).dot(up)<0.0);
-                assert!((p.b-p.a).dot(front)>0.0 && (p.b-head).dot(left).abs()<1e-8);
+        parts(Body::default(), Clothing::default(), pose, true, |p| {
+            if p.kind == Material::Nose {
+                assert_eq!(p.instance()[15], -3.0625);
+                assert!(p.side.dot(left) > 0.0 && (p.b - p.a).dot(up) < 0.0);
+                assert!((p.b - p.a).dot(front) > 0.0 && (p.b - head).dot(left).abs() < 1e-8);
                 bridge += 1;
             }
-            if p.kind==Material::NasalWing {
-                assert_eq!(p.instance()[15],-3.09375);
-                assert!((p.b-p.a).dot(front)>0.0 && (p.b-p.a).cross(front).length()<1e-8);
-                assert!(p.side.dot(up)>0.0 && (p.b-head).dot(up)<0.0);
+            if p.kind == Material::NasalWing {
+                assert_eq!(p.instance()[15], -3.09375);
+                assert!((p.b - p.a).dot(front) > 0.0 && (p.b - p.a).cross(front).length() < 1e-8);
+                assert!(p.side.dot(up) > 0.0 && (p.b - head).dot(up) < 0.0);
                 wings += 1;
             }
         });
-        assert_eq!((bridge,wings),(1,2));
+        assert_eq!((bridge, wings), (1, 2));
     }
 }
 
 test both_ears_turn_with_the_skull_and_flare_away_from_the_temples {
-    for yaw in [-1.2,0.0,0.9] {
-        let pose = Pose { yaw, lean:0.49, ..Pose::default() };
-        let [head,front,left,up] = pose.head_frame();
+    for yaw in [-1.2, 0.0, 0.9] {
+        let pose = Pose { yaw, lean: 0.49, ..Pose::default() };
+        let [head, front, left, up] = pose.head_frame();
         let mut count = 0;
-        parts(Body::default(),Clothing::default(),pose,true,|p| {
-            if p.kind==Material::Ear {
-                let side = if count==0 { left } else { -left };
-                assert!(p.side.dot(side)>0.0);
-                assert!((p.a-head).dot(side)>0.0);
-                assert!((p.b-p.a).dot(side)>0.0 && (p.b-p.a).dot(front)<0.0);
-                assert!((p.b-p.a).dot(up)>0.03 && p.s>p.r);
-                assert_eq!(p.instance()[15],-3.125);
+        parts(Body::default(), Clothing::default(), pose, true, |p| {
+            if p.kind == Material::Ear {
+                let side = if count == 0 { left } else { -left };
+                assert!(p.side.dot(side) > 0.0);
+                assert!((p.a - head).dot(side) > 0.0);
+                assert!((p.b - p.a).dot(side) > 0.0 && (p.b - p.a).dot(front) < 0.0);
+                assert!((p.b - p.a).dot(up) > 0.03 && p.s > p.r);
+                assert_eq!(p.instance()[15], -3.125);
                 count += 1;
             }
         });
-        assert_eq!(count,2);
+        assert_eq!(count, 2);
     }
 }
 
 test neckerchief_turns_with_the_chest_and_tucks_under_the_knot {
-    for jacket in [false,true] {
-        let clothes = Clothing { coat:jacket, ..Clothing::default() };
-        let mut rest = [Part::default();6];
-        for lean in [0.0,0.92,-0.45] {
+    for jacket in [false, true] {
+        let clothes = Clothing { coat: jacket, ..Clothing::default() };
+        let mut rest = [Part::default(); 6];
+        for lean in [0.0, 0.92, -0.45] {
             let pose = Pose { lean, ..Pose::default() };
-            let (s,c) = math::sin_cos(lean);
-            let local = |v:Vec3| {
-                let d = v-UP*pose.hip;
-                Vec3::new(c*d.x-s*d.z,d.y,s*d.x+c*d.z)
+            let (s, c) = math::sin_cos(lean);
+            let local = |v: Vec3| {
+                let d = v - UP * pose.hip;
+                Vec3::new(c * d.x - s * d.z, d.y, s * d.x + c * d.z)
             };
             let mut count = 0;
-            parts(Body::default(),clothes,pose,true,|p| {
-                if p.color==clothes.scarf {
-                    assert_eq!(p.kind,Material::Fold);
-                    let part = Part { a:local(p.a),b:local(p.b),..p };
+            parts(Body::default(), clothes, pose, true, |p| {
+                if p.color == clothes.scarf {
+                    assert_eq!(p.kind, Material::Fold);
+                    let part = Part { a: local(p.a), b: local(p.b), ..p };
                     let expected = rest.get_mut(count).unwrap();
-                    if lean==0.0 { *expected=part; }
-                    assert!((part.a-expected.a).length()<1e-8);
-                    assert!((part.b-expected.b).length()<1e-8);
+                    if lean == 0.0 {
+                        *expected = part;
+                    }
+                    assert!((part.a - expected.a).length() < 1e-8);
+                    assert!((part.b - expected.b).length() < 1e-8);
                     count += 1;
                 }
             });
-            assert_eq!(count,6);
+            assert_eq!(count, 6);
         }
-        let [long,short,roll,knot,left,right] = rest;
-        for side in [left,right] {
-            assert!(side.flat<0.4 && side.r>side.s);
-            assert!((side.b-knot.a).length()<knot.r);
-            assert!(side.a.z>=roll.a.z && side.a.z<=roll.b.z);
+        let [long, short, roll, knot, left, right] = rest;
+        for side in [left, right] {
+            assert!(side.flat < 0.4 && side.r > side.s);
+            assert!((side.b - knot.a).length() < knot.r);
+            assert!(side.a.z >= roll.a.z && side.a.z <= roll.b.z);
         }
-        for tail in [long,short] {
-            assert!(tail.flat<0.4 && tail.s<tail.r);
-            assert!((tail.a-knot.b).length()<knot.s);
-            assert!(tail.b.x<tail.a.x);
+        for tail in [long, short] {
+            assert!(tail.flat < 0.4 && tail.s < tail.r);
+            assert!((tail.a - knot.b).length() < knot.s);
+            assert!(tail.b.x < tail.a.x);
         }
-        assert!(long.b.z<short.b.z && long.b.y*short.b.y<0.0);
+        assert!(long.b.z < short.b.z && long.b.y * short.b.y < 0.0);
     }
 }
 
 test high_trailing_heels_keep_both_knees_outside_the_midline {
-    for side in [-1.0,1.0] {
-        let hip = Vec3::new(0.0,side*0.085,0.84);
-        for y in [-0.08,0.0,0.08] {
-            let heel = Vec3::new(-0.35,side*y,0.50);
-            let (knee,ankle) = leg(hip,heel,1.0,side);
-            assert!(knee.y*side>=KNEE-1e-8);
-            assert!((ankle-heel).length()<1e-8);
-            assert!(((knee-hip).length()-0.425).abs()<1e-8);
-            assert!(((ankle-knee).length()-0.420).abs()<1e-8);
+    for side in [-1.0, 1.0] {
+        let hip = Vec3::new(0.0, side * 0.085, 0.84);
+        for y in [-0.08, 0.0, 0.08] {
+            let heel = Vec3::new(-0.35, side * y, 0.50);
+            let (knee, ankle) = leg(hip, heel, 1.0, side);
+            assert!(knee.y * side >= KNEE - 1e-8);
+            assert!((ankle - heel).length() < 1e-8);
+            assert!(((knee - hip).length() - 0.425).abs() < 1e-8);
+            assert!(((ankle - knee).length() - 0.420).abs() < 1e-8);
         }
     }
 }
 
 test a_taut_cross_step_uses_the_outermost_possible_knee {
-    let hip = Vec3::new(0.0,0.085,0.84);
-    let heel = Vec3::new(0.0,-0.20,0.05);
-    let (knee,ankle) = leg(hip,heel,1.0,1.0);
+    let hip = Vec3::new(0.0, 0.085, 0.84);
+    let heel = Vec3::new(0.0, -0.20, 0.05);
+    let (knee, ankle) = leg(hip, heel, 1.0, 1.0);
     // The contact plane misses the small hinge circle at full stretch.
     // The outermost point is in the same lateral plane as the leg.
-    assert!(knee.x.abs()<1e-8 && knee.y<KNEE);
-    assert!(knee.y>(hip.y+heel.y)*0.5);
-    assert!((ankle-heel).length()<1e-8);
-    assert!(((knee-hip).length()-0.425).abs()<1e-8);
-    assert!(((ankle-knee).length()-0.420).abs()<1e-8);
+    assert!(knee.x.abs() < 1e-8 && knee.y < KNEE);
+    assert!(knee.y > (hip.y + heel.y) * 0.5);
+    assert!((ankle - heel).length() < 1e-8);
+    assert!(((knee - hip).length() - 0.425).abs() < 1e-8);
+    assert!(((ankle - knee).length() - 0.420).abs() < 1e-8);
 }
 
 #[test]
 fn opening_a_rail_grip_unrolls_both_hands_without_moving_the_wrist() {
     let mut pose = Pose::default();
-    pose.tangent = [LEFT;2];
-    let mut previous = [Part::default();crate::MAX_PARTS];
+    pose.tangent = [LEFT; 2];
+    let mut previous = [Part::default(); crate::MAX_PARTS];
     for tick in 0..=24 {
-        pose.opening = [tick as f32/24.0;2];
-        let mut model = [Part::default();crate::MAX_PARTS];
+        pose.opening = [tick as f32 / 24.0; 2];
+        let mut model = [Part::default(); crate::MAX_PARTS];
         let mut count = 0;
-        let joints = parts(Body::default(),Clothing::default(),pose,true,|part| {
+        let joints = parts(Body::default(), Clothing::default(), pose, true, |part| {
             *model.get_mut(count).unwrap() = part;
             count += 1;
         });
         for i in 0..2 {
-            let palm = *model.get(12+6*i).unwrap();
-            let arm = *model.get(11+6*i).unwrap();
-            assert_eq!(palm.a,joints.hands[i]);
-            assert_eq!(pose.holds(i,palm.a),tick==0);
-            assert!((arm.b-palm.a).length()+0.020<arm.s*arm.flat+palm.r*palm.flat);
-            if tick>0 { assert_eq!(palm.a,previous.get(12+6*i).unwrap().a); }
-            let thumb = count-15+10*i;
-            let pad = pose.pad_offset(i,UP).unwrap()+palm.a;
-            let a = *model.get(thumb+2).unwrap();
-            let b = *model.get(thumb+3).unwrap();
-            assert!((pad-((a.b+b.b)*0.5-UP*a.s)).length()<1e-9);
-            for j in thumb..thumb+5 {
+            let palm = *model.get(12 + 6 * i).unwrap();
+            let arm = *model.get(11 + 6 * i).unwrap();
+            assert_eq!(palm.a, joints.hands[i]);
+            assert_eq!(pose.holds(i, palm.a), tick == 0);
+            assert!((arm.b - palm.a).length() + 0.020 < arm.s * arm.flat + palm.r * palm.flat);
+            if tick > 0 {
+                assert_eq!(palm.a, previous.get(12 + 6 * i).unwrap().a);
+            }
+            let thumb = count - 15 + 10 * i;
+            let pad = pose.pad_offset(i, UP).unwrap() + palm.a;
+            let a = *model.get(thumb + 2).unwrap();
+            let b = *model.get(thumb + 3).unwrap();
+            assert!((pad - ((a.b + b.b) * 0.5 - UP * a.s)).length() < 1e-9);
+            for j in thumb..thumb + 5 {
                 let digit = *model.get(j).unwrap();
-                if tick>0 {
+                if tick > 0 {
                     let old = *previous.get(j).unwrap();
-                    assert_eq!(digit.a,old.a);
-                    assert!(digit.b.x<old.b.x && (digit.b-old.b).length()<0.007);
+                    assert_eq!(digit.a, old.a);
+                    assert!(digit.b.x < old.b.x && (digit.b - old.b).length() < 0.007);
                 }
-                if j==thumb { continue; }
-                if tick==0 { assert!(digit.b.x>palm.a.x+0.055); }
-                if tick==24 { assert!(digit.b.x+digit.s<palm.a.x && digit.b.z>digit.a.z+0.055); }
+                if j == thumb {
+                    continue;
+                }
+                if tick == 0 {
+                    assert!(digit.b.x > palm.a.x + 0.055);
+                }
+                if tick == 24 {
+                    assert!(digit.b.x + digit.s < palm.a.x && digit.b.z > digit.a.z + 0.055);
+                }
             }
         }
         previous = model;
@@ -788,99 +1057,104 @@ fn opening_a_rail_grip_unrolls_both_hands_without_moving_the_wrist() {
 
 #[test]
 fn relaxed_palms_bridge_the_wrist_and_follow_the_knuckle_arch() {
-    let mut model = [crate::Part::default();crate::MAX_PARTS];
+    let mut model = [crate::Part::default(); crate::MAX_PARTS];
     let mut count = 0;
-    let joints = parts(Body::default(),Clothing::default(),Pose::default(),true,|p| {
+    let joints = parts(Body::default(), Clothing::default(), Pose::default(), true, |p| {
         *model.get_mut(count).unwrap() = p;
         count += 1;
     });
     for i in 0..2 {
-        let palm = *model.get(12+6*i).unwrap();
-        let arm = *model.get(11+6*i).unwrap();
-        let thumb = *model.get(count-15+10*i).unwrap();
-        assert_eq!(palm.a,joints.hands[i]);
-        assert_eq!(palm.kind,Material::Palm);
-        assert_eq!(thumb.kind,Material::Thumb);
-        assert!(palm.s>palm.r && palm.flat<1.0);
-        assert!((arm.b-palm.a).length()+0.020<arm.s*arm.flat+palm.r*palm.flat);
-        let forward = unit(palm.b-palm.a);
-        let mut extent = [0.0;4];
+        let palm = *model.get(12 + 6 * i).unwrap();
+        let arm = *model.get(11 + 6 * i).unwrap();
+        let thumb = *model.get(count - 15 + 10 * i).unwrap();
+        assert_eq!(palm.a, joints.hands[i]);
+        assert_eq!(palm.kind, Material::Palm);
+        assert_eq!(thumb.kind, Material::Thumb);
+        assert!(palm.s > palm.r && palm.flat < 1.0);
+        assert!((arm.b - palm.a).length() + 0.020 < arm.s * arm.flat + palm.r * palm.flat);
+        let forward = unit(palm.b - palm.a);
+        let mut extent = [0.0; 4];
         for k in 0..4 {
-            let digit = *model.get(count-14+10*i+k).unwrap();
-            assert_eq!(digit.kind,Material::Finger);
-            assert!(digit.s<digit.r && digit.side.dot(palm.side)<0.0);
-            extent[k] = forward.dot(digit.b-palm.a);
+            let digit = *model.get(count - 14 + 10 * i + k).unwrap();
+            assert_eq!(digit.kind, Material::Finger);
+            assert!(digit.s < digit.r && digit.side.dot(palm.side) < 0.0);
+            extent[k] = forward.dot(digit.b - palm.a);
         }
-        assert!(extent[1]>extent[0] && extent[1]>extent[2]);
-        assert!(extent[3]+0.015<extent[2]);
+        assert!(extent[1] > extent[0] && extent[1] > extent[2]);
+        assert!(extent[3] + 0.015 < extent[2]);
     }
 }
 
 #[test]
 fn reversing_a_handle_axis_keeps_both_thumbs_on_the_same_side() {
-    for axis in [UP,LEFT,AHEAD,unit(Vec3::new(0.4,0.3,0.8))] {
-        for side in [-1.0,1.0] {
-            let pose = |v| Hand::new(AHEAD,Vec3::ZERO,v,side,0.016);
+    for axis in [UP, LEFT, AHEAD, unit(Vec3::new(0.4, 0.3, 0.8))] {
+        for side in [-1.0, 1.0] {
+            let pose = |v| Hand::new(AHEAD, Vec3::ZERO, v, side, 0.016);
             let a = pose(axis);
-            let b = pose(axis*(-1.0));
-            assert_eq!(a.span,b.span);
-            assert_eq!(a.fingers,b.fingers);
-            assert_eq!(a.normal,b.normal);
-            assert!((a.normal.length()-1.0).abs()<1e-8);
+            let b = pose(axis * (-1.0));
+            assert_eq!(a.span, b.span);
+            assert_eq!(a.fingers, b.fingers);
+            assert_eq!(a.normal, b.normal);
+            assert!((a.normal.length() - 1.0).abs() < 1e-8);
         }
     }
 }
 
 test reaching_for_a_distant_handle_keeps_the_fingers_open {
     let mut pose = Pose::default();
-    pose.hands[0] = Vec3::new(1.2,0.20,1.30);
+    pose.hands[0] = Vec3::new(1.2, 0.20, 1.30);
     pose.tangent[0] = UP;
     pose.grip_radius[0] = 0.016;
-    let solved = parts(Body::default(),Clothing::default(),pose,true,|p| {
-        assert_ne!(p.kind,Material::Curl);
+    let solved = parts(Body::default(), Clothing::default(), pose, true, |p| {
+        assert_ne!(p.kind, Material::Curl);
     });
-    assert!(!pose.holds(0,solved.hands[0]));
-    assert!((solved.hands[0]-pose.hands[0]).length()>0.40);
+    assert!(!pose.holds(0, solved.hands[0]));
+    assert!((solved.hands[0] - pose.hands[0]).length() > 0.40);
 }
 
 test the_palm_carries_only_the_contact_that_the_fingers_close_on {
     let mut pose = Pose::default();
     let targets = pose.hands;
-    let axis = unit(Vec3::new(0.3,0.2,1.0));
-    for radius in [0.016,0.023] {
-        pose.grip_radius = [radius;2];
-        for (guided,near) in [(false,true),(true,false),(true,true),(false,true),(true,true)] {
-            pose.tangent = if guided { [axis,-axis] } else { [Vec3::ZERO;2] };
-            pose.hands = if near { targets } else { [AHEAD*1.5;2] };
+    let axis = unit(Vec3::new(0.3, 0.2, 1.0));
+    for radius in [0.016, 0.023] {
+        pose.grip_radius = [radius; 2];
+        for (guided, near) in [(false, true), (true, false), (true, true), (false, true), (true, true)] {
+            pose.tangent = if guided { [axis, -axis] } else { [Vec3::ZERO; 2] };
+            pose.hands = if near { targets } else { [AHEAD * 1.5; 2] };
             let held = guided && near;
             let mut palms = 0;
             let mut curls = 0;
             let mut forearm = Part::default();
-            parts(Body::default(),Clothing::default(),pose,true,|p| {
-                if p.kind==Material::Curl { curls += 1; }
-                if p.kind!=Material::Palm { forearm = p; return; }
+            parts(Body::default(), Clothing::default(), pose, true, |p| {
+                if p.kind == Material::Curl {
+                    curls += 1;
+                }
+                if p.kind != Material::Palm {
+                    forearm = p;
+                    return;
+                }
                 palms += 1;
-                let d = unit(p.b-p.a);
+                let d = unit(p.b - p.a);
                 let grip = d.dot(p.side);
-                let dorsal = p.side-d*grip;
-                assert_eq!(p.flat>0.775,held);
+                let dorsal = p.side - d * grip;
+                assert_eq!(p.flat > 0.775, held);
                 let expected = if held { radius } else { 0.0 };
-                assert!((grip*p.r-expected).abs()<1e-8);
-                let wrist = forearm.b-p.a;
-                assert!(wrist.length()+0.020<forearm.s*forearm.flat+p.r*p.flat);
+                assert!((grip * p.r - expected).abs() < 1e-8);
+                let wrist = forearm.b - p.a;
+                assert!(wrist.length() + 0.020 < forearm.s * forearm.flat + p.r * p.flat);
                 if held {
                     // The whole wrist cap clears the line, even on an
                     // oblique approach. The palm still encloses the joint.
-                    assert!((wrist.cross(axis).length()-radius-forearm.s).abs()<1e-8);
-                    assert!(wrist.dot(axis).abs()<1e-8);
-                    assert!(axis.dot(d).abs()<1e-8 && axis.dot(dorsal).abs()<1e-8);
-                    assert!(axis.cross(d.cross(dorsal)).length()<1e-8);
+                    assert!((wrist.cross(axis).length() - radius - forearm.s).abs() < 1e-8);
+                    assert!(wrist.dot(axis).abs() < 1e-8);
+                    assert!(axis.dot(d).abs() < 1e-8 && axis.dot(dorsal).abs() < 1e-8);
+                    assert!(axis.cross(d.cross(dorsal)).length() < 1e-8);
                 } else {
-                    assert!((wrist.length()-0.043).abs()<1e-8);
+                    assert!((wrist.length() - 0.043).abs() < 1e-8);
                 }
             });
-            assert_eq!(palms,2);
-            assert_eq!(curls,if held {8} else {0});
+            assert_eq!(palms, 2);
+            assert_eq!(curls, if held { 8 } else { 0 });
         }
     }
 }
@@ -888,48 +1162,48 @@ test the_palm_carries_only_the_contact_that_the_fingers_close_on {
 #[test]
 fn gripping_a_cylinder_wraps_four_fingers_without_moving_the_anchor() {
     let mut pose = Pose::default();
-    pose.tangent = [unit(Vec3::new(0.3,0.2,1.0)),LEFT];
+    pose.tangent = [unit(Vec3::new(0.3, 0.2, 1.0)), LEFT];
     let mut ordinary = 0;
     let body = Body::default();
     let clothes = Clothing::default();
-    let joints = parts(body,clothes,pose,true,|p| {
-        assert_ne!(p.kind,Material::Curl);
+    let joints = parts(body, clothes, pose, true, |p| {
+        assert_ne!(p.kind, Material::Curl);
         ordinary += 1;
     });
     for i in 0..2 {
-        pose.grip_radius = [0.0;2];
-        pose.grip_radius[i] = if i==0 { 0.016 } else { 0.023 };
+        pose.grip_radius = [0.0; 2];
+        pose.grip_radius[i] = if i == 0 { 0.016 } else { 0.023 };
         let radius = pose.grip_radius[i];
         let axis = pose.tangent[i];
         let origin = joints.hands[i];
         let mut count = 0;
         let mut curls = 0;
         let mut grips = 0;
-        let mut sweeps = [0.0;4];
-        let loaded = parts(body,clothes,pose,true,|p| {
+        let mut sweeps = [0.0; 4];
+        let loaded = parts(body, clothes, pose, true, |p| {
             count += 1;
-            if p.kind==Material::Thumb && p.flat<1.0 {
+            if p.kind == Material::Thumb && p.flat < 1.0 {
                 grips += 1;
-                assert!(p.side.dot(axis).abs()<1e-8);
-                assert!(p.side.dot(p.b-p.a).abs()<1e-8);
-                assert!(p.side.dot(origin-(p.a+p.b)*0.5)>0.0);
+                assert!(p.side.dot(axis).abs() < 1e-8);
+                assert!(p.side.dot(p.b - p.a).abs() < 1e-8);
+                assert!(p.side.dot(origin - (p.a + p.b) * 0.5) > 0.0);
             }
-            if p.kind==Material::Curl {
+            if p.kind == Material::Curl {
                 *sweeps.get_mut(curls).unwrap() = p.side.length();
                 curls += 1;
-                assert_eq!(p.instance()[15],-4.0);
-                let chord = p.b-p.a;
-                let center = p.a+unit(chord)*(radius+p.r);
-                assert!((center-origin).cross(axis).length()<1e-8);
-                assert!((chord.length()-p.r-p.s-2.0*radius).abs()<1e-8);
-                assert!(p.side.dot(axis).abs()<1e-8 && p.side.dot(chord).abs()<1e-8);
+                assert_eq!(p.instance()[15], -4.0);
+                let chord = p.b - p.a;
+                let center = p.a + unit(chord) * (radius + p.r);
+                assert!((center - origin).cross(axis).length() < 1e-8);
+                assert!((chord.length() - p.r - p.s - 2.0 * radius).abs() < 1e-8);
+                assert!(p.side.dot(axis).abs() < 1e-8 && p.side.dot(chord).abs() < 1e-8);
             }
         });
-        assert_eq!(curls,4);
-        assert!(sweeps[1]>sweeps[2] && sweeps[2]>sweeps[0]);
-        assert!(sweeps[0]>sweeps[3]+0.20);
-        assert_eq!(grips,1);
-        assert_eq!(count,ordinary);
-        assert_eq!(loaded,joints);
+        assert_eq!(curls, 4);
+        assert!(sweeps[1] > sweeps[2] && sweeps[2] > sweeps[0]);
+        assert!(sweeps[0] > sweeps[3] + 0.20);
+        assert_eq!(grips, 1);
+        assert_eq!(count, ordinary);
+        assert_eq!(loaded, joints);
     }
 }

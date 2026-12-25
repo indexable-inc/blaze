@@ -139,12 +139,7 @@ impl Condvar {
     }
 
     /// Waits on `guard`'s lock until a notify, or `dur` when given: whether it timed out.
-    fn wait_in_place<T>(
-        &self,
-        guard: &mut MutexGuard<'_, T>,
-        dur: Option<Duration>,
-        at: At,
-    ) -> bool {
+    fn wait_in_place<T>(&self, guard: &mut MutexGuard<'_, T>, dur: Option<Duration>, at: At) -> bool {
         if guard.model {
             return self.0.model_wait(guard, at, dur.is_some(), false);
         }
@@ -153,8 +148,7 @@ impl Condvar {
             // wakes: the caller's notifier: this is `Condvar::wait` handed through when no model runs and no time was given
             None => (self.0.condvar.wait(inner).unwrap_or_else(PoisonError::into_inner), false),
             Some(dur) => {
-                let (inner, out) =
-                    self.0.condvar.wait_timeout(inner, dur).unwrap_or_else(PoisonError::into_inner);
+                let (inner, out) = self.0.condvar.wait_timeout(inner, dur).unwrap_or_else(PoisonError::into_inner);
                 (inner, out.timed_out())
             }
         };
@@ -173,11 +167,7 @@ impl Condvar {
     }
 
     #[track_caller]
-    pub fn wait_until<T>(
-        &self,
-        guard: &mut MutexGuard<'_, T>,
-        deadline: Instant,
-    ) -> WaitTimeoutResult {
+    pub fn wait_until<T>(&self, guard: &mut MutexGuard<'_, T>, deadline: Instant) -> WaitTimeoutResult {
         if guard.model {
             return WaitTimeoutResult(self.0.model_wait(guard, Location::caller(), true, false));
         }
@@ -201,21 +191,11 @@ impl Condvar {
 
     /// As `parking_lot`'s: timed out only if `condition` still holds when `dur` has passed.
     #[track_caller]
-    pub fn wait_while_for<T, F>(
-        &self,
-        guard: &mut MutexGuard<'_, T>,
-        condition: F,
-        dur: Duration,
-    ) -> WaitTimeoutResult
+    pub fn wait_while_for<T, F>(&self, guard: &mut MutexGuard<'_, T>, condition: F, dur: Duration) -> WaitTimeoutResult
     where
         F: FnMut(&mut T) -> bool,
     {
-        self.wait_while_until_at(
-            guard,
-            condition,
-            || Instant::now().checked_add(dur),
-            Location::caller(),
-        )
+        self.wait_while_until_at(guard, condition, || Instant::now().checked_add(dur), Location::caller())
     }
 
     #[track_caller]

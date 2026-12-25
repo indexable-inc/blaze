@@ -85,12 +85,12 @@ impl ParseSess {
             // If we still can't find the module after searching for it in {dir_path},
             // surface the original error.
             if matches!(e, ModError::FileNotFound(..)) && relative.is_some() {
-                crate::expand_module::default_submod_path(id, None, dir_path, extension).map_err(
-                    |fallback_err| match fallback_err {
+                crate::expand_module::default_submod_path(id, None, dir_path, extension).map_err(|fallback_err| {
+                    match fallback_err {
                         ModError::FileNotFound(..) => e,
                         ModError::MultipleCandidates(..) | ModError::Resolve { .. } => fallback_err,
-                    },
-                )
+                    }
+                })
             } else {
                 Err(e)
             }
@@ -99,9 +99,7 @@ impl ParseSess {
 
     pub(crate) fn is_file_parsed(&self, path: &Path) -> bool {
         self.source_map
-            .get_source_file(&crate::span::FileName::Real(
-                crate::span::RealFileName::from_path(path),
-            ))
+            .get_source_file(&crate::span::FileName::Real(crate::span::RealFileName::from_path(path)))
             .is_some()
     }
 
@@ -123,9 +121,7 @@ impl ParseSess {
 
     pub(crate) fn span_to_first_line_string(&self, span: Span) -> String {
         let file = self.span_to_file_contents(span);
-        file.lookup_line(span.lo())
-            .and_then(|line| file.get_line(line))
-            .map_or_else(String::new, |s| s.into_owned())
+        file.lookup_line(span.lo()).and_then(|line| file.get_line(line)).map_or_else(String::new, |s| s.into_owned())
     }
 
     pub(crate) fn line_of_byte_pos(&self, pos: BytePos) -> usize {
@@ -147,15 +143,11 @@ impl ParseSess {
 
     pub(crate) fn get_original_snippet(&self, filename: &FileName) -> Option<Arc<String>> {
         let rustc_filename = match filename {
-            FileName::Real(path) => {
-                crate::span::FileName::Real(crate::span::RealFileName::from_path(path))
-            }
+            FileName::Real(path) => crate::span::FileName::Real(crate::span::RealFileName::from_path(path)),
             FileName::Stdin => crate::span::FileName::Custom("stdin".to_owned()),
         };
 
-        self.source_map
-            .get_source_file(&rustc_filename)
-            .and_then(|source_file| source_file.original_src())
+        self.source_map.get_source_file(&rustc_filename).and_then(|source_file| source_file.original_src())
     }
 }
 
@@ -164,16 +156,12 @@ impl ParseSess {
     /// Records a parse error and, unless parse errors are hidden or the file is ignored,
     /// prints it.
     pub(crate) fn emit_error(&self, span: Span, message: impl Into<String>) {
-        let error = ParseError {
-            span,
-            message: message.into(),
-        };
+        let error = ParseError { span, message: message.into() };
         let file = self.source_map.span_to_filename(span);
         let ignored = match &file {
-            crate::span::FileName::Real(real) => real.local_path().is_some_and(|p| {
-                self.ignore_path_set
-                    .is_match(&FileName::Real(p.to_path_buf()))
-            }),
+            crate::span::FileName::Real(real) => {
+                real.local_path().is_some_and(|p| self.ignore_path_set.is_match(&FileName::Real(p.to_path_buf())))
+            }
             crate::span::FileName::Custom(_) => false,
         };
         if ignored {
@@ -205,13 +193,7 @@ impl ParseSess {
 /// `error: message` and where, as a compiler would point at it.
 fn print_error(source_map: &SourceMap, error: &ParseError) {
     let loc = source_map.lookup_char_pos(error.span.lo());
-    eprintln!(
-        "error: {}\n --> {}:{}:{}",
-        error.message,
-        loc.file.name,
-        loc.line,
-        loc.col.0 + 1
-    );
+    eprintln!("error: {}\n --> {}:{}:{}", error.message, loc.file.name, loc.line, loc.col.0 + 1);
 }
 
 impl LineRangeUtils for ParseSess {

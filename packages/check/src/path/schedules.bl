@@ -47,10 +47,7 @@ enum Frame {
         /// The threads still to try here, one bit each.
         left: u8,
     },
-    Load {
-        pos: u16,
-        len: u16,
-    },
+    Load { pos: u16, len: u16 },
     Spurious(bool),
 }
 
@@ -92,7 +89,9 @@ impl Bounded {
     /// (the prefix it replayed).
     pub(crate) fn absorb(&mut self, path: &Path) -> Result<(), String> {
         let mut preemptions = self.frames.iter().rev().find_map(Frame::after).unwrap_or(0);
-        let suffix = path.branches.get(self.frames.len()..path.pos)
+        let suffix = path
+            .branches
+            .get(self.frames.len()..path.pos)
             .ok_or_else(|| String::from("blaze-check: incomplete DFS prefix"))?;
         // The serialized prefix carries choices only. A new alternative at a
         // replayed branch would never enter the frontier built on the first run.
@@ -124,9 +123,7 @@ impl Bounded {
                     if let Some(thread) = chosen {
                         left &= !(1 << thread);
                     }
-                    let frame = Frame::Schedule {
-                        chosen, initial, before: preemptions, eligibility, left,
-                    };
+                    let frame = Frame::Schedule { chosen, initial, before: preemptions, eligibility, left };
                     if let Some(after) = frame.after() {
                         preemptions = after;
                     }

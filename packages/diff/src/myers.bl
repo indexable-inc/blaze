@@ -23,7 +23,16 @@ pub(crate) fn diff_myers<T: Eq, A: Allocator + Copy>(
     let mut ops = Vec::new_in(alloc);
     let mut steps = Steps::of(budget);
     let whole = Range { old_start: 0, old_end: old.len(), new_start: 0, new_end: new.len() };
-    search(old, new, whole, Effort { most: usize::MAX, anchors: Anchors::Never }, &mut steps, alloc, |_, _, _| Ok(()), |op| push_op(&mut ops, op))?;
+    search(
+        old,
+        new,
+        whole,
+        Effort { most: usize::MAX, anchors: Anchors::Never },
+        &mut steps,
+        alloc,
+        |_, _, _| Ok(()),
+        |op| push_op(&mut ops, op),
+    )?;
     Ok(ops)
 }
 
@@ -34,14 +43,18 @@ pub(crate) struct Steps {
 }
 
 impl Steps {
-    pub(crate) fn of(budget: usize) -> Steps { Steps { left: budget, budget } }
+    pub(crate) fn of(budget: usize) -> Steps {
+        Steps { left: budget, budget }
+    }
 
     pub(crate) fn spend(&mut self, n: usize) -> Result<(), DiffError> {
         self.left = self.left.checked_sub(n).ok_or(self.over())?;
         Ok(())
     }
 
-    fn over(&self) -> DiffError { DiffError::BudgetExceeded { steps: self.budget } }
+    fn over(&self) -> DiffError {
+        DiffError::BudgetExceeded { steps: self.budget }
+    }
 }
 
 /// When a range is cut at the elements that both sides have once.
@@ -93,12 +106,8 @@ pub(crate) fn edit_distance_myers<T: Eq, A: Allocator + Copy>(
     }
 
     let max_d = n.checked_add(m).ok_or(DiffError::BudgetExceeded { steps: budget })?;
-    let v_len = max_d
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(3))
-        .ok_or(DiffError::BudgetExceeded { steps: budget })?;
-    let offset = isize::try_from(max_d.saturating_add(1))
-        .map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
+    let v_len = max_d.checked_mul(2).and_then(|v| v.checked_add(3)).ok_or(DiffError::BudgetExceeded { steps: budget })?;
+    let offset = isize::try_from(max_d.saturating_add(1)).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
     let scratch = Erased::new(alloc);
     let grant = scratch.handle();
     let mut v = LinearGuard::new(
@@ -108,8 +117,7 @@ pub(crate) fn edit_distance_myers<T: Eq, A: Allocator + Copy>(
 
     let n_i = isize::try_from(n).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
     let m_i = isize::try_from(m).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
-    let max_d_i =
-        isize::try_from(max_d).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
+    let max_d_i = isize::try_from(max_d).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
     let mut steps = 0usize;
 
     for d in 0..=max_d_i {
@@ -119,8 +127,7 @@ pub(crate) fn edit_distance_myers<T: Eq, A: Allocator + Copy>(
             if steps > budget {
                 return Err(DiffError::BudgetExceeded { steps: budget });
             }
-            let ki = usize::try_from(k + offset)
-                .map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
+            let ki = usize::try_from(k + offset).map_err(|_| DiffError::BudgetExceeded { steps: budget })?;
             let prev_v = v.get(ki.saturating_sub(1)).copied().unwrap_or(0);
             let next_v = v.get(ki.saturating_add(1)).copied().unwrap_or(0);
             let mut x = if k == -d || (k != d && prev_v < next_v) { next_v } else { prev_v + 1 };
@@ -175,17 +182,11 @@ pub(crate) fn push_op<A: Allocator>(ops: &mut Vec<Op, A>, op: Op) -> Result<(), 
                 *last = Op::Equal { old_start: os1, new_start: ns1, len: l1 + l2 };
                 return Ok(());
             }
-            (
-                Op::Delete { old_start: os1, len: l1 },
-                Op::Delete { old_start: os2, len: l2 },
-            ) if os1 + l1 == os2 => {
+            (Op::Delete { old_start: os1, len: l1 }, Op::Delete { old_start: os2, len: l2 }) if os1 + l1 == os2 => {
                 *last = Op::Delete { old_start: os1, len: l1 + l2 };
                 return Ok(());
             }
-            (
-                Op::Insert { new_start: ns1, len: l1 },
-                Op::Insert { new_start: ns2, len: l2 },
-            ) if ns1 + l1 == ns2 => {
+            (Op::Insert { new_start: ns1, len: l1 }, Op::Insert { new_start: ns2, len: l2 }) if ns1 + l1 == ns2 => {
                 *last = Op::Insert { new_start: ns1, len: l1 + l2 };
                 return Ok(());
             }
@@ -269,7 +270,15 @@ pub(crate) fn search<T: Eq, A: Allocator + Copy>(
 
         let mut cut = false;
         if effort.anchors == Anchors::First {
-            cut = cut_at_anchors(a, b, Range { old_start, old_end, new_start, new_end }, steps, &mut anchors, &mut pairs, &mut stack)?;
+            cut = cut_at_anchors(
+                a,
+                b,
+                Range { old_start, old_end, new_start, new_end },
+                steps,
+                &mut anchors,
+                &mut pairs,
+                &mut stack,
+            )?;
         }
         if cut {
             continue;
@@ -278,7 +287,15 @@ pub(crate) fn search<T: Eq, A: Allocator + Copy>(
             Middle::Found(snake) => snake,
             Middle::Furthest(snake) => {
                 if effort.anchors == Anchors::WhenHard
-                    && cut_at_anchors(a, b, Range { old_start, old_end, new_start, new_end }, steps, &mut anchors, &mut pairs, &mut stack)?
+                    && cut_at_anchors(
+                        a,
+                        b,
+                        Range { old_start, old_end, new_start, new_end },
+                        steps,
+                        &mut anchors,
+                        &mut pairs,
+                        &mut stack,
+                    )?
                 {
                     continue;
                 }
@@ -286,17 +303,34 @@ pub(crate) fn search<T: Eq, A: Allocator + Copy>(
             }
         };
         // The last one in is the first one out.
-        push(&mut stack, WorkItem::Range(Range {
-            old_start: old_start + snake.x1, old_end, new_start: new_start + snake.y1, new_end,
-        }))?;
+        push(
+            &mut stack,
+            WorkItem::Range(Range {
+                old_start: old_start + snake.x1,
+                old_end,
+                new_start: new_start + snake.y1,
+                new_end,
+            }),
+        )?;
         if snake.x1 > snake.x0 {
-            push(&mut stack, WorkItem::Emit(Op::Equal {
-                old_start: old_start + snake.x0, new_start: new_start + snake.y0, len: snake.x1 - snake.x0,
-            }))?;
+            push(
+                &mut stack,
+                WorkItem::Emit(Op::Equal {
+                    old_start: old_start + snake.x0,
+                    new_start: new_start + snake.y0,
+                    len: snake.x1 - snake.x0,
+                }),
+            )?;
         }
-        push(&mut stack, WorkItem::Range(Range {
-            old_start, old_end: old_start + snake.x0, new_start, new_end: new_start + snake.y0,
-        }))?;
+        push(
+            &mut stack,
+            WorkItem::Range(Range {
+                old_start,
+                old_end: old_start + snake.x0,
+                new_start,
+                new_end: new_start + snake.y0,
+            }),
+        )?;
     }
     Ok(())
 }
@@ -359,10 +393,12 @@ struct Frontier<A: Allocator> {
 
 impl<A: Allocator + Copy> Frontier<A> {
     fn middle<T: Eq>(&mut self, old: &[T], new: &[T], most: usize, steps: &mut Steps) -> Result<Middle, DiffError> {
-        let n = isize::try_from(old.len())
-            .map_err(|_| DiffError::Alloc(AllocFailure::CapacityOverflow { what: "myers", len: old.len(), additional: 0 }))?;
-        let m = isize::try_from(new.len())
-            .map_err(|_| DiffError::Alloc(AllocFailure::CapacityOverflow { what: "myers", len: new.len(), additional: 0 }))?;
+        let n = isize::try_from(old.len()).map_err(|_| {
+            DiffError::Alloc(AllocFailure::CapacityOverflow { what: "myers", len: old.len(), additional: 0 })
+        })?;
+        let m = isize::try_from(new.len()).map_err(|_| {
+            DiffError::Alloc(AllocFailure::CapacityOverflow { what: "myers", len: new.len(), additional: 0 })
+        })?;
         let delta = n - m;
         let odd = (delta & 1) != 0;
         let max_d = ((n + m + 1) / 2).min(isize::try_from(most).unwrap_or(isize::MAX));
@@ -394,12 +430,10 @@ impl<A: Allocator + Copy> Frontier<A> {
             while k <= d {
                 steps.spend(1)?;
 
-                let forward_index = usize::try_from(k + offset)
-                    .map_err(|_| steps.over())?;
+                let forward_index = usize::try_from(k + offset).map_err(|_| steps.over())?;
                 let prev_f = vf.get(forward_index.saturating_sub(1)).copied().unwrap_or(0);
                 let next_f = vf.get(forward_index.saturating_add(1)).copied().unwrap_or(0);
-                let mut x =
-                    if k == -d || (k != d && prev_f < next_f) { next_f } else { prev_f + 1 };
+                let mut x = if k == -d || (k != d && prev_f < next_f) { next_f } else { prev_f + 1 };
                 let mut y = x - k;
                 let x0 = x;
                 let y0 = y;
@@ -441,12 +475,10 @@ impl<A: Allocator + Copy> Frontier<A> {
             while rk <= d {
                 steps.spend(1)?;
 
-                let rki = usize::try_from(rk + offset)
-                    .map_err(|_| steps.over())?;
+                let rki = usize::try_from(rk + offset).map_err(|_| steps.over())?;
                 let prev_b = backward_reach.get(rki.saturating_sub(1)).copied().unwrap_or(0);
                 let next_b = backward_reach.get(rki.saturating_add(1)).copied().unwrap_or(0);
-                let mut backward_x =
-                    if rk == -d || (rk != d && prev_b < next_b) { next_b } else { prev_b + 1 };
+                let mut backward_x = if rk == -d || (rk != d && prev_b < next_b) { next_b } else { prev_b + 1 };
                 let mut backward_y = backward_x - rk;
                 let rx0 = backward_x;
                 let ry0 = backward_y;

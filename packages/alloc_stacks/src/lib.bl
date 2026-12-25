@@ -55,8 +55,7 @@ pub const MIN_SIZE_CLASS: usize = 16;
 pub const MAX_SIZE_CLASS: usize = 4096;
 
 /// Exact slot byte size for each of the 9 bins of [`SizeClassAlloc`].
-pub const SIZE_CLASS_BYTES: [usize; SIZE_CLASS_COUNT] =
-    [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+pub const SIZE_CLASS_BYTES: [usize; SIZE_CLASS_COUNT] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 
 /// Target slab carve size (4 KiB) when a size-class bin pulls fresh slots from its backing buffer.
 const DEFAULT_SLAB_BYTES: usize = 4096;
@@ -127,9 +126,7 @@ pub enum AllocStackError {
 impl fmt::Display for AllocStackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            AllocStackError::ZeroCapacity => {
-                f.write_str("alloc stack capacity must be greater than zero")
-            }
+            AllocStackError::ZeroCapacity => f.write_str("alloc stack capacity must be greater than zero"),
             AllocStackError::ReserveFailed { requested } => {
                 write!(f, "failed to reserve {requested} bytes of backing virtual memory")
             }
@@ -171,25 +168,16 @@ impl fmt::Display for VirtualMemError {
                 write!(f, "invalid virtual page size: {page_size} bytes (must be a non-zero power of two)")
             }
             VirtualMemError::ReservationExhausted { reserved, wanted } => {
-                write!(
-                    f,
-                    "virtual stack exhausted: wanted {wanted} bytes, reservation holds {reserved} bytes"
-                )
+                write!(f, "virtual stack exhausted: wanted {wanted} bytes, reservation holds {reserved} bytes")
             }
             VirtualMemError::ReserveFailed { requested } => {
                 write!(f, "virtual driver refused reservation of {requested} bytes")
             }
             VirtualMemError::CommitFailed { committed, wanted } => {
-                write!(
-                    f,
-                    "virtual driver refused commit from {committed} bytes to {wanted} bytes"
-                )
+                write!(f, "virtual driver refused commit from {committed} bytes to {wanted} bytes")
             }
             VirtualMemError::DecommitFailed { keep, committed } => {
-                write!(
-                    f,
-                    "virtual driver refused decommit past {keep} bytes (committed {committed} bytes)"
-                )
+                write!(f, "virtual driver refused decommit past {keep} bytes (committed {committed} bytes)")
             }
             VirtualMemError::InvalidMark { mark, used } => {
                 write!(f, "invalid virtual rewind mark {mark} past current used cursor {used}")
@@ -203,16 +191,9 @@ impl core::error::Error for VirtualMemError {}
 /// Contiguous backing storage for [`SizeClassAlloc`] and [`DualStackAlloc`].
 enum Backing<'buf> {
     /// Caller-borrowed byte buffer (stack array, frame slice, or static storage; zero syscalls).
-    Borrowed {
-        base: NonNull<u8>,
-        len: usize,
-        _marker: PhantomData<&'buf mut [MaybeUninit<u8>]>,
-    },
+    Borrowed { base: NonNull<u8>, len: usize, _marker: PhantomData<&'buf mut [MaybeUninit<u8>]> },
     /// Owned OS virtual-memory [`Region`] committed up front for `[0, len)` and released on drop.
-    Region {
-        region: Region,
-        len: usize,
-    },
+    Region { region: Region, len: usize },
 }
 
 impl<'buf> Backing<'buf> {
@@ -227,11 +208,8 @@ impl<'buf> Backing<'buf> {
         if bytes == 0 {
             return Err(AllocStackError::ZeroCapacity);
         }
-        let region = Region::reserve(bytes, tag)
-            .map_err(|_| AllocStackError::ReserveFailed { requested: bytes })?;
-        region
-            .ensure(bytes)
-            .map_err(|_| AllocStackError::CommitFailed { requested: bytes })?;
+        let region = Region::reserve(bytes, tag).map_err(|_| AllocStackError::ReserveFailed { requested: bytes })?;
+        region.ensure(bytes).map_err(|_| AllocStackError::CommitFailed { requested: bytes })?;
         Ok(Backing::Region { region, len: bytes })
     }
 
@@ -258,10 +236,7 @@ impl<'buf> Backing<'buf> {
 ///
 /// `block` must point to an exclusive, properly aligned allocation of at least `size_of::<T>()`
 /// bytes that remains valid and unaliased for the entire lifetime `'a`.
-#[expect(
-    unsafe_code,
-    reason = "initializing a freshly allocated slot and binding it to the allocator borrow lifetime"
-)]
+#[expect(unsafe_code, reason = "initializing a freshly allocated slot and binding it to the allocator borrow lifetime")]
 #[inline]
 unsafe fn init_copy_in<'a, T: Copy>(block: NonNull<[u8]>, value: T) -> &'a mut T {
     let mut ptr = block.cast::<T>();
@@ -277,10 +252,7 @@ unsafe fn init_copy_in<'a, T: Copy>(block: NonNull<[u8]>, value: T) -> &'a mut T
 ///
 /// `block` must point to an exclusive, properly aligned allocation of at least
 /// `values.len() * size_of::<T>()` bytes that remains valid and unaliased for `'a`.
-#[expect(
-    unsafe_code,
-    reason = "copying a `Copy` slice into freshly allocated memory and forming the resulting slice"
-)]
+#[expect(unsafe_code, reason = "copying a `Copy` slice into freshly allocated memory and forming the resulting slice")]
 #[inline]
 unsafe fn init_slice_copy_in<'a, T: Copy>(block: NonNull<[u8]>, values: &[T]) -> &'a mut [T] {
     let dst = block.cast::<T>();
@@ -300,10 +272,7 @@ unsafe fn init_slice_copy_in<'a, T: Copy>(block: NonNull<[u8]>, values: &[T]) ->
 ///
 /// `block` must point to an exclusive allocation of at least `text.len()` bytes that remains
 /// valid and unaliased for `'a`.
-#[expect(
-    unsafe_code,
-    reason = "reinterpreting a freshly copied UTF-8 byte buffer as `&mut str`"
-)]
+#[expect(unsafe_code, reason = "reinterpreting a freshly copied UTF-8 byte buffer as `&mut str`")]
 #[inline]
 unsafe fn init_str_in<'a>(block: NonNull<[u8]>, text: &str) -> &'a mut str {
     // SAFETY: forwarded from caller contract for `block` and `text.as_bytes()`.
@@ -453,8 +422,7 @@ impl RegionOversize {
         if bytes == 0 {
             return Err(AllocStackError::ZeroCapacity);
         }
-        let region = Region::reserve(bytes, tag)
-            .map_err(|_| AllocStackError::ReserveFailed { requested: bytes })?;
+        let region = Region::reserve(bytes, tag).map_err(|_| AllocStackError::ReserveFailed { requested: bytes })?;
         Ok(Self { region, cursor: Cell::new(0) })
     }
 
@@ -956,10 +924,7 @@ unsafe fn grow_and_zero(
 // `layout.align()`, and backed by live memory for the duration of `&self` (until deallocated or
 // `reset(&mut self)`). Same-bin `grow`/`shrink` preserves contents in place; cross-bin `grow`/
 // `shrink` copies the valid prefix and returns the old slot to its bin's LIFO free list.
-#[expect(
-    unsafe_code,
-    reason = "implementing `core::alloc::Allocator` for `SizeClassAlloc` over its 9 slab stacks"
-)]
+#[expect(unsafe_code, reason = "implementing `core::alloc::Allocator` for `SizeClassAlloc` over its 9 slab stacks")]
 unsafe impl<O: OversizePolicy> Allocator for SizeClassAlloc<'_, O> {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -1023,9 +988,9 @@ unsafe impl<O: OversizePolicy> Allocator for SizeClassAlloc<'_, O> {
             // Re-derive from `self.backing.base()` so provenance spans all `new_layout.size()` bytes.
             let base_addr = self.backing.base().addr().get();
             let offset = ptr.addr().get().checked_sub(base_addr);
-            if let Some(offset) = offset.filter(|&start| {
-                start.checked_add(SIZE_CLASS_BYTES[ob]).is_some_and(|end| end <= self.backing.len())
-            }) {
+            if let Some(offset) = offset
+                .filter(|&start| start.checked_add(SIZE_CLASS_BYTES[ob]).is_some_and(|end| end <= self.backing.len()))
+            {
                 // SAFETY: `offset + new_layout.size() <= offset + SIZE_CLASS_BYTES[ob] <= backing.len()`.
                 let grown = unsafe { self.backing.base().add(offset) };
                 return Ok(NonNull::slice_from_raw_parts(grown, new_layout.size()));
@@ -1302,11 +1267,7 @@ impl<'buf> DualStackAlloc<'buf> {
     }
 
     /// Allocates downward on the top scratch stack with strict collision and scope-depth checking.
-    fn alloc_scratch_raw(
-        &self,
-        scope_depth: u32,
-        layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    fn alloc_scratch_raw(&self, scope_depth: u32, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if scope_depth == SCRATCH_DEPTH_OVERFLOW || scope_depth != self.scratch_depth.get() {
             return Err(AllocError);
         }
@@ -1344,11 +1305,7 @@ impl<'buf> DualStackAlloc<'buf> {
     #[inline]
     fn checked_scratch_offset(&self, ptr: NonNull<u8>) -> Option<usize> {
         let off = ptr.addr().get().checked_sub(self.backing.base().addr().get())?;
-        if off >= self.scratch_cursor.get() && off <= self.backing.len() {
-            Some(off)
-        } else {
-            None
-        }
+        if off >= self.scratch_cursor.get() && off <= self.backing.len() { Some(off) } else { None }
     }
 }
 
@@ -1399,10 +1356,7 @@ impl<'a> Provide<'a, FrameArena<'a>> for DualStackAlloc<'_> {
 // SAFETY: allocates disjoint aligned blocks on the bottom upward output stack guarded against
 // collision with `scratch_cursor`. `deallocate`/`grow`/`shrink` operate in place only on the
 // newest output block and never touch scratch memory.
-#[expect(
-    unsafe_code,
-    reason = "implementing `core::alloc::Allocator` for `DualStackAlloc`'s bottom output stack"
-)]
+#[expect(unsafe_code, reason = "implementing `core::alloc::Allocator` for `DualStackAlloc`'s bottom output stack")]
 unsafe impl Allocator for DualStackAlloc<'_> {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -1421,9 +1375,7 @@ unsafe impl Allocator for DualStackAlloc<'_> {
             return;
         }
         let offset = self.checked_output_offset(ptr);
-        if let Some(start) = offset.filter(|&start| {
-            start.checked_add(layout.size()) == Some(self.out_cursor.get())
-        }) {
+        if let Some(start) = offset.filter(|&start| start.checked_add(layout.size()) == Some(self.out_cursor.get())) {
             self.out_cursor.set(start);
         }
     }
@@ -1483,9 +1435,8 @@ unsafe impl Allocator for DualStackAlloc<'_> {
             return Ok(fresh);
         }
         let offset = self.checked_output_offset(ptr);
-        if let Some(start) = offset.filter(|&start| {
-            start.checked_add(old_layout.size()) == Some(self.out_cursor.get())
-        }) {
+        if let Some(start) = offset.filter(|&start| start.checked_add(old_layout.size()) == Some(self.out_cursor.get()))
+        {
             self.out_cursor.set(start + new_layout.size());
         }
         Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()))
@@ -1956,10 +1907,7 @@ impl fmt::Debug for ScratchMark<'_, '_> {
 ///    and exclusively owned by `self`.
 /// 4. [`decommit_after`](Self::decommit_after)`(keep)` leaves `[base, base + keep)` completely
 ///    intact and updates `committed_bytes()` to a value in `keep..=reserved_bytes()`.
-#[expect(
-    unsafe_code,
-    reason = "`VirtualPageDriver` supplies raw contiguous memory backing `VirtualStackAlloc`"
-)]
+#[expect(unsafe_code, reason = "`VirtualPageDriver` supplies raw contiguous memory backing `VirtualStackAlloc`")]
 pub unsafe trait VirtualPageDriver {
     /// Constant base pointer of the contiguous virtual address reservation.
     fn base(&self) -> NonNull<u8>;
@@ -1994,8 +1942,7 @@ impl OsVirtualDriver {
         if bytes == 0 {
             return Err(VirtualMemError::InvalidReserveSize { requested: 0 });
         }
-        let region = Region::reserve(bytes, tag)
-            .map_err(|_| VirtualMemError::ReserveFailed { requested: bytes })?;
+        let region = Region::reserve(bytes, tag).map_err(|_| VirtualMemError::ReserveFailed { requested: bytes })?;
         let page_size = blaze_mem::page_size();
         Ok(Self { region, page_size })
     }
@@ -2021,10 +1968,7 @@ impl fmt::Debug for OsVirtualDriver {
 // SAFETY: `blaze_mem::Region` reserves a fixed contiguous virtual range whose `base()` never
 // moves; `ensure(needed)` commits at least `[base, base + needed)` readable/writable; and
 // `decommit_after(keep)` preserves `[base, base + keep)` while releasing tail pages.
-#[expect(
-    unsafe_code,
-    reason = "implementing `unsafe trait VirtualPageDriver` over `blaze_mem::Region`"
-)]
+#[expect(unsafe_code, reason = "implementing `unsafe trait VirtualPageDriver` over `blaze_mem::Region`")]
 unsafe impl VirtualPageDriver for OsVirtualDriver {
     #[inline]
     fn base(&self) -> NonNull<u8> {
@@ -2054,10 +1998,9 @@ unsafe impl VirtualPageDriver for OsVirtualDriver {
                 wanted: needed_bytes,
             });
         }
-        self.region.ensure(needed_bytes).map_err(|_| VirtualMemError::CommitFailed {
-            committed: self.region.committed(),
-            wanted: needed_bytes,
-        })
+        self.region
+            .ensure(needed_bytes)
+            .map_err(|_| VirtualMemError::CommitFailed { committed: self.region.committed(), wanted: needed_bytes })
     }
 
     #[inline]
@@ -2118,20 +2061,13 @@ impl<'buf> SimVirtualDriver<'buf> {
     /// Creates a [`SimVirtualDriver`] over uninitialized slice `buf` using `config`.
     ///
     /// The usable reserved capacity is `buf.len()` rounded down to a multiple of `config.page_size`.
-    pub fn from_uninit(
-        buf: &'buf mut [MaybeUninit<u8>],
-        config: SimVirtualConfig,
-    ) -> Result<Self, VirtualMemError> {
+    pub fn from_uninit(buf: &'buf mut [MaybeUninit<u8>], config: SimVirtualConfig) -> Result<Self, VirtualMemError> {
         let len = buf.len();
         let base = NonNull::from(buf).cast::<u8>();
         Self::init(base, len, config)
     }
 
-    fn init(
-        base: NonNull<u8>,
-        raw_len: usize,
-        config: SimVirtualConfig,
-    ) -> Result<Self, VirtualMemError> {
+    fn init(base: NonNull<u8>, raw_len: usize, config: SimVirtualConfig) -> Result<Self, VirtualMemError> {
         let page_size = config.page_size;
         if page_size == 0 || !page_size.is_power_of_two() {
             return Err(VirtualMemError::InvalidPageSize { page_size });
@@ -2203,10 +2139,7 @@ impl fmt::Debug for SimVirtualDriver<'_> {
 // `self.reserved_bytes` bytes and never moves; `commit_to` advances `committed_bytes` in exact
 // `page_size` increments up to `commit_limit_bytes <= reserved_bytes`; `decommit_after` only
 // zeroes and releases bytes strictly after `keep_aligned >= keep_bytes`.
-#[expect(
-    unsafe_code,
-    reason = "implementing `unsafe trait VirtualPageDriver` for deterministic `SimVirtualDriver`"
-)]
+#[expect(unsafe_code, reason = "implementing `unsafe trait VirtualPageDriver` for deterministic `SimVirtualDriver`")]
 unsafe impl VirtualPageDriver for SimVirtualDriver<'_> {
     #[inline]
     fn base(&self) -> NonNull<u8> {
@@ -2231,25 +2164,16 @@ unsafe impl VirtualPageDriver for SimVirtualDriver<'_> {
     #[inline]
     fn commit_to(&self, needed_bytes: usize) -> Result<(), VirtualMemError> {
         if needed_bytes > self.reserved_bytes {
-            return Err(VirtualMemError::ReservationExhausted {
-                reserved: self.reserved_bytes,
-                wanted: needed_bytes,
-            });
+            return Err(VirtualMemError::ReservationExhausted { reserved: self.reserved_bytes, wanted: needed_bytes });
         }
         let current = self.committed_bytes.get();
         if needed_bytes <= current {
             return Ok(());
         }
         let target = checked_align_up(needed_bytes, self.page_size)
-            .ok_or(VirtualMemError::ReservationExhausted {
-                reserved: self.reserved_bytes,
-                wanted: needed_bytes,
-            })?;
+            .ok_or(VirtualMemError::ReservationExhausted { reserved: self.reserved_bytes, wanted: needed_bytes })?;
         if target > self.reserved_bytes {
-            return Err(VirtualMemError::ReservationExhausted {
-                reserved: self.reserved_bytes,
-                wanted: target,
-            });
+            return Err(VirtualMemError::ReservationExhausted { reserved: self.reserved_bytes, wanted: target });
         }
         if target > self.commit_limit_bytes {
             return Err(VirtualMemError::CommitFailed { committed: current, wanted: target });
@@ -2261,9 +2185,8 @@ unsafe impl VirtualPageDriver for SimVirtualDriver<'_> {
 
     #[inline]
     fn decommit_after(&mut self, keep_bytes: usize) -> Result<usize, VirtualMemError> {
-        let keep_aligned = checked_align_up(keep_bytes, self.page_size)
-            .unwrap_or(self.reserved_bytes)
-            .min(self.reserved_bytes);
+        let keep_aligned =
+            checked_align_up(keep_bytes, self.page_size).unwrap_or(self.reserved_bytes).min(self.reserved_bytes);
         let before = self.committed_bytes.get();
         if keep_aligned >= before {
             return Ok(0);
@@ -2329,12 +2252,7 @@ impl<D: VirtualPageDriver> VirtualStackAlloc<D> {
     #[inline]
     #[must_use]
     pub fn with_driver(driver: D) -> Self {
-        Self {
-            header: Header::of::<Self>(),
-            driver,
-            cursor: Cell::new(0),
-            peak_used: Cell::new(0),
-        }
+        Self { header: Header::of::<Self>(), driver, cursor: Cell::new(0), peak_used: Cell::new(0) }
     }
 
     /// Total reserved virtual address capacity in bytes.
@@ -2578,9 +2496,7 @@ unsafe impl<D: VirtualPageDriver> Allocator for VirtualStackAlloc<D> {
             return;
         }
         let offset = self.checked_offset(ptr);
-        if let Some(start) = offset.filter(|&start| {
-            start.checked_add(layout.size()) == Some(self.cursor.get())
-        }) {
+        if let Some(start) = offset.filter(|&start| start.checked_add(layout.size()) == Some(self.cursor.get())) {
             self.cursor.set(start);
         }
     }
@@ -2641,9 +2557,7 @@ unsafe impl<D: VirtualPageDriver> Allocator for VirtualStackAlloc<D> {
             return Ok(fresh);
         }
         let offset = self.checked_offset(ptr);
-        if let Some(start) = offset.filter(|&start| {
-            start.checked_add(old_layout.size()) == Some(self.cursor.get())
-        }) {
+        if let Some(start) = offset.filter(|&start| start.checked_add(old_layout.size()) == Some(self.cursor.get())) {
             self.cursor.set(start + new_layout.size());
         }
         Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()))
@@ -2663,9 +2577,8 @@ mod tests {
     use blaze_own::{Vec as OwnVec, cap::Vec, with_alloc};
 
     use super::{
-        DualStackAlloc, MAX_SIZE_CLASS, SIZE_CLASS_BYTES, SIZE_CLASS_COUNT, SimVirtualConfig,
-        SimVirtualDriver, SizeClassAlloc, SliceOversize, VirtualMemError, VirtualPageDriver,
-        VirtualStackAlloc, size_class_index,
+        DualStackAlloc, MAX_SIZE_CLASS, SIZE_CLASS_BYTES, SIZE_CLASS_COUNT, SimVirtualConfig, SimVirtualDriver,
+        SizeClassAlloc, SliceOversize, VirtualMemError, VirtualPageDriver, VirtualStackAlloc, size_class_index,
     };
 
     #[repr(align(4096))]
@@ -2704,8 +2617,7 @@ mod tests {
         let mut alloc = SizeClassAlloc::from_uninit(storage.as_mut_slice());
 
         // Maintain a live window of 2 slots per bin across all 9 bins (18 live slots total).
-        let mut live: [[Option<(NonNull<u8>, Layout, u8)>; 2]; SIZE_CLASS_COUNT] =
-            [[None; 2]; SIZE_CLASS_COUNT];
+        let mut live: [[Option<(NonNull<u8>, Layout, u8)>; 2]; SIZE_CLASS_COUNT] = [[None; 2]; SIZE_CLASS_COUNT];
 
         // Warmup: allocate and free 2 slots in every bin so each bin has carved its slab.
         for (bin_idx, (&class_bytes, row)) in SIZE_CLASS_BYTES.iter().zip(live.iter_mut()).enumerate() {
@@ -2787,10 +2699,7 @@ mod tests {
 
         let stats = alloc.stats();
         assert_eq!(stats.total_live_count, 0, "all slots freed");
-        assert_eq!(
-            stats.backing_used, backing_after_warmup,
-            "steady-state 10k churn must cause zero slab growth"
-        );
+        assert_eq!(stats.backing_used, backing_after_warmup, "steady-state 10k churn must cause zero slab growth");
         assert!(
             stats.total_lifo_reuse_hits >= 10_000,
             "expected >= 10,000 LIFO reuse hits, got {}",
@@ -2886,10 +2795,8 @@ mod tests {
         let mut dual = DualStackAlloc::from_uninit(storage.as_mut_slice());
 
         // Allocate surviving output anchor before scratch loops.
-        let header_slice = dual
-            .output()
-            .alloc_slice_copy(&[0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE])
-            .expect("output header");
+        let header_slice =
+            dual.output().alloc_slice_copy(&[0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]).expect("output header");
 
         let mut surviving_records = OwnVec::<&mut [u32], _>::new_in(dual.output());
         let mut first_iter_peak = 0usize;
@@ -2897,9 +2804,8 @@ mod tests {
         for iter in 0u32..1_000 {
             let out = dual.output();
             let checksum = dual.with_scratch(|outer_scratch| {
-                let outer_buf = outer_scratch
-                    .alloc_slice_copy(&[iter, iter + 1, iter + 2, iter + 3])
-                    .expect("outer scratch alloc");
+                let outer_buf =
+                    outer_scratch.alloc_slice_copy(&[iter, iter + 1, iter + 2, iter + 3]).expect("outer scratch alloc");
 
                 let inner_sum = dual.with_scratch(|inner_scratch| {
                     // Outer scratch handle MUST be refused while inner scope is active!
@@ -2907,9 +2813,7 @@ mod tests {
                         outer_scratch.alloc_copy(99u64).is_err(),
                         "outer scratch must be blocked while inner scope is active"
                     );
-                    let tmp = inner_scratch
-                        .alloc_slice_copy(&[1u32; 64])
-                        .expect("inner scratch alloc");
+                    let tmp = inner_scratch.alloc_slice_copy(&[1u32; 64]).expect("inner scratch alloc");
                     tmp.iter().copied().sum::<u32>()
                 });
 
@@ -2925,18 +2829,12 @@ mod tests {
                 first_iter_peak = dual.scratch_peak();
                 assert!(first_iter_peak > 0, "scratch must have been used");
             } else {
-                assert_eq!(
-                    dual.scratch_peak(),
-                    first_iter_peak,
-                    "scratch peak grew across iteration {iter}"
-                );
+                assert_eq!(dual.scratch_peak(), first_iter_peak, "scratch peak grew across iteration {iter}");
             }
 
             // Persist every 25th iteration's result onto the bottom output stack.
             if iter % 25 == 0 {
-                let rec = out
-                    .alloc_slice_copy(&[iter, checksum])
-                    .expect("output record survives scratch");
+                let rec = out.alloc_slice_copy(&[iter, checksum]).expect("output record survives scratch");
                 surviving_records.try_push(rec).expect("push record ptr");
             }
         }
@@ -2963,10 +2861,7 @@ mod tests {
             let outer_used = mark.scratch_used();
             {
                 let nested = mark.nested_mark();
-                let _ns = nested
-                    .scratch()
-                    .alloc_slice_copy(&[9u8; 256])
-                    .expect("nested scratch");
+                let _ns = nested.scratch().alloc_slice_copy(&[9u8; 256]).expect("nested scratch");
                 assert!(nested.scratch_used() >= outer_used + 256);
             }
             assert_eq!(mark.scratch_used(), outer_used, "nested mark rewound cleanly");
@@ -2977,24 +2872,16 @@ mod tests {
         // Verify collision boundary (`out_cursor` vs `scratch_cursor`): clean Err, zero overlap!
         let mut small = AlignedBuf::<256>::uninit();
         let tight = DualStackAlloc::from_uninit(small.as_mut_slice());
-        let out_block = tight
-            .output()
-            .alloc_slice_copy(&[0xAAu8; 160])
-            .expect("160B output fits in 256B");
+        let out_block = tight.output().alloc_slice_copy(&[0xAAu8; 160]).expect("160B output fits in 256B");
         tight.with_scratch(|scratch| {
-            let scratch_block = scratch
-                .alloc_slice_copy(&[0x55u8; 80])
-                .expect("80B scratch fits in remaining 96B");
+            let scratch_block = scratch.alloc_slice_copy(&[0x55u8; 80]).expect("80B scratch fits in remaining 96B");
             // Only 16 bytes remain between output (160) and scratch (176): 17B MUST fail cleanly!
             assert_eq!(tight.remaining(), 16);
             assert!(
                 tight.output().alloc_slice_copy(&[0u8; 17]).is_err(),
                 "output past scratch cursor must fail cleanly"
             );
-            assert!(
-                scratch.alloc_slice_copy(&[0u8; 17]).is_err(),
-                "scratch past output cursor must fail cleanly"
-            );
+            assert!(scratch.alloc_slice_copy(&[0u8; 17]).is_err(), "scratch past output cursor must fail cleanly");
             // Exact 16-byte fit succeeds with zero overlap!
             let exact = tight.output().alloc_slice_copy(&[0x33u8; 16]).expect("exact 16B fits");
             assert_eq!(tight.remaining(), 0);
@@ -3107,21 +2994,16 @@ mod tests {
         // Verify VA reservation exhaustion boundary with no separate physical cap.
         let mut tiny_va = AlignedBuf::<1024>::uninit();
         let tiny_driver =
-            SimVirtualDriver::from_uninit(tiny_va.as_mut_slice(), SimVirtualConfig::new(256))
-                .expect("valid tiny sim");
+            SimVirtualDriver::from_uninit(tiny_va.as_mut_slice(), SimVirtualConfig::new(256)).expect("valid tiny sim");
         let tiny_stack = VirtualStackAlloc::with_driver(tiny_driver);
         assert!(tiny_stack.alloc_slice_copy(&[1u8; 1024]).is_ok());
-        assert!(
-            tiny_stack.alloc_copy(2u8).is_err(),
-            "VA reservation boundary must refuse cleanly"
-        );
+        assert!(tiny_stack.alloc_copy(2u8).is_err(), "VA reservation boundary must refuse cleanly");
         assert_eq!(tiny_stack.used_bytes(), 1024);
     }
 
     #[test]
     fn virtual_stack_os_driver_smoke_and_cap_vec() {
-        let mut vstack =
-            VirtualStackAlloc::reserve(1 << 20, Tag::Other).expect("1 MiB OS VA reserve");
+        let mut vstack = VirtualStackAlloc::reserve(1 << 20, Tag::Other).expect("1 MiB OS VA reserve");
         assert!(vstack.reserve_cap() >= (1 << 20));
         assert_eq!(vstack.committed_bytes(), 0, "fresh OS reservation commits 0 pages");
 

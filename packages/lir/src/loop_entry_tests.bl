@@ -10,7 +10,6 @@
 use blaze_own::testing::TestHeap;
 
 use crate::{
-    tests::must_ok_msg,
     Block, Func, Op, Ty,
     builder::{Builder, Full, Param, Variadic},
     eval::{Val, run_in},
@@ -18,6 +17,7 @@ use crate::{
     func::{BlockKind, Conv},
     loop_entry::{LiveKey, LoopEntryError, Plant, entry_variant, entry_variant_planted},
     print,
+    tests::must_ok_msg,
 };
 
 const FUEL: u64 = 1_000_000;
@@ -167,8 +167,10 @@ fn float_loop() -> Case {
 /// (by key); whether the two outcomes are equal, with both printed when they are not.
 fn agrees(case: &Case, plant: Plant, args: &[Val], words: &[Val]) -> Result<(), std::string::String> {
     let whole = must_ok_msg(run_in(case.func.view(), args, FUEL, TestHeap), "the function runs");
-    let variant =
-        must_ok_msg(entry_variant_planted(case.func.view(), case.header, &case.keys, plant, TestHeap), "the variant is made");
+    let variant = must_ok_msg(
+        entry_variant_planted(case.func.view(), case.header, &case.keys, plant, TestHeap),
+        "the variant is made",
+    );
     let entered = must_ok_msg(run_in(variant.view(), words, FUEL, TestHeap), "the variant runs");
     match whole == entered {
         true => Ok(()),
@@ -189,7 +191,14 @@ fn sum_words(n: u64, k: u64) -> [Val; 3] {
 fn nested_words(n: u64, i: u64, j: u64) -> [Val; 6] {
     let before: u64 = (0..i).map(|it| it * (it + 1) / 2).sum();
     let a = before + j * j.saturating_sub(1) / 2;
-    [Val::Int(n.into()), Val::Int(0), Val::Int(i.into()), Val::Int((i + 1).into()), Val::Int(j.into()), Val::Int(a.into())]
+    [
+        Val::Int(n.into()),
+        Val::Int(0),
+        Val::Int(i.into()),
+        Val::Int((i + 1).into()),
+        Val::Int(j.into()),
+        Val::Int(a.into()),
+    ]
 }
 
 /// Every `n < 12` and every header state of the run: the variant returns the function's
@@ -225,11 +234,14 @@ fn the_variant_entered_at_any_iteration_returns_the_whole_functions_answer() {
 fn a_planted_variant_is_caught() {
     let nested = nested_loops();
     let caught = (0u64..8).any(|n| {
-        (0..n).any(|i| (0..=i + 1).any(|j| agrees(&nested, Plant::NoSpill, &[Val::Int(n.into())], &nested_words(n, i, j)).is_err()))
+        (0..n).any(|i| {
+            (0..=i + 1).any(|j| agrees(&nested, Plant::NoSpill, &[Val::Int(n.into())], &nested_words(n, i, j)).is_err())
+        })
     });
     assert!(caught, "a variant that does not store `bound` again agreed on every state");
     let sum = sum_loop();
-    let caught = (1u64..8).any(|n| (0..n).any(|k| agrees(&sum, Plant::RowsRotated, &[Val::Int(n.into())], &sum_words(n, k)).is_err()));
+    let caught = (1u64..8)
+        .any(|n| (0..n).any(|k| agrees(&sum, Plant::RowsRotated, &[Val::Int(n.into())], &sum_words(n, k)).is_err()));
     assert!(caught, "a variant taking its words a key late agreed on every state");
     println!("loop entry: NoSpill and RowsRotated caught");
 }

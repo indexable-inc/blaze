@@ -12,15 +12,11 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::PolyError;
 use crate::mesh::{EdgeAdjacency, FaceTag, LineageId, PolyMesh};
-use crate::vec3::{dot, u32_len, push_cap, sub, unit};
+use crate::vec3::{dot, push_cap, sub, u32_len, unit};
 
 /// Cartesian coordinate axis for geometric predicates.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub type Axis {
-    X |
-    Y |
-    Z
-}
+pub type Axis { X | Y | Z }
 
 impl Axis {
     #[inline]
@@ -43,7 +39,7 @@ pub type FaceSelector<'a> {
     /// Outward face normal primarily horizontal (`|n.z| < cos(45 deg)`).
     Sides |
     /// Outward unit face normal within `acos(tol_cos)` of `dir`.
-    Normal( dir: [f64; 3], tol_cos: f64 ) |
+    Normal(dir: [f64; 3], tol_cos: f64) |
     /// Faces carrying the given semantic [`FaceTag`].
     Tag(FaceTag) |
     /// Faces carrying the given persistent [`LineageId`].
@@ -53,7 +49,7 @@ pub type FaceSelector<'a> {
     /// Faces whose centroid Z coordinate is within tolerance of the mesh minimum face centroid Z.
     MinZ |
     /// Faces whose centroid coordinate along `axis` is strictly greater than `val`.
-    CoordGt( axis: Axis, val: f64 ) |
+    CoordGt(axis: Axis, val: f64) |
     /// Logical conjunction of two selectors.
     And(&'a FaceSelector<'a>, &'a FaceSelector<'a>) |
     /// Logical disjunction of two selectors.
@@ -74,7 +70,7 @@ pub type EdgeSelector<'a> {
     /// Rim edges bordering the bottommost (`MinZ`) face(s) and a non-`MinZ` face.
     BottomRim |
     /// Manifold edges whose outward-normal dihedral angle is at least `min_angle_deg` degrees.
-    Sharp( min_angle_deg: f64 ) |
+    Sharp(min_angle_deg: f64) |
     /// Open boundary edges (`half_count == 1`).
     Boundary |
     /// Edges with at least one incident face matching the given [`FaceSelector`].
@@ -96,23 +92,12 @@ const MAX_SELECTOR_DEPTH: usize = 256;
 const MAX_SELECTOR_STEPS: usize = MAX_SELECTOR_DEPTH * MAX_SELECTOR_DEPTH;
 
 #[derive(Clone, Copy)]
-type Binary {
-    And |
-    Or
-}
+type Binary { And | Or }
 
-type Expr<'a, S> {
-    Value(bool) |
-    Binary(Binary, &'a S, &'a S) |
-    Not(&'a S)
-}
+type Expr<'a, S> { Value(bool) | Binary(Binary, &'a S, &'a S) | Not(&'a S) }
 
 #[derive(Clone, Copy)]
-type Op<'a, S> {
-    Eval(&'a S) |
-    Apply(Binary) |
-    ApplyNot
-}
+type Op<'a, S> { Eval(&'a S) | Apply(Binary) | ApplyNot }
 
 /// Both selector algebras evaluate left then right, including errors on either side.
 fn evaluate<'a, S: Copy>(
@@ -178,10 +163,7 @@ fn evaluate<'a, S: Copy>(
 
 /// Precomputed per-mesh Z bounds of face centroids for `MaxZ`/`MinZ` predicates.
 #[derive(Clone, Copy)]
-type FaceZBounds(
-    min_z: f64,
-    max_z: f64,
-)
+type FaceZBounds(min_z: f64, max_z: f64)
 
 fn compute_face_z_bounds(mesh: &PolyMesh) -> FaceZBounds {
     let fc = mesh.face_count();
@@ -359,10 +341,15 @@ fn collect_faces<T: Copy>(
     move emit: impl Fn(u32, bool) -> Option<T>,
 ) -> Result<CompactVec<T>, PolyError> {
     let bounds = compute_face_z_bounds(mesh);
-    collect_selection(mesh.face_count(), alloc, |f| {
-        let mut remaining = MAX_SELECTOR_STEPS;
-        eval_face_single(mesh, f, bounds, selector, &mut remaining)
-    }, move emit)
+    collect_selection(
+        mesh.face_count(),
+        alloc,
+        |f| {
+            let mut remaining = MAX_SELECTOR_STEPS;
+            eval_face_single(mesh, f, bounds, selector, &mut remaining)
+        },
+        move emit,
+    )
 }
 
 fn collect_edges<T: Copy>(
@@ -387,7 +374,11 @@ fn mask_bit(_: u32, matched: bool) -> Option<u8> {
 
 /// Evaluates `selector` against every face in `mesh`, returning matching face indices in
 /// ascending deterministic order.
-pub fn select_faces(mesh: &PolyMesh, selector: &FaceSelector<'_>, move alloc: Alloc<'_>) -> Result<CompactVec<u32>, PolyError> {
+pub fn select_faces(
+    mesh: &PolyMesh,
+    selector: &FaceSelector<'_>,
+    move alloc: Alloc<'_>,
+) -> Result<CompactVec<u32>, PolyError> {
     collect_faces(mesh, selector, alloc, selected_index)
 }
 
@@ -403,7 +394,11 @@ pub fn select_edges(
 }
 
 /// Returns a per-face `0`/`1` mask for `selector`.
-pub(crate) fn face_mask(mesh: &PolyMesh, selector: &FaceSelector<'_>, move alloc: Alloc<'_>) -> Result<CompactVec<u8>, PolyError> {
+pub(crate) fn face_mask(
+    mesh: &PolyMesh,
+    selector: &FaceSelector<'_>,
+    move alloc: Alloc<'_>,
+) -> Result<CompactVec<u8>, PolyError> {
     collect_faces(mesh, selector, alloc, mask_bit)
 }
 
@@ -418,7 +413,11 @@ pub(crate) fn edge_mask(
 }
 
 /// Convenience helper: number of faces matched by `selector`.
-pub fn count_selected_faces(mesh: &PolyMesh, selector: &FaceSelector<'_>, move scratch: Alloc<'_>) -> Result<u32, PolyError> {
+pub fn count_selected_faces(
+    mesh: &PolyMesh,
+    selector: &FaceSelector<'_>,
+    move scratch: Alloc<'_>,
+) -> Result<u32, PolyError> {
     let sel = select_faces(mesh, selector, scratch)?;
     let n = u32_len(sel.len());
     with alloc = scratch {

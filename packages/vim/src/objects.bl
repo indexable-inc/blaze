@@ -82,21 +82,11 @@ impl TextObjectResolver for BuiltinObjects {
         match key {
             'w' => word_object(text, cursor, scope, false, n).map(|sp| (sp, MotionKind::Charwise)),
             'W' => word_object(text, cursor, scope, true, n).map(|sp| (sp, MotionKind::Charwise)),
-            '"' | '\'' | '`' => {
-                quote_object(text, cursor, scope, key).map(|sp| (sp, MotionKind::Charwise))
-            }
-            '(' | ')' | 'b' => {
-                pair_object(text, cursor, scope, '(', ')', n).map(|sp| (sp, MotionKind::Charwise))
-            }
-            '[' | ']' => {
-                pair_object(text, cursor, scope, '[', ']', n).map(|sp| (sp, MotionKind::Charwise))
-            }
-            '{' | '}' | 'B' => {
-                pair_object(text, cursor, scope, '{', '}', n).map(|sp| (sp, MotionKind::Charwise))
-            }
-            '<' | '>' => {
-                pair_object(text, cursor, scope, '<', '>', n).map(|sp| (sp, MotionKind::Charwise))
-            }
+            '"' | '\'' | '`' => quote_object(text, cursor, scope, key).map(|sp| (sp, MotionKind::Charwise)),
+            '(' | ')' | 'b' => pair_object(text, cursor, scope, '(', ')', n).map(|sp| (sp, MotionKind::Charwise)),
+            '[' | ']' => pair_object(text, cursor, scope, '[', ']', n).map(|sp| (sp, MotionKind::Charwise)),
+            '{' | '}' | 'B' => pair_object(text, cursor, scope, '{', '}', n).map(|sp| (sp, MotionKind::Charwise)),
+            '<' | '>' => pair_object(text, cursor, scope, '<', '>', n).map(|sp| (sp, MotionKind::Charwise)),
             'p' => paragraph_object(text, cursor, scope, n).map(|sp| (sp, MotionKind::Linewise)),
             's' => sentence_object(text, cursor, scope, n).map(|sp| (sp, MotionKind::Charwise)),
             'l' => line_object(text, cursor, scope),
@@ -168,13 +158,7 @@ impl TextObjectResolver for ShellObjects {
 // Text-object geometry helpers
 // =============================================================================
 
-fn word_object(
-    text: &str,
-    cursor: usize,
-    scope: ObjectScope,
-    big_word: bool,
-    count: usize,
-) -> Option<Span> {
+fn word_object(text: &str, cursor: usize, scope: ObjectScope, big_word: bool, count: usize) -> Option<Span> {
     let cur = clamp_boundary(text, cursor);
     let idx = if cur >= text.len() { prev_char(text, text.len()) } else { cur };
     let cls = classify(char_at(text, idx)?, big_word);
@@ -213,9 +197,7 @@ fn word_object(
 
     if scope == ObjectScope::Around && cls != CharClass::Whitespace {
         let mut after = end;
-        while after < text.len()
-            && matches!(char_at(text, after), Some(' ' | '\t'))
-        {
+        while after < text.len() && matches!(char_at(text, after), Some(' ' | '\t')) {
             after = next_char(text, after);
         }
         if after > end {
@@ -262,14 +244,7 @@ fn quote_object(text: &str, cursor: usize, scope: ObjectScope, quote: char) -> O
     None
 }
 
-fn pair_object(
-    text: &str,
-    cursor: usize,
-    scope: ObjectScope,
-    open: char,
-    close: char,
-    count: usize,
-) -> Option<Span> {
+fn pair_object(text: &str, cursor: usize, scope: ObjectScope, open: char, close: char, count: usize) -> Option<Span> {
     let cur = clamp_boundary(text, cursor);
     let cur_on_open = char_at(text, cur) == Some(open);
 
@@ -437,11 +412,8 @@ fn line_object(text: &str, cursor: usize, scope: ObjectScope) -> Option<(Span, M
             Some((Span::new(s, e), MotionKind::Charwise))
         }
         ObjectScope::Around => {
-            let end = if lb.end < text.len() && text.as_bytes().get(lb.end) == Some(&b'\n') {
-                lb.end + 1
-            } else {
-                lb.end
-            };
+            let end =
+                if lb.end < text.len() && text.as_bytes().get(lb.end) == Some(&b'\n') { lb.end + 1 } else { lb.end };
             Some((Span::new(lb.start, end), MotionKind::Linewise))
         }
     }
@@ -516,9 +488,7 @@ fn segment_around_delim(
             let (s, e) = if let Some(rd) = right_delim {
                 let mut start = lb.start + seg_s;
                 if trim_ws && left_delim.is_some() {
-                    while start < lb.start + rd
-                        && matches!(char_at(text, start), Some(' ' | '\t'))
-                    {
+                    while start < lb.start + rd && matches!(char_at(text, start), Some(' ' | '\t')) {
                         start = next_char(text, start);
                     }
                 }
@@ -532,9 +502,7 @@ fn segment_around_delim(
             } else if let Some(ld) = left_delim {
                 let mut start = lb.start + ld;
                 if trim_ws {
-                    while start > lb.start
-                        && matches!(char_at(text, prev_char(text, start)), Some(' ' | '\t'))
-                    {
+                    while start > lb.start && matches!(char_at(text, prev_char(text, start)), Some(' ' | '\t')) {
                         start = prev_char(text, start);
                     }
                 }

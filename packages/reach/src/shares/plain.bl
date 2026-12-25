@@ -19,8 +19,8 @@ use alloc::boxed::Box;
 use core::{marker::PhantomData, ptr::NonNull};
 
 use super::Shares;
-use blaze_cell::Token;
 use crate::reach::{Acyclic, Cycle, none};
+use blaze_cell::Token;
 
 impl<T: Acyclic, K, const D: usize> Shares<T, K, D, D> {
     /// All `D` parts of `value`, of the kind of `token`, which is used up: a kind has one
@@ -29,7 +29,14 @@ impl<T: Acyclic, K, const D: usize> Shares<T, K, D, D> {
     /// Trusted holder boundary (linear.md rule 7): `#[blaze::consumes]` admits a linear `T` at
     /// call sites while letting this body box and leak the single shared heap allocation.
     #[blaze::consumes]
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "Box::new allocates a fresh heap slot owned by Shares and never mutates ambient state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "Box::new allocates a fresh heap slot owned by Shares and never mutates ambient state"
+    )]
     #[blaze::may(panic, alloc, suspend, positions, state)]
     pub fn new(token: Token<K>, value: T) -> Shares<T, K, D, D> {
         let () = const { assert!(D >= 1, "Shares::new: D is at least 1") };
@@ -49,10 +56,7 @@ impl<#[blaze::linear] T, K, const N: usize, const D: usize> Shares<T, K, N, D> {
     pub fn split<const A: usize, const B: usize>(self) -> (Shares<T, K, A, D>, Shares<T, K, B, D>) {
         let () = const { assert!(A >= 1 && B >= 1 && A + B == N, "Shares::split: A + B == N, each at least 1") };
         let value = self.value;
-        (
-            Shares { value, kind: PhantomData, owns: PhantomData },
-            Shares { value, kind: PhantomData, owns: PhantomData },
-        )
+        (Shares { value, kind: PhantomData, owns: PhantomData }, Shares { value, kind: PhantomData, owns: PhantomData })
     }
 
     /// These `N` parts and `other`'s `M`, as one handle of `S`, asserted to be `N + M` as the

@@ -56,28 +56,27 @@ pub mod over_file;
 pub mod over_sim;
 pub mod raw;
 pub mod slab;
-pub mod superblock;
-pub mod wal;
 #[cfg(test)]
 mod storage_tests;
+pub mod superblock;
 #[cfg(test)]
 mod tests;
+pub mod wal;
 
 use core::alloc::Layout;
 use core::fmt;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
-use blaze_core::{DirName, FileName};
 use blaze_core::planted::{Planted, Plants};
+use blaze_core::{DirName, FileName};
 use blaze_mem::Frame;
 
-use blaze_int::{Cast, idx};
-use blaze_stop::Stopped;
-use blaze_runtime::cx::Cx;
 use blaze_file_system::FsError;
+use blaze_int::{Cast, idx};
+use blaze_runtime::cx::Cx;
+use blaze_stop::Stopped;
 
-pub use blaze_file_system::Durable;
 pub use self::device_io::DeviceBlockIo;
 #[cfg(target_os = "linux")]
 pub use self::direct_io::DirectIo;
@@ -95,6 +94,7 @@ pub use self::wal::{
     WalWatermark,
 };
 pub use self::{over_file::OverFile, over_sim::OverSim, raw::RawDevice};
+pub use blaze_file_system::Durable;
 
 /// A block's size in bytes: a power of two from 512 to 65,536.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -242,7 +242,11 @@ impl<'a> Aligned<'a> {
     }
 
     /// [`Aligned::new`] through the plant seam.
-    pub fn planted(bytes: &'a [u8], size: BlockSize, plant: impl Planted<BlockPlant>) -> Result<Aligned<'a>, Misaligned> {
+    pub fn planted(
+        bytes: &'a [u8],
+        size: BlockSize,
+        plant: impl Planted<BlockPlant>,
+    ) -> Result<Aligned<'a>, Misaligned> {
         whole(bytes.as_ptr().addr(), bytes.len(), size, plant)?;
         Ok(Aligned { bytes, size })
     }
@@ -294,7 +298,10 @@ impl<'a> AlignedMut<'a> {
     /// alignment (`Frame::try_alloc_layout` aligns its cursor up to `Layout::align`, wasting at
     /// most `size - 1` bytes), so the buffer is whole blocks in address as in length. Freed
     /// with the frame. `Stopped::OutOfMemory` past the frame's limit, naming `arena`.
-    #[expect(unsafe_code, reason = "a frame's fresh block zeroed and lent as a slice for the frame's life, with its SAFETY")]
+    #[expect(
+        unsafe_code,
+        reason = "a frame's fresh block zeroed and lent as a slice for the frame's life, with its SAFETY"
+    )]
     pub fn in_frame(
         frame: &'a Frame,
         blocks: Blocks,
@@ -306,8 +313,7 @@ impl<'a> AlignedMut<'a> {
             return Err(Stopped::OutOfMemory { arena, asked: usize::MAX });
         };
         let align = idx(size.get());
-        let layout = Layout::from_size_align(len, align)
-            .map_err(|_| Stopped::OutOfMemory { arena, asked: len })?;
+        let layout = Layout::from_size_align(len, align).map_err(|_| Stopped::OutOfMemory { arena, asked: len })?;
         let at: NonNull<u8> = frame.try_alloc_layout(layout).map_err(|_| Stopped::OutOfMemory { arena, asked: len })?;
         // SAFETY: `at` is `len` bytes the frame handed out for `'a` (the frame's borrow), to this
         // call alone, aligned to `size` (the layout's alignment); they are written to zeros
@@ -416,10 +422,19 @@ impl fmt::Display for FactsError {
                 logical.get()
             ),
             FactsError::Atomic { atomic_write } => {
-                write!(f, "a block device whose atomic write is {} blocks: not a power of two, at least 1", atomic_write.0)
+                write!(
+                    f,
+                    "a block device whose atomic write is {} blocks: not a power of two, at least 1",
+                    atomic_write.0
+                )
             }
             FactsError::Size { size, logical } => {
-                write!(f, "a block device of {} blocks of {} bytes: none, or past a u64 of bytes", size.0, logical.get())
+                write!(
+                    f,
+                    "a block device of {} blocks of {} bytes: none, or past a u64 of bytes",
+                    size.0,
+                    logical.get()
+                )
             }
         }
     }
@@ -484,7 +499,7 @@ pub enum BlockKind {
     /// The facts the device gave cannot be a device's.
     Facts(FactsError),
     /// What the operation needs is not built yet: the effect or call it names.
-        Unbuilt { needs: &'static str },
+    Unbuilt { needs: &'static str },
     /// The context stopped the wait.
     Stopped(Stopped),
     /// Both alternating superblock slots are corrupt or unusable; never silently starts empty.
@@ -540,12 +555,9 @@ impl fmt::Display for BlockError {
         }
         match &self.kind {
             BlockKind::Past { size } => write!(f, ": past its end at block {}", size.0),
-            BlockKind::OtherBlock { buffer, logical } => write!(
-                f,
-                ": a buffer of {}-byte blocks on a device of {}-byte ones",
-                buffer.get(),
-                logical.get()
-            ),
+            BlockKind::OtherBlock { buffer, logical } => {
+                write!(f, ": a buffer of {}-byte blocks on a device of {}-byte ones", buffer.get(), logical.get())
+            }
             BlockKind::NotAtomic { atomic_write } => {
                 write!(f, ": an atomic write must be within one aligned unit of {} blocks", atomic_write.0)
             }
@@ -581,7 +593,14 @@ pub trait Device {
     fn read(#[blaze::consumes] &mut self, cx: &Cx, at: Lba, into: &mut [u8]) -> Result<(), BlockKind>;
     /// `bytes` written at `at` as durably as `durable` says; `atomic`: the caller asked that a
     /// crash not tear it (checked against the facts by [`Block`]).
-    fn write(#[blaze::consumes] &mut self, cx: &Cx, at: Lba, bytes: &[u8], durable: Durable, atomic: bool) -> Result<(), BlockKind>;
+    fn write(
+        #[blaze::consumes] &mut self,
+        cx: &Cx,
+        at: Lba,
+        bytes: &[u8],
+        durable: Durable,
+        atomic: bool,
+    ) -> Result<(), BlockKind>;
     /// Every write that completed before this durable once it returns.
     fn flush(#[blaze::consumes] &mut self, cx: &Cx) -> Result<(), BlockKind>;
     /// `len` blocks at `at` given back to the device.
@@ -656,12 +675,23 @@ impl<#[blaze::linear] D: Device, P: Planted<BlockPlant>> Block<D, P> {
         let unit = self.facts.atomic_write.0;
         if at.0 / unit != (at.0 + len.0.max(1) - 1) / unit {
             let range = Range { at, len };
-            return Err(self.error(BlockOp::Write, Some(range), BlockKind::NotAtomic { atomic_write: self.facts.atomic_write }));
+            return Err(self.error(
+                BlockOp::Write,
+                Some(range),
+                BlockKind::NotAtomic { atomic_write: self.facts.atomic_write },
+            ));
         }
         self.written(cx, at, from, durable, true)
     }
 
-    fn written(&mut self, cx: &Cx, at: Lba, from: Aligned<'_>, durable: Durable, atomic: bool) -> Result<(), BlockError> {
+    fn written(
+        &mut self,
+        cx: &Cx,
+        at: Lba,
+        from: Aligned<'_>,
+        durable: Durable,
+        atomic: bool,
+    ) -> Result<(), BlockError> {
         let range = Range { at, len: from.blocks(self.facts.logical) };
         self.within(BlockOp::Write, range, Some(from.size()))?;
         let told = match durable == Durable::Yes && self.plant.has(BlockPlant::DurableBeforeFlush) {

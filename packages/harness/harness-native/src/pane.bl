@@ -111,15 +111,7 @@ impl TermInput {
             MouseFormat::Urxvt => 3,
             MouseFormat::SgrPixels => 4,
         };
-        Self {
-            flags,
-            mouse,
-            format,
-            kitty: m.kitty_flags,
-            cols: i.size.0,
-            rows: i.size.1,
-            history: i.history,
-        }
+        Self { flags, mouse, format, kitty: m.kitty_flags, cols: i.size.0, rows: i.size.1, history: i.history }
     }
 
     /// The [`Input`] with `cursor`.
@@ -151,12 +143,7 @@ impl TermInput {
             },
             kitty_flags: self.kitty,
         };
-        Input {
-            modes,
-            cursor: (cursor.row, cursor.col),
-            size: (self.cols, self.rows),
-            history: self.history,
-        }
+        Input { modes, cursor: (cursor.row, cursor.col), size: (self.cols, self.rows), history: self.history }
     }
 }
 
@@ -254,10 +241,7 @@ pub fn register(world: &World) {
     // The scene puts these tags on hn.Pane and hn.Terminal.
     world.component::<PaneNode>().writable();
     world.component::<PaneFocus>();
-    world
-        .component::<Back>()
-        .add_trait(flecs::TraitKind::Exclusive)
-        .on_delete_target(flecs::Cleanup::Remove);
+    world.component::<Back>().add_trait(flecs::TraitKind::Exclusive).on_delete_target(flecs::Cleanup::Remove);
     world.component::<TermNode>().writable();
     world.component::<TermFocus>();
     world.component::<TermGrid>();

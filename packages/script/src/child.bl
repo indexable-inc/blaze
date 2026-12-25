@@ -158,7 +158,13 @@ pub enum Ended {
 /// of its own. Give each concurrent run its own log stem in a trusted directory.
 /// At `limit` the whole group receives SIGKILL before its leader is reaped and the outcome
 /// is [`Ended::TimedOut`]. Start, signal and wait failures return `Err` with their cause.
-pub fn run_logged<E: AsRef<OsStr>>(argv: &[String], cwd: &Path, env: &[(&str, E)], log: &Path, limit: Duration) -> Result<Ended, String> {
+pub fn run_logged<E: AsRef<OsStr>>(
+    argv: &[String],
+    cwd: &Path,
+    env: &[(&str, E)],
+    log: &Path,
+    limit: Duration,
+) -> Result<Ended, String> {
     let (program, args) = argv.split_first().ok_or("no program to run")?;
     if log.file_name().is_none() {
         return Err(format!("expected a log file name in {}", log.display()));
@@ -172,7 +178,11 @@ pub fn run_logged<E: AsRef<OsStr>>(argv: &[String], cwd: &Path, env: &[(&str, E)
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(format!("replacing log {}: {e}", path.display())),
         }
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
             .map_err(|e| format!("{} could not be made: {e}", path.display()))
     };
     let mut command = Command::new(program);

@@ -81,10 +81,7 @@ const fn enabled(feature: Feature) -> bool {
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[expect(
-    unsafe_code,
-    reason = "CPUID and XGETBV: `xgetbv` is called only once CPUID says the OS enabled it"
-)]
+#[expect(unsafe_code, reason = "CPUID and XGETBV: `xgetbv` is called only once CPUID says the OS enabled it")]
 fn find() -> u8 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
@@ -162,8 +159,8 @@ fn find() -> u8 {
         found |= Feature::Crc.bit();
     }
     // Match std_detect's NEON requirement, including vector FP16 when scalar FP16 is present.
-    let asimd = hwcap & HWCAP_FP != 0 && hwcap & HWCAP_ASIMD != 0
-        && (hwcap & HWCAP_FPHP == 0 || hwcap & HWCAP_ASIMDHP != 0);
+    let asimd =
+        hwcap & HWCAP_FP != 0 && hwcap & HWCAP_ASIMD != 0 && (hwcap & HWCAP_FPHP == 0 || hwcap & HWCAP_ASIMDHP != 0);
     // Rust's sha2 enables NEON and both SHA-1 and SHA-256. sha3 implies sha2.
     const SHA2: core::ffi::c_ulong = HWCAP_SHA1 | HWCAP_SHA2;
     if !asimd || hwcap & SHA2 != SHA2 {

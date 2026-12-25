@@ -172,7 +172,11 @@ impl<'a> ReadList<'a> {
     }
 
     /// [`ReadList::under`] with a plant for the simulation's controls (plant.bl).
-    pub fn under_planted(mut self, roots: &Roots<'_>, plant: impl Planted<RootsPlant>) -> Result<Checked<'a>, Refused<'a>> {
+    pub fn under_planted(
+        mut self,
+        roots: &Roots<'_>,
+        plant: impl Planted<RootsPlant>,
+    ) -> Result<Checked<'a>, Refused<'a>> {
         let Buffers { text, rows, .. } = &mut *self.buffers;
         for row in rows.iter().copied() {
             let path = path_of(text, &row);

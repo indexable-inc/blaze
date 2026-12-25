@@ -5,9 +5,12 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use blaze_runtime::{Plant, test::{root, world}};
 use crate::local;
 use blaze_runtime::task::said;
+use blaze_runtime::{
+    Plant,
+    test::{root, world},
+};
 
 fn capacity() -> NonZero<usize> {
     NonZero::new(8).expect("a capacity of eight")

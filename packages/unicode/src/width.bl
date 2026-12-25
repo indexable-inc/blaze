@@ -94,9 +94,10 @@ fn step(c: char, mut next: Next) -> (usize, Next) {
                 let styled = match next {
                     Next::Zwj => Next::EmojiStyleZwj,
                     Next::KeycapZwj => Next::EmojiStyleKeycapZwj,
-                    Next::Free | Next::LineFeed | Next::Emoji | Next::Modifier | Next::Regional
-                    | Next::Regionals | Next::TextStyle | Next::EmojiStyle | Next::EmojiStyleZwj
-                    | Next::EmojiStyleKeycapZwj => Next::EmojiStyle,
+                    Next::Free | Next::LineFeed | Next::Emoji | Next::Modifier | Next::Regional | Next::Regionals
+                    | Next::TextStyle | Next::EmojiStyle | Next::EmojiStyleZwj | Next::EmojiStyleKeycapZwj => {
+                        Next::EmojiStyle
+                    }
                 };
                 return (0, styled);
             }
@@ -119,9 +120,9 @@ fn step(c: char, mut next: Next) -> (usize, Next) {
                 _ if class(c) == EMOJI => return (0, Next::Emoji),
                 _ => {}
             },
-            Next::Free | Next::LineFeed | Next::Emoji | Next::Modifier | Next::Regional
-            | Next::Regionals | Next::TextStyle | Next::EmojiStyle | Next::EmojiStyleZwj
-            | Next::KeycapZwj | Next::EmojiStyleKeycapZwj => {}
+            Next::Free | Next::LineFeed | Next::Emoji | Next::Modifier | Next::Regional | Next::Regionals
+            | Next::TextStyle | Next::EmojiStyle | Next::EmojiStyleZwj | Next::KeycapZwj
+            | Next::EmojiStyleKeycapZwj => {}
         }
     }
     let made = match c {

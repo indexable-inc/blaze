@@ -4,14 +4,14 @@
 //! Compile-time refusals are fixture pairs under packages/entry/refusals/ (`grant_maybe_maybe`,
 //! `grant_one_of_same_kind`, `grant_one_of_read_then_write`, `grant_many_fills_itself`).
 
-use blaze_grant::grant::{Chosen2, Connect, Listen, Many, Maybe, OneOf};
-use blaze_runtime::{test::expect_ok, cx::Cx, io::Io};
 use crate::entry::{Status, launch_in};
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_grant::grant::{Chosen2, Connect, Listen, Many, Maybe, OneOf};
 use blaze_grant::{
     grant::{LaunchAlloc, Manifest, Param},
     spec::{GrantName, Granted, RunSpec, Scope, delivery},
 };
-use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_runtime::{cx::Cx, io::Io, test::expect_ok};
 
 fn alloc() -> LaunchAlloc {
     blaze_own::testing::heap().shared()
@@ -31,7 +31,8 @@ fn net(at: &str, listen: bool, alloc: LaunchAlloc) -> Scope<LaunchAlloc> {
 
 /// File descriptor 3's bytes for a run spec granting `grants` (`(name, scope)` each).
 fn spec(grants: &[(&str, Scope<LaunchAlloc>)], alloc: LaunchAlloc) -> blaze_own::Vec<u8, LaunchAlloc> {
-    let mut spec = RunSpec::defaults(blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), text("/work", alloc), alloc);
+    let mut spec =
+        RunSpec::defaults(blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), text("/work", alloc), alloc);
     for (name, scope) in grants {
         let name = expect_ok(GrantName::new(name, alloc));
         spec.put_grant(Granted { name, scope: scope.clone(), provider: None, layers: None });
@@ -65,9 +66,14 @@ fn takes_maybe(_cx: &Cx, cache: Maybe<Dir<ReadWrite>>) -> Status {
 #[test]
 fn an_absent_maybe_is_none_never_a_refusal() {
     let a = alloc();
-    let (status, said) = launch(&MAYBE, &spec(&[], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
+    let (status, said) =
+        launch(&MAYBE, &spec(&[], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
     assert_eq!((status, said.as_str()), (Status(4), ""));
-    let (status, said) = launch(&MAYBE, &spec(&[("cache", dir("cache", true, a))], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
+    let (status, said) = launch(
+        &MAYBE,
+        &spec(&[("cache", dir("cache", true, a))], a),
+        crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>),
+    );
     assert_eq!((status, said.as_str()), (Status(3), ""));
 }
 
@@ -78,10 +84,18 @@ fn an_absent_maybe_is_none_never_a_refusal() {
 #[test]
 fn a_wrong_maybe_grant_is_always_a_refusal() {
     let a = alloc();
-    let (status, said) = launch(&MAYBE, &spec(&[("cache", dir("cache", false, a))], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
+    let (status, said) = launch(
+        &MAYBE,
+        &spec(&[("cache", dir("cache", false, a))], a),
+        crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>),
+    );
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("- cache (Dir<ReadWrite>): granted read only, and it writes"), "{said}");
-    let (status, said) = launch(&MAYBE, &spec(&[("cache", net("example.com:443", false, a))], a), crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>));
+    let (status, said) = launch(
+        &MAYBE,
+        &spec(&[("cache", net("example.com:443", false, a))], a),
+        crate::main!(@launch_body takes_maybe; cache: Maybe<Dir<ReadWrite>>),
+    );
     assert_eq!(status, Status::REFUSED, "{said}");
 }
 
@@ -109,7 +123,10 @@ fn one_of_takes_the_first_alternative_granted() {
     let (status, said) = launch(&WRITE_ELSE_READ, &spec(&[], a), body());
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("none of its alternatives is granted"), "{said}");
-    assert!(said.contains("`--grant store=dir:<folder>`") && said.contains("`--grant store=read:<folder>`"), "every alternative's fix: {said}");
+    assert!(
+        said.contains("`--grant store=dir:<folder>`") && said.contains("`--grant store=read:<folder>`"),
+        "every alternative's fix: {said}"
+    );
 }
 
 static FOLDER_OR_ENDPOINT: Manifest = Manifest::new(&[Param::of::<OneOf<(Dir<ReadWrite>, Connect)>>("store")]);
@@ -176,9 +193,17 @@ fn takes_listen(_cx: &Cx, feed: Listen) -> Status {
 #[test]
 fn a_direction_in_the_type_refuses_the_other() {
     let a = alloc();
-    let (status, said) = launch(&LISTENS, &spec(&[("feed", net("127.0.0.1:8080", true, a))], a), crate::main!(@launch_body takes_listen; feed: Listen));
+    let (status, said) = launch(
+        &LISTENS,
+        &spec(&[("feed", net("127.0.0.1:8080", true, a))], a),
+        crate::main!(@launch_body takes_listen; feed: Listen),
+    );
     assert_eq!((status, said.as_str()), (Status(9), ""));
-    let (status, said) = launch(&LISTENS, &spec(&[("feed", net("127.0.0.1:8080", false, a))], a), crate::main!(@launch_body takes_listen; feed: Listen));
+    let (status, said) = launch(
+        &LISTENS,
+        &spec(&[("feed", net("127.0.0.1:8080", false, a))], a),
+        crate::main!(@launch_body takes_listen; feed: Listen),
+    );
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("granted a `net (connect)`"), "{said}");
 }
@@ -190,8 +215,15 @@ fn a_direction_in_the_type_refuses_the_other() {
 fn each_form_is_in_the_manifest_and_plain_ones_are_unchanged() {
     let a = alloc();
     static PLAIN: Manifest = Manifest::new(&[Param::of::<Dir<ReadOnly>>("data")]);
-    assert_eq!(PLAIN.write(a).as_str(), r#"{"params":[{"fills_itself":false,"kind":"dir","name":"data","write":false}],"version":1}"#);
-    assert_eq!(PLAIN.params[0], Param::new("data", blaze_grant::grant::Kind::Dir { write: false }), "`of` of a plain type is `new`");
+    assert_eq!(
+        PLAIN.write(a).as_str(),
+        r#"{"params":[{"fills_itself":false,"kind":"dir","name":"data","write":false}],"version":1}"#
+    );
+    assert_eq!(
+        PLAIN.params[0],
+        Param::new("data", blaze_grant::grant::Kind::Dir { write: false }),
+        "`of` of a plain type is `new`"
+    );
     assert_eq!(
         MAYBE.write(a).as_str(),
         r#"{"params":[{"fills_itself":false,"form":"optional","kind":"dir","name":"cache","write":true}],"version":1}"#

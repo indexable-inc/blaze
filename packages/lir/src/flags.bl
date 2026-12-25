@@ -87,10 +87,20 @@ fn verified_law_byte_layout() {
     assert_eq!(Laws::default(), Laws::NONE);
     assert_eq!(Laws::NONE.bits(), 0);
     assert!(Laws::NONE.is_empty());
-    assert_eq!([
-        Laws::ASSOCIATIVE, Laws::COMMUTATIVE, Laws::LEFT_IDENTITY, Laws::RIGHT_IDENTITY,
-        Laws::IDEMPOTENT, Laws::DISTRIBUTIVE, Laws::FUNCTOR_FUSION, Laws::CANONICAL_EQ,
-    ].map(Laws::bits), [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]);
+    assert_eq!(
+        [
+            Laws::ASSOCIATIVE,
+            Laws::COMMUTATIVE,
+            Laws::LEFT_IDENTITY,
+            Laws::RIGHT_IDENTITY,
+            Laws::IDEMPOTENT,
+            Laws::DISTRIBUTIVE,
+            Laws::FUNCTOR_FUSION,
+            Laws::CANONICAL_EQ,
+        ]
+        .map(Laws::bits),
+        [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]
+    );
     assert_eq!(Laws::IDENTITY.bits(), 0x0c);
     assert!(Laws::IDENTITY.has_identity());
     assert!(!Laws::IDENTITY.without(Laws::LEFT_IDENTITY).has_identity());
@@ -190,11 +200,7 @@ impl Flags {
     }
 
     pub const fn bulk_access(self) -> BulkAccess {
-        if self.contains(Self::VOLATILE) {
-            BulkAccess::Volatile
-        } else {
-            BulkAccess::Plain(NonvolatileBulk(()))
-        }
+        if self.contains(Self::VOLATILE) { BulkAccess::Volatile } else { BulkAccess::Plain(NonvolatileBulk(())) }
     }
 
     pub const fn union(self, other: Flags) -> Flags {
@@ -718,18 +724,10 @@ impl FlagClass {
             FlagClass::None => &[],
             FlagClass::Wrap => &[(Flags::NSW, "nsw", P), (Flags::NUW, "nuw", P)],
             FlagClass::Neg => &[(Flags::NSW, "nsw", P)],
-            FlagClass::Div => &[
-                (Flags::NSW, "nsw", P),
-                (Flags::EXACT, "exact", P),
-                (Flags::NONZERO, "nonzero", P),
-            ],
+            FlagClass::Div => &[(Flags::NSW, "nsw", P), (Flags::EXACT, "exact", P), (Flags::NONZERO, "nonzero", P)],
             FlagClass::Rem => &[(Flags::NSW, "nsw", P), (Flags::NONZERO, "nonzero", P)],
             FlagClass::Or => &[(Flags::DISJOINT, "disjoint", P)],
-            FlagClass::Shl => &[
-                (Flags::NSW, "nsw", P),
-                (Flags::NUW, "nuw", P),
-                (Flags::IN_RANGE, "in_range", P),
-            ],
+            FlagClass::Shl => &[(Flags::NSW, "nsw", P), (Flags::NUW, "nuw", P), (Flags::IN_RANGE, "in_range", P)],
             FlagClass::Shr => &[(Flags::EXACT, "exact", P), (Flags::IN_RANGE, "in_range", P)],
             FlagClass::Count => &[(Flags::NONZERO, "nonzero", P)],
             FlagClass::Cvt => &[(Flags::IN_RANGE, "in_range", P)],
@@ -768,22 +766,9 @@ impl FlagClass {
         match self {
             FlagClass::Atomic | FlagClass::Fence => 1,
             FlagClass::Cmpxchg => 2,
-            FlagClass::None
-            | FlagClass::Wrap
-            | FlagClass::Neg
-            | FlagClass::Div
-            | FlagClass::Rem
-            | FlagClass::Or
-            | FlagClass::Shl
-            | FlagClass::Shr
-            | FlagClass::Count
-            | FlagClass::Cvt
-            | FlagClass::Float
-            | FlagClass::PtrAdd
-            | FlagClass::Mem
-            | FlagClass::Bulk
-            | FlagClass::Select
-            | FlagClass::Br
+            FlagClass::None | FlagClass::Wrap | FlagClass::Neg | FlagClass::Div | FlagClass::Rem | FlagClass::Or
+            | FlagClass::Shl | FlagClass::Shr | FlagClass::Count | FlagClass::Cvt | FlagClass::Float
+            | FlagClass::PtrAdd | FlagClass::Mem | FlagClass::Bulk | FlagClass::Select | FlagClass::Br
             | FlagClass::Call => 0,
         }
     }
@@ -947,8 +932,7 @@ mod tests {
             FlagClass::Call,
         ];
         for class in classes {
-            let [p, m, h] =
-                [FlagKind::Promise, FlagKind::Meaning, FlagKind::Hint].map(|it| class.of_kind(it).0);
+            let [p, m, h] = [FlagKind::Promise, FlagKind::Meaning, FlagKind::Hint].map(|it| class.of_kind(it).0);
             assert_eq!(p & m, 0, "{class:?}");
             assert_eq!(p & h, 0, "{class:?}");
             assert_eq!(m & h, 0, "{class:?}");

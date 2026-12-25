@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::private;
-use crate::{FileName, temp::TempDir, some};
+use crate::{FileName, some, temp::TempDir};
 
 /// A root of its own (the guard that removes it; hold it for the test), and the store under
 /// it, not made yet.
@@ -58,11 +58,7 @@ mod unix {
             let (_root, dir, name) = store(&format!("open-{refused:o}"));
             std::fs::create_dir(&dir)?;
             chmod(&dir, refused)?;
-            assert_eq!(
-                private(&dir, &name)?,
-                Some((name, Access::OthersWrite)),
-                "{refused:o}"
-            );
+            assert_eq!(private(&dir, &name)?, Some((name, Access::OthersWrite)), "{refused:o}");
             assert_eq!(mode(&dir)?, refused);
         }
         Ok(())
@@ -120,20 +116,14 @@ mod unix {
         assert_eq!(private(&dir, &name)?, None);
 
         // Attach an extended ACL to the directory itself: POSIX 0700 alone would miss it.
-        let added = std::process::Command::new("/bin/chmod")
-            .args(["+a", "everyone allow list"])
-            .arg(&dir)
-            .status()?;
+        let added = std::process::Command::new("/bin/chmod").args(["+a", "everyone allow list"]).arg(&dir).status()?;
         assert!(added.success(), "/bin/chmod +a failed: {added}");
 
         assert_eq!(check_dir_private(&dir)?, Access::ExtendedAcl);
         assert_eq!(private(&dir, &name)?, Some((name.clone(), Access::ExtendedAcl)));
 
         // Stripping the ACL with `chmod -N` makes it pass again.
-        let cleared = std::process::Command::new("/bin/chmod")
-            .arg("-N")
-            .arg(&dir)
-            .status()?;
+        let cleared = std::process::Command::new("/bin/chmod").arg("-N").arg(&dir).status()?;
         assert!(cleared.success(), "/bin/chmod -N failed: {cleared}");
         assert_eq!(check_dir_private(&dir)?, Access::Alone);
         assert_eq!(private(&dir, &name)?, None);
@@ -142,10 +132,8 @@ mod unix {
         let child = dir.join("secret");
         std::fs::write(&child, b"s")?;
         chmod(&child, 0o600)?;
-        let child_acl = std::process::Command::new("/bin/chmod")
-            .args(["+a", "everyone allow read"])
-            .arg(&child)
-            .status()?;
+        let child_acl =
+            std::process::Command::new("/bin/chmod").args(["+a", "everyone allow read"]).arg(&child).status()?;
         assert!(child_acl.success(), "/bin/chmod +a on child failed: {child_acl}");
         let file = some(FileName::new("store/secret"));
         assert_eq!(private(&dir, &name)?, Some((file, Access::ExtendedAcl)));

@@ -68,13 +68,9 @@ impl core::fmt::Display for RewriteError {
             RewriteError::SkipFormatting => {
                 f.write_str("Formatting was skipped due to skip attribute or out of file range.")
             }
-            RewriteError::ExceedsMaxWidth {
-                configured_width,
-                span,
-            } => write!(
-                f,
-                "It exceeds the required width of {configured_width} for the span: {span:?}"
-            ),
+            RewriteError::ExceedsMaxWidth { configured_width, span } => {
+                write!(f, "It exceeds the required width of {configured_width} for the span: {span:?}")
+            }
             RewriteError::MacroFailure { kind, span } => {
                 write!(f, "Failed to format given macro{kind} at: {span:?}")
             }
@@ -93,10 +89,7 @@ pub(crate) struct ExceedsMaxWidthError {
 
 impl From<ExceedsMaxWidthError> for RewriteError {
     fn from(error: ExceedsMaxWidthError) -> Self {
-        RewriteError::ExceedsMaxWidth {
-            configured_width: error.configured_width,
-            span: error.span,
-        }
+        RewriteError::ExceedsMaxWidth { configured_width: error.configured_width, span: error.span }
     }
 }
 
@@ -109,17 +102,11 @@ pub(crate) trait RewriteErrorExt<T> {
 
 impl<T> RewriteErrorExt<T> for Option<T> {
     fn max_width_error(self, width: usize, span: Span) -> Result<T, RewriteError> {
-        self.ok_or_else(|| RewriteError::ExceedsMaxWidth {
-            configured_width: width,
-            span: span,
-        })
+        self.ok_or_else(|| RewriteError::ExceedsMaxWidth { configured_width: width, span: span })
     }
 
     fn macro_error(self, kind: MacroErrorKind, span: Span) -> Result<T, RewriteError> {
-        self.ok_or_else(|| RewriteError::MacroFailure {
-            kind: kind,
-            span: span,
-        })
+        self.ok_or_else(|| RewriteError::MacroFailure { kind: kind, span: span })
     }
 
     fn unknown_error(self) -> Result<T, RewriteError> {
@@ -187,11 +174,7 @@ impl Drop for InsideMacroGuard {
 
 impl<'a> RewriteContext<'a> {
     pub(crate) fn check_file_lines(&self, span: Span) -> Result<(), RewriteError> {
-        if self.psess.outside_file_lines(self.config, span) {
-            Err(RewriteError::SkipFormatting)
-        } else {
-            Ok(())
-        }
+        if self.psess.outside_file_lines(self.config, span) { Err(RewriteError::SkipFormatting) } else { Ok(()) }
     }
 
     pub(crate) fn snippet(&self, span: Span) -> &str {
@@ -217,10 +200,7 @@ impl<'a> RewriteContext<'a> {
 
     pub(crate) fn enter_macro(&self) -> InsideMacroGuard {
         let is_nested_macro_context = self.inside_macro.replace(true);
-        InsideMacroGuard {
-            is_nested_macro_context,
-            inside_macro_ref: Rc::clone(&self.inside_macro),
-        }
+        InsideMacroGuard { is_nested_macro_context, inside_macro_ref: Rc::clone(&self.inside_macro) }
     }
 
     pub(crate) fn leave_macro(&self) {

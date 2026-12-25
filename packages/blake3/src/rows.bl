@@ -22,8 +22,8 @@ use core::simd::Simd;
 
 use blaze_int::Int;
 
-use crate::lanes::lane_mix;
 use crate::IV;
+use crate::lanes::lane_mix;
 
 type Row = Simd<u32, 4>;
 
@@ -44,7 +44,10 @@ pub(crate) fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len
     let mut b = high;
     let mut c = Row::from_array([i0, i1, i2, i3]);
     let mut d = Row::from_array([
-        counter.truncate_to::<u32>(), counter.wrapping_shr(32).truncate_to::<u32>(), block_len, flags,
+        counter.truncate_to::<u32>(),
+        counter.wrapping_shr(32).truncate_to::<u32>(),
+        block_len,
+        flags,
     ]);
     let mut message = *block;
     let mut remaining = 7u32;
@@ -54,9 +57,8 @@ pub(crate) fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len
         b = b.rotate_elements_left::<1>();
         c = c.rotate_elements_left::<2>();
         d = d.rotate_elements_left::<3>();
-        [a, b, c, d] = lane_mix(
-            [a, b, c, d], Row::from_array([m8, m10, m12, m14]), Row::from_array([m9, m11, m13, m15]),
-        );
+        [a, b, c, d] =
+            lane_mix([a, b, c, d], Row::from_array([m8, m10, m12, m14]), Row::from_array([m9, m11, m13, m15]));
         b = b.rotate_elements_right::<1>();
         c = c.rotate_elements_right::<2>();
         d = d.rotate_elements_right::<3>();

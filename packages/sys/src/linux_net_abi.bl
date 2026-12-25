@@ -374,16 +374,7 @@ pub const fn default_cap_for_kind(kind: RdmaDeviceKind, uverbs_present: bool) ->
         RdmaDeviceKind::AzureMlx5Sriov => (INLINE_BYTES, 16, true, false),
         RdmaDeviceKind::Unknown => (64, 4, false, false),
     };
-    RdmaDeviceCap {
-        kind,
-        uverbs_present,
-        name_len: 0,
-        name: [0; 32],
-        inline_max_bytes,
-        max_sge,
-        blueflame,
-        srd,
-    }
+    RdmaDeviceCap { kind, uverbs_present, name_len: 0, name: [0; 32], inline_max_bytes, max_sge, blueflame, srd }
 }
 
 /// Parses an ASCII hexadecimal `u16` (with optional `0x`/`0X` prefix and whitespace) such as
@@ -493,10 +484,7 @@ pub fn classify_infiniband_device(
     if starts_with_bytes(dev_name, b"mlx5_an")
         || starts_with_bytes(dev_name, b"mana_ib")
         || vendor == Some(PCI_VENDOR_MICROSOFT)
-        || (is_mlx
-            && (is_azure_hyperv
-                || contains_bytes(board_id, b"MSF")
-                || contains_bytes(board_id, b"AZR")))
+        || (is_mlx && (is_azure_hyperv || contains_bytes(board_id, b"MSF") || contains_bytes(board_id, b"AZR")))
     {
         return RdmaDeviceKind::AzureMlx5Sriov;
     }
@@ -592,11 +580,10 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::{
-        AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, OP_RECVMSG,
-        OP_RECVMSG_MULTISHOT, OP_SENDMSG_ZC, OP_SEND_ZC, RdmaDeviceKind, SOL_UDP, SOL_XDP,
-        SockaddrXdp, UDP_GRO, UDP_SEGMENT, XDP_COPY, XDP_MMAP_OFFSETS, XDP_RX_RING, XDP_TX_RING,
-        XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_REG, XDP_USE_NEED_WAKEUP,
-        XDP_ZEROCOPY, XdpDesc, XdpMmapOffsets, XdpUmemReg, ZcrxAreaReg, ZcrxIfqReg,
+        AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, OP_RECVMSG, OP_RECVMSG_MULTISHOT,
+        OP_SEND_ZC, OP_SENDMSG_ZC, RdmaDeviceKind, SOL_UDP, SOL_XDP, SockaddrXdp, UDP_GRO, UDP_SEGMENT, XDP_COPY,
+        XDP_MMAP_OFFSETS, XDP_RX_RING, XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_REG,
+        XDP_USE_NEED_WAKEUP, XDP_ZEROCOPY, XdpDesc, XdpMmapOffsets, XdpUmemReg, ZcrxAreaReg, ZcrxIfqReg,
         classify_infiniband_device, parse_hex_u16,
     };
     use core::mem::{align_of, size_of};
@@ -663,14 +650,8 @@ mod tests {
             classify_infiniband_device(b"mlx5_0", b"MT_0000000834\n", b"0x15b3\n", false),
             RdmaDeviceKind::MellanoxConnectX
         );
-        assert_eq!(
-            classify_infiniband_device(b"efa_0", b"", b"0x1d0f\n", false),
-            RdmaDeviceKind::AwsEfa
-        );
-        assert_eq!(
-            classify_infiniband_device(b"rdmap0s6", b"", b"0x1d0f\n", false),
-            RdmaDeviceKind::AwsEfa
-        );
+        assert_eq!(classify_infiniband_device(b"efa_0", b"", b"0x1d0f\n", false), RdmaDeviceKind::AwsEfa);
+        assert_eq!(classify_infiniband_device(b"rdmap0s6", b"", b"0x1d0f\n", false), RdmaDeviceKind::AwsEfa);
         assert_eq!(
             classify_infiniband_device(b"mlx5_an0", b"MT_0000000436\n", b"0x15b3\n", false),
             RdmaDeviceKind::AzureMlx5Sriov
@@ -679,9 +660,6 @@ mod tests {
             classify_infiniband_device(b"mlx5_ib0", b"MSF000000001\n", b"0x15b3\n", true),
             RdmaDeviceKind::AzureMlx5Sriov
         );
-        assert_eq!(
-            classify_infiniband_device(b"irdma0", b"INTEL_E810\n", b"0x8086\n", false),
-            RdmaDeviceKind::Unknown
-        );
+        assert_eq!(classify_infiniband_device(b"irdma0", b"INTEL_E810\n", b"0x8086\n", false), RdmaDeviceKind::Unknown);
     }
 }

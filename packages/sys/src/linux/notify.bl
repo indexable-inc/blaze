@@ -5,7 +5,7 @@
 //! [`InotifyEvents`] and [`FanEvents`], which copy nothing.
 
 use super::{
-    fs::{arg, owned, OpenFlags, OwnedFd},
+    fs::{OpenFlags, OwnedFd, arg, owned},
     nr, raw,
 };
 use crate::{Errno, Fd, Path};
@@ -115,8 +115,7 @@ pub fn inotify_add_watch(inotify: Fd, path: Path<'_>, mask: InotifyMask) -> Resu
 /// `inotify_rm_watch`: the watch removed; an [`InotifyMask::IGNORED`] event follows.
 pub fn inotify_rm_watch(inotify: Fd, watch: Watch) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::INOTIFY_RM_WATCH, arg(inotify), raw::signed(watch.0)) })
-        .map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::INOTIFY_RM_WATCH, arg(inotify), raw::signed(watch.0)) }).map(|_| ())
 }
 
 /// The size of `struct inotify_event` before its name: `wd`, `mask`, `cookie`, `len`.
@@ -155,12 +154,8 @@ impl<'a> Iterator for InotifyEvents<'a> {
     /// writes whole events.
     #[blaze::may(panic, alloc)]
     fn next(&mut self) -> Option<InotifyEvent<'a>> {
-        let [
-            w0, w1, w2, w3,
-            m0, m1, m2, m3,
-            c0, c1, c2, c3,
-            l0, l1, l2, l3,
-        ] = super::take::<INOTIFY_EVENT_HEADER>(self.left, 0)?;
+        let [w0, w1, w2, w3, m0, m1, m2, m3, c0, c1, c2, c3, l0, l1, l2, l3] =
+            super::take::<INOTIFY_EVENT_HEADER>(self.left, 0)?;
         let watch = i32::from_ne_bytes([w0, w1, w2, w3]);
         let mask = u32::from_ne_bytes([m0, m1, m2, m3]);
         let cookie = u32::from_ne_bytes([c0, c1, c2, c3]);

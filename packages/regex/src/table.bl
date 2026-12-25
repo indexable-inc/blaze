@@ -92,9 +92,7 @@ impl Edge {
         match ch {
             None => Edge::Text,
             Some('\n') => Edge::Line,
-            Some(ch) => {
-                if u8::try_from(ch).is_ok_and(is_word_byte) { Edge::Word } else { Edge::Other }
-            }
+            Some(ch) => if u8::try_from(ch).is_ok_and(is_word_byte) { Edge::Word } else { Edge::Other },
         }
     }
 
@@ -198,10 +196,7 @@ impl Sorts {
             }
         }
         let after = self.wide.as_slice().partition_point(|&(first, _)| first <= ch);
-        after
-            .checked_sub(1)
-            .and_then(|at| self.wide.get(at))
-            .map_or(self.end(), |&(_, sort)| usize::from(sort))
+        after.checked_sub(1).and_then(|at| self.wide.get(at)).map_or(self.end(), |&(_, sort)| usize::from(sort))
     }
 
     fn edge(&self, ch: Option<char>) -> Edge {
@@ -264,9 +259,7 @@ impl<A: Allocator> Nfa<A> {
     }
 
     /// Finds the sorts of the characters. `nodes` has each part once, where the states repeat it.
-    pub(super) fn sort_characters(&mut self, nodes: &[Node]) -> Result<(), RegexError>
-    using alloc: Alloc<'_>
-    {
+    pub(super) fn sort_characters(&mut self, nodes: &[Node]) -> Result<(), RegexError> using alloc: Alloc<'_> {
         let mut cuts = LinearGuard::new(Vec::<char>::new(), move |v| v.drop_with(alloc));
         let mut of_range = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         cut_range(&mut cuts, '\0', '\x7f')?;
@@ -291,11 +284,7 @@ impl<A: Allocator> Nfa<A> {
                     }
                 }
                 Node::Anchor(_) => anchored = true,
-                Node::Empty
-                | Node::Capture { .. }
-                | Node::Concat { .. }
-                | Node::Alt { .. }
-                | Node::Repeat { .. } => {}
+                Node::Empty | Node::Capture { .. } | Node::Concat { .. } | Node::Alt { .. } | Node::Repeat { .. } => {}
             }
         }
         if anchored {
@@ -330,9 +319,7 @@ impl<A: Allocator> Nfa<A> {
         }
         if anchored
             && !(split_sorts(&cuts, &mut of_range, &mut sorts, |ch| ch == '\n')
-                && split_sorts(&cuts, &mut of_range, &mut sorts, |ch| {
-                    Edge::of(Some(ch)) == Edge::Word
-                }))
+                && split_sorts(&cuts, &mut of_range, &mut sorts, |ch| Edge::of(Some(ch)) == Edge::Word))
         {
             return Ok(());
         }
@@ -369,7 +356,10 @@ impl<A: Allocator> Nfa<A> {
             at = match inst {
                 Inst::Char { ch, case_insensitive, next } if !(case_insensitive && ch.is_ascii_alphabetic()) => {
                     let mut room = [0; 4];
-                    self.sorts.prefix.try_extend_from_slice(ch.encode_utf8(&mut room).as_bytes()).map_err(RegexError::alloc)?;
+                    self.sorts
+                        .prefix
+                        .try_extend_from_slice(ch.encode_utf8(&mut room).as_bytes())
+                        .map_err(RegexError::alloc)?;
                     self.sorts.resume = simple.then_some(next);
                     next
                 }
@@ -379,7 +369,9 @@ impl<A: Allocator> Nfa<A> {
                     simple &= slot == 0;
                     next
                 }
-                Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } | Inst::Split { .. } | Inst::Match => break,
+                Inst::Char { .. } | Inst::AnyChar { .. } | Inst::Class { .. } | Inst::Split { .. } | Inst::Match => {
+                    break
+                }
             };
         }
         if self.sorts.prefix.len() < 3 || self.sorts.beginnings.is_none() {
@@ -392,13 +384,9 @@ impl<A: Allocator> Nfa<A> {
     /// Whether one part of the expression takes `ch`. A part that takes no character takes none.
     fn node_takes(&self, node: Node, ch: char) -> bool {
         match node {
-            Node::Literal { ch: own, case_insensitive } => {
-                char_matches(own, ch, case_insensitive)
-            }
+            Node::Literal { ch: own, case_insensitive } => char_matches(own, ch, case_insensitive),
             Node::AnyChar { dot_all } => dot_all || ch != '\n',
-            Node::Class { range_start, range_len, negated } => {
-                self.class_matches(range_start, range_len, negated, ch)
-            }
+            Node::Class { range_start, range_len, negated } => self.class_matches(range_start, range_len, negated, ch),
             Node::Empty
             | Node::Anchor(_)
             | Node::Capture { .. }
@@ -421,9 +409,7 @@ impl<A: Allocator> Nfa<A> {
 
     /// The first bytes of the characters that `threads` can take, which then stand behind them.
     /// `None` when one of them can end a match here, or when the bytes are too many.
-    fn next_bytes(&self, threads: &mut Vec<StateId>) -> Result<Option<Few>, RegexError>
-    using alloc: Alloc<'_>
-    {
+    fn next_bytes(&self, threads: &mut Vec<StateId>) -> Result<Option<Few>, RegexError> using alloc: Alloc<'_> {
         let mut behind = LinearGuard::new(Vec::<StateId>::new(), move |v| v.drop_with(alloc));
         let mut seen = LinearGuard::new(Vec::<bool>::new(), move |v| v.drop_with(alloc));
         seen.try_resize(self.state_count(), false).map_err(RegexError::alloc)?;
@@ -495,9 +481,7 @@ impl<A: Allocator> Nfa<A> {
     #[inline]
     pub(super) fn after(&self, inst: Inst, ch: char) -> Option<StateId> {
         match inst {
-            Inst::Char { ch: own, case_insensitive, next } => {
-                char_matches(own, ch, case_insensitive).then_some(next)
-            }
+            Inst::Char { ch: own, case_insensitive, next } => char_matches(own, ch, case_insensitive).then_some(next),
             Inst::AnyChar { dot_all, next } => (dot_all || ch != '\n').then_some(next),
             Inst::Class { range_start, range_len, negated, next } => {
                 self.class_matches(range_start, range_len, negated, ch).then_some(next)
@@ -516,12 +500,7 @@ fn first_byte(ch: char) -> u8 {
 
 /// Gives what `takes` takes of each sort a sort of its own, unless it takes all of it.
 /// False when there would be more than [`MOST_SORTS`].
-fn split_sorts(
-    cuts: &[char],
-    of_range: &mut [u8],
-    sorts: &mut usize,
-    takes: impl Fn(char) -> bool,
-) -> bool {
+fn split_sorts(cuts: &[char], of_range: &mut [u8], sorts: &mut usize, takes: impl Fn(char) -> bool) -> bool {
     let mut left = [false; 256];
     let mut apart = [None::<u8>; 256];
     for (&first, &sort) in cuts.iter().zip(of_range.iter()) {
@@ -723,9 +702,7 @@ impl Table {
     }
 
     /// The row of `members`, new or known, and whether the table was emptied to make room for it.
-    fn row_of(&mut self, members: &[StateId], edge: Edge) -> Result<(u32, bool), RegexError>
-    using alloc: Alloc<'_>
-    {
+    fn row_of(&mut self, members: &[StateId], edge: Edge) -> Result<(u32, bool), RegexError> using alloc: Alloc<'_> {
         if self.buckets.is_empty() {
             self.buckets.try_resize(BUCKETS, NONE).map_err(RegexError::alloc)?;
         }
@@ -759,9 +736,7 @@ impl Table {
             edge,
         };
         self.members.try_extend_from_slice(members).map_err(RegexError::alloc)?;
-        self.steps
-            .try_resize(self.steps.len().saturating_add(columns), UNMADE)
-            .map_err(RegexError::alloc)?;
+        self.steps.try_resize(self.steps.len().saturating_add(columns), UNMADE).map_err(RegexError::alloc)?;
         self.rows.try_push(row).map_err(|r| RegexError::alloc(r.why))?;
         if let Some(bucket) = self.buckets.get_mut(bucket) {
             *bucket = number;
@@ -770,9 +745,7 @@ impl Table {
     }
 
     /// The row with the one thread `state`.
-    fn first_row(&mut self, state: StateId, edge: Edge) -> Result<u32, RegexError>
-    using alloc: Alloc<'_>
-    {
+    fn first_row(&mut self, state: StateId, edge: Edge) -> Result<u32, RegexError> using alloc: Alloc<'_> {
         let known = self.first[edge.number()];
         if known != UNMADE {
             return Ok(known);
@@ -784,8 +757,7 @@ impl Table {
 
     /// Notes the step from `row` to the list `members`, and returns it.
     fn note(&mut self, row: u32, sort: usize, members: &[StateId], edge: Edge, flags: u32) -> Result<u32, RegexError>
-    using alloc: Alloc<'_>
-    {
+    using alloc: Alloc<'_> {
         let mut step = flags | STOP;
         let mut emptied = false;
         if !members.is_empty() {
@@ -1089,8 +1061,7 @@ impl<S: Allocator + Copy> Tables<S> {
     }
 
     fn end_of<A: Allocator>(&mut self, nfa: &Nfa<A>, text: &str, from: usize, soon: bool) -> Result<Reach, RegexError>
-    using alloc: Alloc<'_>
-    {
+    using alloc: Alloc<'_> {
         let sorts = &nfa.sorts;
         let bytes = text.as_bytes();
         let mut at = from;
@@ -1101,11 +1072,8 @@ impl<S: Allocator + Copy> Tables<S> {
         loop {
             if let (true, Some(beginnings)) = (idle, sorts.beginnings) {
                 // An idle row has no match behind it, and no thread that began before this place.
-                let next = if sorts.prefix.is_empty() {
-                    beginnings.next(bytes, at)
-                } else {
-                    sorts.next_prefix(bytes, at)
-                };
+                let next =
+                    if sorts.prefix.is_empty() { beginnings.next(bytes, at) } else { sorts.next_prefix(bytes, at) };
                 let Some(next) = next else {
                     at = bytes.len();
                     break;
@@ -1156,9 +1124,13 @@ impl<S: Allocator + Copy> Tables<S> {
     }
 
     /// The least start of a match that ends at `end` and does not begin before `floor`.
-    fn start_of<A: Allocator>(&mut self, nfa: &Nfa<A>, text: &str, floor: usize, end: usize) -> Result<Option<usize>, RegexError>
-    using alloc: Alloc<'_>
-    {
+    fn start_of<A: Allocator>(
+        &mut self,
+        nfa: &Nfa<A>,
+        text: &str,
+        floor: usize,
+        end: usize,
+    ) -> Result<Option<usize>, RegexError> using alloc: Alloc<'_> {
         if self.sources.from.is_empty() {
             self.sources.fill(nfa)?;
         }
@@ -1215,7 +1187,9 @@ impl<S: Allocator + Copy> Tables<S> {
         }
         // Search supplies empty slots. Only a replay can follow a
         // partially successful attempt at another start.
-        if end.is_some() { slots.fill(None); }
+        if end.is_some() {
+            slots.fill(None);
+        }
         let Some(bytes) = text.as_bytes().get(..end.unwrap_or(text.len())) else { return Ok(false) };
         let mut state = nfa.start;
         let mut at = start;
@@ -1237,7 +1211,9 @@ impl<S: Allocator + Copy> Tables<S> {
                 let place = (idx(state.0) << bits).wrapping_add(sort);
                 let Some(step) = steps.get(place) else { break };
                 if step.next >= Alone::ACCEPT {
-                    if step.next == UNMADE { break; }
+                    if step.next == UNMADE {
+                        break;
+                    }
                     break 'scan *step;
                 }
                 step.save(slots, at);
@@ -1261,12 +1237,16 @@ impl<S: Allocator + Copy> Tables<S> {
                     *known = step;
                 }
             }
-            if step.next >= Alone::ACCEPT { break step; }
+            if step.next >= Alone::ACCEPT {
+                break step;
+            }
             step.save(slots, at);
             state = StateId(step.next);
             at = at.saturating_add(width);
         };
-        if end.is_none() { self.read(at.saturating_sub(start)); }
+        if end.is_none() {
+            self.read(at.saturating_sub(start));
+        }
         if stop.next != Alone::ACCEPT || at > bytes.len() || end.is_some_and(|end| at != end) {
             return Ok(false);
         }
@@ -1294,9 +1274,13 @@ impl<S: Allocator + Copy> Tables<S> {
     }
 
     /// Makes the step of the threads of `row` over `ch`, as [`Nfa::search_from`] moves them.
-    fn make_end_step<A: Allocator>(&mut self, nfa: &Nfa<A>, row: u32, sort: usize, ch: Option<char>) -> Result<Option<u32>, RegexError>
-    using alloc: Alloc<'_>
-    {
+    fn make_end_step<A: Allocator>(
+        &mut self,
+        nfa: &Nfa<A>,
+        row: u32,
+        sort: usize,
+        ch: Option<char>,
+    ) -> Result<Option<u32>, RegexError> using alloc: Alloc<'_> {
         let Some(known) = self.ends.row(row) else { return Ok(None) };
         let ahead = nfa.sorts.edge(ch);
         self.marks.forget();
@@ -1386,9 +1370,13 @@ impl<S: Allocator + Copy> Tables<S> {
 
     /// Makes the step backward over `ch`: from the states that lead to the match after it to those
     /// that lead there from before it.
-    fn make_start_step<A: Allocator>(&mut self, nfa: &Nfa<A>, row: u32, sort: usize, ch: Option<char>) -> Result<Option<u32>, RegexError>
-    using alloc: Alloc<'_>
-    {
+    fn make_start_step<A: Allocator>(
+        &mut self,
+        nfa: &Nfa<A>,
+        row: u32,
+        sort: usize,
+        ch: Option<char>,
+    ) -> Result<Option<u32>, RegexError> using alloc: Alloc<'_> {
         let Some(known) = self.starts.row(row) else { return Ok(None) };
         let behind = nfa.sorts.edge(ch);
         self.marks.forget();

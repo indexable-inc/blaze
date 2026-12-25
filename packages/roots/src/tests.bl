@@ -15,8 +15,8 @@ use blaze_own::{Alloc, CollectIn, DropWith, LinearGuard, String, Vec};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::{
-    Digest, Glob, Limits, Mount, Mounts, Outside, PathError, ReadList, ReadListOpts, RelPath, Root, RootId, RootKind, Roots,
-    RootsPlant, Seen, Unmounted, normalize_into,
+    Digest, Glob, Limits, Mount, Mounts, Outside, PathError, ReadList, ReadListOpts, RelPath, Root, RootId, RootKind,
+    Roots, RootsPlant, Seen, Unmounted, normalize_into,
 };
 
 #[test]
@@ -86,7 +86,9 @@ impl fmt::Display for RootsBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RootsBroken::Admitted { path } => write!(f, "`{path}` was accepted, and the model refuses it"),
-            RootsBroken::Refused { expected, got } => write!(f, "the model expects {expected:?}, the check gave {got:?}"),
+            RootsBroken::Refused { expected, got } => {
+                write!(f, "the model expects {expected:?}, the check gave {got:?}")
+            }
             RootsBroken::MovedMissed { path } => write!(f, "`{path}` was seen two ways and accepted"),
             RootsBroken::Entries => f.write_str("the checked entries are not the model's sorted set"),
             RootsBroken::Digest => f.write_str("two orders of one run gave two digests"),
@@ -186,11 +188,14 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
             }
         }
     };
-    let expected_refusal = reads.iter().find_map(|&(root, path, seen)| admits(root, path, seen).err().map(|why| (path, why)));
+    let expected_refusal =
+        reads.iter().find_map(|&(root, path, seen)| admits(root, path, seen).err().map(|why| (path, why)));
     let mut set = reads.iter().copied().collect_in(heap());
     set.sort_unstable_by_key(|&(root, path, _)| (root, path.as_bytes()));
     // Two sights of one path agree when equal, or when one lists the directory the other saw.
-    let agree = |a: Seen, b: Seen| a == b || matches!((a, b), (Seen::Listing { .. }, Seen::Dir) | (Seen::Dir, Seen::Listing { .. }));
+    let agree = |a: Seen, b: Seen| {
+        a == b || matches!((a, b), (Seen::Listing { .. }, Seen::Dir) | (Seen::Dir, Seen::Listing { .. }))
+    };
     let moved = set
         .iter()
         .enumerate()
@@ -208,7 +213,8 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
             let returned = refused.into_list();
             for &(root, path, seen) in &reads {
                 let expected = reads.iter().filter(|&&read| read == (root, path, seen)).count();
-                let actual = returned.entries().filter(|e| (e.root.0, e.path.as_str(), e.seen) == (root, path, seen)).count();
+                let actual =
+                    returned.entries().filter(|e| (e.root.0, e.path.as_str(), e.seen) == (root, path, seen)).count();
                 if actual != expected {
                     return Err(Broken::Oracle(RootsBroken::Entries));
                 }
@@ -224,7 +230,8 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
         }
         (None, None, Ok(checked)) => {
             // A listing covers a sight of the same directory; then each path once.
-            let listed = set.iter().filter(|e| matches!(e.2, Seen::Listing { .. })).map(|e| (e.0, e.1)).collect_in(heap());
+            let listed =
+                set.iter().filter(|e| matches!(e.2, Seen::Listing { .. })).map(|e| (e.0, e.1)).collect_in(heap());
             set.retain(|e| e.2 != Seen::Dir || !listed.contains(&(e.0, e.1)));
             set.dedup();
             let entries = checked.entries().map(|e| (e.root.0, e.path.as_str(), e.seen));
@@ -264,7 +271,9 @@ fn paths_have_one_spelling() {
     assert_eq!(RelPath::new("a/../b", 64), Err(PathError::DotSegment));
     assert_eq!(RelPath::new("abcd", 3), Err(PathError::TooLong { most: 3 }));
     let invalid = RelPath::from_bytes(b"a\xff", 64).map(|_| ());
-    assert!(matches!(invalid, Err(PathError::NotUtf8(cause)) if cause.valid_up_to() == 1 && cause.error_len() == Some(1)));
+    assert!(
+        matches!(invalid, Err(PathError::NotUtf8(cause)) if cause.valid_up_to() == 1 && cause.error_len() == Some(1))
+    );
     let mut out = Vec::new_in(heap());
     assert_eq!(normalize_into(b"a\xff", 64, &mut out), invalid);
     assert_eq!(Mounts::NONE.resolve(b"a\xff", 64, &mut out).map(|_| ()), invalid.map_err(Unmounted::Path));
@@ -346,7 +355,10 @@ fn check_many_roots() using alloc: Alloc<'_> {
     let mut list = LinearGuard::new(CapVec::with_capacity(300), |v| v.drop_with(alloc));
     let mut spellings = LinearGuard::new(CapVec::<CapString>::with_capacity(300), |v| v.drop_with_alloc_elems(alloc));
     for idx in 0..298usize {
-        list.push(Root { name: "tree", kind: RootKind::Tree { tree: Digest([u8::try_from(idx & 0xff).unwrap_or(0); 32]) } });
+        list.push(Root {
+            name: "tree",
+            kind: RootKind::Tree { tree: Digest([u8::try_from(idx & 0xff).unwrap_or(0); 32]) },
+        });
         let mut s = CapString::with_capacity(13);
         s.push_str("/sysroot/d");
         let digits = [
@@ -428,18 +440,15 @@ fn check_many_roots() using alloc: Alloc<'_> {
 
 #[test]
 fn mounts_validate_cwd_once_and_report_the_first_duplicate_in_input_order() {
-    assert_eq!(
-        Mounts::new(&[], Some(b"/bad/.."), &Roots::NONE),
-        Err(crate::MountsError::Spelling { at: 0 })
-    );
+    assert_eq!(Mounts::new(&[], Some(b"/bad/.."), &Roots::NONE), Err(crate::MountsError::Spelling { at: 0 }));
     let list = [
         Root { name: "base", kind: RootKind::Tree { tree: Digest([1; 32]) } },
         Root { name: "nested", kind: RootKind::Tree { tree: Digest([2; 32]) } },
     ];
     let Ok(roots) = Roots::new(&list) else { panic!("invalid nested roots") };
     let paths: [&[u8]; 18] = [
-        b"/z", b"/", b"/ab", b"/a", b"/e", b"/g", b"/h", b"/i", b"/j",
-        b"/k", b"/l", b"/m", b"/n", b"/o", b"/p", b"/q", b"/r", b"/s",
+        b"/z", b"/", b"/ab", b"/a", b"/e", b"/g", b"/h", b"/i", b"/j", b"/k", b"/l", b"/m", b"/n", b"/o", b"/p", b"/q",
+        b"/r", b"/s",
     ];
     let mut entries = paths.map(|spelling| Mount { spelling, root: RootId(0) });
     entries[3].root = RootId(1);
@@ -453,10 +462,7 @@ fn mounts_validate_cwd_once_and_report_the_first_duplicate_in_input_order() {
     entries[15].spelling = b"/z";
     entries[16].spelling = b"/a";
     entries[17].spelling = b"/bad/";
-    assert_eq!(
-        Mounts::new(&entries, None, &roots),
-        Err(crate::MountsError::Twice { first: 0, second: 15 })
-    );
+    assert_eq!(Mounts::new(&entries, None, &roots), Err(crate::MountsError::Twice { first: 0, second: 15 }));
 }
 
 #[test]

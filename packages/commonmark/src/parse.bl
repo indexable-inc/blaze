@@ -29,14 +29,14 @@ use std::ops::{Index, Range};
 
 use crate::unicase::Unicode;
 
-use crate::firstpass::{run_first_pass, LookupTable};
-use crate::linklabel::{scan_link_label_rest, FootnoteLabel, LinkLabel, ReferenceLabel};
+use crate::firstpass::{LookupTable, run_first_pass};
+use crate::linklabel::{FootnoteLabel, LinkLabel, ReferenceLabel, scan_link_label_rest};
 use crate::scanners::*;
 use crate::strings::CowStr;
 use crate::tree::{Tree, TreeIndex};
 use crate::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, MetadataBlockKind,
-    Extension, Options, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, Extension, HeadingLevel, LinkType, MetadataBlockKind, Options,
+    Tag, TagEnd,
 };
 
 // Allowing arbitrary depth nested parentheses inside link destinations
@@ -89,9 +89,7 @@ pub(crate) enum ItemBody {
     SynthesizeText(CowIndex),
     SynthesizeChar(char),
     Html,
-    Text {
-        backslash_escaped: bool,
-    },
+    Text { backslash_escaped: bool },
     SoftBreak,
     // true = is backlash
     HardBreak(bool),
@@ -191,10 +189,8 @@ impl ListFlag {
 impl blaze_bitflags::FlagBits for ListFlag {
     type Repr = u8;
     const TYPE_NAME: &'static str = "ListFlags";
-    const FLAGS: &'static [(&'static str, ListFlags)] = &[
-        ("IS_TIGHT", Self::IS_TIGHT),
-        ("LAST_LINE_EMPTY", Self::LAST_LINE_EMPTY),
-    ];
+    const FLAGS: &'static [(&'static str, ListFlags)] =
+        &[("IS_TIGHT", Self::IS_TIGHT), ("LAST_LINE_EMPTY", Self::LAST_LINE_EMPTY)];
     const ALL: u8 = ListFlags::mask_of(Self::FLAGS);
 }
 
@@ -256,10 +252,7 @@ impl<'input, F> std::fmt::Debug for Parser<'input, F> {
         f.debug_struct("Parser")
             .field("text", &self.text)
             .field("options", &self.options)
-            .field(
-                "broken_link_callback",
-                &self.broken_link_callback.as_ref().map(|_| ..),
-            )
+            .field("broken_link_callback", &self.broken_link_callback.as_ref().map(|_| ..))
             .finish()
     }
 }
@@ -295,11 +288,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
     /// the provided callback will be called with the reference name,
     /// and the returned pair will be used as the link URL and title if it is not
     /// `None`.
-    pub fn new_with_broken_link_callback(
-        text: &'input str,
-        options: Options,
-        broken_link_callback: Option<F>,
-    ) -> Self {
+    pub fn new_with_broken_link_callback(text: &'input str, options: Options, broken_link_callback: Option<F>) -> Self {
         let (mut tree, allocs, lookup_table) = run_first_pass(text, options);
         tree.reset();
         let inline_stack = Default::default();
@@ -366,11 +355,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
             .get(link_label.as_ref())
             .map(|matching_def| {
                 // found a matching definition!
-                let title = matching_def
-                    .title
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or_else(|| "".into());
+                let title = matching_def.title.as_ref().cloned().unwrap_or_else(|| "".into());
                 let url = matching_def.dest.clone();
                 (link_type, url, title)
             })
@@ -378,11 +363,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                 match self.broken_link_callback.as_mut() {
                     Some(callback) => {
                         // Construct a BrokenLink struct, which will be passed to the callback
-                        let broken_link = BrokenLink {
-                            span,
-                            link_type,
-                            reference: link_label,
-                        };
+                        let broken_link = BrokenLink { span, link_type, reference: link_label };
 
                         callback
                             .handle_broken_link(broken_link)
@@ -395,9 +376,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
         // Limit expansion from link references.
         // This isn't a problem for footnotes, because multiple references to the same one
         // reuse the same node, but links/images get their HREF/SRC copied.
-        self.link_ref_expansion_limit = self
-            .link_ref_expansion_limit
-            .saturating_sub(url.len() + title.len());
+        self.link_ref_expansion_limit = self.link_ref_expansion_limit.saturating_sub(url.len() + title.len());
 
         Some((link_type, url, title))
     }
@@ -440,13 +419,9 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                         let text_node = self.tree.create_node(Item {
                             start: self.tree[cur_ix].item.start + 1,
                             end: ix - 1,
-                            body: ItemBody::Text {
-                                backslash_escaped: false,
-                            },
+                            body: ItemBody::Text { backslash_escaped: false },
                         });
-                        let link_ix =
-                            self.allocs
-                                .allocate_link(link_type, uri, "".into(), "".into());
+                        let link_ix = self.allocs.allocate_link(link_type, uri, "".into(), "".into());
                         self.tree[cur_ix].item.body = ItemBody::Link(link_ix);
                         self.tree[cur_ix].item.end = ix;
                         self.tree[cur_ix].next = node;
@@ -459,19 +434,13 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                         continue;
                     } else {
                         let inline_html = next.and_then(|next_ix| {
-                            self.scan_inline_html(
-                                block_text.as_bytes(),
-                                self.tree[next_ix].item.start,
-                            )
+                            self.scan_inline_html(block_text.as_bytes(), self.tree[next_ix].item.start)
                         });
                         if let Some((span, ix)) = inline_html {
                             let node = scan_nodes_to_ix(&self.tree, next, ix);
                             self.tree[cur_ix].item.body = if !span.is_empty() {
-                                let converted_string =
-                                    String::from_utf8(span).expect("invalid utf8");
-                                ItemBody::OwnedInlineHtml(
-                                    self.allocs.allocate_cow(converted_string.into()),
-                                )
+                                let converted_string = String::from_utf8(span).expect("invalid utf8");
+                                ItemBody::OwnedInlineHtml(self.allocs.allocate_cow(converted_string.into()))
                             } else {
                                 ItemBody::InlineHtml
                             };
@@ -480,21 +449,16 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                             prev = cur;
                             cur = node;
                             if let Some(node_ix) = cur {
-                                self.tree[node_ix].item.start =
-                                    max(self.tree[node_ix].item.start, ix);
+                                self.tree[node_ix].item.start = max(self.tree[node_ix].item.start, ix);
                             }
                             continue;
                         }
                     }
-                    self.tree[cur_ix].item.body = ItemBody::Text {
-                        backslash_escaped: false,
-                    };
+                    self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                 }
                 ItemBody::MaybeMath(can_open, _can_close, brace_context) => {
                     if !can_open {
-                        self.tree[cur_ix].item.body = ItemBody::Text {
-                            backslash_escaped: false,
-                        };
+                        self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                         prev = cur;
                         cur = self.tree[cur_ix].next;
                         continue;
@@ -508,8 +472,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                     let result = if self.math_delims.is_populated() {
                         // we have previously scanned all math environment delimiters,
                         // so we can reuse that work
-                        self.math_delims
-                            .find(&self.tree, cur_ix, is_display, brace_context)
+                        self.math_delims.find(&self.tree, cur_ix, is_display, brace_context)
                     } else {
                         // we haven't previously scanned all math delimiters,
                         // so walk the AST
@@ -524,21 +487,14 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                             if let ItemBody::MaybeMath(_can_open, can_close, delim_brace_context) =
                                 self.tree[scan_ix].item.body
                             {
-                                let delim_is_display =
-                                    self.tree[scan_ix].next.map_or(false, |next_ix| {
-                                        matches!(
-                                            self.tree[next_ix].item.body,
-                                            ItemBody::MaybeMath(
-                                                _can_open,
-                                                _can_close,
-                                                _brace_context
-                                            )
-                                        )
-                                    });
+                                let delim_is_display = self.tree[scan_ix].next.map_or(false, |next_ix| {
+                                    matches!(
+                                        self.tree[next_ix].item.body,
+                                        ItemBody::MaybeMath(_can_open, _can_close, _brace_context)
+                                    )
+                                });
                                 if !invalid && delim_brace_context == brace_context {
-                                    if (!is_display && can_close)
-                                        || (is_display && delim_is_display)
-                                    {
+                                    if (!is_display && can_close) || (is_display && delim_is_display) {
                                         // This will skip ahead past everything we
                                         // just inserted. Needed for correctness to
                                         // ensure that a new scan is done after this item.
@@ -550,12 +506,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                                         invalid = true;
                                     }
                                 }
-                                self.math_delims.insert(
-                                    delim_is_display,
-                                    delim_brace_context,
-                                    scan_ix,
-                                    can_close,
-                                );
+                                self.math_delims.insert(delim_is_display, delim_brace_context, scan_ix, can_close);
                             }
                             scan = self.tree[scan_ix].next;
                         }
@@ -565,18 +516,14 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                     if let Some(scan_ix) = result {
                         self.make_math_span(cur_ix, scan_ix);
                     } else {
-                        self.tree[cur_ix].item.body = ItemBody::Text {
-                            backslash_escaped: false,
-                        };
+                        self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                     }
                 }
                 ItemBody::MaybeCode(mut search_count, preceded_by_backslash) => {
                     if preceded_by_backslash {
                         search_count -= 1;
                         if search_count == 0 {
-                            self.tree[cur_ix].item.body = ItemBody::Text {
-                                backslash_escaped: false,
-                            };
+                            self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                             prev = cur;
                             cur = self.tree[cur_ix].next;
                             continue;
@@ -589,22 +536,14 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                         if let Some(scan_ix) = self.code_delims.find(cur_ix, search_count) {
                             self.make_code_span(cur_ix, scan_ix, preceded_by_backslash);
                         } else {
-                            self.tree[cur_ix].item.body = ItemBody::Text {
-                                backslash_escaped: false,
-                            };
+                            self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                         }
                     } else {
                         // we haven't previously scanned all codeblock delimiters,
                         // so walk the AST
-                        let mut scan = if search_count > 0 {
-                            self.tree[cur_ix].next
-                        } else {
-                            None
-                        };
+                        let mut scan = if search_count > 0 { self.tree[cur_ix].next } else { None };
                         while let Some(scan_ix) = scan {
-                            if let ItemBody::MaybeCode(delim_count, _) =
-                                self.tree[scan_ix].item.body
-                            {
+                            if let ItemBody::MaybeCode(delim_count, _) = self.tree[scan_ix].item.body {
                                 if search_count == delim_count {
                                     self.make_code_span(cur_ix, scan_ix, preceded_by_backslash);
                                     self.code_delims.clear();
@@ -616,61 +555,39 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                             scan = self.tree[scan_ix].next;
                         }
                         if scan.is_none() {
-                            self.tree[cur_ix].item.body = ItemBody::Text {
-                                backslash_escaped: false,
-                            };
+                            self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                         }
                     }
                 }
                 ItemBody::MaybeLinkOpen => {
-                    self.tree[cur_ix].item.body = ItemBody::Text {
-                        backslash_escaped: false,
-                    };
+                    self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                     let link_open_doubled = self.tree[cur_ix]
                         .next
                         .map(|ix| self.tree[ix].item.body == ItemBody::MaybeLinkOpen)
                         .unwrap_or(false);
                     if self.options.contains(Extension::ENABLE_WIKILINKS) && link_open_doubled {
-                        self.wikilink_stack.push(LinkStackEl {
-                            node: cur_ix,
-                            ty: LinkStackTy::Link,
-                        });
+                        self.wikilink_stack.push(LinkStackEl { node: cur_ix, ty: LinkStackTy::Link });
                     }
-                    self.link_stack.push(LinkStackEl {
-                        node: cur_ix,
-                        ty: LinkStackTy::Link,
-                    });
+                    self.link_stack.push(LinkStackEl { node: cur_ix, ty: LinkStackTy::Link });
                 }
                 ItemBody::MaybeImage => {
-                    self.tree[cur_ix].item.body = ItemBody::Text {
-                        backslash_escaped: false,
-                    };
+                    self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                     let link_open_doubled = self.tree[cur_ix]
                         .next
                         .map(|ix| self.tree[ix].item.body == ItemBody::MaybeLinkOpen)
                         .unwrap_or(false);
                     if self.options.contains(Extension::ENABLE_WIKILINKS) && link_open_doubled {
-                        self.wikilink_stack.push(LinkStackEl {
-                            node: cur_ix,
-                            ty: LinkStackTy::Image,
-                        });
+                        self.wikilink_stack.push(LinkStackEl { node: cur_ix, ty: LinkStackTy::Image });
                     }
-                    self.link_stack.push(LinkStackEl {
-                        node: cur_ix,
-                        ty: LinkStackTy::Image,
-                    });
+                    self.link_stack.push(LinkStackEl { node: cur_ix, ty: LinkStackTy::Image });
                 }
                 ItemBody::MaybeLinkClose(could_be_ref) => {
-                    self.tree[cur_ix].item.body = ItemBody::Text {
-                        backslash_escaped: false,
-                    };
+                    self.tree[cur_ix].item.body = ItemBody::Text { backslash_escaped: false };
                     let tos_link = self.link_stack.pop();
                     if self.options.contains(Extension::ENABLE_WIKILINKS)
                         && self.tree[cur_ix]
                             .next
-                            .map(|ix| {
-                                matches!(self.tree[ix].item.body, ItemBody::MaybeLinkClose(..))
-                            })
+                            .map(|ix| matches!(self.tree[ix].item.body, ItemBody::MaybeLinkClose(..)))
                             .unwrap_or(false)
                     {
                         if let Some(node) = self.handle_wikilink(block_text, cur_ix, prev) {
@@ -683,10 +600,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                         // skip rendering if already in a link, unless its an
                         // image
                         if tos.ty != LinkStackTy::Image
-                            && matches!(
-                                self.tree[self.tree.peek_up().unwrap()].item.body,
-                                ItemBody::Link(..)
-                            )
+                            && matches!(self.tree[self.tree.peek_up().unwrap()].item.body, ItemBody::Link(..))
                         {
                             continue;
                         }
@@ -703,9 +617,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                             }
                             cur = Some(tos.node);
                             cur_ix = tos.node;
-                            let link_ix =
-                                self.allocs
-                                    .allocate_link(LinkType::Inline, url, title, "".into());
+                            let link_ix = self.allocs.allocate_link(LinkType::Inline, url, title, "".into());
                             self.tree[cur_ix].item.body = if tos.ty == LinkStackTy::Image {
                                 ItemBody::Image(link_ix)
                             } else {
@@ -715,8 +627,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                             self.tree[cur_ix].next = next_node;
                             self.tree[cur_ix].item.end = next_ix;
                             if let Some(next_node_ix) = next_node {
-                                self.tree[next_node_ix].item.start =
-                                    max(self.tree[next_node_ix].item.start, next_ix);
+                                self.tree[next_node_ix].item.start = max(self.tree[next_node_ix].item.start, next_ix);
                             }
 
                             if tos.ty == LinkStackTy::Link {
@@ -725,8 +636,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                         } else {
                             // ok, so its not an inline link. maybe it is a reference
                             // to a defined link?
-                            let scan_result =
-                                scan_reference(&self.tree, block_text, next, self.options);
+                            let scan_result = scan_reference(&self.tree, block_text, next, self.options);
                             let (node_after_link, link_type) = match scan_result {
                                 // [label][reference]
                                 RefScan::LinkLabel(_, end_ix) => {
@@ -734,15 +644,13 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                                     // so that we can skip it on future iterations in case
                                     // it fails in this one. In particular, we won't call
                                     // the broken link callback twice on one reference.
-                                    let reference_close_node = if let Some(node) =
-                                        scan_nodes_to_ix(&self.tree, next, end_ix - 1)
-                                    {
-                                        node
-                                    } else {
-                                        continue;
-                                    };
-                                    self.tree[reference_close_node].item.body =
-                                        ItemBody::MaybeLinkClose(false);
+                                    let reference_close_node =
+                                        if let Some(node) = scan_nodes_to_ix(&self.tree, next, end_ix - 1) {
+                                            node
+                                        } else {
+                                            continue;
+                                        };
+                                    self.tree[reference_close_node].item.body = ItemBody::MaybeLinkClose(false);
                                     let next_node = self.tree[reference_close_node].next;
 
                                     (next_node, LinkType::Reference)
@@ -772,39 +680,26 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
 
                             // (label, source_ix end)
                             let label: Option<(ReferenceLabel<'input>, usize)> = match scan_result {
-                                RefScan::LinkLabel(l, end_ix) => {
-                                    Some((ReferenceLabel::Link(l), end_ix))
-                                }
-                                RefScan::Collapsed(..)
-                                | RefScan::Failed
-                                | RefScan::UnexpectedFootnote => {
+                                RefScan::LinkLabel(l, end_ix) => Some((ReferenceLabel::Link(l), end_ix)),
+                                RefScan::Collapsed(..) | RefScan::Failed | RefScan::UnexpectedFootnote => {
                                     // No label? maybe it is a shortcut reference
                                     let label_start = self.tree[tos.node].item.end - 1;
                                     let label_end = self.tree[cur_ix].item.end;
-                                    scan_link_label(
-                                        &self.tree,
-                                        &self.text[label_start..label_end],
-                                        self.options,
-                                    )
-                                    .map(|(ix, label)| (label, label_start + ix))
-                                    .filter(|(_, end)| *end == label_end)
+                                    scan_link_label(&self.tree, &self.text[label_start..label_end], self.options)
+                                        .map(|(ix, label)| (label, label_start + ix))
+                                        .filter(|(_, end)| *end == label_end)
                                 }
                             };
 
                             let id = match &label {
-                                Some(
-                                    (ReferenceLabel::Link(l), _) | (ReferenceLabel::Footnote(l), _),
-                                ) => l.clone(),
+                                Some((ReferenceLabel::Link(l), _) | (ReferenceLabel::Footnote(l), _)) => l.clone(),
                                 None => "".into(),
                             };
 
                             // see if it's a footnote reference
                             if let Some((ReferenceLabel::Footnote(l), end)) = label {
                                 let footref = self.allocs.allocate_cow(l);
-                                if let Some(def) = self
-                                    .allocs
-                                    .footdefs
-                                    .get_mut(self.allocs.cows[footref.0].to_owned())
+                                if let Some(def) = self.allocs.footdefs.get_mut(self.allocs.cows[footref.0].to_owned())
                                 {
                                     def.use_count += 1;
                                 }
@@ -816,12 +711,9 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                                     let footnote_ix = if tos.ty == LinkStackTy::Image {
                                         self.tree[tos.node].next = Some(cur_ix);
                                         self.tree[tos.node].child = None;
-                                        self.tree[tos.node].item.body =
-                                            ItemBody::SynthesizeChar('!');
-                                        self.tree[cur_ix].item.start =
-                                            self.tree[tos.node].item.start + 1;
-                                        self.tree[tos.node].item.end =
-                                            self.tree[tos.node].item.start + 1;
+                                        self.tree[tos.node].item.body = ItemBody::SynthesizeChar('!');
+                                        self.tree[cur_ix].item.start = self.tree[tos.node].item.start + 1;
+                                        self.tree[tos.node].item.end = self.tree[tos.node].item.start + 1;
                                         cur_ix
                                     } else {
                                         tos.node
@@ -831,8 +723,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                                     // which footnotes don't support.
                                     self.tree[footnote_ix].next = next;
                                     self.tree[footnote_ix].child = None;
-                                    self.tree[footnote_ix].item.body =
-                                        ItemBody::FootnoteReference(footref);
+                                    self.tree[footnote_ix].item.body = ItemBody::FootnoteReference(footref);
                                     self.tree[footnote_ix].item.end = end;
                                     prev = Some(footnote_ix);
                                     cur = next;
@@ -840,17 +731,13 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                                     continue;
                                 }
                             } else if let Some((ReferenceLabel::Link(link_label), end)) = label {
-                                if let Some((def_link_type, url, title)) = self
-                                    .fetch_link_type_url_title(
-                                        link_label,
-                                        (self.tree[tos.node].item.start)..end,
-                                        link_type,
-                                    )
-                                {
-                                    let link_ix =
-                                        self.allocs.allocate_link(def_link_type, url, title, id);
-                                    self.tree[tos.node].item.body = if tos.ty == LinkStackTy::Image
-                                    {
+                                if let Some((def_link_type, url, title)) = self.fetch_link_type_url_title(
+                                    link_label,
+                                    (self.tree[tos.node].item.start)..end,
+                                    link_type,
+                                ) {
+                                    let link_ix = self.allocs.allocate_link(def_link_type, url, title, id);
+                                    self.tree[tos.node].item.body = if tos.ty == LinkStackTy::Image {
                                         ItemBody::Image(link_ix)
                                     } else {
                                         ItemBody::Link(link_ix)
@@ -946,9 +833,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                         let body_node = self.tree.create_node(Item {
                             start: rest,
                             end: rest,
-                            body: ItemBody::Text {
-                                backslash_escaped: false,
-                            },
+                            body: ItemBody::Text { backslash_escaped: false },
                         });
                         Some((true, body_node, wikitext))
                     } else {
@@ -973,9 +858,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                     let body_node = self.tree.create_node(Item {
                         start: start_ix,
                         end: end_ix,
-                        body: ItemBody::Text {
-                            backslash_escaped: false,
-                        },
+                        body: ItemBody::Text { backslash_escaped: false },
                     });
                     Some((false, body_node, wikitext))
                 }
@@ -1026,10 +909,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                     let c = self.text.as_bytes()[self.tree[cur_ix].item.start];
                     let both = can_open && can_close;
                     if can_close {
-                        while let Some(el) =
-                            self.inline_stack
-                                .find_match(&mut self.tree, c, run_length, both)
-                        {
+                        while let Some(el) = self.inline_stack.find_match(&mut self.tree, c, run_length, both) {
                             // have a match!
                             if let Some(prev_ix) = prev {
                                 self.tree[prev_ix].next = None;
@@ -1041,41 +921,28 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
 
                             // work from the inside out
                             while start > el.start + el.count - match_count {
-                                let inc = if start > el.start + el.count - match_count + 1 {
-                                    2
-                                } else {
-                                    1
-                                };
+                                let inc = if start > el.start + el.count - match_count + 1 { 2 } else { 1 };
                                 let ty = if c == b'~' {
                                     if inc == 2 {
                                         if self.options.contains(Extension::ENABLE_STRIKETHROUGH) {
                                             ItemBody::Strikethrough
                                         } else {
-                                            ItemBody::Text {
-                                                backslash_escaped: false,
-                                            }
+                                            ItemBody::Text { backslash_escaped: false }
                                         }
                                     } else {
                                         if self.options.contains(Extension::ENABLE_SUBSCRIPT) {
                                             ItemBody::Subscript
-                                        } else if self
-                                            .options
-                                            .contains(Extension::ENABLE_STRIKETHROUGH)
-                                        {
+                                        } else if self.options.contains(Extension::ENABLE_STRIKETHROUGH) {
                                             ItemBody::Strikethrough
                                         } else {
-                                            ItemBody::Text {
-                                                backslash_escaped: false,
-                                            }
+                                            ItemBody::Text { backslash_escaped: false }
                                         }
                                     }
                                 } else if c == b'^' {
                                     if self.options.contains(Extension::ENABLE_SUPERSCRIPT) {
                                         ItemBody::Superscript
                                     } else {
-                                        ItemBody::Text {
-                                            backslash_escaped: false,
-                                        }
+                                        ItemBody::Text { backslash_escaped: false }
                                     }
                                 } else if inc == 2 {
                                     ItemBody::Strong
@@ -1117,18 +984,10 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                     }
                     if count > 0 {
                         if can_open {
-                            self.inline_stack.push(InlineEl {
-                                start: cur_ix,
-                                run_length,
-                                count,
-                                c,
-                                both,
-                            });
+                            self.inline_stack.push(InlineEl { start: cur_ix, run_length, count, c, both });
                         } else {
                             for i in 0..count {
-                                self.tree[cur_ix + i].item.body = ItemBody::Text {
-                                    backslash_escaped: false,
-                                };
+                                self.tree[cur_ix + i].item.body = ItemBody::Text { backslash_escaped: false };
                             }
                         }
                         prev_ix = cur_ix + count - 1;
@@ -1199,11 +1058,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
             *ix += scan_while(&underlying.as_bytes()[*ix..], is_ascii_whitespace_no_nl);
             if let Some(bl) = scan_eol(&underlying.as_bytes()[*ix..]) {
                 *ix += bl;
-                *ix += skip_container_prefixes(
-                    &self.tree,
-                    &underlying.as_bytes()[*ix..],
-                    self.options,
-                );
+                *ix += skip_container_prefixes(&self.tree, &underlying.as_bytes()[*ix..], self.options);
             }
             *ix += scan_while(&underlying.as_bytes()[*ix..], is_ascii_whitespace_no_nl);
         };
@@ -1313,16 +1168,10 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
     fn make_math_span(&mut self, open: TreeIndex, mut close: TreeIndex) {
         let start_is_display = self.tree[open].next.filter(|&next_ix| {
             next_ix != close
-                && matches!(
-                    self.tree[next_ix].item.body,
-                    ItemBody::MaybeMath(_can_open, _can_close, _brace_context)
-                )
+                && matches!(self.tree[next_ix].item.body, ItemBody::MaybeMath(_can_open, _can_close, _brace_context))
         });
         let end_is_display = self.tree[close].next.filter(|&next_ix| {
-            matches!(
-                self.tree[next_ix].item.body,
-                ItemBody::MaybeMath(_can_open, _can_close, _brace_context)
-            )
+            matches!(self.tree[next_ix].item.body, ItemBody::MaybeMath(_can_open, _can_close, _brace_context))
         });
         let is_display = start_is_display.is_some() && end_is_display.is_some();
         if is_display {
@@ -1334,9 +1183,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
         } else {
             if self.tree[open].item.end == self.tree[close].item.start {
                 // inline math spans cannot be empty
-                self.tree[open].item.body = ItemBody::Text {
-                    backslash_escaped: false,
-                };
+                self.tree[open].item.body = ItemBody::Text { backslash_escaped: false };
                 return;
             }
             self.tree[open].next = Some(close);
@@ -1358,10 +1205,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                 buf.push_str(&spanned_text[start_ix..ix]);
                 ix += skip_container_prefixes(&self.tree, &spanned_bytes[ix..], self.options);
                 start_ix = ix;
-            } else if c == b'\\'
-                && spanned_bytes.get(ix + 1) == Some(&b'|')
-                && self.tree.is_in_table()
-            {
+            } else if c == b'\\' && spanned_bytes.get(ix + 1) == Some(&b'|') && self.tree.is_in_table() {
                 let buf = buf.get_or_insert_with(|| String::with_capacity(spanned_bytes.len()));
                 buf.push_str(&spanned_text[start_ix..ix]);
                 buf.push('|');
@@ -1405,10 +1249,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
                 ix += 1;
                 ix += skip_container_prefixes(&self.tree, &spanned_bytes[ix..], self.options);
                 start_ix = ix;
-            } else if c == b'\\'
-                && spanned_bytes.get(ix + 1) == Some(&b'|')
-                && self.tree.is_in_table()
-            {
+            } else if c == b'\\' && spanned_bytes.get(ix + 1) == Some(&b'|') && self.tree.is_in_table() {
                 let buf = buf.get_or_insert_with(|| String::with_capacity(spanned_bytes.len()));
                 buf.push_str(&spanned_text[start_ix..ix]);
                 buf.push('|');
@@ -1426,11 +1267,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
             } else {
                 spanned_text
             };
-            (
-                s.as_bytes().first() == Some(&b' '),
-                s.as_bytes().last() == Some(&b' '),
-                s.bytes().all(|b| b == b' '),
-            )
+            (s.as_bytes().first() == Some(&b' '), s.as_bytes().last() == Some(&b' '), s.bytes().all(|b| b == b' '))
         };
 
         let cow: CowStr<'input> = if !all_spaces && opening && closing {
@@ -1450,9 +1287,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
         };
 
         if preceding_backslash {
-            self.tree[open].item.body = ItemBody::Text {
-                backslash_escaped: true,
-            };
+            self.tree[open].item.body = ItemBody::Text { backslash_escaped: true };
             self.tree[open].item.end = self.tree[open].item.start + 1;
             self.tree[open].next = Some(close);
             self.tree[close].item.body = ItemBody::Code(self.allocs.allocate_cow(cow));
@@ -1470,15 +1305,9 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
     fn scan_inline_html(&mut self, bytes: &[u8], ix: usize) -> Option<(Vec<u8>, usize)> {
         let c = *bytes.get(ix)?;
         if c == b'!' {
-            Some((
-                vec![],
-                scan_inline_html_comment(bytes, ix + 1, &mut self.html_scan_guard)?,
-            ))
+            Some((vec![], scan_inline_html_comment(bytes, ix + 1, &mut self.html_scan_guard)?))
         } else if c == b'?' {
-            Some((
-                vec![],
-                scan_inline_html_processing(bytes, ix + 1, &mut self.html_scan_guard)?,
-            ))
+            Some((vec![], scan_inline_html_processing(bytes, ix + 1, &mut self.html_scan_guard)?))
         } else {
             let (span, i) = scan_html_block_inner(
                 // Subtract 1 to include the < character
@@ -1510,15 +1339,11 @@ pub(crate) fn scan_containers(
         match tree[node_ix].item.body {
             // This fix is lifted, almost verbatim,
             // from https://github.com/commonmark/cmark/pull/520/changes
-            ItemBody::List(ref list_flags, _, _) | ItemBody::DefinitionList(ref list_flags)
-                if update_flags =>
-            {
+            ItemBody::List(ref list_flags, _, _) | ItemBody::DefinitionList(ref list_flags) if update_flags => {
                 // Avoid quadratic behavior caused by deeply nested lists
                 // for each blank line.
                 if line_start.is_at_eol() {
-                    if list_flags.get().contains(ListFlag::LAST_LINE_EMPTY)
-                        && line_start.remaining_space() == 0
-                    {
+                    if list_flags.get().contains(ListFlag::LAST_LINE_EMPTY) && line_start.remaining_space() == 0 {
                         // Finish early if we encounter multiple blank lines.
                         // If the previous line was blank, then we know that this
                         // container has no children unless those children
@@ -1567,8 +1392,7 @@ pub(crate) fn scan_containers(
         i += 1;
     }
     for &node_ix in &mut spine_iter {
-        if let ItemBody::List(ref list_flags, _, _) | ItemBody::DefinitionList(ref list_flags) =
-            tree[node_ix].item.body
+        if let ItemBody::List(ref list_flags, _, _) | ItemBody::DefinitionList(ref list_flags) = tree[node_ix].item.body
         {
             list_flags.set(list_flags.get() & !ListFlag::LAST_LINE_EMPTY);
         }
@@ -1585,17 +1409,12 @@ impl Tree<Item> {
     pub(crate) fn append_text(&mut self, start: usize, end: usize, backslash_escaped: bool) {
         if end > start {
             if let Some(ix) = self.cur() {
-                if matches!(self[ix].item.body, ItemBody::Text { .. }) && self[ix].item.end == start
-                {
+                if matches!(self[ix].item.body, ItemBody::Text { .. }) && self[ix].item.end == start {
                     self[ix].item.end = end;
                     return;
                 }
             }
-            self.append(Item {
-                start,
-                end,
-                body: ItemBody::Text { backslash_escaped },
-            });
+            self.append(Item { start, end, body: ItemBody::Text { backslash_escaped } });
         }
     }
     /// Returns true if the current node is inside a table.
@@ -1606,9 +1425,7 @@ impl Tree<Item> {
     /// doesn't need to care about that.
     pub(crate) fn is_in_table(&self) -> bool {
         fn might_be_in_table(item: &Item) -> bool {
-            item.body.is_inline()
-                || matches!(item.body, |ItemBody::TableHead| ItemBody::TableRow
-                    | ItemBody::TableCell)
+            item.body.is_inline() || matches!(item.body, |ItemBody::TableHead| ItemBody::TableRow | ItemBody::TableCell)
         }
         for &ix in self.walk_spine().rev() {
             if matches!(self[ix].item.body, ItemBody::Table(_)) {
@@ -1659,9 +1476,7 @@ impl InlineStack {
     fn pop_all(&mut self, tree: &mut Tree<Item>) {
         for el in self.stack.drain(..) {
             for i in 0..el.count {
-                tree[el.start + i].item.body = ItemBody::Text {
-                    backslash_escaped: false,
-                };
+                tree[el.start + i].item.body = ItemBody::Text { backslash_escaped: false };
             }
         }
         self.lower_bounds = [0; 9];
@@ -1670,24 +1485,10 @@ impl InlineStack {
     fn get_lowerbound(&self, c: u8, count: usize, both: bool) -> usize {
         if c == b'_' {
             let mod3_lower = self.lower_bounds[InlineStack::UNDERSCORE_BASE + count % 3];
-            if both {
-                mod3_lower
-            } else {
-                min(
-                    mod3_lower,
-                    self.lower_bounds[InlineStack::UNDERSCORE_NOT_BOTH],
-                )
-            }
+            if both { mod3_lower } else { min(mod3_lower, self.lower_bounds[InlineStack::UNDERSCORE_NOT_BOTH]) }
         } else if c == b'*' {
             let mod3_lower = self.lower_bounds[InlineStack::ASTERISK_BASE + count % 3];
-            if both {
-                mod3_lower
-            } else {
-                min(
-                    mod3_lower,
-                    self.lower_bounds[InlineStack::ASTERISK_NOT_BOTH],
-                )
-            }
+            if both { mod3_lower } else { min(mod3_lower, self.lower_bounds[InlineStack::ASTERISK_NOT_BOTH]) }
         } else {
             self.lower_bounds[InlineStack::TILDES]
         }
@@ -1718,35 +1519,20 @@ impl InlineStack {
         }
     }
 
-    fn find_match(
-        &mut self,
-        tree: &mut Tree<Item>,
-        c: u8,
-        run_length: usize,
-        both: bool,
-    ) -> Option<InlineEl> {
+    fn find_match(&mut self, tree: &mut Tree<Item>, c: u8, run_length: usize, both: bool) -> Option<InlineEl> {
         let lowerbound = min(self.stack.len(), self.get_lowerbound(c, run_length, both));
-        let res = self.stack[lowerbound..]
-            .iter()
-            .cloned()
-            .enumerate()
-            .rfind(|(_, el)| {
-                if c == b'~' && run_length != el.run_length {
-                    return false;
-                }
-                el.c == c
-                    && (!both && !el.both
-                        || (run_length + el.run_length) % 3 != 0
-                        || run_length % 3 == 0)
-            });
+        let res = self.stack[lowerbound..].iter().cloned().enumerate().rfind(|(_, el)| {
+            if c == b'~' && run_length != el.run_length {
+                return false;
+            }
+            el.c == c && (!both && !el.both || (run_length + el.run_length) % 3 != 0 || run_length % 3 == 0)
+        });
 
         if let Some((matching_ix, matching_el)) = res {
             let matching_ix = matching_ix + lowerbound;
             for el in &self.stack[(matching_ix + 1)..] {
                 for i in 0..el.count {
-                    tree[el.start + i].item.body = ItemBody::Text {
-                        backslash_escaped: false,
-                    };
+                    tree[el.start + i].item.body = ItemBody::Text { backslash_escaped: false };
                 }
             }
             self.truncate(matching_ix);
@@ -1781,11 +1567,7 @@ enum RefScan<'a> {
 
 /// Skips forward within a block to a node which spans (ends inclusive) the given
 /// index into the source.
-fn scan_nodes_to_ix(
-    tree: &Tree<Item>,
-    mut node: Option<TreeIndex>,
-    ix: usize,
-) -> Option<TreeIndex> {
+fn scan_nodes_to_ix(tree: &Tree<Item>, mut node: Option<TreeIndex>, ix: usize) -> Option<TreeIndex> {
     while let Some(node_ix) = node {
         if tree[node_ix].item.end <= ix {
             node = tree[node_ix].next;
@@ -1808,32 +1590,18 @@ fn scan_link_label<'text>(
         return None;
     }
     let linebreak_handler = |bytes: &[u8]| Some(skip_container_prefixes(tree, bytes, options));
-    if options.contains(Extension::ENABLE_FOOTNOTES)
-        && b'^' == bytes[1]
-        && bytes.get(2) != Some(&b']')
-    {
-        let linebreak_handler: &dyn Fn(&[u8]) -> Option<usize> = if crate::has_gfm_footnotes(options) {
-            &|_| None
-        } else {
-            &linebreak_handler
-        };
-        if let Some((byte_index, cow)) =
-            scan_link_label_rest(&text[2..], linebreak_handler, tree.is_in_table())
-        {
+    if options.contains(Extension::ENABLE_FOOTNOTES) && b'^' == bytes[1] && bytes.get(2) != Some(&b']') {
+        let linebreak_handler: &dyn Fn(&[u8]) -> Option<usize> =
+            if crate::has_gfm_footnotes(options) { &|_| None } else { &linebreak_handler };
+        if let Some((byte_index, cow)) = scan_link_label_rest(&text[2..], linebreak_handler, tree.is_in_table()) {
             return Some((byte_index + 2, ReferenceLabel::Footnote(cow)));
         }
     }
-    let (byte_index, cow) =
-        scan_link_label_rest(&text[1..], &linebreak_handler, tree.is_in_table())?;
+    let (byte_index, cow) = scan_link_label_rest(&text[1..], &linebreak_handler, tree.is_in_table())?;
     Some((byte_index + 1, ReferenceLabel::Link(cow)))
 }
 
-fn scan_reference<'b>(
-    tree: &Tree<Item>,
-    text: &'b str,
-    cur: Option<TreeIndex>,
-    options: Options,
-) -> RefScan<'b> {
+fn scan_reference<'b>(tree: &Tree<Item>, text: &'b str, cur: Option<TreeIndex>, options: Options) -> RefScan<'b> {
     let cur_ix = match cur {
         None => return RefScan::Failed,
         Some(cur_ix) => cur_ix,
@@ -1910,11 +1678,7 @@ pub struct LinkDef<'a> {
 
 impl<'a> LinkDef<'a> {
     pub fn into_static(self) -> LinkDef<'static> {
-        LinkDef {
-            dest: self.dest.into_static(),
-            title: self.title.map(|s| s.into_static()),
-            span: self.span,
-        }
+        LinkDef { dest: self.dest.into_static(), title: self.title.map(|s| s.into_static()), span: self.span }
     }
 }
 
@@ -1933,10 +1697,7 @@ struct CodeDelims {
 
 impl CodeDelims {
     fn new() -> Self {
-        Self {
-            inner: Default::default(),
-            seen_first: false,
-        }
+        Self { inner: Default::default(), seen_first: false }
     }
 
     fn insert(&mut self, count: usize, ix: TreeIndex) {
@@ -1976,22 +1737,11 @@ struct MathDelims {
 
 impl MathDelims {
     fn new() -> Self {
-        Self {
-            inner: Default::default(),
-        }
+        Self { inner: Default::default() }
     }
 
-    fn insert(
-        &mut self,
-        delim_is_display: bool,
-        brace_context: u8,
-        ix: TreeIndex,
-        can_close: bool,
-    ) {
-        self.inner
-            .entry(brace_context)
-            .or_default()
-            .push_back((ix, can_close, delim_is_display));
+    fn insert(&mut self, delim_is_display: bool, brace_context: u8, ix: TreeIndex, can_close: bool) {
+        self.inner.entry(brace_context).or_default().push_back((ix, can_close, delim_is_display));
     }
 
     fn is_populated(&self) -> bool {
@@ -2005,9 +1755,7 @@ impl MathDelims {
         is_display: bool,
         brace_context: u8,
     ) -> Option<TreeIndex> {
-        while let Some((ix, can_close, delim_is_display)) =
-            self.inner.get_mut(&brace_context)?.pop_front()
-        {
+        while let Some((ix, can_close, delim_is_display)) = self.inner.get_mut(&brace_context)?.pop_front() {
             if ix <= open_ix || (is_display && tree[open_ix].next == Some(ix)) {
                 continue;
             }
@@ -2017,9 +1765,7 @@ impl MathDelims {
             }
             // if we can't use it, leave it in the queue as a tombstone for the next
             // thing that tries to match it
-            self.inner
-                .get_mut(&brace_context)?
-                .push_front((ix, can_close, delim_is_display));
+            self.inner.get_mut(&brace_context)?.push_front((ix, can_close, delim_is_display));
             break;
         }
         None
@@ -2115,13 +1861,7 @@ impl<'a> Allocations<'a> {
         CowIndex(ix)
     }
 
-    pub fn allocate_link(
-        &mut self,
-        ty: LinkType,
-        url: CowStr<'a>,
-        title: CowStr<'a>,
-        id: CowStr<'a>,
-    ) -> LinkIndex {
+    pub fn allocate_link(&mut self, ty: LinkType, url: CowStr<'a>, title: CowStr<'a>, id: CowStr<'a>) -> LinkIndex {
         let ix = self.links.len();
         self.links.push((ty, url, title, id));
         LinkIndex(ix)
@@ -2206,29 +1946,20 @@ pub(crate) struct HtmlScanGuard {
 /// See [Parser::new_with_broken_link_callback].
 /// Automatically implemented for closures with the appropriate signature.
 pub trait BrokenLinkCallback<'input> {
-    fn handle_broken_link(
-        &mut self,
-        link: BrokenLink<'input>,
-    ) -> Option<(CowStr<'input>, CowStr<'input>)>;
+    fn handle_broken_link(&mut self, link: BrokenLink<'input>) -> Option<(CowStr<'input>, CowStr<'input>)>;
 }
 
 impl<'input, T> BrokenLinkCallback<'input> for T
 where
     T: FnMut(BrokenLink<'input>) -> Option<(CowStr<'input>, CowStr<'input>)>,
 {
-    fn handle_broken_link(
-        &mut self,
-        link: BrokenLink<'input>,
-    ) -> Option<(CowStr<'input>, CowStr<'input>)> {
+    fn handle_broken_link(&mut self, link: BrokenLink<'input>) -> Option<(CowStr<'input>, CowStr<'input>)> {
         self(link)
     }
 }
 
 impl<'input> BrokenLinkCallback<'input> for Box<dyn BrokenLinkCallback<'input>> {
-    fn handle_broken_link(
-        &mut self,
-        link: BrokenLink<'input>,
-    ) -> Option<(CowStr<'input>, CowStr<'input>)> {
+    fn handle_broken_link(&mut self, link: BrokenLink<'input>) -> Option<(CowStr<'input>, CowStr<'input>)> {
         (**self).handle_broken_link(link)
     }
 }
@@ -2238,10 +1969,7 @@ impl<'input> BrokenLinkCallback<'input> for Box<dyn BrokenLinkCallback<'input>> 
 pub struct DefaultBrokenLinkCallback;
 
 impl<'input> BrokenLinkCallback<'input> for DefaultBrokenLinkCallback {
-    fn handle_broken_link(
-        &mut self,
-        _link: BrokenLink<'input>,
-    ) -> Option<(CowStr<'input>, CowStr<'input>)> {
+    fn handle_broken_link(&mut self, _link: BrokenLink<'input>) -> Option<(CowStr<'input>, CowStr<'input>)> {
         None
     }
 }
@@ -2314,13 +2042,7 @@ impl<'a, F: BrokenLinkCallback<'a>> Parser<'a, F> {
                         cows: self.allocs.cows.len(),
                     });
                     self.tree.begin_children(parent);
-                    self.lookup_table.expand(
-                        self.text,
-                        self.options,
-                        &mut self.tree,
-                        &mut self.allocs,
-                        ix,
-                    );
+                    self.lookup_table.expand(self.text, self.options, &mut self.tree, &mut self.allocs, ix);
                     self.tree.rewind_children(parent);
                     continue;
                 }
@@ -2393,48 +2115,22 @@ fn body_to_tag<'a>(body: &ItemBody, allocs: &mut Allocations<'a>) -> Tag<'a> {
         ItemBody::Strikethrough => Tag::Strikethrough,
         ItemBody::Link(link_ix) => {
             let (link_type, dest_url, title, id) = allocs.take_link(link_ix);
-            Tag::Link {
-                link_type,
-                dest_url,
-                title,
-                id,
-            }
+            Tag::Link { link_type, dest_url, title, id }
         }
         ItemBody::Image(link_ix) => {
             let (link_type, dest_url, title, id) = allocs.take_link(link_ix);
-            Tag::Image {
-                link_type,
-                dest_url,
-                title,
-                id,
-            }
+            Tag::Image { link_type, dest_url, title, id }
         }
         ItemBody::Heading(level, Some(heading_ix)) => {
             let HeadingAttributes { id, classes, attrs } = allocs.index(heading_ix);
-            Tag::Heading {
-                level,
-                id: id.clone(),
-                classes: classes.clone(),
-                attrs: attrs.clone(),
-            }
+            Tag::Heading { level, id: id.clone(), classes: classes.clone(), attrs: attrs.clone() }
         }
-        ItemBody::Heading(level, None) => Tag::Heading {
-            level,
-            id: None,
-            classes: Vec::new(),
-            attrs: Vec::new(),
-        },
-        ItemBody::FencedCodeBlock(cow_ix) => {
-            Tag::CodeBlock(CodeBlockKind::Fenced(allocs.take_cow(cow_ix)))
-        }
+        ItemBody::Heading(level, None) => Tag::Heading { level, id: None, classes: Vec::new(), attrs: Vec::new() },
+        ItemBody::FencedCodeBlock(cow_ix) => Tag::CodeBlock(CodeBlockKind::Fenced(allocs.take_cow(cow_ix))),
         ItemBody::IndentCodeBlock => Tag::CodeBlock(CodeBlockKind::Indented),
         ItemBody::BlockQuote(kind) => Tag::BlockQuote(kind),
         ItemBody::List(_, c, listitem_start) => {
-            if c == b'.' || c == b')' {
-                Tag::List(Some(listitem_start))
-            } else {
-                Tag::List(None)
-            }
+            if c == b'.' || c == b')' { Tag::List(Some(listitem_start)) } else { Tag::List(None) }
         }
         ItemBody::ListItem(_) => Tag::Item,
         ItemBody::TableHead => Tag::TableHead,
@@ -2505,9 +2201,7 @@ mod test {
             "a **b\nc** d\n\n<script>\n[ref]: nope\n</script>\n\n[ref]\n\n[ref]: ok",
         ] {
             let deferred: Vec<_> = Parser::new(text).into_offset_iter().collect();
-            let eager: Vec<_> = Parser::new_ext(text, Extension::ENABLE_TABLES)
-                .into_offset_iter()
-                .collect();
+            let eager: Vec<_> = Parser::new_ext(text, Extension::ENABLE_TABLES).into_offset_iter().collect();
             assert_eq!(deferred, eager, "{text:?}");
         }
     }
@@ -2573,8 +2267,7 @@ mod test {
             calls += 1;
             None
         };
-        let mut parser =
-            Parser::new_with_broken_link_callback(text, Options::empty(), Some(callback));
+        let mut parser = Parser::new_with_broken_link_callback(text, Options::empty(), Some(callback));
         assert!(parser.any(|event| event == Event::End(TagEnd::Paragraph)));
         drop(parser);
         assert_eq!(calls, 1);
@@ -2625,10 +2318,7 @@ mod test {
 
         let parser = Parser::new_ext("For a new ferrari, [[Wikientry|click here]]!", opts);
 
-        let offsets = parser
-            .into_offset_iter()
-            .map(|(_ev, range)| range)
-            .collect::<Vec<_>>();
+        let offsets = parser.into_offset_iter().map(|(_ev, range)| range).collect::<Vec<_>>();
         let expected_offsets = vec![
             (0..44),  // Paragraph START
             (0..19),  // `For a new ferrari, `
@@ -2720,10 +2410,7 @@ mod test {
 
     #[test]
     fn offset_iter() {
-        let event_offsets: Vec<_> = Parser::new("*hello* world")
-            .into_offset_iter()
-            .map(|(_ev, range)| range)
-            .collect();
+        let event_offsets: Vec<_> = Parser::new("*hello* world").into_offset_iter().map(|(_ev, range)| range).collect();
         let expected_offsets = vec![(0..13), (0..7), (1..6), (0..7), (7..13), (0..13)];
         assert_eq!(expected_offsets, event_offsets);
     }
@@ -2743,21 +2430,14 @@ mod test {
 
     #[test]
     fn reference_link_offsets() {
-        let range =
-            Parser::new("# H1\n[testing][Some reference]\n\n[Some reference]: https://github.com")
-                .into_offset_iter()
-                .filter_map(|(ev, range)| match ev {
-                    Event::Start(
-                        Tag::Link {
-                            link_type: LinkType::Reference,
-                            ..
-                        },
-                        ..,
-                    ) => Some(range),
-                    _ => None,
-                })
-                .next()
-                .unwrap();
+        let range = Parser::new("# H1\n[testing][Some reference]\n\n[Some reference]: https://github.com")
+            .into_offset_iter()
+            .filter_map(|(ev, range)| match ev {
+                Event::Start(Tag::Link { link_type: LinkType::Reference, .. }, ..) => Some(range),
+                _ => None,
+            })
+            .next()
+            .unwrap();
         assert_eq!(5..30, range);
     }
 
@@ -2789,9 +2469,7 @@ mod test {
             .next()
             .unwrap();
         assert_eq!(13..17, range);
-        if let (Event::Text(exclamation), range_exclamation) =
-            immediately_before_footnote.as_ref().unwrap()
-        {
+        if let (Event::Text(exclamation), range_exclamation) = immediately_before_footnote.as_ref().unwrap() {
             assert_eq!("!", &exclamation[..]);
             assert_eq!(&(12..13), range_exclamation);
         } else {
@@ -2802,11 +2480,8 @@ mod test {
     #[test]
     fn table_offset() {
         let markdown = "a\n\nTesting|This|Outtt\n--|:--:|--:\nSome Data|Other data|asdf";
-        let event_offset = parser_with_extensions(markdown)
-            .into_offset_iter()
-            .map(|(_ev, range)| range)
-            .nth(3)
-            .unwrap();
+        let event_offset =
+            parser_with_extensions(markdown).into_offset_iter().map(|(_ev, range)| range).nth(3).unwrap();
         let expected_offset = 3..59;
         assert_eq!(expected_offset, event_offset);
     }
@@ -2823,28 +2498,19 @@ mod test {
             .nth(4)
             .unwrap();
         let expected_offset_start = "a|b|c\n--|--|--\na|".len();
-        assert_eq!(
-            expected_offset_start..(expected_offset_start + 2),
-            event_offset
-        );
+        assert_eq!(expected_offset_start..(expected_offset_start + 2), event_offset);
     }
 
     #[test]
     fn offset_iter_issue_378() {
-        let event_offsets: Vec<_> = Parser::new("a [b](c) d")
-            .into_offset_iter()
-            .map(|(_ev, range)| range)
-            .collect();
+        let event_offsets: Vec<_> = Parser::new("a [b](c) d").into_offset_iter().map(|(_ev, range)| range).collect();
         let expected_offsets = vec![(0..10), (0..2), (2..8), (3..4), (2..8), (8..10), (0..10)];
         assert_eq!(expected_offsets, event_offsets);
     }
 
     #[test]
     fn offset_iter_issue_404() {
-        let event_offsets: Vec<_> = Parser::new("###\n")
-            .into_offset_iter()
-            .map(|(_ev, range)| range)
-            .collect();
+        let event_offsets: Vec<_> = Parser::new("###\n").into_offset_iter().map(|(_ev, range)| range).collect();
         let expected_offsets = vec![(0..4), (0..4)];
         assert_eq!(expected_offsets, event_offsets);
     }
@@ -2912,8 +2578,7 @@ mod test {
                 times_called += 1;
                 None
             };
-            let parser =
-                Parser::new_with_broken_link_callback(markdown, Options::empty(), Some(callback));
+            let parser = Parser::new_with_broken_link_callback(markdown, Options::empty(), Some(callback));
             for _ in parser {}
             assert_eq!(times_called, expected);
         }
@@ -2929,17 +2594,11 @@ mod test {
             let title = "SWAG".to_owned().into();
             Some((url, title))
         };
-        let parser =
-            Parser::new_with_broken_link_callback(test_str, Options::empty(), Some(&mut callback));
+        let parser = Parser::new_with_broken_link_callback(test_str, Options::empty(), Some(&mut callback));
         let mut link_tag_count = 0;
         for (typ, url, title, id) in parser.filter_map(|event| match event {
             Event::Start(tag) => match tag {
-                Tag::Link {
-                    link_type,
-                    dest_url,
-                    title,
-                    id,
-                } => Some((link_type, dest_url, title, id)),
+                Tag::Link { link_type, dest_url, title, id } => Some((link_type, dest_url, title, id)),
                 _ => None,
             },
             _ => None,
@@ -3020,11 +2679,7 @@ text
             Some(("#".into(), link.reference))
         }
 
-        for _ in Parser::new_with_broken_link_callback(
-            "static lifetime",
-            Options::empty(),
-            Some(&mut closure),
-        ) {}
+        for _ in Parser::new_with_broken_link_callback("static lifetime", Options::empty(), Some(&mut closure)) {}
         /* This fails to compile. Because the closure can't say `for <'a> fn(BrokenLink<'a>) ->
          * CowStr<'a>` and has to use the enclosing `'b` lifetime parameter, `temporary_str` lives
          * shorter than `'b`. I think this is unlikely to occur in real life, and if it does, the
@@ -3033,16 +2688,8 @@ text
         //for _ in Parser::new_with_broken_link_callback(&temporary_str, Options::empty(), Some(&mut callback)) {
         //}
 
-        for _ in Parser::new_with_broken_link_callback(
-            "static lifetime",
-            Options::empty(),
-            Some(&mut function),
-        ) {}
-        for _ in Parser::new_with_broken_link_callback(
-            &temporary_str,
-            Options::empty(),
-            Some(&mut function),
-        ) {}
+        for _ in Parser::new_with_broken_link_callback("static lifetime", Options::empty(), Some(&mut function)) {}
+        for _ in Parser::new_with_broken_link_callback(&temporary_str, Options::empty(), Some(&mut function)) {}
     }
 
     #[test]
@@ -3118,20 +2765,8 @@ text
         let mut tree = Tree::with_capacity(4);
         let mut stack = InlineStack::default();
         for _ in 0..3 {
-            let start = tree.append(Item {
-                start: 0,
-                end: 1,
-                body: ItemBody::Text {
-                    backslash_escaped: false,
-                },
-            });
-            stack.push(InlineEl {
-                start,
-                count: 1,
-                run_length: 1,
-                c: b'*',
-                both: false,
-            });
+            let start = tree.append(Item { start: 0, end: 1, body: ItemBody::Text { backslash_escaped: false } });
+            stack.push(InlineEl { start, count: 1, run_length: 1, c: b'*', both: false });
         }
         assert!(stack.find_match(&mut tree, b'_', 1, false).is_none());
         assert_eq!(3, stack.get_lowerbound(b'_', 1, false));

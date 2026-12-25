@@ -103,13 +103,7 @@ impl<S: Spec> Default for History<S> {
 
 impl<S: Spec> History<S> {
     pub fn new() -> History<S> {
-        History {
-            log: crate::held::Mutex::new(Log {
-                events: Vec::with_capacity(MAX_OPS),
-                epoch: None,
-                clock: 0,
-            }),
-        }
+        History { log: crate::held::Mutex::new(Log { events: Vec::with_capacity(MAX_OPS), epoch: None, clock: 0 }) }
     }
 
     /// Runs `run` as the operation `op` of the calling thread, and records it with its result.
@@ -120,7 +114,9 @@ impl<S: Spec> History<S> {
         let seen = rt::with(|rt| {
             let thread = rt.current();
             rt.thread(thread).map(|it| (thread, it.clock))
-        }).transpose().unwrap_or_else(|why| crate::fail(why));
+        })
+        .transpose()
+        .unwrap_or_else(|why| crate::fail(why));
         let epoch = rt::current().map(|(_, epoch)| epoch);
         let call = {
             let mut log = self.log.lock();
@@ -140,7 +136,9 @@ impl<S: Spec> History<S> {
         let returned = rt::with(|rt| {
             let thread = rt.tick();
             rt.thread(thread).map(|it| it.clock.get(thread))
-        }).transpose().unwrap_or_else(|why| crate::fail(why));
+        })
+        .transpose()
+        .unwrap_or_else(|why| crate::fail(why));
         let (thread, clocks) = match (seen, returned) {
             (Some((thread, seen)), Some(returned)) => (thread, Some((seen, returned))),
             (None, None) => (0, None),
@@ -177,11 +175,7 @@ impl<S: Spec> History<S> {
         let before: Vec<u64> = events
             .iter()
             .map(|later| {
-                events
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, it)| it.precedes(later))
-                    .fold(0u64, |set, (at, _)| set | 1 << at)
+                events.iter().enumerate().filter(|(_, it)| it.precedes(later)).fold(0u64, |set, (at, _)| set | 1 << at)
             })
             // alloc: each operation's happens-before set, once per check
             .collect();
@@ -260,8 +254,7 @@ impl<S: Spec> Memo<S> {
             Entry::Occupied(mut head) => {
                 let mut cursor = *head.get();
                 while cursor != NONE {
-                    let (seen_done, seen_state, next) = self.seen.get(cursor)
-                        .ok_or("blaze-check: invalid memo chain")?;
+                    let (seen_done, seen_state, next) = self.seen.get(cursor).ok_or("blaze-check: invalid memo chain")?;
                     if *seen_done == done && *seen_state == state {
                         return Ok(None);
                     }
@@ -298,9 +291,7 @@ fn linearizable<S: Spec>(
             continue;
         }
         // clone: a search node's state, one per child (the memo keeps the parent's)
-        let mut next = memo.seen.get(state)
-            .ok_or("blaze-check: missing linearization state")?
-            .1.clone();
+        let mut next = memo.seen.get(state).ok_or("blaze-check: missing linearization state")?.1.clone();
         if next.apply(&event.op) != event.ret {
             continue;
         }

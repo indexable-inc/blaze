@@ -18,7 +18,10 @@ fn rows_are_put_together() {
         ("A;-0.0\nA;0.1\n", "{A=0.0/0.1/0.1}"),
         ("A;0.0\nA;-0.1\n", "{A=-0.1/0.0/0.0}"),
         ("A;-12.3\nA;-1.2\nA;01.2\n", "{A=-12.3/-4.1/1.2}"),
-        ("Las Palmas de Gran Canaria;1.0\nLas Palmas de G;2.0\nLas Palmas de Gr;3.0\n", "{Las Palmas de G=2.0/2.0/2.0, Las Palmas de Gr=3.0/3.0/3.0, Las Palmas de Gran Canaria=1.0/1.0/1.0}"),
+        (
+            "Las Palmas de Gran Canaria;1.0\nLas Palmas de G;2.0\nLas Palmas de Gr;3.0\n",
+            "{Las Palmas de G=2.0/2.0/2.0, Las Palmas de Gr=3.0/3.0/3.0, Las Palmas de Gran Canaria=1.0/1.0/1.0}",
+        ),
     ] {
         assert_eq!(stations(rows).as_deref(), Ok(wanted), "{rows}");
     }
@@ -43,7 +46,11 @@ fn repeated_long_names_join_at_every_row_boundary() {
         left.join(&right);
         let mut out = Vec::new();
         left.write(mut out).unwrap();
-        assert_eq!(out.as_slice(), b"{Hilltop Station=4.0/4.0/4.0, Hilltop Station1=-1.2/0.7/3.0, Hilltop Station12=1.0/1.5/2.0}", "split at {at}");
+        assert_eq!(
+            out.as_slice(),
+            b"{Hilltop Station=4.0/4.0/4.0, Hilltop Station1=-1.2/0.7/3.0, Hilltop Station12=1.0/1.5/2.0}",
+            "split at {at}"
+        );
     }
 }
 
@@ -68,7 +75,8 @@ fn known_long_names_use_the_second_block() {
 fn repeated_names_and_failures_match_individual_rows() {
     // The two short names start in the same slot. The longer pair shares its first 32 bytes.
     let prefix = "ø".repeat(16);
-    let rows = format!("place23;-99.9\nplace60;99.9\n{prefix};1.0\n{prefix}a;2.0\nplace60;1.2\n{prefix};-0.0\nplace23;0.2");
+    let rows =
+        format!("place23;-99.9\nplace60;99.9\n{prefix};1.0\n{prefix}a;2.0\nplace60;1.2\n{prefix};-0.0\nplace23;0.2");
     let mut one = Stations::new();
     for row in rows.lines() {
         one.add_row(row.as_bytes()).unwrap();
@@ -98,7 +106,10 @@ fn a_second_delimiter_cannot_hide_a_bad_row() {
 #[test]
 fn a_bad_row_is_refused_wherever_it_is() {
     let good = "Abidjan;12.3\nA;1.0\n".repeat(5);
-    for bad in ["x", "A;1", "A;100.0", "A;", "", ";1.0", "A;1.0\r", "A;-1.25", "A;1,5", "A;B;1.2", "A;--1.0", "A;1.:", "A;/.0", "A;+1.0", "A;1.0 "] {
+    for bad in [
+        "x", "A;1", "A;100.0", "A;", "", ";1.0", "A;1.0\r", "A;-1.25", "A;1,5", "A;B;1.2", "A;--1.0", "A;1.:", "A;/.0",
+        "A;+1.0", "A;1.0 ",
+    ] {
         for (before, after) in [("", good.as_str()), (&good, &good), (&good, "")] {
             let rows = format!("{before}{bad}\n{after}");
             assert_eq!(stations(&rows), Err(BadRow { text: bad.to_string() }), "{rows}");
@@ -126,7 +137,9 @@ fn fast_temperatures_match_the_row_parser_on_arbitrary_bytes() {
             for byte in 0..=255u8 {
                 let mut sample = *row;
                 sample[at] = byte;
-                let scalar = sample.iter().position(|&c| c == b'\n')
+                let scalar = sample
+                    .iter()
+                    .position(|&c| c == b'\n')
                     .and_then(|n| tenths(&sample[..n]).map(|value| (value, n + 1)));
                 assert_eq!(tenths_line(u64::from_le_bytes(sample)), scalar, "{sample:?}");
             }

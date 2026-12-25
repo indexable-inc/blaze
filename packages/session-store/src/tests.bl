@@ -1,7 +1,14 @@
 fn item(id: u128) -> code_store::Row {
-    code_store::Row { id, value: Some(code_store::Value::Definition {
-        name: [1;32], owner: [2;32], syntax: [3;32], place: 0, mode: 0o100644,
-    }) }
+    code_store::Row {
+        id,
+        value: Some(code_store::Value::Definition {
+            name: [1; 32],
+            owner: [2; 32],
+            syntax: [3; 32],
+            place: 0,
+            mode: 0o100644,
+        }),
+    }
 }
 
 #[test]
@@ -12,22 +19,20 @@ fn one_row_rename_and_atomic_landing() {
         let mut main = crate::open(arena, "main", &snapshot).unwrap();
         let mut a = main.branch("a").unwrap();
         let mut b = main.branch("b").unwrap();
-        a.rename(1, [4;32]).unwrap();
-        b.r#move(2, [5;32], 7).unwrap();
+        a.rename(1, [4; 32]).unwrap();
+        b.r#move(2, [5; 32], 7).unwrap();
         main.land(&a, |_| Ok(())).unwrap();
         assert_eq!(main.at(0).unwrap().changes(main.read()).count(), 1);
         assert!(main.land(&b, |_| Err(crate::Problem::Invalid(2))).is_err());
         assert_eq!(main.time(), 1);
         main.land(&b, |_| Ok(())).unwrap();
         assert_eq!(main.read().get(2), b.read().get(2));
-        assert!(matches!(main.land(&a, |_| Ok(())),
-            Err(transact::LandError::Body(crate::Problem::Conflict(1)))));
+        assert!(matches!(main.land(&a, |_| Ok(())), Err(transact::LandError::Body(crate::Problem::Conflict(1)))));
         main.undo(1).unwrap();
         assert_eq!(main.read().get(2), rows[1].value);
         assert_eq!(main.definition(2).history().count(), 3);
         assert_eq!(main.definition(1).history().count(), 2);
-        assert!(main.edit(&[code_store::rename(1, [9;32]), code_store::rename(3, [0;32])],
-            |_| Ok(())).is_err());
+        assert!(main.edit(&[code_store::rename(1, [9; 32]), code_store::rename(3, [0; 32])], |_| Ok(())).is_err());
         assert_eq!(main.read().get(1), a.read().get(1));
     });
 }
@@ -39,22 +44,29 @@ fn ten_agents_one_thousand_transactions() {
     let rows = arena.try_put_iter((0u32..2000).map(|i| item(u128::from(i)))).unwrap();
     let snapshot = code_store::Snapshot { head: None, read: None, rows, concurrent: 0 };
     let mut main = crate::open(arena, "main", &snapshot).unwrap();
-    let mut batches: [&[code_store::Change];1000] = [&[];1000];
-    for (i,batch) in batches.iter_mut().enumerate() {
+    let mut batches: [&[code_store::Change]; 1000] = [&[]; 1000];
+    for (i, batch) in batches.iter_mut().enumerate() {
         let id = u128::try_from(i).unwrap() * 2;
-        let replace = |key| code_store::Change { id: key, edit: code_store::Edit::Put(
-            code_store::Value::Definition { name: [1;32], owner: [2;32], syntax: [4;32],
-                place: 0, mode: 0o100644 }) };
+        let replace = |key| code_store::Change {
+            id: key,
+            edit: code_store::Edit::Put(code_store::Value::Definition {
+                name: [1; 32],
+                owner: [2; 32],
+                syntax: [4; 32],
+                place: 0,
+                mode: 0o100644,
+            }),
+        };
         *batch = match (i / 10) % 4 {
             0 => arena.try_put_slice(&[replace(id)]).unwrap(),
-            1 => arena.try_put_slice(&[code_store::rename(id, [5;32])]).unwrap(),
-            2 => arena.try_put_slice(&[code_store::relocate(id, [2;32], 1)]).unwrap(),
-            _ => arena.try_put_slice(&[replace(id),replace(id + 1)]).unwrap(),
+            1 => arena.try_put_slice(&[code_store::rename(id, [5; 32])]).unwrap(),
+            2 => arena.try_put_slice(&[code_store::relocate(id, [2; 32], 1)]).unwrap(),
+            _ => arena.try_put_slice(&[replace(id), replace(id + 1)]).unwrap(),
         };
     }
-    let report = crate::measure::run(mut main, &batches, || crate::measure::Sample {
-        ns: 0, bytes: heap.used(),
-    }, |_| Ok(())).unwrap();
+    let report =
+        crate::measure::run(mut main, &batches, || crate::measure::Sample { ns: 0, bytes: heap.used() }, |_| Ok(()))
+            .unwrap();
     assert_eq!(report.conflicts, 0);
     assert_eq!(main.time(), 10);
     assert_eq!(main.at(0).unwrap().changes(main.read()).count(), 1250);
@@ -65,20 +77,21 @@ fn ten_agents_one_thousand_transactions() {
 fn reject_unrelated_import_and_keep_ancestor_edits() {
     own::testing::with_arena(|arena| {
         let rows = [item(1), item(2)];
-        let snapshot = code_store::Snapshot { head: Some([7;32]), read: Some([7;32]),
-            rows: &rows, concurrent: 0 };
+        let snapshot = code_store::Snapshot { head: Some([7; 32]), read: Some([7; 32]), rows: &rows, concurrent: 0 };
         let mut main = crate::open(arena, "main", &snapshot).unwrap();
         let other = crate::open(arena, "other", &snapshot).unwrap();
         assert!(matches!(main.land(&other, |_| Ok(())), Err(transact::LandError::WrongName)));
-        main.rename(1, [4;32]).unwrap();
+        main.rename(1, [4; 32]).unwrap();
         let mut nested = main.branch("nested").unwrap();
-        nested.r#move(2, [5;32], 9).unwrap();
-        let mut changes = [code_store::rename(0, [0;32]);2];
-        let tx = nested.transaction([8;32], [9;32], mut changes).unwrap();
+        nested.r#move(2, [5; 32], 9).unwrap();
+        let mut changes = [code_store::rename(0, [0; 32]); 2];
+        let tx = nested.transaction([8; 32], [9; 32], mut changes).unwrap();
         assert_eq!(tx.read, snapshot.head);
-        let mut delta = [item(0);2];
+        let mut delta = [item(0); 2];
         let ready = snapshot.prepare(&tx, mut delta).unwrap();
         assert_eq!(ready.len(), 2);
-        for row in ready { assert_eq!(row.value, nested.read().get(row.id)); }
+        for row in ready {
+            assert_eq!(row.value, nested.read().get(row.id));
+        }
     });
 }

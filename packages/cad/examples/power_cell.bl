@@ -42,16 +42,16 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use blaze_cad::prelude::{
-    Angle, AssetBakeOpts, AssetPreset, AttachmentFrame, BoxOpts, CameraFidelityOpts, CameraFidelityReport, Curve2dPoint,
-    Decal, DecalMaterial, DecalOpts, DecalProjection, DecalShape, DecalSpec, EdgeSelect, EdgeWearMask, ExportLodOpts,
-    FinishAssignment, GameAsset, GameAssetOpts, GameCameraRig, GlbPreviewOpts, GuideRail, GuidedLoftOpts, GuidedStation,
-    InterferenceOpts, Length, LoftContinuity, Material, MaterialRegion, MaterialRole, MaterialRule, MeshPictureOpts,
-    Model, ModelOpts, PanelOpts, PartDecal, PartFeature, PartMaterialRegion, PartOpts, PatternOpts, Placement, Profile,
-    ProfileOpts, ProjectCurveOpts, RadiusProfile, RailPoint, RegionSelector, SeamSpec, Shading, Shown, StripLight,
-    StudioOpts, SurfaceFinish, SurfacePattern, SurfaceRegion, SurfaceRegionOpts, SurfaceSweepOpts, SweepCrossSection,
-    TriangleBudget, TrimMode, VariableBlendOpts, build_game_asset, check_camera_fidelity, compare_glb_revisions,
-    decal_feature_target, derive_panel, fill_region_pattern, mm3, project_curve_to_surface, render_glb_views,
-    resolve_region, sweep_on_surface,
+    Angle, AssetBakeOpts, AssetPreset, AttachmentFrame, BoxOpts, CameraFidelityOpts, CameraFidelityReport,
+    Curve2dPoint, Decal, DecalMaterial, DecalOpts, DecalProjection, DecalShape, DecalSpec, EdgeSelect, EdgeWearMask,
+    ExportLodOpts, FinishAssignment, GameAsset, GameAssetOpts, GameCameraRig, GlbPreviewOpts, GuideRail,
+    GuidedLoftOpts, GuidedStation, InterferenceOpts, Length, LoftContinuity, Material, MaterialRegion, MaterialRole,
+    MaterialRule, MeshPictureOpts, Model, ModelOpts, PanelOpts, PartDecal, PartFeature, PartMaterialRegion, PartOpts,
+    PatternOpts, Placement, Profile, ProfileOpts, ProjectCurveOpts, RadiusProfile, RailPoint, RegionSelector, SeamSpec,
+    Shading, Shown, StripLight, StudioOpts, SurfaceFinish, SurfacePattern, SurfaceRegion, SurfaceRegionOpts,
+    SurfaceSweepOpts, SweepCrossSection, TriangleBudget, TrimMode, VariableBlendOpts, build_game_asset,
+    check_camera_fidelity, compare_glb_revisions, decal_feature_target, derive_panel, fill_region_pattern, mm3,
+    project_curve_to_surface, render_glb_views, resolve_region, sweep_on_surface,
 };
 use blaze_cad_field::compile;
 use blaze_cad_out::PngOpts;
@@ -59,29 +59,11 @@ use blaze_math::Vec3;
 
 const MATERIALS: [Material<'static>; 3] = [
     // 0: Matte tactical ceramic housing (warm off-white / industrial bone)
-    Material {
-        name: "ceramic_shell",
-        base_colour: [0.76, 0.75, 0.71, 1.0],
-        metallic: 0.0,
-        roughness: 0.44,
-        ..
-    },
+    Material { name: "ceramic_shell", base_colour: [0.76, 0.75, 0.71, 1.0], metallic: 0.0, roughness: 0.44, .. },
     // 1: Dark graphite recessed pocket & groove interior
-    Material {
-        name: "graphite_recess",
-        base_colour: [0.16, 0.17, 0.19, 1.0],
-        metallic: 0.15,
-        roughness: 0.68,
-        ..
-    },
+    Material { name: "graphite_recess", base_colour: [0.16, 0.17, 0.19, 1.0], metallic: 0.15, roughness: 0.68, .. },
     // 2: Brushed titanium rim & latch hardware
-    Material {
-        name: "titanium_rim",
-        base_colour: [0.64, 0.67, 0.71, 1.0],
-        metallic: 0.90,
-        roughness: 0.26,
-        ..
-    },
+    Material { name: "titanium_rim", base_colour: [0.64, 0.67, 0.71, 1.0], metallic: 0.90, roughness: 0.26, .. },
 ];
 
 struct BuiltPowerCell<'a> {
@@ -204,19 +186,16 @@ fn build_power_cell<'a>(
         up_hint: [0.0, 0.0, 1.0],
         ..
     });
-    let outer_frame = resolve_region(&shell_tape, &outer_reg, alloc)
-        .map_err(|err| format!("resolve cell.outer_face: {err:?}"))?;
-    let shoulder_frame = resolve_region(&shell_tape, &shoulder_reg, alloc)
-        .map_err(|err| format!("resolve cell.shoulder: {err:?}"))?;
-    let grip_frame = resolve_region(&shell_tape, &grip_reg, alloc)
-        .map_err(|err| format!("resolve cell.grip_patch: {err:?}"))?;
+    let outer_frame =
+        resolve_region(&shell_tape, &outer_reg, alloc).map_err(|err| format!("resolve cell.outer_face: {err:?}"))?;
+    let shoulder_frame =
+        resolve_region(&shell_tape, &shoulder_reg, alloc).map_err(|err| format!("resolve cell.shoulder: {err:?}"))?;
+    let grip_frame =
+        resolve_region(&shell_tape, &grip_reg, alloc).map_err(|err| format!("resolve cell.grip_patch: {err:?}"))?;
 
     // 4. Derive a flush cover, recessed pocket, perimeter gap, and retaining lip from ONE outline.
-    let panel_outline = Profile::RoundedRect {
-        width: Length::mm(38.0),
-        height: Length::mm(34.0),
-        radius: Length::mm(5.0),
-    };
+    let panel_outline =
+        Profile::RoundedRect { width: Length::mm(38.0), height: Length::mm(34.0), radius: Length::mm(5.0) };
     let derived = derive_panel(
         model.graph(),
         shell_shaped,
@@ -295,13 +274,14 @@ fn build_power_cell<'a>(
         },
     )
     .map_err(|err| format!("fill grip ribs: {err:?}"))?;
-    let final_housing = model.graph().union(host_with_groove, grip_pattern.solid)
-        .map_err(|err| format!("add grip ribs: {err:?}"))?;
+    let final_housing =
+        model.graph().union(host_with_groove, grip_pattern.solid).map_err(|err| format!("add grip ribs: {err:?}"))?;
 
-    let (housing_id, _) = model.add(PartOpts { solid: final_housing, name: "housing" })
-        .map_err(|err| format!("add housing: {err:?}"))?;
+    let (housing_id, _) =
+        model.add(PartOpts { solid: final_housing, name: "housing" }).map_err(|err| format!("add housing: {err:?}"))?;
     model.set_material(housing_id, MaterialRole(0)).map_err(|err| format!("housing mat: {err:?}"))?;
-    let (cover_id, _) = model.add(PartOpts { solid: derived.flush_cover, name: "flush_cover" })
+    let (cover_id, _) = model
+        .add(PartOpts { solid: derived.flush_cover, name: "flush_cover" })
         .map_err(|err| format!("add cover: {err:?}"))?;
     model.set_material(cover_id, MaterialRole(2)).map_err(|err| format!("cover mat: {err:?}"))?;
 
@@ -365,12 +345,7 @@ fn build_power_cell<'a>(
     let stencil_07 = Decal::new(DecalOpts {
         name: "stencil_07",
         frame: shoulder_frame,
-        shape: DecalShape::Text {
-            text: "07",
-            height: Length::mm(17.0),
-            stroke_width: Length::mm(2.4),
-            tracking: 0.18,
-        },
+        shape: DecalShape::Text { text: "07", height: Length::mm(17.0), stroke_width: Length::mm(2.4), tracking: 0.18 },
         material: DecalMaterial {
             base_colour: [0.88, 0.28, 0.08, 1.0], // high-vis tactical safety orange
             roughness: 0.34,
@@ -412,8 +387,7 @@ fn build_power_cell<'a>(
     .map_err(|err| format!("build power cell asset: {err:?}"))?;
 
     // 12. Camera-aware fidelity check on the housing across Aiming, Carried, and Inspect views.
-    let rig = GameCameraRig::standard_views(&bounds, 480, 480, alloc)
-        .map_err(|err| format!("camera rig: {err:?}"))?;
+    let rig = GameCameraRig::standard_views(&bounds, 480, 480, alloc).map_err(|err| format!("camera rig: {err:?}"))?;
     let [aiming, carried, inspect, ..] = rig.get().as_slice() else {
         return Err("camera rig missing gameplay views".into());
     };
@@ -449,8 +423,7 @@ fn build_power_cell<'a>(
 
 fn main() -> Result<(), String> {
     let out_dir = PathBuf::from(std::env::args_os().nth(1).unwrap_or_else(|| "target/power_cell".into()));
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|err| format!("create output dir: {err}"))?;
+    std::fs::create_dir_all(&out_dir).map_err(|err| format!("create output dir: {err}"))?;
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
@@ -466,24 +439,48 @@ fn main() -> Result<(), String> {
     let housing1 = rev1.asset.get().parts.as_slice().first().ok_or("missing first revision housing")?;
     let housing2 = rev2.asset.get().parts.as_slice().first().ok_or("missing second revision housing")?;
     println!("=== POWER CELL REV 1 (shoulder flare = 4.0 mm) [{rev1_ms:.0} ms] ===");
-    println!("  cell.outer_face:  origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
-        rev1.outer_frame.origin.x * 1e3, rev1.outer_frame.origin.y * 1e3, rev1.outer_frame.origin.z * 1e3,
-        rev1.outer_frame.normal.x, rev1.outer_frame.normal.y, rev1.outer_frame.normal.z);
-    println!("  cell.shoulder:    origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
-        rev1.shoulder_frame.origin.x * 1e3, rev1.shoulder_frame.origin.y * 1e3, rev1.shoulder_frame.origin.z * 1e3,
-        rev1.shoulder_frame.normal.x, rev1.shoulder_frame.normal.y, rev1.shoulder_frame.normal.z);
+    println!(
+        "  cell.outer_face:  origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
+        rev1.outer_frame.origin.x * 1e3,
+        rev1.outer_frame.origin.y * 1e3,
+        rev1.outer_frame.origin.z * 1e3,
+        rev1.outer_frame.normal.x,
+        rev1.outer_frame.normal.y,
+        rev1.outer_frame.normal.z
+    );
+    println!(
+        "  cell.shoulder:    origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
+        rev1.shoulder_frame.origin.x * 1e3,
+        rev1.shoulder_frame.origin.y * 1e3,
+        rev1.shoulder_frame.origin.z * 1e3,
+        rev1.shoulder_frame.normal.x,
+        rev1.shoulder_frame.normal.y,
+        rev1.shoulder_frame.normal.z
+    );
     println!("  cover clearance:  {}", if rev1.interference_passed { "PASS (0.2 mm)" } else { "FAIL" });
     println!("  decal texels:     {}", housing1.baked.as_ref().map_or(0, |b| b.decal_texels));
     println!("{}", Shown(&rev1.asset.get().report));
     println!("{}", Shown(&rev1.camera_report));
 
     println!("=== POWER CELL REV 2 (curvature edit: shoulder flare = 11.0 mm) [{rev2_ms:.0} ms] ===");
-    println!("  cell.outer_face:  origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
-        rev2.outer_frame.origin.x * 1e3, rev2.outer_frame.origin.y * 1e3, rev2.outer_frame.origin.z * 1e3,
-        rev2.outer_frame.normal.x, rev2.outer_frame.normal.y, rev2.outer_frame.normal.z);
-    println!("  cell.shoulder:    origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
-        rev2.shoulder_frame.origin.x * 1e3, rev2.shoulder_frame.origin.y * 1e3, rev2.shoulder_frame.origin.z * 1e3,
-        rev2.shoulder_frame.normal.x, rev2.shoulder_frame.normal.y, rev2.shoulder_frame.normal.z);
+    println!(
+        "  cell.outer_face:  origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
+        rev2.outer_frame.origin.x * 1e3,
+        rev2.outer_frame.origin.y * 1e3,
+        rev2.outer_frame.origin.z * 1e3,
+        rev2.outer_frame.normal.x,
+        rev2.outer_frame.normal.y,
+        rev2.outer_frame.normal.z
+    );
+    println!(
+        "  cell.shoulder:    origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
+        rev2.shoulder_frame.origin.x * 1e3,
+        rev2.shoulder_frame.origin.y * 1e3,
+        rev2.shoulder_frame.origin.z * 1e3,
+        rev2.shoulder_frame.normal.x,
+        rev2.shoulder_frame.normal.y,
+        rev2.shoulder_frame.normal.z
+    );
     println!("  cover clearance:  {}", if rev2.interference_passed { "PASS (0.2 mm)" } else { "FAIL" });
     println!("  decal texels:     {}", housing2.baked.as_ref().map_or(0, |b| b.decal_texels));
     println!("{}", Shown(&rev2.asset.get().report));
@@ -505,16 +502,15 @@ fn main() -> Result<(), String> {
     // 13 & 14. Render actual GLB bytes from saved game cameras (Aiming, Carried, Inspect, Zebra)
     //          and compose side-by-side revision comparison!
     let union_bounds = rev1.bounds.union(&rev2.bounds);
-    let rig = GameCameraRig::standard_views(&union_bounds, 360, 360, alloc)
-        .map_err(|err| format!("rig: {err:?}"))?;
+    let rig = GameCameraRig::standard_views(&union_bounds, 360, 360, alloc).map_err(|err| format!("rig: {err:?}"))?;
     let [aiming, carried, inspect, _, _, zebra, ..] = rig.get().as_slice() else {
         return Err("camera rig missing inspection views".into());
     };
     let chosen = [
-        (Some(aiming.0), aiming.1), // Aiming
+        (Some(aiming.0), aiming.1),   // Aiming
         (Some(carried.0), carried.1), // Carried
         (Some(inspect.0), inspect.1), // Inspect
-        (Some(zebra.0), zebra.1), // ZebraInspect
+        (Some(zebra.0), zebra.1),     // ZebraInspect
     ];
     let preview_opts = GlbPreviewOpts {
         supersample: 2,
@@ -564,7 +560,12 @@ fn main() -> Result<(), String> {
         )
         .map_err(|err| format!("direct preview: {err:?}"))?;
     let png = direct
-        .png(PngOpts { level: blaze_deflate::Level::Fast, limits: blaze_cad_out::Limits::SHIPPED, alloc, scratch: alloc })
+        .png(PngOpts {
+            level: blaze_deflate::Level::Fast,
+            limits: blaze_cad_out::Limits::SHIPPED,
+            alloc,
+            scratch: alloc,
+        })
         .map_err(|err| format!("encode direct png: {err:?}"))?;
     std::fs::write(out_dir.join("power_cell_v2_direct.png"), png.as_slice())
         .map_err(|err| format!("write direct: {err}"))?;

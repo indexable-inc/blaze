@@ -188,8 +188,9 @@ impl<A: Allocator> Drop for Value<A> {
             match self {
                 Value::List(list) => drop(list.pop()),
                 Value::Map(map) => drop(map.pop_for_drop()),
-                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                | Value::Text(_) | Value::Bytes(_) => return,
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
+                    return
+                }
             }
         }
     }
@@ -200,8 +201,7 @@ impl<A: Allocator> Value<A> {
         match self {
             Value::List(list) => list.last_mut(),
             Value::Map(map) => map.last_mut_for_drop(),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => None,
         }
     }
 }
@@ -215,8 +215,13 @@ impl<A: Allocator + Clone> Value<A> {
                 let empty = String::new_in(text.allocator().clone());
                 Some(core::mem::replace(text, empty))
             }
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_) => None,
         }
     }
 
@@ -225,9 +230,14 @@ impl<A: Allocator + Clone> Value<A> {
             Value::Bytes(bytes) => {
                 let empty = Vec::new_in(bytes.allocator().clone());
                 Some(core::mem::replace(bytes, empty))
-            },
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::List(_) | Value::Map(_) => None,
+            }
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::List(_)
+            | Value::Map(_) => None,
         }
     }
 
@@ -236,17 +246,27 @@ impl<A: Allocator + Clone> Value<A> {
             Value::List(list) => {
                 let empty = Vec::new_in(list.allocator().clone());
                 Some(core::mem::replace(list, empty))
-            },
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) | Value::Map(_) => None,
+            }
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::Map(_) => None,
         }
     }
 
     pub fn into_map(mut self) -> Option<Map<A>> {
         match &mut self {
             Value::Map(map) => Some(map.take()),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) | Value::List(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_) => None,
         }
     }
 }
@@ -272,16 +292,26 @@ impl<A: Allocator> Value<A> {
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Value::Bool(b) => Some(*b),
-            Value::Null | Value::Int(_) | Value::Float(_) | Value::Text(_)
-            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
+            Value::Null
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_) => None,
         }
     }
 
     pub fn as_int(&self) -> Option<Int> {
         match self {
             Value::Int(n) => Some(*n),
-            Value::Null | Value::Bool(_) | Value::Float(_) | Value::Text(_)
-            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_) => None,
         }
     }
 
@@ -298,56 +328,85 @@ impl<A: Allocator> Value<A> {
         match self {
             Value::Float(f) => Some(*f),
             Value::Int(n) => n.as_f64_exact(),
-            Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)
-            | Value::List(_) | Value::Map(_) => None,
+            Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
         }
     }
 
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::Text(text) => Some(text.as_str()),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_) => None,
         }
     }
 
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Bytes(bytes) => Some(bytes.as_slice()),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::List(_) | Value::Map(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::List(_)
+            | Value::Map(_) => None,
         }
     }
 
     pub fn as_list(&self) -> Option<&[Value<A>]> {
         match self {
             Value::List(list) => Some(list.as_slice()),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) | Value::Map(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::Map(_) => None,
         }
     }
 
     pub fn as_list_mut(&mut self) -> Option<&mut Vec<Value<A>, A>> {
         match self {
             Value::List(list) => Some(list),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) | Value::Map(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::Map(_) => None,
         }
     }
 
     pub fn as_map(&self) -> Option<&Map<A>> {
         match self {
             Value::Map(map) => Some(map),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) | Value::List(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_) => None,
         }
     }
 
     pub fn as_map_mut(&mut self) -> Option<&mut Map<A>> {
         match self {
             Value::Map(map) => Some(map),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) | Value::List(_) => None,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Text(_)
+            | Value::Bytes(_)
+            | Value::List(_) => None,
         }
     }
 
@@ -452,8 +511,7 @@ impl<A: Allocator> Value<A> {
         match self {
             Value::List(list) => Some(list.allocator()),
             Value::Map(map) => Some(map.allocator()),
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) => None,
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => None,
         }
     }
 

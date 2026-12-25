@@ -177,11 +177,7 @@ impl BoolMode {
             if vi >= view.len() {
                 return None;
             }
-            let inner = if Ty(*view.tys.get(vi)?) == Ty::I1 {
-                val
-            } else {
-                zext_i1(view, vi, ints)?
-            };
+            let inner = if Ty(*view.tys.get(vi)?) == Ty::I1 { val } else { zext_i1(view, vi, ints)? };
             let invert = (k == 0 && ic == IntCond::Eq) || (k == 1 && ic == IntCond::Ne);
             return Some((inner, invert));
         } else if op == Op::Trunc && self != Self::Basic {

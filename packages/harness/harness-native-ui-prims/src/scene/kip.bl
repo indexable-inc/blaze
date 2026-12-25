@@ -109,12 +109,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
     let ui_node = w.lookup("ui::Node");
     w.prefab("ui::Mascot")
         .is_a(ui_node)
-        .set(Kip {
-            mood: ScriptString::from(""),
-            size: kip_size,
-            centre: false,
-            settle: false,
-        })
+        .set(Kip { mood: ScriptString::from(""), size: kip_size, centre: false, settle: false })
         .add(Hoverable::id());
 
     let kip = w
@@ -163,16 +158,11 @@ pub(crate) fn build(w: WorldRef<'_>) {
             fidget_every: kip_fidget_every,
         });
 
-    kip.child("mascot_key_light")
-        .set(dual(rgba(1.0, 1.0, 1.0, 1.0), rgba(1.0, 1.0, 1.0, 1.0)));
-    kip.child("mascot_sky")
-        .set(dual(rgba(0.62, 0.68, 0.95, 1.0), rgba(0.8, 0.84, 1.0, 1.0)));
-    kip.child("mascot_ground")
-        .set(dual(rgba(0.24, 0.22, 0.32, 1.0), rgba(0.55, 0.53, 0.64, 1.0)));
-    kip.child("mascot_rim")
-        .set(dual(rgba(0.66, 0.8, 1.0, 1.0), rgba(1.0, 1.0, 1.0, 1.0)));
-    kip.child("mascot_shadow")
-        .set(dual(rgba(0.0, 0.0, 0.0, 0.45), rgba(0.12, 0.14, 0.3, 0.2)));
+    kip.child("mascot_key_light").set(dual(rgba(1.0, 1.0, 1.0, 1.0), rgba(1.0, 1.0, 1.0, 1.0)));
+    kip.child("mascot_sky").set(dual(rgba(0.62, 0.68, 0.95, 1.0), rgba(0.8, 0.84, 1.0, 1.0)));
+    kip.child("mascot_ground").set(dual(rgba(0.24, 0.22, 0.32, 1.0), rgba(0.55, 0.53, 0.64, 1.0)));
+    kip.child("mascot_rim").set(dual(rgba(0.66, 0.8, 1.0, 1.0), rgba(1.0, 1.0, 1.0, 1.0)));
+    kip.child("mascot_shadow").set(dual(rgba(0.0, 0.0, 0.0, 0.45), rgba(0.12, 0.14, 0.3, 0.2)));
 
     let inks = kip.child("inks");
     inks.child("mascot_ink_body")
@@ -209,7 +199,6 @@ pub(crate) fn build(w: WorldRef<'_>) {
         ("sleeping", kip_sleeping_blend, kip_sleeping_len),
         ("wave", kip_wave_blend, kip_wave_len),
     ] {
-        kip.child(name)
-            .set(MascotClip { blend, speed: 1.0, amount: 1.0, length });
+        kip.child(name).set(MascotClip { blend, speed: 1.0, amount: 1.0, length });
     }
 }

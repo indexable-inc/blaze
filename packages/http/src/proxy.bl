@@ -81,10 +81,7 @@ impl ProxyKind {
 
     /// Whether the origin's name is resolved here, not by the proxy.
     fn local_dns(self) -> bool {
-        matches!(
-            self,
-            ProxyKind::Socks5 { remote_dns: false } | ProxyKind::Socks4 { remote_dns: false }
-        )
+        matches!(self, ProxyKind::Socks5 { remote_dns: false } | ProxyKind::Socks4 { remote_dns: false })
     }
 }
 
@@ -272,7 +269,8 @@ impl<'a> Proxies<'a> {
                     Some(Var::Text(text)) => {
                         let value = text.trim();
                         if within_budget(value.len()) {
-                            String::try_from_str_in(value, alloc).map(Some)
+                            String::try_from_str_in(value, alloc)
+                                .map(Some)
                                 .map_err(|why| ProxyError { var, why: ProxyWhy::Alloc(why) })
                         } else {
                             Err(ProxyError { var, why: ProxyWhy::ValueTooLong })
@@ -301,7 +299,8 @@ impl<'a> Proxies<'a> {
             }
             let proxy = parse_proxy("CARGO_HTTP_PROXY", &cargo, alloc)?;
             // The one proxy, for each scheme, once as a client is made.
-            let http = proxy.try_clone_in(alloc)
+            let http = proxy
+                .try_clone_in(alloc)
                 .map_err(|why| ProxyError { var: "CARGO_HTTP_PROXY", why: ProxyWhy::Alloc(why) })?;
             return Ok(Proxies { http: Some(http), https: Some(proxy), no_proxy });
         }
@@ -397,8 +396,8 @@ impl<'a> NoProxy<'a> {
                 let name = name.strip_suffix('.').unwrap_or(name);
                 HostPort::new(name, port.unwrap_or(80)).map_err(|e| invalid(e.why))?;
                 // One per `no_proxy` name, read once as a client is made.
-                let mut lower = String::try_from_str_in(name, alloc)
-                    .map_err(|why| ProxyError { var, why: ProxyWhy::Alloc(why) })?;
+                let mut lower =
+                    String::try_from_str_in(name, alloc).map_err(|why| ProxyError { var, why: ProxyWhy::Alloc(why) })?;
                 lower.make_ascii_lowercase();
                 Bypass::Name(lower)
             };
@@ -576,18 +575,18 @@ fn parse_proxy<'a>(var: &'static str, value: &str, alloc: SharedAlloc<'a>) -> Re
     let host = String::try_from_str_in(bare, alloc).map_err(|why| refuse(ProxyWhy::Alloc(why)))?;
     let port = checked.port();
     let decode = |part: &str| percent_decoded(part, alloc).map_err(refuse);
-    let (user, password) = match userinfo.map(|it| it.split_once(':').map_or((it, None), |(user, password)| (user, Some(password)))) {
-        Some((user, None)) => (decode(user)?, None),
-        Some((user, Some(password))) => (decode(user)?, Some(decode(password)?)),
-        None => (String::new_in(alloc), None),
-    };
+    let (user, password) =
+        match userinfo.map(|it| it.split_once(':').map_or((it, None), |(user, password)| (user, Some(password)))) {
+            Some((user, None)) => (decode(user)?, None),
+            Some((user, Some(password))) => (decode(user)?, Some(decode(password)?)),
+            None => (String::new_in(alloc), None),
+        };
     let auth = (!user.is_empty() || password.is_some()).then_some(Credentials { user, password });
     if let Some(auth) = &auth {
         match kind {
             ProxyKind::Socks4 { .. } => auth.check_socks4().map_err(refuse)?,
             ProxyKind::Socks5 { .. }
-                if auth.user.len() > 255
-                    || auth.password.as_ref().is_some_and(|it| it.len() > 255) =>
+                if auth.user.len() > 255 || auth.password.as_ref().is_some_and(|it| it.len() > 255) =>
             {
                 return Err(refuse(ProxyWhy::Socks5TooLong));
             }
@@ -626,12 +625,10 @@ fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Result<String<Shar
 fn tunnel_host(host: &str, port: u16) -> Result<Option<IpAddr>, TunnelWhy> {
     match host.parse::<IpAddr>() {
         Ok(ip) if port != 0 => Ok(Some(ip)),
-        Err(_) if !host.contains(['[', ']'])
-            && HostPort::new(host.strip_suffix('.').unwrap_or(host), port).is_ok() => Ok(None),
-        Ok(_) | Err(_) => Err(TunnelWhy::ConnectAnswer(blaze_h1::Error {
-            at: 0,
-            why: blaze_h1::Why::Host,
-        })),
+        Err(_) if !host.contains(['[', ']']) && HostPort::new(host.strip_suffix('.').unwrap_or(host), port).is_ok() => {
+            Ok(None)
+        }
+        Ok(_) | Err(_) => Err(TunnelWhy::ConnectAnswer(blaze_h1::Error { at: 0, why: blaze_h1::Why::Host })),
     }
 }
 
@@ -640,11 +637,8 @@ fn authority<'b>(host: &str, port: u16, alloc: SharedAlloc<'b>) -> Result<String
     use core::fmt::Write;
     // At most two brackets, a colon and five decimal digits.
     let mut out = String::try_with_capacity_in(host.len().saturating_add(8), alloc).map_err(TunnelWhy::Alloc)?;
-    if host.contains(':') {
-        write!(&mut out, "[{host}]:{port}")
-    } else {
-        write!(&mut out, "{host}:{port}")
-    }.map_err(TunnelWhy::Format)?;
+    if host.contains(':') { write!(&mut out, "[{host}]:{port}") } else { write!(&mut out, "{host}:{port}") }
+        .map_err(TunnelWhy::Format)?;
     Ok(out)
 }
 
@@ -753,9 +747,7 @@ impl fmt::Display for TunnelWhy {
             TunnelWhy::Socks5UserTooLong => {
                 f.write_str("the user or password for it is past the 255 bytes SOCKS5 can send")
             }
-            TunnelWhy::Socks5NameTooLong => {
-                f.write_str("the origin's name is past the 255 bytes SOCKS5 can send")
-            }
+            TunnelWhy::Socks5NameTooLong => f.write_str("the origin's name is past the 255 bytes SOCKS5 can send"),
             TunnelWhy::Socks5Refused { reply } => {
                 write!(f, "it refused to connect to the origin over SOCKS5: {}", socks5_says(reply))
             }
@@ -781,10 +773,7 @@ impl core::error::Error for TunnelWhy {}
 
 fn over_budget() -> TunnelWhy {
     let most = crate::client::ANSWER.most_head;
-    TunnelWhy::ConnectAnswer(blaze_h1::Error {
-        at: u64::from(most),
-        why: blaze_h1::Why::HeadOver { most },
-    })
+    TunnelWhy::ConnectAnswer(blaze_h1::Error { at: u64::from(most), why: blaze_h1::Why::HeadOver { most } })
 }
 
 fn within_budget(bytes: usize) -> bool {
@@ -883,8 +872,7 @@ impl<'a> Handshake<'a> {
             return Err(TunnelWhy::EarlyBytes);
         }
         let socks4 = matches!(self.proxy.kind, ProxyKind::Socks4 { .. });
-        let picked =
-            if socks4 { addresses.iter().find(|it| it.is_ipv4()) } else { addresses.first() };
+        let picked = if socks4 { addresses.iter().find(|it| it.is_ipv4()) } else { addresses.first() };
         let Some(address) = picked.copied() else {
             return Err(TunnelWhy::NoAddress { kind: self.proxy.kind });
         };
@@ -932,7 +920,9 @@ impl<'a> Handshake<'a> {
                 // Longest reply: domain length, 255 bytes and port after four octets.
                 let room = 262usize.checked_sub(self.input.len()).ok_or(TunnelWhy::EarlyBytes)?;
                 let take = bytes.len().min(room);
-                self.input.try_extend_from_slice(bytes.get(..take).ok_or(TunnelWhy::EarlyBytes)?).map_err(TunnelWhy::Alloc)?;
+                self.input
+                    .try_extend_from_slice(bytes.get(..take).ok_or(TunnelWhy::EarlyBytes)?)
+                    .map_err(TunnelWhy::Alloc)?;
                 rest = bytes.get(take..).ok_or(TunnelWhy::EarlyBytes)?;
             }
             State::Connect { .. } | State::Done => {}
@@ -1030,8 +1020,9 @@ impl<'a> Handshake<'a> {
                     let len = match kind {
                         1 => 4 + 4 + 2,
                         4 => 4 + 16 + 2,
-                        3 if first != 0 => usize::from(first).checked_add(7)
-                            .ok_or(TunnelWhy::Socks5AddressKind { kind })?,
+                        3 if first != 0 => {
+                            usize::from(first).checked_add(7).ok_or(TunnelWhy::Socks5AddressKind { kind })?
+                        }
                         other => return Err(TunnelWhy::Socks5AddressKind { kind: other }),
                     };
                     if self.input.len() < len {
@@ -1075,8 +1066,9 @@ impl<'a> Handshake<'a> {
                 if let Some(auth) = &self.proxy.auth {
                     let prefix = b"proxy-authorization: ";
                     let basic = auth.basic(self.alloc)?;
-                    check_budget(self.output.len().saturating_add(prefix.len())
-                        .saturating_add(basic.len()).saturating_add(4))?;
+                    check_budget(
+                        self.output.len().saturating_add(prefix.len()).saturating_add(basic.len()).saturating_add(4),
+                    )?;
                     self.output.try_extend_from_slice(prefix).map_err(TunnelWhy::Alloc)?;
                     self.output.try_extend_from_slice(basic.as_bytes()).map_err(TunnelWhy::Alloc)?;
                     self.output.try_extend_from_slice(b"\r\n").map_err(TunnelWhy::Alloc)?;
@@ -1129,9 +1121,7 @@ impl<'a> Handshake<'a> {
         };
         let user = auth.user.as_bytes();
         let password = auth.password.as_deref().unwrap_or_default().as_bytes();
-        let (Ok(user_len), Ok(password_len)) =
-            (u8::try_from(user.len()), u8::try_from(password.len()))
-        else {
+        let (Ok(user_len), Ok(password_len)) = (u8::try_from(user.len()), u8::try_from(password.len())) else {
             return Err(TunnelWhy::Socks5UserTooLong);
         };
         self.output.try_extend_from_slice(&[1, user_len]).map_err(TunnelWhy::Alloc)?;
@@ -1194,9 +1184,10 @@ mod tests {
     fn no_proxy_respects_ports_and_label_boundaries() {
         let alloc = heap().shared();
         let proxy = must_ok(parse_proxy("all_proxy", "proxy.test", alloc), "parse default proxy");
-        let no_proxy = must_ok(NoProxy::parse(
-            "NO_PROXY", "  *.Example.test.:443,\t[::1]:8080 , 192.0.2.1:80,::2", alloc,
-        ), "parse proxy exclusions");
+        let no_proxy = must_ok(
+            NoProxy::parse("NO_PROXY", "  *.Example.test.:443,\t[::1]:8080 , 192.0.2.1:80,::2", alloc),
+            "parse proxy exclusions",
+        );
         let proxies = Proxies { http: Some(proxy.clone()), https: Some(proxy), no_proxy };
         assert!(proxies.of(true, "a.EXAMPLE.test").is_none());
         assert!(proxies.of(false, "example.test").is_some());

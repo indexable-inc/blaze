@@ -1,6 +1,9 @@
-use blaze_runtime::{Plant, test::{root, world}};
 use crate::{DeviceKind, Notice, Position, Precision, SimDevice};
 use blaze_name::DeviceName;
+use blaze_runtime::{
+    Plant,
+    test::{root, world},
+};
 
 fn device(raw: &str) -> DeviceName {
     DeviceName::new(raw).expect("a test's device name")
@@ -27,7 +30,10 @@ fn each_device_reads_its_script_and_records_what_it_was_sent() {
         script.clipboard = b"copied".to_vec();
     });
     let output = |kind: DeviceKind| {
-        io.script(|host| host.script::<crate::SimDevices>().devices.iter().find(|it| it.kind == kind).map(|it| it.output.clone())).flatten()
+        io.script(|host| {
+            host.script::<crate::SimDevices>().devices.iter().find(|it| it.kind == kind).map(|it| it.output.clone())
+        })
+        .flatten()
     };
     let mut read = cx.bytes();
     crate::Camera::need(&io).expect("a camera").frame(&cx, &name, &mut read).expect("a frame");
@@ -63,6 +69,12 @@ fn each_device_reads_its_script_and_records_what_it_was_sent() {
     clipboard.write(&cx, b"new").expect("a write");
     assert_eq!(io.script(|host| host.script::<crate::SimDevices>().clipboard.clone()), Some(b"new".to_vec()));
 
-    crate::Notify::need(&io).expect("notifications").post(&cx, &Notice { title: "done", body: "the build passed" }).expect("a post");
-    assert_eq!(io.script(|host| host.script::<crate::SimDevices>().notices.clone()), Some(vec![("done".to_owned(), "the build passed".to_owned())]));
+    crate::Notify::need(&io)
+        .expect("notifications")
+        .post(&cx, &Notice { title: "done", body: "the build passed" })
+        .expect("a post");
+    assert_eq!(
+        io.script(|host| host.script::<crate::SimDevices>().notices.clone()),
+        Some(vec![("done".to_owned(), "the build passed".to_owned())])
+    );
 }

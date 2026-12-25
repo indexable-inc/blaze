@@ -54,11 +54,8 @@ fn rusage() -> Result<(f64, f64, i64), String> {
     };
     let usage = blaze_sys::posix::thread::process_rusage().map_err(|err| format!("getrusage: {err:?}"))?;
     #[cfg(target_os = "linux")]
-    let (user, system, faults) = (
-        seconds(usage.user[0], usage.user[1])?,
-        seconds(usage.system[0], usage.system[1])?,
-        usage.rest[3],
-    );
+    let (user, system, faults) =
+        (seconds(usage.user[0], usage.user[1])?, seconds(usage.system[0], usage.system[1])?, usage.rest[3]);
     #[cfg(target_os = "macos")]
     let (user, system, faults) = (
         seconds(usage.user.sec, i64::from(usage.user.usec))?,

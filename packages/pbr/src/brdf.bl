@@ -287,16 +287,7 @@ pub fn eval_direct_brdf(surface: &SurfacePbr, n: Vec3, t: Vec3, b: Vec3, v: Vec3
 /// roughness `roughness`, anisotropy `anisotropy ∈ [-0.95, 0.95]`, and quasi-random uniform
 /// coordinates `(u1, u2) ∈ [0, 1)^2`, returns a unit reflected ray direction `l` in world space
 /// (producing physically accurate rough contact-hardening reflections).
-pub fn sample_ggx_vndf(
-    v: Vec3,
-    n: Vec3,
-    t: Vec3,
-    b: Vec3,
-    roughness: f64,
-    anisotropy: f64,
-    u1: f64,
-    u2: f64,
-) -> Vec3 {
+pub fn sample_ggx_vndf(v: Vec3, n: Vec3, t: Vec3, b: Vec3, roughness: f64, anisotropy: f64, u1: f64, u2: f64) -> Vec3 {
     // A degenerate frame has no defined reflection. Use the unit normal, or Z for a missing normal.
     let Some(n) = direction(n) else {
         return Vec3::new(0.0, 0.0, 1.0);
@@ -341,9 +332,7 @@ pub fn sample_ggx_vndf(
 
     // 4. Reproject onto stretched hemisphere & unstretch to microfacet normal `h`.
     let n_h = t1 * p1 + t2 * p2 + v_h * sqrt((1.0 - p1 * p1 - p2 * p2).max(0.0));
-    let h_local = Vec3::new(ax * n_h.x, ay * n_h.y, n_h.z.max(1e-4))
-        .normalized()
-        .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    let h_local = Vec3::new(ax * n_h.x, ay * n_h.y, n_h.z.max(1e-4)).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
 
     // 5. Transform `h` back to world space and reflect `-v` across `h`.
     let h_world = direction(t * h_local.x + b * h_local.y + n * h_local.z).unwrap_or(n);

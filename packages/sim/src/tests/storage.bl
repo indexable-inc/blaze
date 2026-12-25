@@ -2,10 +2,7 @@
 //! [`crate::StorageFault`], and [`crate::StorageFaultPoint`] against a compact segmented durable
 //! store with crash/restart recovery, GC cycles, and planted-bug controls.
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the verdict or fault state as it is"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the verdict or fault state as it is")]
 
 use core::fmt;
 
@@ -15,8 +12,8 @@ use crate::limits::{Point, PointId, SimLimits};
 use crate::observe::ObserveMode;
 use crate::search::{Broken, Config};
 use crate::storage::{
-    STORAGE_SECTOR_BYTES, StorageFault, StorageFaultKind, StorageFaultPoint, StorageFaultState,
-    StorageFaultSwarm, StorageFaultTarget, TearGranularity,
+    STORAGE_SECTOR_BYTES, StorageFault, StorageFaultKind, StorageFaultPoint, StorageFaultState, StorageFaultSwarm,
+    StorageFaultTarget, TearGranularity,
 };
 use crate::tape::Tape;
 
@@ -115,13 +112,8 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
     /// Appends one record, rotating to a new segment whenever the active segment would exceed
     /// `limits.segment_bytes` (returns `true` if a segment rollover occurred).
     fn append(&mut self, key: u32, payload_len: usize) -> bool {
-        let record = DiskRecord {
-            key,
-            payload_len,
-            checksum: record_checksum(key, payload_len),
-            synced: false,
-            torn: false,
-        };
+        let record =
+            DiskRecord { key, payload_len, checksum: record_checksum(key, payload_len), synced: false, torn: false };
         let rec_bytes = record.encoded_bytes();
         let cap = usize::try_from(self.limits.segment_bytes).unwrap_or(usize::MAX);
 
@@ -195,11 +187,7 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
     /// Crash-recovery reopen: reconciles the manifest root with surviving segments on disk,
     /// discards torn/unsynced tails, and self-heals dangling manifest references.
     fn recover(&mut self) -> Result<(), StoreBroken> {
-        let root_ids = self
-            .manifests
-            .last()
-            .map(|m| m.live_segments.clone())
-            .unwrap_or_default();
+        let root_ids = self.manifests.last().map(|m| m.live_segments.clone()).unwrap_or_default();
 
         // Check if any manifest-referenced segment disappeared (external unlink / crash mid-GC).
         for root_id in &root_ids {
@@ -254,10 +242,8 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
         } else {
             0
         };
-        let unsynced_tail_bytes = self.segments[slot].records.iter()
-            .filter(|r| !r.synced)
-            .map(DiskRecord::encoded_bytes)
-            .sum();
+        let unsynced_tail_bytes =
+            self.segments[slot].records.iter().filter(|r| !r.synced).map(DiskRecord::encoded_bytes).sum();
         let pending_syncs = self.segments.iter().filter(|s| s.pending()).count();
         let state = StorageFaultState {
             artifacts: 1,
@@ -268,8 +254,9 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
         };
         let mut fault = swarm.draw_fault(tape, state)?;
         match &mut fault {
-            StorageFault::MissingArtifact { artifact_slot }
-            | StorageFault::TornTail { artifact_slot, .. } => *artifact_slot = slot,
+            StorageFault::MissingArtifact { artifact_slot } | StorageFault::TornTail { artifact_slot, .. } => {
+                *artifact_slot = slot
+            }
             StorageFault::StaleManifestRoot { .. }
             | StorageFault::ReorderedSync { .. }
             | StorageFault::CrashMidGc { .. } => {}
@@ -282,12 +269,7 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
     }
 
     fn max_multi_record_segment_bytes(&self) -> usize {
-        self.segments
-            .iter()
-            .filter(|s| s.records.len() > 1)
-            .map(|s| s.bytes)
-            .max()
-            .unwrap_or(0)
+        self.segments.iter().filter(|s| s.records.len() > 1).map(|s| s.bytes).max().unwrap_or(0)
     }
 
     fn live_key_set(&self) -> Vec<u32> {
@@ -477,10 +459,7 @@ fn store_run(tape: &Tape, plant: impl Planted<StorePlant>) -> Result<(), Broken<
 
         let max_bytes = store.max_multi_record_segment_bytes();
         if u64::try_from(max_bytes).unwrap_or(u64::MAX) > limits.segment_bytes {
-            return Err(Broken::Oracle(StoreBroken::SegmentExceededCap {
-                bytes: max_bytes,
-                cap: limits.segment_bytes,
-            }));
+            return Err(Broken::Oracle(StoreBroken::SegmentExceededCap { bytes: max_bytes, cap: limits.segment_bytes }));
         }
     }
     Ok(())
@@ -505,11 +484,7 @@ fn refused_fault_does_not_satisfy_coverage() {
 fn only_partial_tails_leave_a_torn_record_after_the_synced_prefix() {
     let frame = RECORD_HEADER_BYTES + 16;
     for keep_bytes in [0, 1, frame, frame + 1] {
-        let fault = StorageFault::TornTail {
-            artifact_slot: 0,
-            keep_bytes,
-            granularity: TearGranularity::AnyByte,
-        };
+        let fault = StorageFault::TornTail { artifact_slot: 0, keep_bytes, granularity: TearGranularity::AnyByte };
         for plant in [StorePlant::None, StorePlant::KeepTornTail] {
             let mut store = SegmentedStore::new(SimLimits::HOSTILE_MAX, plant);
             store.append(1, 16);

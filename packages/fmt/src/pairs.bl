@@ -9,9 +9,7 @@ use crate::config::lists::SeparatorPlace;
 use crate::rewrite::{PairPlace, Rewrite, RewriteContext, RewriteErrorExt, RewriteResult};
 use crate::shape::Shape;
 use crate::spanned::Spanned;
-use crate::utils::{
-    first_line_width, is_single_line, last_line_width, trimmed_last_line_width, wrap_str,
-};
+use crate::utils::{first_line_width, is_single_line, last_line_width, trimmed_last_line_width, wrap_str};
 
 /// Sigils that decorate a binop pair.
 #[derive(Clone, Copy)]
@@ -23,11 +21,7 @@ pub(crate) struct PairParts<'a> {
 
 impl<'a> PairParts<'a> {
     pub(crate) const fn new(prefix: &'a str, infix: &'a str, suffix: &'a str) -> Self {
-        Self {
-            prefix,
-            infix,
-            suffix,
-        }
+        Self { prefix, infix, suffix }
     }
     pub(crate) fn infix(infix: &'a str) -> PairParts<'a> {
         Self::new("", infix, "")
@@ -36,11 +30,7 @@ impl<'a> PairParts<'a> {
 
 // Flatten only runs of the same operator. Mixed precedence and explicit
 // parentheses stay in the operand subtrees.
-pub(crate) fn rewrite_all_pairs(
-    expr: &ast::Expr,
-    shape: Shape,
-    context: &RewriteContext<'_>,
-) -> RewriteResult {
+pub(crate) fn rewrite_all_pairs(expr: &ast::Expr, shape: Shape, context: &RewriteContext<'_>) -> RewriteResult {
     let place = PairPlace {
         lo: expr.span.lo(),
         hi: expr.span.hi(),
@@ -72,11 +62,7 @@ fn lay_out_pairs(expr: &ast::Expr, shape: Shape, context: &RewriteContext<'_>) -
 
 // This may return a multi-line result since we allow the last expression to go
 // multiline in a 'single line' formatting.
-fn rewrite_pairs_one_line(
-    list: &PairList<'_>,
-    shape: Shape,
-    context: &RewriteContext<'_>,
-) -> Option<String> {
+fn rewrite_pairs_one_line(list: &PairList<'_>, shape: Shape, context: &RewriteContext<'_>) -> Option<String> {
     let mut result = String::new();
     let base_shape = shape.block();
     let mut prefix_width = 0usize;
@@ -118,12 +104,7 @@ fn rewrite_pairs_one_line(
         return None;
     }
 
-    wrap_str(
-        result,
-        context.config.max_width(),
-        context.config.tab_spaces(),
-        shape,
-    )
+    wrap_str(result, context.config.max_width(), context.config.tab_spaces(), shape)
 }
 
 fn nested_pair_shape(
@@ -139,11 +120,7 @@ fn nested_pair_shape(
     .sub_width(shape.rhs_overhead(context.config), span)
 }
 
-fn rewrite_pairs_multiline(
-    list: PairList<'_>,
-    shape: Shape,
-    context: &RewriteContext<'_>,
-) -> RewriteResult {
+fn rewrite_pairs_multiline(list: PairList<'_>, shape: Shape, context: &RewriteContext<'_>) -> RewriteResult {
     let nested_shape = nested_pair_shape(context, shape, list.span)?;
     let indent_str = nested_shape.indent.to_string_with_newline(context.config);
     let mut result = String::new();
@@ -156,14 +133,11 @@ fn rewrite_pairs_multiline(
 
     let s = list.op.as_str();
     for (e, default_rw) in rest {
-        if crate::utils::last_line_used_width(
-            &result, shape.used_width(), context.config.tab_spaces(),
-        ) <= nested_shape.used_width()
+        if crate::utils::last_line_used_width(&result, shape.used_width(), context.config.tab_spaces())
+            <= nested_shape.used_width()
         {
             // We must snuggle the next line onto the previous line to avoid an orphan.
-            if let Some(line_shape) =
-                shape.offset_left_opt(s.len() + 2 + trimmed_last_line_width(&result))
-            {
+            if let Some(line_shape) = shape.offset_left_opt(s.len() + 2 + trimmed_last_line_width(&result)) {
                 if let Ok(rewrite) = e.rewrite_result(context, line_shape) {
                     result.push(' ');
                     result.push_str(s);
@@ -207,18 +181,13 @@ where
 {
     let tab_spaces = context.config.tab_spaces();
     let lhs_overhead = match separator_place {
-        SeparatorPlace::Back => shape.used_width()
-            .saturating_add(pp.prefix.len())
-            .saturating_add(pp.infix.trim_end().len()),
+        SeparatorPlace::Back => {
+            shape.used_width().saturating_add(pp.prefix.len()).saturating_add(pp.infix.trim_end().len())
+        }
         SeparatorPlace::Front => shape.used_width(),
     };
-    let lhs_shape = Shape {
-        width: context.budget(lhs_overhead),
-        ..shape
-    };
-    let lhs_result = lhs
-        .rewrite_result(context, lhs_shape)
-        .map(|lhs_str| format!("{}{}", pp.prefix, lhs_str))?;
+    let lhs_shape = Shape { width: context.budget(lhs_overhead), ..shape };
+    let lhs_result = lhs.rewrite_result(context, lhs_shape).map(|lhs_str| format!("{}{}", pp.prefix, lhs_str))?;
 
     // Try to put both lhs and rhs on the same line.
     let rhs_orig_result = shape
@@ -231,21 +200,14 @@ where
         // the rhs looks like block expression, we put the rhs on the same
         // line with the lhs even if the rhs is multi-lined.
         let allow_same_line = lhs_result.len() <= tab_spaces
-            || rhs_result
-                .lines()
-                .next()
-                .map(|first_line| first_line.ends_with('{'))
-                .unwrap_or(false);
+            || rhs_result.lines().next().map(|first_line| first_line.ends_with('{')).unwrap_or(false);
         if !rhs_result.contains('\n') || allow_same_line {
             let one_line_width = last_line_width(&lhs_result, tab_spaces)
                 .saturating_add(pp.infix.len())
                 .saturating_add(first_line_width(rhs_result))
                 .saturating_add(pp.suffix.len());
             if one_line_width <= shape.width {
-                return Ok(format!(
-                    "{}{}{}{}",
-                    lhs_result, pp.infix, rhs_result, pp.suffix
-                ));
+                return Ok(format!("{}{}{}{}", lhs_result, pp.infix, rhs_result, pp.suffix));
             }
         }
     }
@@ -253,9 +215,9 @@ where
     // We have to use multiple lines.
     // Re-evaluate the rhs because we have more space now:
     let mut rhs_shape = match context.config.indent_style() {
-        IndentStyle::Visual => shape
-            .sub_width(pp.suffix.len() + pp.prefix.len(), rhs.span())?
-            .visual_indent(pp.prefix.len()),
+        IndentStyle::Visual => {
+            shape.sub_width(pp.suffix.len() + pp.prefix.len(), rhs.span())?.visual_indent(pp.prefix.len())
+        }
         IndentStyle::Block => {
             // Try to calculate the initial constraint on the right hand side.
             let rhs_overhead = shape.rhs_overhead(context.config);
@@ -276,10 +238,7 @@ where
         SeparatorPlace::Back => format!("{infix}{indent_str}"),
         SeparatorPlace::Front => format!("{indent_str}{infix}"),
     };
-    Ok(format!(
-        "{}{}{}{}",
-        lhs_result, infix_with_sep, rhs_result, pp.suffix
-    ))
+    Ok(format!("{}{}{}{}", lhs_result, infix_with_sep, rhs_result, pp.suffix))
 }
 
 struct PairList<'a> {
@@ -294,23 +253,57 @@ struct PairList<'a> {
 fn is_ident_or_bool_lit(expr: &ast::Expr) -> bool {
     match &expr.kind {
         ast::ExprKind::Path(None, path) if path.segments.len() == 1 => true,
-        ast::ExprKind::Lit(token::Lit {
-            kind: token::LitKind::Bool,
-            ..
-        }) => true,
+        ast::ExprKind::Lit(token::Lit { kind: token::LitKind::Bool, .. }) => true,
         ast::ExprKind::Unary(_, expr)
         | ast::ExprKind::AddrOf(_, _, expr)
         | ast::ExprKind::Paren(expr)
         | ast::ExprKind::Try(expr) => is_ident_or_bool_lit(expr),
-        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-        | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..) | E::Let(..)
-        | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..) | E::Match(..)
-        | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
-        | E::PrefixedBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
-        | E::Range(..) | E::Underscore | E::Path(..) | E::Break(..) | E::Continue(..)
-        | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
-        | E::Repeat(..) | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
-        | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
+        E::Array(..)
+        | E::ConstBlock(..)
+        | E::Call(..)
+        | E::MethodCall(..)
+        | E::Tup(..)
+        | E::Binary(..)
+        | E::Move(..)
+        | E::Lit(..)
+        | E::Cast(..)
+        | E::Type(..)
+        | E::Let(..)
+        | E::If(..)
+        | E::While(..)
+        | E::ForLoop(..)
+        | E::Loop(..)
+        | E::Match(..)
+        | E::Closure(..)
+        | E::Block(..)
+        | E::Gen(..)
+        | E::Await(..)
+        | E::Use(..)
+        | E::PrefixedBlock(..)
+        | E::Assign(..)
+        | E::AssignOp(..)
+        | E::Field(..)
+        | E::Index(..)
+        | E::Range(..)
+        | E::Underscore
+        | E::Path(..)
+        | E::Break(..)
+        | E::Continue(..)
+        | E::Ret(..)
+        | E::InlineAsm(..)
+        | E::OffsetOf(..)
+        | E::MacCall(..)
+        | E::Struct(..)
+        | E::Repeat(..)
+        | E::Yield(..)
+        | E::Yeet(..)
+        | E::Become(..)
+        | E::IncludedBytes(..)
+        | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..)
+        | E::Err(..)
+        | E::Dummy => false,
     }
 }
 
@@ -327,12 +320,7 @@ impl<'a> PairList<'a> {
         is_ident_or_bool_lit(lhs.0) && matches!(self.last.kind, ast::ExprKind::Let(..))
     }
 
-    fn rewrite_nested(
-        &self,
-        node: &ast::Expr,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-    ) -> RewriteResult {
+    fn rewrite_nested(&self, node: &ast::Expr, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         let nested_overhead = self.op.as_str().len() + 1;
         let nested_shape = nested_pair_shape(context, shape, node.span)?;
         let default_shape = match context.config.binop_separator() {
@@ -351,12 +339,7 @@ impl<'a> PairList<'a> {
         // Turn a tree of binop expressions into a list using a depth-first,
         // in-order traversal.
         let mut stack = vec![];
-        let mut list = PairList {
-            prefix: vec![],
-            last: expr,
-            op: top_op,
-            span: expr.span(),
-        };
+        let mut list = PairList { prefix: vec![], last: expr, op: top_op, span: expr.span() };
         loop {
             let node = list.last;
             match node.kind {
@@ -364,17 +347,56 @@ impl<'a> PairList<'a> {
                     stack.push(rhs.as_ref());
                     list.last = lhs;
                 }
-                E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-                | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
-                | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
-                | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..)
-                | E::Await(..) | E::Use(..) | E::PrefixedBlock(..) | E::Assign(..) | E::AssignOp(..)
-                | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..)
-                | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..)
-                | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
-                | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
-                | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
-                | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
+                E::Array(..)
+                | E::ConstBlock(..)
+                | E::Call(..)
+                | E::MethodCall(..)
+                | E::Tup(..)
+                | E::Binary(..)
+                | E::Unary(..)
+                | E::Move(..)
+                | E::Lit(..)
+                | E::Cast(..)
+                | E::Type(..)
+                | E::Let(..)
+                | E::If(..)
+                | E::While(..)
+                | E::ForLoop(..)
+                | E::Loop(..)
+                | E::Match(..)
+                | E::Closure(..)
+                | E::Block(..)
+                | E::Gen(..)
+                | E::Await(..)
+                | E::Use(..)
+                | E::PrefixedBlock(..)
+                | E::Assign(..)
+                | E::AssignOp(..)
+                | E::Field(..)
+                | E::Index(..)
+                | E::Range(..)
+                | E::Underscore
+                | E::Path(..)
+                | E::AddrOf(..)
+                | E::Break(..)
+                | E::Continue(..)
+                | E::Ret(..)
+                | E::InlineAsm(..)
+                | E::OffsetOf(..)
+                | E::MacCall(..)
+                | E::Struct(..)
+                | E::Repeat(..)
+                | E::Paren(..)
+                | E::Try(..)
+                | E::Yield(..)
+                | E::Yeet(..)
+                | E::Become(..)
+                | E::IncludedBytes(..)
+                | E::FormatArgs(..)
+                | E::UnsafeBinderCast(..)
+                | E::GcaMacro(..)
+                | E::Err(..)
+                | E::Dummy => {
                     let Some(rhs) = stack.pop() else {
                         break;
                     };

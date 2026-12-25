@@ -96,7 +96,13 @@ impl<'a> Cover<'a> {
         self.results.pop().ok_or(CondError::MalformedExpr { at: self.frames.len() })
     }
 
-    fn prefix(&mut self, arena: Arena<'a>, cubes: core::ops::Range<u32>, x: u16, positive: bool) -> Result<(), CondError> {
+    fn prefix(
+        &mut self,
+        arena: Arena<'a>,
+        cubes: core::ops::Range<u32>,
+        x: u16,
+        positive: bool,
+    ) -> Result<(), CondError> {
         for c in cubes {
             let head = self.cubes.get_mut(idx(c)).ok_or(CondError::MalformedExpr { at: idx(c) })?;
             let at = self.lits.len().narrow_or_stop::<u32>();
@@ -162,7 +168,7 @@ impl<'a> Cover<'a> {
                         let (l0, l1) = bdd.cofactors(l, x)?;
                         let (u0, u1) = bdd.cofactors(u, x)?;
                         let start = self.cubes.len().narrow_or_stop::<u32>();
-                        let a = bdd.and(arena,l0, u1.not())?;
+                        let a = bdd.and(arena, l0, u1.not())?;
                         spush(arena, &mut self.frames, Frame::After0 { x, l0, l1, u0, u1, start })?;
                         spush(arena, &mut self.frames, Frame::Call { l: a, u: u0 })?;
                     }
@@ -170,17 +176,17 @@ impl<'a> Cover<'a> {
                 Frame::After0 { x, l0, l1, u0, u1, start } => {
                     let r0 = self.pop()?;
                     let mid = self.cubes.len().narrow_or_stop::<u32>();
-                    let b = bdd.and(arena,l1, u0.not())?;
+                    let b = bdd.and(arena, l1, u0.not())?;
                     spush(arena, &mut self.frames, Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 })?;
                     spush(arena, &mut self.frames, Frame::Call { l: b, u: u1 })?;
                 }
                 Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 } => {
                     let r1 = self.pop()?;
                     let end1 = self.cubes.len().narrow_or_stop::<u32>();
-                    let a = bdd.and(arena,l0, r0.not())?;
-                    let b = bdd.and(arena,l1, r1.not())?;
-                    let ls = bdd.or(arena,a, b)?;
-                    let us = bdd.and(arena,u0, u1)?;
+                    let a = bdd.and(arena, l0, r0.not())?;
+                    let b = bdd.and(arena, l1, r1.not())?;
+                    let ls = bdd.or(arena, a, b)?;
+                    let us = bdd.and(arena, u0, u1)?;
                     spush(arena, &mut self.frames, Frame::After2 { x, start, mid, end1, r0, r1 })?;
                     spush(arena, &mut self.frames, Frame::Call { l: ls, u: us })?;
                 }
@@ -190,7 +196,7 @@ impl<'a> Cover<'a> {
                     self.prefix(arena, mid..end1, x, true)?;
                     let xv = bdd.var(arena, Var::new(x))?;
                     let split = bdd.ite(arena, xv, r1, r0)?;
-                    let r = bdd.or(arena,split, rs)?;
+                    let r = bdd.or(arena, split, rs)?;
                     spush(arena, &mut self.results, r)?;
                 }
             }

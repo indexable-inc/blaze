@@ -10,13 +10,13 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![deny(unsafe_code)]
 #![cfg_attr(
-    not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
-    )),
+    not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),)),
     forbid(unsafe_code)
 )]
-#![blaze::trust(unsafe, reason = "audited NEON/SSE2/AVX2 SIMD intrinsics isolated inside simd::{neon, x86} with explicit SAFETY invariants")]
+#![blaze::trust(
+    unsafe,
+    reason = "audited NEON/SSE2/AVX2 SIMD intrinsics isolated inside simd::{neon, x86} with explicit SAFETY invariants"
+)]
 
 #[cfg(test)]
 extern crate alloc;
@@ -125,7 +125,23 @@ const fn commonness(byte: u8) -> u8 {
         b' ' | b'e' | b't' => 6,
         b'a' | b'i' | b'n' | b'o' | b'r' | b's' | 0 => 5,
         b'c' | b'd' | b'h' | b'l' | b'm' | b'p' | b'u' | b'0' | b'1' | b'\n' => 4,
-        b'b' | b'f' | b'g' | b'v' | b'w' | b'y' | b'2'..=b'9' | b'.' | b',' | b'-' | b'_' | b'/' | b'"' | b'(' | b')' | b':' | b'=' => 3,
+        b'b'
+        | b'f'
+        | b'g'
+        | b'v'
+        | b'w'
+        | b'y'
+        | b'2'..=b'9'
+        | b'.'
+        | b','
+        | b'-'
+        | b'_'
+        | b'/'
+        | b'"'
+        | b'('
+        | b')'
+        | b':'
+        | b'=' => 3,
         b'A'..=b'Z' | b'j' | b'k' | b'q' | b'x' | b'z' | b';' | b'<' | b'>' | b'\'' | b'\t' => 2,
         _ => 1,
     }
@@ -162,7 +178,8 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     // Of a byte that is in few blocks it is worth asking for it alone. For others the answer cannot be foreseen,
     // and a wrong guess costs more than to look for both.
     let swapped = RANK[last_byte as usize] < RANK[first as usize];
-    let (ones, others, one, other) = if swapped { (lasts, firsts, last_byte, first) } else { (firsts, lasts, first, last_byte) };
+    let (ones, others, one, other) =
+        if swapped { (lasts, firsts, last_byte, first) } else { (firsts, lasts, first, last_byte) };
     let rare = RANK[one as usize] <= RARE;
 
     // For a needle longer than a chunk the comparisons that fail are bounded, too.
@@ -335,10 +352,7 @@ pub mod memmem {
     /// The starts of `needle` in `haystack` that do not overlap, first to last; an empty needle
     /// is at every position, the end included.
     #[inline]
-    pub fn find_iter<'h, 'n, N: ?Sized + AsRef<[u8]>>(
-        haystack: &'h [u8],
-        needle: &'n N,
-    ) -> FindIter<'h, 'n> {
+    pub fn find_iter<'h, 'n, N: ?Sized + AsRef<[u8]>>(haystack: &'h [u8], needle: &'n N) -> FindIter<'h, 'n> {
         FindIter { haystack, needle: needle.as_ref(), at: 0 }
     }
 

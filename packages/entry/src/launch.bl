@@ -28,9 +28,8 @@ use blaze_runtime::{
     io::{ArgList, Io, Vars},
     mem::Heap,
     rt::{
-        AtExit, Exit, Outcome, Status, TelemetryOpts, block, open_native_heap,
-        open_native_with_telemetry, process_heap, process_start, run_io, run_io_with,
-        start_dir, startup_output,
+        AtExit, Exit, Outcome, Status, TelemetryOpts, block, open_native_heap, open_native_with_telemetry,
+        process_heap, process_start, run_io, run_io_with, start_dir, startup_output,
     },
 };
 
@@ -73,11 +72,14 @@ fn run_from_start<R: Outcome>(
             Some(TelemetryOpts { level: chosen, alloc }),
             heap,
         )?;
-        Ok((io, AtExit {
-            level: chosen,
-            alloc,
-            encode: |report, bytes| crate::report_sink::text_into(report, bytes).map_err(|error| error.to_string()),
-        }))
+        Ok((
+            io,
+            AtExit {
+                level: chosen,
+                alloc,
+                encode: |report, bytes| crate::report_sink::text_into(report, bytes).map_err(|error| error.to_string()),
+            },
+        ))
     });
     let (world, at_exit) = match world {
         Ok((io, at_exit)) => (Ok(io), Some(at_exit)),
@@ -275,7 +277,12 @@ fn launch_process<R: Outcome>(
     // the process's own, where the kernel left them (std.md, "What a program pays for at
     // start"), so nothing is copied into it, sorted, or copied back out.
     let defaults = || -> RunSpec<LaunchAlloc> {
-        RunSpec::defaults(blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), blaze_own::String::from_str_in(".", alloc), alloc)
+        RunSpec::defaults(
+            blaze_own::Vec::new_in(alloc),
+            blaze_own::Vec::new_in(alloc),
+            blaze_own::String::from_str_in(".", alloc),
+            alloc,
+        )
     };
     match prepare(manifest, delivered, defaults, separate_args.map_or(&block.args[..], |(words, _)| words), alloc) {
         Prepared::Manifest(text) => match startup_output(os, Ok(&[text.as_bytes(), b"\n"])) {
@@ -295,17 +302,34 @@ fn launch_process<R: Outcome>(
                 // is the process's, less the `--grant`s the launcher took.
                 Started::Ordinary => {
                     let taken = separate_args.map_or(taken, |(_, skip)| skip);
-                    open_native_heap(os, ArgList::process_after(block, taken), Vars::process(block), start_dir(), u8::MAX, heap)
+                    open_native_heap(
+                        os,
+                        ArgList::process_after(block, taken),
+                        Vars::process(block),
+                        start_dir(),
+                        u8::MAX,
+                        heap,
+                    )
                 }
                 // A spec-made world is the spec's alone: its command line, environment and
                 // directory (`RunSpec::read` refuses a directory that is not absolute).
                 Started::WithSpec => {
                     let given = spec.get();
                     let args: Vec<String> = given.args.iter().map(|arg| arg.as_str().to_string()).collect();
-                    let env: Vec<(String, String)> =
-                        given.env.iter().map(|(name, value)| (name.as_str().to_string(), value.as_str().to_string())).collect();
+                    let env: Vec<(String, String)> = given
+                        .env
+                        .iter()
+                        .map(|(name, value)| (name.as_str().to_string(), value.as_str().to_string()))
+                        .collect();
                     // No folder above the spec's directory until a grant names levels.
-                    open_native_heap(os, ArgList::given(args), Vars::given(env), std::path::Path::new(given.dir.as_str()), 0, heap)
+                    open_native_heap(
+                        os,
+                        ArgList::given(args),
+                        Vars::given(env),
+                        std::path::Path::new(given.dir.as_str()),
+                        0,
+                        heap,
+                    )
                 }
             };
             run_io(world, main_of(manifest, &spec, started, fake.as_ref(), heap, body))
@@ -329,7 +353,10 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
             let mut why = String::new();
             let _ = core::fmt::Write::write_fmt(
                 &mut why,
-                format_args!("runtime: {SPEC_MARK} is `{}`, and its one value is `{SPEC_MARK_VALUE}`", mark.to_string_lossy()),
+                format_args!(
+                    "runtime: {SPEC_MARK} is `{}`, and its one value is `{SPEC_MARK_VALUE}`",
+                    mark.to_string_lossy()
+                ),
             );
             return Err(why);
         }
@@ -340,7 +367,9 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
             let mut why = String::new();
             let _ = core::fmt::Write::write_fmt(
                 &mut why,
-                format_args!("runtime: {SPEC_MARK} says file descriptor 3 holds the run spec, and it cannot be opened ({error})"),
+                format_args!(
+                    "runtime: {SPEC_MARK} says file descriptor 3 holds the run spec, and it cannot be opened ({error})"
+                ),
             );
             return Err(why);
         }
@@ -356,14 +385,20 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
     });
     if let Err(error) = reader {
         let mut why = String::new();
-        let _ = core::fmt::Write::write_fmt(&mut why, format_args!("runtime: the thread that reads the run spec did not start: {error}"));
+        let _ = core::fmt::Write::write_fmt(
+            &mut why,
+            format_args!("runtime: the thread that reads the run spec did not start: {error}"),
+        );
         return Err(why);
     }
     match heard.recv_timeout(SPEC_WAIT) {
         Ok(Ok(bytes)) => Ok(Some(bytes)),
         Ok(Err(error)) => {
             let mut why = String::new();
-            let _ = core::fmt::Write::write_fmt(&mut why, format_args!("runtime: file descriptor 3 could not be read: {error}"));
+            let _ = core::fmt::Write::write_fmt(
+                &mut why,
+                format_args!("runtime: file descriptor 3 could not be read: {error}"),
+            );
             Err(why)
         }
         Err(_) => {

@@ -342,9 +342,9 @@ impl Keymap {
                 if let Some(base) = a.target(flecs::IsA::ID, 0) {
                     names.push(base.name());
                 }
-                let menu = a.try_cloned::<&MenuItem>().map(|mi| {
-                    (mi.bar.as_str().to_owned(), mi.title.as_str().to_owned(), mi.sep != 0)
-                });
+                let menu = a
+                    .try_cloned::<&MenuItem>()
+                    .map(|mi| (mi.bar.as_str().to_owned(), mi.title.as_str().to_owned(), mi.sep != 0));
                 let selector = a.try_cloned::<&Selector>().map(|s| s.sel.as_str().to_owned());
                 m.acts.push(Act { id: a.id().0, names, menu, selector });
             });
@@ -359,21 +359,14 @@ impl Keymap {
                     return;
                 };
                 if action.parent().map(|p| p.id().0) != act_root {
-                    problems
-                        .push(format!("key.{name} does {}, which is not an act.X", action.name()));
+                    problems.push(format!("key.{name} does {}, which is not an act.X", action.name()));
                     return;
                 }
                 let mut ctxs = Vec::new();
                 k.each_target(When::id(), |c| ctxs.push(c.id().0));
                 ctxs.sort_unstable();
                 let seq = m.binds.len();
-                m.binds.push(Bind {
-                    name,
-                    chord: Chord::of_bind(&kb),
-                    ctxs,
-                    action: action.id().0,
-                    seq,
-                });
+                m.binds.push(Bind { name, chord: Chord::of_bind(&kb), ctxs, action: action.id().0, seq });
             });
         }
         for p in problems {
@@ -397,20 +390,14 @@ impl Keymap {
     /// menu bar and the palette show for it.
     #[must_use]
     pub fn primary(&self, id: u64) -> Option<&Chord> {
-        self.binds
-            .iter()
-            .find(|b| b.action == id && b.ctxs.is_empty() && !shadowed(&self.binds, b))
-            .map(|b| &b.chord)
+        self.binds.iter().find(|b| b.action == id && b.ctxs.is_empty() && !shadowed(&self.binds, b)).map(|b| &b.chord)
     }
 
     /// The keys that run action `id` in context `ctx` alone (its first binding there that nothing shadows): the key a
     /// picker row shows in its keycap.
     #[must_use]
     pub fn in_context(&self, id: u64, ctx: u64) -> Option<&Chord> {
-        self.binds
-            .iter()
-            .find(|b| b.action == id && b.ctxs == [ctx] && !shadowed(&self.binds, b))
-            .map(|b| &b.chord)
+        self.binds.iter().find(|b| b.action == id && b.ctxs == [ctx] && !shadowed(&self.binds, b)).map(|b| &b.chord)
     }
 
     /// Every binding of the action named `name` that nothing shadows, in any context, as hints in the order the keys file

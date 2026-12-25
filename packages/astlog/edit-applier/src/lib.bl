@@ -240,10 +240,7 @@ mod tests {
             Edit { file: 1, start: 2, end: 2, replacement: "a".to_owned() },
             Edit { file: usize::MAX, start: 0, end: 0, replacement: String::new() },
         ];
-        assert_eq!(
-            apply(&files, &edits),
-            vec![FileRewrite { path: PathBuf::from("b.rs"), content: "éza".to_owned() }]
-        );
+        assert_eq!(apply(&files, &edits), vec![FileRewrite { path: PathBuf::from("b.rs"), content: "éza".to_owned() }]);
     }
 
     #[test]

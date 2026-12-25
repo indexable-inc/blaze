@@ -57,7 +57,11 @@ impl Character {
                     // The renderer skips empty meshes. Report corrupt embedded art once.
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr(), "kip.voxels: {}", blaze_text::Shown(&e));
-                    Self { rig: Rig::new(Model { inks: Vec::new(), parts: Vec::new() }), mesh: Arc::default(), key: blaze_hash::fnv1a_64(KIP.as_bytes()) }
+                    Self {
+                        rig: Rig::new(Model { inks: Vec::new(), parts: Vec::new() }),
+                        mesh: Arc::default(),
+                        key: blaze_hash::fnv1a_64(KIP.as_bytes()),
+                    }
                 }
             })
         }))
@@ -286,7 +290,17 @@ pub struct MascotQuad {
 
 /// The quad of mascot `id`: `ch` in `pose`, its feet at `feet`, `height` points tall, at `alpha`.
 #[must_use]
-pub fn quad(id: u64, ch: &Character, pose: &Pose, look: &Look, feet: [f32; 2], height: f32, alpha: f32, dark: f32, scale: f32) -> MascotQuad {
+pub fn quad(
+    id: u64,
+    ch: &Character,
+    pose: &Pose,
+    look: &Look,
+    feet: [f32; 2],
+    height: f32,
+    alpha: f32,
+    dark: f32,
+    scale: f32,
+) -> MascotQuad {
     let cell = height / ch.rig.height.max(1.0);
     let (rect, pixels) = placement(ch, feet, cell, pose.lift, scale);
     // The picture's side in cells as it was rounded to whole pixels, so a cell is the same size on screen.

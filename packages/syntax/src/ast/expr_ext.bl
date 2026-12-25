@@ -3,16 +3,16 @@
 //! These methods should only do simple, shallow tasks related to the syntax of the node itself.
 
 use crate::{
+    NodeOrToken, SyntaxError,
     SyntaxKind::{
-        self, BLOCK_EXPR, BYTE, BYTE_STRING, CHAR, CONST_BLOCK_PAT, C_STRING, FALSE_KW,
-        FLOAT_NUMBER, FN, FOR_EXPR, F_STRING, IF_EXPR, INT_NUMBER, LET_ELSE, LOOP_EXPR, MATCH_EXPR,
-        RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING, TRUE_KW,
-        WHILE_EXPR,
+        self, BLOCK_EXPR, BYTE, BYTE_STRING, C_STRING, CHAR, CONST_BLOCK_PAT, F_STRING, FALSE_KW, FLOAT_NUMBER, FN,
+        FOR_EXPR, IF_EXPR, INT_NUMBER, LET_ELSE, LOOP_EXPR, MATCH_EXPR, RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING,
+        TRUE_KW, WHILE_EXPR,
     },
-    NodeOrToken, SyntaxError, SyntaxNode, SyntaxToken,
+    SyntaxNode, SyntaxToken,
     ast::{
-        self, ArgList, AstChildren, AstNode, BlockExpr, ClosureExpr, Const, Expr,
-        FormatArgsArg, FormatArgsExpr, MacroDef, Static, TokenTree,
+        self, ArgList, AstChildren, AstNode, BlockExpr, ClosureExpr, Const, Expr, FormatArgsArg, FormatArgsExpr,
+        MacroDef, Static, TokenTree,
         node_ext::{block_head, second_or_first},
         operators::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering, RangeOp, UnaryOp},
         support,
@@ -30,10 +30,7 @@ impl ast::LetExpr {
 }
 
 #[inline]
-pub(crate) fn is_block_like(
-    kind: SyntaxKind,
-    precedence: impl FnOnce() -> ast::prec::ExprPrecedence,
-) -> bool {
+pub(crate) fn is_block_like(kind: SyntaxKind, precedence: impl FnOnce() -> ast::prec::ExprPrecedence) -> bool {
     matches!(kind, IF_EXPR | LOOP_EXPR | FOR_EXPR | WHILE_EXPR | BLOCK_EXPR)
         || (kind == MATCH_EXPR && precedence() == ast::prec::ExprPrecedence::Unambiguous)
 }
@@ -206,10 +203,7 @@ impl ast::PrefixExpr {
 
 #[test]
 fn test_prefix_expr_with_attr() {
-    let parse = ast::SourceFile::parse(
-        "fn f(b: bool) -> bool { #[cfg(all())] !b }",
-        parser::Edition::CURRENT,
-    );
+    let parse = ast::SourceFile::parse("fn f(b: bool) -> bool { #[cfg(all())] !b }", parser::Edition::CURRENT);
     let Some(expr) = parse.tree().syntax().descendants().find_map(ast::PrefixExpr::cast) else {
         panic!("expected a prefix expression");
     };
@@ -345,18 +339,12 @@ impl RangeItem for ast::RangeExpr {
 
     fn start(&self) -> Option<ast::Expr> {
         let op_ix = self.op_details()?.0;
-        self.syntax()
-            .children_with_tokens()
-            .take(op_ix)
-            .find_map(|it| ast::Expr::cast(it.into_node()?))
+        self.syntax().children_with_tokens().take(op_ix).find_map(|it| ast::Expr::cast(it.into_node()?))
     }
 
     fn end(&self) -> Option<ast::Expr> {
         let op_ix = self.op_details()?.0;
-        self.syntax()
-            .children_with_tokens()
-            .skip(op_ix + 1)
-            .find_map(|it| ast::Expr::cast(it.into_node()?))
+        self.syntax().children_with_tokens().skip(op_ix + 1).find_map(|it| ast::Expr::cast(it.into_node()?))
     }
 
     fn op_token(&self) -> Option<SyntaxToken> {
@@ -385,8 +373,7 @@ pub enum ArrayExprKind {
 impl ast::ArrayExpr {
     pub fn kind(&self) -> ArrayExprKind {
         if self.semicolon_token().is_some() {
-            let (initializer, repeat) =
-                first_two::<ast::Expr>(support::children::<ast::Expr>(self.syntax()));
+            let (initializer, repeat) = first_two::<ast::Expr>(support::children::<ast::Expr>(self.syntax()));
             ArrayExprKind::Repeat { initializer, repeat }
         } else {
             ArrayExprKind::ElementList(support::children(self.syntax()))
@@ -451,11 +438,7 @@ impl ast::Literal {
 pub enum BlockModifier {
     Async(SyntaxToken),
     Unsafe(SyntaxToken),
-    Try {
-        try_token: SyntaxToken,
-        bikeshed_token: Option<SyntaxToken>,
-        result_type: Option<ast::Type>,
-    },
+    Try { try_token: SyntaxToken, bikeshed_token: Option<SyntaxToken>, result_type: Option<ast::Type> },
     Const(SyntaxToken),
     AsyncGen(SyntaxToken),
     Gen(SyntaxToken),
@@ -472,9 +455,7 @@ pub(crate) fn standalone_block<N: PartialEq, I: Iterator<Item = N>>(
     let Some(parent) = parent else { return true };
     let parent_kind = kind(&parent);
     if matches!(parent_kind, FOR_EXPR | IF_EXPR | WHILE_EXPR) {
-        children(&parent)
-            .find(|it| ast::Expr::can_cast(kind(it)))
-            .map_or(true, |it| it == *block)
+        children(&parent).find(|it| ast::Expr::can_cast(kind(it))).map_or(true, |it| it == *block)
     } else {
         !matches!(parent_kind, LET_ELSE | FN | LOOP_EXPR | CONST_BLOCK_PAT)
     }
@@ -484,13 +465,10 @@ impl ast::BlockExpr {
     pub fn modifier(&self) -> Option<BlockModifier> {
         let async_token = self.async_token();
         if let Some(token) = self.gen_token() {
-            return Some(if async_token.is_some() {
-                BlockModifier::AsyncGen(token)
-            } else {
-                BlockModifier::Gen(token)
-            });
+            return Some(if async_token.is_some() { BlockModifier::AsyncGen(token) } else { BlockModifier::Gen(token) });
         }
-        async_token.map(BlockModifier::Async)
+        async_token
+            .map(BlockModifier::Async)
             .or_else(|| self.unsafe_token().map(BlockModifier::Unsafe))
             .or_else(|| {
                 let modifier = self.try_block_modifier()?;
@@ -512,19 +490,13 @@ impl ast::BlockExpr {
     /// const FOO: () = { stand_alone };
     /// ```
     pub fn is_standalone(&self) -> bool {
-        standalone_block(
-            self.syntax(),
-            self.syntax().parent(),
-            SyntaxNode::kind,
-            SyntaxNode::children,
-        )
+        standalone_block(self.syntax(), self.syntax().parent(), SyntaxNode::kind, SyntaxNode::children)
     }
 }
 
 #[test]
 fn test_literal_with_attr() {
-    let parse =
-        ast::SourceFile::parse(r#"const _: &str = { #[attr] "Hello" };"#, parser::Edition::CURRENT);
+    let parse = ast::SourceFile::parse(r#"const _: &str = { #[attr] "Hello" };"#, parser::Edition::CURRENT);
     let Some(lit) = parse.tree().syntax().descendants().find_map(ast::Literal::cast) else {
         panic!("expected a literal");
     };
@@ -581,8 +553,7 @@ impl AstNode for CallableExpr {
 
 impl MacroDef {
     pub fn args(&self) -> Option<TokenTree> {
-        let (first, second) =
-            first_two::<ast::TokenTree>(support::children::<ast::TokenTree>(self.syntax()));
+        let (first, second) = first_two::<ast::TokenTree>(support::children::<ast::TokenTree>(self.syntax()));
         second.and(first)
     }
 

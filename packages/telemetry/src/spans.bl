@@ -100,7 +100,10 @@ impl SpanPath {
     }
 
     pub fn same(&self, other: &SpanPath) -> bool {
-        self.hash == other.hash && self.depth == other.depth && self.deeper == other.deeper && self.names() == other.names()
+        self.hash == other.hash
+            && self.depth == other.depth
+            && self.deeper == other.deeper
+            && self.names() == other.names()
     }
 }
 

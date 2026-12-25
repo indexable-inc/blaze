@@ -176,12 +176,8 @@ pub fn window_size(stream: StdStream) -> Result<Option<crate::WindowSize>, WinEr
     let Some(info) = screen_buffer_info(handle)? else {
         return Ok(None);
     };
-    let cols = i32::from(info.srWindow.Right)
-        .saturating_sub(i32::from(info.srWindow.Left))
-        .saturating_add(1);
-    let rows = i32::from(info.srWindow.Bottom)
-        .saturating_sub(i32::from(info.srWindow.Top))
-        .saturating_add(1);
+    let cols = i32::from(info.srWindow.Right).saturating_sub(i32::from(info.srWindow.Left)).saturating_add(1);
+    let rows = i32::from(info.srWindow.Bottom).saturating_sub(i32::from(info.srWindow.Top)).saturating_add(1);
     if cols <= 0 || rows <= 0 {
         return Ok(None);
     }

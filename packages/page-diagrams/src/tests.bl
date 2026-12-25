@@ -72,7 +72,9 @@ fn storage_order_preserves_every_field() {
 fn live_counts_the_rule_seen_by_each_frame() {
     let mut s = new();
     frame(mut s, 34, 0.0);
-    for g in [960, 940, 920, 900, 880] { control(mut s, 157, g, 0.01); }
+    for g in [960, 940, 920, 900, 880] {
+        control(mut s, 157, g, 0.01);
+    }
     assert!(active(s, 34, 0.01));
     assert!(frame(mut s, 34, 0.016).contains("1 edit · 0 restarts"));
     // Reverse one slider adjustment and toggle a line twice before repainting.
@@ -179,8 +181,13 @@ fn block_pipeline_draws_the_instanced_mesh_and_filters_shadow_depth() {
 fn camera_and_mesh_fit_the_host() {
     let mut s = new();
     let mesh = frame(mut s, 856, 0.0);
-    let (vertices, indices) = mesh.strip_prefix(r#"{"shadow":2048,"paper":3,"vertex":[3,3],"instance":[3,3,2,4],"vertices":["#)
-        .unwrap().strip_suffix("]}").unwrap().split_once(r#"],"indices":["#).unwrap();
+    let (vertices, indices) = mesh
+        .strip_prefix(r#"{"shadow":2048,"paper":3,"vertex":[3,3],"instance":[3,3,2,4],"vertices":["#)
+        .unwrap()
+        .strip_suffix("]}")
+        .unwrap()
+        .split_once(r#"],"indices":["#)
+        .unwrap();
     assert_eq!(vertices.split(',').count(), 6 * 12 * 12 * 6);
     assert_eq!(indices.split(',').count(), 6 * 11 * 11 * 6);
     assert!(indices.split(',').all(|i| i.parse::<usize>().unwrap() < 6 * 12 * 12));
@@ -338,7 +345,9 @@ fn live_contacts_use_incoming_speed_and_pause_when_out_of_view() {
     frame(mut s, 34, 10.04);
     assert_eq!(next_effect(mut s), None);
     assert_eq!(s.live.v, 0.0);
-    for i in 1..=101 { frame(mut s, 34, 10.04 + i as f64 * 0.04); }
+    for i in 1..=101 {
+        frame(mut s, 34, 10.04 + i as f64 * 0.04);
+    }
     assert!(!active(s, 34, 14.1));
 }
 
@@ -350,9 +359,23 @@ fn replay_scrubs_cross_floor_and_wall_ticks_once_in_either_direction() {
     assert_eq!(next_effect(mut s), None);
     // First floor and side hits are ticks 191 and 704. Tick 1560 is exactly 6.50 s.
     for (t, event) in [
-        (0, hit), (79, None), (80, hit), (79, hit), (0, None), (293, hit), (294, hit),
-        (293, hit), (294, hit), (295, None), (649, hit), (650, hit), (651, None),
-        (650, None), (649, hit), (800, hit), (800, None),
+        (0, hit),
+        (79, None),
+        (80, hit),
+        (79, hit),
+        (0, None),
+        (293, hit),
+        (294, hit),
+        (293, hit),
+        (294, hit),
+        (295, None),
+        (649, hit),
+        (650, hit),
+        (651, None),
+        (650, None),
+        (649, hit),
+        (800, hit),
+        (800, None),
     ] {
         control(mut s, 161, t, 0.0);
         assert_eq!(next_effect(mut s), event);

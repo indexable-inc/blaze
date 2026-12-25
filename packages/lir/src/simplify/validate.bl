@@ -255,15 +255,11 @@ fn check_compatible_abi<'a>(
         return Ok(None);
     }
 
-    let mut param_bits = crate::guard_vec(
-        with alloc = alloc { Vec::try_with_capacity(b_params.len())? },
-        alloc,
-    );
+    let mut param_bits = crate::guard_vec(with alloc = alloc { Vec::try_with_capacity(b_params.len())? }, alloc);
     for idx in 0..b_params.len() {
-        let (Some(&tb_raw), Some(&ta_raw)) = (
-            before.tys.get(b_params.start + idx),
-            after.tys.get(a_params.start + idx),
-        ) else {
+        let (Some(&tb_raw), Some(&ta_raw)) =
+            (before.tys.get(b_params.start + idx), after.tys.get(a_params.start + idx))
+        else {
             return Ok(None);
         };
         let tb = Ty(tb_raw);
@@ -297,10 +293,7 @@ fn check_compatible_abi<'a>(
     Ok(Some(ScalarAbi { param_bits, ret_bits }))
 }
 
-fn summarize_outcome<A: Allocator>(
-    res: &Result<Outcome<A>, EvalError>,
-    ret_bits: Option<u32>,
-) -> OutcomeSummary {
+fn summarize_outcome<A: Allocator>(res: &Result<Outcome<A>, EvalError>, ret_bits: Option<u32>) -> OutcomeSummary {
     match res {
         Ok(Outcome::Returned(vals)) => match ret_bits {
             None if vals.is_empty() => OutcomeSummary::ReturnVoid,
@@ -341,9 +334,7 @@ fn compare_outcomes<A: Allocator>(
     };
     let equivalent = match (b, a) {
         (Outcome::Returned(vb), Outcome::Returned(va)) => {
-            if let (&[Val::Int(xb)], &[Val::Int(xa)], Some(bits)) =
-                (vb.as_slice(), va.as_slice(), ret_bits)
-            {
+            if let (&[Val::Int(xb)], &[Val::Int(xa)], Some(bits)) = (vb.as_slice(), va.as_slice(), ret_bits) {
                 let m = u128::from(mask_u64(bits));
                 (xb & m) == (xa & m)
             } else {
@@ -353,17 +344,11 @@ fn compare_outcomes<A: Allocator>(
         (Outcome::Returned(_), Outcome::Trapped(_) | Outcome::Undefined { .. }) => false,
         (Outcome::Trapped(src), Outcome::Trapped(dst)) => src == dst,
         (Outcome::Trapped(_), Outcome::Returned(vals)) => {
-            allow_trap_refinement && matches!(
-                (ret_bits, vals.as_slice()),
-                (Some(_), [Val::Int(_)]) | (None, [])
-            )
+            allow_trap_refinement && matches!((ret_bits, vals.as_slice()), (Some(_), [Val::Int(_)]) | (None, []))
         }
         (Outcome::Trapped(_), Outcome::Undefined { .. }) => false,
         // Any completed target execution refines source UB.
-        (
-            Outcome::Undefined { .. },
-            Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::Undefined { .. },
-        ) => true,
+        (Outcome::Undefined { .. }, Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::Undefined { .. }) => true,
         // Exhausting fuel cannot establish equivalence. Introducing UB is still forbidden.
         (Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::Undefined { .. }, Outcome::OutOfFuel)
         | (Outcome::OutOfFuel, Outcome::OutOfFuel | Outcome::Returned(_) | Outcome::Trapped(_)) => {
@@ -371,11 +356,7 @@ fn compare_outcomes<A: Allocator>(
         }
         (Outcome::OutOfFuel, Outcome::Undefined { .. }) => false,
     };
-    if equivalent {
-        OutcomeVerdict::Equivalent
-    } else {
-        OutcomeVerdict::Mismatch
-    }
+    if equivalent { OutcomeVerdict::Equivalent } else { OutcomeVerdict::Mismatch }
 }
 
 enum EvalOutcome {
@@ -413,10 +394,7 @@ fn boundary_values_for_width(
     alloc: blaze_own::Alloc<'_>,
 ) -> Result<crate::GuardedVec<'_, u64>, AllocFailure> {
     let m = mask_u64(bits);
-    let mut out = crate::guard_vec(
-        with alloc = alloc { Vec::try_with_capacity(BOUNDARY_SEEDS.len() + 4)? },
-        alloc,
-    );
+    let mut out = crate::guard_vec(with alloc = alloc { Vec::try_with_capacity(BOUNDARY_SEEDS.len() + 4)? }, alloc);
     let mut push_unique = |v: u64| {
         let masked = v & m;
         if !out.as_slice().contains(&masked) {
@@ -462,14 +440,9 @@ pub fn validate_equivalence<A: Allocator + Copy>(
     };
 
     let n_params = abi.param_bits.len();
-    let mut args_u64 = crate::guard_vec(
-        with alloc = wave_alloc { Vec::try_from_elem(0u64, n_params)? },
-        wave_alloc,
-    );
-    let mut args_vals = crate::guard_vec(
-        with alloc = wave_alloc { Vec::try_from_elem(Val::Int(0), n_params)? },
-        wave_alloc,
-    );
+    let mut args_u64 = crate::guard_vec(with alloc = wave_alloc { Vec::try_from_elem(0u64, n_params)? }, wave_alloc);
+    let mut args_vals =
+        crate::guard_vec(with alloc = wave_alloc { Vec::try_from_elem(Val::Int(0), n_params)? }, wave_alloc);
 
     // Compute exact total bit-vector domain cardinality `product(2^bits(param_i))`.
     let mut total_domain: Option<u128> = Some(1u128);
@@ -478,12 +451,8 @@ pub fn validate_equivalence<A: Allocator + Copy>(
         total_domain = total_domain.and_then(|acc| card.and_then(|c| acc.checked_mul(c)));
     }
 
-    let mut report = ValidationReport {
-        cases_checked: 0,
-        inconclusive_cases: 0,
-        exhaustive: false,
-        counterexample: None,
-    };
+    let mut report =
+        ValidationReport { cases_checked: 0, inconclusive_cases: 0, exhaustive: false, counterexample: None };
 
     // 1. Exhaustive bit-vector mode: evaluate EVERY SINGLE input bit pattern!
     if let Some(total) = total_domain {
@@ -499,15 +468,10 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                     rem >>= bits;
                 }
-                if report.record(wave_alloc, eval_pair(
-                    before,
-                    after,
-                    &mut args_u64,
-                    args_vals.as_slice(),
-                    abi.ret_bits,
-                    opts,
-                    alloc,
-                )) {
+                if report.record(
+                    wave_alloc,
+                    eval_pair(before, after, &mut args_u64, args_vals.as_slice(), abi.ret_bits, opts, alloc),
+                ) {
                     return Ok(report);
                 }
             }
@@ -519,10 +483,8 @@ pub fn validate_equivalence<A: Allocator + Copy>(
     // 2. Structured SMT boundary cartesian suite for wider bit-vector domains.
     {
         // Each domain contains at least 0 and 1. A 64th factor overflows cart_total.
-        let mut domains = crate::guard_vec(
-            with alloc = wave_alloc { Vec::try_with_capacity(n_params.min(63))? },
-            wave_alloc,
-        );
+        let mut domains =
+            crate::guard_vec(with alloc = wave_alloc { Vec::try_with_capacity(n_params.min(63))? }, wave_alloc);
         let mut cart_total = 1u64;
         for &bits in abi.param_bits.as_slice() {
             let dom = boundary_values_for_width(bits, wave_alloc)?;
@@ -556,15 +518,10 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_u64.as_mut_slice(), i, v);
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                 }
-                if report.record(wave_alloc, eval_pair(
-                    before,
-                    after,
-                    &mut args_u64,
-                    args_vals.as_slice(),
-                    abi.ret_bits,
-                    opts,
-                    alloc,
-                )) {
+                if report.record(
+                    wave_alloc,
+                    eval_pair(before, after, &mut args_u64, args_vals.as_slice(), abi.ret_bits, opts, alloc),
+                ) {
                     return Ok(report);
                 }
             }
@@ -596,15 +553,10 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                 }
                 boundary_run += 1;
-                if report.record(wave_alloc, eval_pair(
-                    before,
-                    after,
-                    &mut args_u64,
-                    args_vals.as_slice(),
-                    abi.ret_bits,
-                    opts,
-                    alloc,
-                )) {
+                if report.record(
+                    wave_alloc,
+                    eval_pair(before, after, &mut args_u64, args_vals.as_slice(), abi.ret_bits, opts, alloc),
+                ) {
                     return Ok(report);
                 }
             }
@@ -634,15 +586,10 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                             set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(val)));
                         }
                         boundary_run += 1;
-                        if report.record(wave_alloc, eval_pair(
-                            before,
-                            after,
-                            &mut args_u64,
-                            args_vals.as_slice(),
-                            abi.ret_bits,
-                            opts,
-                            alloc,
-                        )) {
+                        if report.record(
+                            wave_alloc,
+                            eval_pair(before, after, &mut args_u64, args_vals.as_slice(), abi.ret_bits, opts, alloc),
+                        ) {
                             return Ok(report);
                         }
                     }
@@ -668,15 +615,10 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                 }
                 boundary_run += 1;
-                if report.record(wave_alloc, eval_pair(
-                    before,
-                    after,
-                    &mut args_u64,
-                    args_vals.as_slice(),
-                    abi.ret_bits,
-                    opts,
-                    alloc,
-                )) {
+                if report.record(
+                    wave_alloc,
+                    eval_pair(before, after, &mut args_u64, args_vals.as_slice(), abi.ret_bits, opts, alloc),
+                ) {
                     return Ok(report);
                 }
             }
@@ -713,15 +655,10 @@ pub fn validate_equivalence<A: Allocator + Copy>(
             set_at(args_u64.as_mut_slice(), i, v);
             set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
         }
-        if report.record(wave_alloc, eval_pair(
-            before,
-            after,
-            &mut args_u64,
-            args_vals.as_slice(),
-            abi.ret_bits,
-            opts,
-            alloc,
-        )) {
+        if report.record(
+            wave_alloc,
+            eval_pair(before, after, &mut args_u64, args_vals.as_slice(), abi.ret_bits, opts, alloc),
+        ) {
             return Ok(report);
         }
     }
@@ -793,9 +730,7 @@ pub(super) fn test_report(
 mod tests {
     use blaze_own::{Erased, testing::TestHeap};
 
-    use super::{
-        OutcomeSummary, ValidationOpts, prove_i8_rewrite_exact, test_report, validate_equivalence,
-    };
+    use super::{OutcomeSummary, ValidationOpts, prove_i8_rewrite_exact, test_report, validate_equivalence};
     use crate::simplify::sound_tests::{must_ok, must_some, must_some_msg};
     use crate::{
         Flags, IntCond, Op, Ty,
@@ -826,12 +761,7 @@ mod tests {
         f: impl FnOnce(&mut Builder<TestHeap, Full>, crate::Value, crate::Value) -> crate::Value,
     ) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I8), Param::of(Ty::I8)],
-            &[Param::of(Ty::I8)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), Param::of(Ty::I8)], &[Param::of(Ty::I8)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
@@ -972,8 +902,7 @@ mod tests {
             b.binary(Op::Sub, Flags::NONE, a, c)
         });
         let e_mul_sub = must_ok(aegraph_optimize(mul_sub.view(), AegraphOpts::new(true), ae_alloc));
-        let s_mul_sub =
-            must_ok(superopt_a64(e_mul_sub.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
+        let s_mul_sub = must_ok(superopt_a64(e_mul_sub.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         let rep = test_report(prove_i8_rewrite_exact(mul_sub.view(), s_mul_sub.func.view(), 10_000, alloc));
         assert!(rep.exhaustive, "expected exhaustive i8 proof: {:?}", &*rep);
         assert_eq!(rep.cases_checked, 256);
@@ -985,8 +914,7 @@ mod tests {
             b.binary(Op::Udiv, Flags::NONE, x, k10)
         });
         let e_udiv10 = must_ok(aegraph_optimize(udiv10.view(), AegraphOpts::new(true), ae_alloc));
-        let s_udiv10 =
-            must_ok(superopt_a64(e_udiv10.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
+        let s_udiv10 = must_ok(superopt_a64(e_udiv10.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         let rep = test_report(prove_i8_rewrite_exact(udiv10.view(), s_udiv10.func.view(), 10_000, alloc));
         assert!(rep.exhaustive);
         assert_eq!(rep.cases_checked, 256);
@@ -998,8 +926,7 @@ mod tests {
             b.binary(Op::Xor, Flags::NONE, t, y)
         });
         let e_xor = must_ok(aegraph_optimize(xor_cancel.view(), AegraphOpts::new(true), ae_alloc));
-        let s_xor =
-            must_ok(superopt_a64(e_xor.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
+        let s_xor = must_ok(superopt_a64(e_xor.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         let rep = test_report(prove_i8_rewrite_exact(xor_cancel.view(), s_xor.func.view(), 10_000, alloc));
         assert!(rep.exhaustive);
         assert_eq!(rep.cases_checked, 65_536);
@@ -1013,8 +940,7 @@ mod tests {
             b.binary(Op::Or, Flags::NONE, lhs, rhs)
         });
         let e_bs = must_ok(aegraph_optimize(bit_select.view(), AegraphOpts::new(true), ae_alloc));
-        let s_bs =
-            must_ok(superopt_a64(e_bs.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
+        let s_bs = must_ok(superopt_a64(e_bs.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         let rep = test_report(prove_i8_rewrite_exact(bit_select.view(), s_bs.func.view(), 10_000, alloc));
         assert!(rep.exhaustive);
         assert_eq!(rep.cases_checked, 65_536);
@@ -1030,15 +956,9 @@ mod tests {
         //    `fn cond_sum(n: u64, thresh: u64) -> u64 { for i in 0..n { if i > thresh { acc += i; } } }`
         let if_func = {
             let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
-            let [entry, hdr, body, then_b, join, exit] =
-                [(); 6].map(|_| b.create_block(BlockKind::Normal));
+            let [entry, hdr, body, then_b, join, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
             b.begin(entry);
             let n = b.param(Ty::I64);
             let thresh = b.param(Ty::I64);
@@ -1122,8 +1042,7 @@ mod tests {
             let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
-            let [entry, disp, op0, op1, op2, op3, halt] =
-                [(); 7].map(|_| b.create_block(BlockKind::Normal));
+            let [entry, disp, op0, op1, op2, op3, halt] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
             b.begin(entry);
             let steps = b.param(Ty::I64);
             let z = b.iconst(Ty::I64, 0);
@@ -1143,20 +1062,11 @@ mod tests {
             b.switch(
                 code,
                 (halt, &[acc]),
-                &[
-                    (0, (op0, &[rem, acc])),
-                    (1, (op1, &[rem, acc])),
-                    (2, (op2, &[rem, acc])),
-                    (3, (op3, &[rem, acc])),
-                ],
+                &[(0, (op0, &[rem, acc])), (1, (op1, &[rem, acc])), (2, (op2, &[rem, acc])), (3, (op3, &[rem, acc]))],
             );
 
-            let arms = [
-                (op0, Op::Add, k3, 1u128),
-                (op1, Op::Xor, k7, 2),
-                (op2, Op::Add, k11, 3),
-                (op3, Op::Add, k1, 0),
-            ];
+            let arms =
+                [(op0, Op::Add, k3, 1u128), (op1, Op::Xor, k7, 2), (op2, Op::Add, k11, 3), (op3, Op::Add, k1, 0)];
             for (blk, alu, kv, next_st) in arms {
                 b.begin(blk);
                 let r = b.param(Ty::I64);
@@ -1277,12 +1187,8 @@ mod tests {
         assert_eq!(ce.before, OutcomeSummary::Trap);
         assert_eq!(ce.after, OutcomeSummary::Return(0));
 
-        let refine_opts = ValidationOpts {
-            allow_trap_refinement: true,
-            ..ValidationOpts::default_fast()
-        };
-        let refine_rep =
-            test_report(validate_equivalence(trap_on_zero.view(), buggy_id.view(), refine_opts, alloc));
+        let refine_opts = ValidationOpts { allow_trap_refinement: true, ..ValidationOpts::default_fast() };
+        let refine_rep = test_report(validate_equivalence(trap_on_zero.view(), buggy_id.view(), refine_opts, alloc));
         assert!(refine_rep.is_proven_exhaustive());
         assert_eq!(refine_rep.cases_checked, 256);
     }

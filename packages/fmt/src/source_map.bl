@@ -46,8 +46,7 @@ impl SpanUtils for SnippetProvider {
     fn span_after(&self, original: Span, needle: &str) -> BytePos {
         // With no delimiter, leave the whole search interval available to
         // the caller: "after" starts at its low end and "before" ends high.
-        self.opt_span_after(original, needle)
-            .unwrap_or_else(|| original.lo().clamp(self.start_pos(), self.end_pos()))
+        self.opt_span_after(original, needle).unwrap_or_else(|| original.lo().clamp(self.start_pos(), self.end_pos()))
     }
 
     fn span_after_last(&self, original: Span, needle: &str) -> BytePos {
@@ -57,18 +56,15 @@ impl SpanUtils for SnippetProvider {
     }
 
     fn span_before(&self, original: Span, needle: &str) -> BytePos {
-        self.opt_span_before(original, needle)
-            .unwrap_or_else(|| original.hi().clamp(self.start_pos(), self.end_pos()))
+        self.opt_span_before(original, needle).unwrap_or_else(|| original.hi().clamp(self.start_pos(), self.end_pos()))
     }
 
     fn span_before_last(&self, original: Span, needle: &str) -> BytePos {
-        last_delimiter(self, original, needle)
-            .unwrap_or_else(|| original.hi().clamp(self.start_pos(), self.end_pos()))
+        last_delimiter(self, original, needle).unwrap_or_else(|| original.hi().clamp(self.start_pos(), self.end_pos()))
     }
 
     fn opt_span_after(&self, original: Span, needle: &str) -> Option<BytePos> {
-        self.opt_span_before(original, needle)
-            .and_then(|bytepos| bytepos.checked_add(needle.len()))
+        self.opt_span_before(original, needle).and_then(|bytepos| bytepos.checked_add(needle.len()))
     }
 
     fn opt_span_before(&self, original: Span, needle: &str) -> Option<BytePos> {

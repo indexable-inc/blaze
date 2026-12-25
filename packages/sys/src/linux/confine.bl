@@ -24,9 +24,8 @@
 use core::{ffi::CStr, mem::size_of};
 
 use super::{
-    AccessFs, AtFlags, CWD, EntryKind, Family, OpenFlags, OwnedFd, PathBeneath, RulesetAttr,
-    SockFilter, SockFlags, SockKind, StatxMask, Unlink, getdents64, landlock_abi,
-    landlock_add_rule_path, landlock_create_ruleset, mkdirat,
+    AccessFs, AtFlags, CWD, EntryKind, Family, OpenFlags, OwnedFd, PathBeneath, RulesetAttr, SockFilter, SockFlags,
+    SockKind, StatxMask, Unlink, getdents64, landlock_abi, landlock_add_rule_path, landlock_create_ruleset, mkdirat,
     nr::{CAPSET, IOCTL, MOUNT_SETATTR, MOVE_MOUNT, OPEN_TREE, PRLIMIT64},
     openat, raw, readlinkat, socket, statx, symlinkat,
     task::{MountFlags, Namespaces, UnmountFlags, chdir, mount, pivot_root, umount2, unshare},
@@ -71,13 +70,7 @@ pub fn prlimit(pid: i32, resource: Resource, limit: Rlimit) -> Result<(), Errno>
     // SAFETY: `limit` is a live `struct rlimit64` the kernel reads and does not keep; the old
     // value's pointer is null (not asked).
     raw::check(unsafe {
-        raw::syscall4(
-            PRLIMIT64,
-            raw::signed(pid),
-            resource.number(),
-            core::ptr::addr_of!(limit).expose_provenance(),
-            0,
-        )
+        raw::syscall4(PRLIMIT64, raw::signed(pid), resource.number(), core::ptr::addr_of!(limit).expose_provenance(), 0)
     })
     .map(|_| ())
 }
@@ -204,22 +197,20 @@ pub mod deny {
     ///   `process_madvise`, `process_mrelease`.
     #[cfg(target_arch = "x86_64")]
     pub const TEST_EXTRA_EPERM: [u32; 38] = [
-        431, 433, 442,
-        109, 112,
-        169, 246, 320, 175, 313, 176, 167, 168, 164, 227, 305, 159, 170, 171, 163, 103, 153, 173, 172,
-        438, 434, 312, 144, 142, 314, 203, 141, 251, 256, 279, 237, 440, 448,
+        431, 433, 442, 109, 112, 169, 246, 320, 175, 313, 176, 167, 168, 164, 227, 305, 159, 170, 171, 163, 103, 153,
+        173, 172, 438, 434, 312, 144, 142, 314, 203, 141, 251, 256, 279, 237, 440, 448,
     ];
     #[cfg(target_arch = "aarch64")]
     pub const TEST_EXTRA_EPERM: [u32; 36] = [
-        431, 433, 442,
-        154, 157,
-        142, 104, 294, 105, 273, 106, 224, 225, 170, 112, 266, 171, 161, 162, 89, 116, 58,
+        431, 433, 442, 154, 157, 142, 104, 294, 105, 273, 106, 224, 225, 170, 112, 266, 171, 161, 162, 89, 116, 58,
         438, 434, 272, 119, 118, 274, 122, 140, 30, 238, 239, 235, 440, 448,
     ];
     #[cfg(target_arch = "x86_64")]
-    pub const EPERM: [u32; 19] = [41, 101, 310, 311, 165, 166, 155, 272, 308, 428, 429, 430, 432, 321, 298, 425, 250, 248, 249];
+    pub const EPERM: [u32; 19] =
+        [41, 101, 310, 311, 165, 166, 155, 272, 308, 428, 429, 430, 432, 321, 298, 425, 250, 248, 249];
     #[cfg(target_arch = "aarch64")]
-    pub const EPERM: [u32; 19] = [198, 117, 270, 271, 40, 39, 41, 97, 268, 428, 429, 430, 432, 280, 241, 425, 219, 217, 218];
+    pub const EPERM: [u32; 19] =
+        [198, 117, 270, 271, 40, 39, 41, 97, 268, 428, 429, 430, 432, 280, 241, 425, 219, 217, 218];
     /// `clone`.
     #[cfg(target_arch = "x86_64")]
     pub const CLONE: u32 = 56;
@@ -291,10 +282,7 @@ pub fn build(filter: Filter, out: &mut [SockFilter; MOST_FILTER]) -> &[SockFilte
 /// Compiles a domain-based Classic-BPF seccomp filter for `allowed` on the current Linux
 /// architecture via [`crate::effects::compile_seccomp_bpf`] into `out`, returning the number of
 /// [`SockFilter`] instructions written.
-pub fn build_domain_filter(
-    allowed: crate::effects::DomainMask,
-    out: &mut [SockFilter; MOST_FILTER],
-) -> usize {
+pub fn build_domain_filter(allowed: crate::effects::DomainMask, out: &mut [SockFilter; MOST_FILTER]) -> usize {
     let prog = crate::effects::compile_seccomp_bpf(allowed, CURRENT_SECCOMP_ARCH);
     let mut at = 0usize;
     for &insn in prog.as_slice() {
@@ -469,8 +457,7 @@ fn write_proc_bytes(which: &'static str, path: &CStr, data: &[u8]) -> Result<(),
     let flags = OpenFlags::WRITE.with(OpenFlags::CLOSE_ON_EXEC);
     let fd = super::retry_intr(|| openat(CWD, Path::new(path), flags, 0))
         .map_err(|errno| TestConfineError::IdMap { which, errno })?;
-    let wrote = super::retry_intr(|| write(fd.fd(), data))
-        .map_err(|errno| TestConfineError::IdMap { which, errno })?;
+    let wrote = super::retry_intr(|| write(fd.fd(), data)).map_err(|errno| TestConfineError::IdMap { which, errno })?;
     if wrote != data.len() {
         return Err(TestConfineError::IdMap { which, errno: Errno::Io });
     }
@@ -804,7 +791,10 @@ fn mirror_dir_into(
                     let target = readlinkat(src_fd.fd(), name_p, &mut link_buf)
                         .map_err(|errno| TestConfineError::Mount { which: "readlink mirror", errno })?;
                     let Some(target_p) = make_prefixed_path(&mut link_c_buf, b"", target) else {
-                        return Err(TestConfineError::Mount { which: "mirror symlink too long", errno: Errno::NameTooLong });
+                        return Err(TestConfineError::Mount {
+                            which: "mirror symlink too long",
+                            errno: Errno::NameTooLong,
+                        });
                     };
                     symlinkat(target_p, dst_fd.fd(), name_p)
                         .map_err(|errno| TestConfineError::Mount { which: "symlink mirror", errno })?;
@@ -813,14 +803,8 @@ fn mirror_dir_into(
                     mkdirat(dst_fd.fd(), name_p, 0o755)
                         .map_err(|errno| TestConfineError::Mount { which: "mkdir mirror", errno })?;
                     if name != skip_mount_dir {
-                        mount(
-                            Some(src_p),
-                            dst_p,
-                            None,
-                            MountFlags::BIND.with(MountFlags::RECURSIVE),
-                            None,
-                        )
-                        .map_err(|errno| TestConfineError::Mount { which: "bind mirror dir", errno })?;
+                        mount(Some(src_p), dst_p, None, MountFlags::BIND.with(MountFlags::RECURSIVE), None)
+                            .map_err(|errno| TestConfineError::Mount { which: "bind mirror dir", errno })?;
                     }
                 }
                 EntryKind::Regular => {
@@ -847,20 +831,48 @@ fn mirror_dir_into(
 fn pivot_root_with_bins(bins_tree: OwnedFd) -> Result<(), TestConfineError> {
     let tmpfs = Some(Path::new(const { crate::cstr_from_nul(b"tmpfs\0") }));
     let tmpfs_flags = MountFlags::NO_SUID.with(MountFlags::NO_DEV);
-    mount(tmpfs, Path::new(const { crate::cstr_from_nul(b"/tmp\0") }), tmpfs, tmpfs_flags, Some(const { crate::cstr_from_nul(b"size=4m,mode=0755\0") }))
-        .map_err(|errno| TestConfineError::Mount { which: "mount staging /tmp", errno })?;
+    mount(
+        tmpfs,
+        Path::new(const { crate::cstr_from_nul(b"/tmp\0") }),
+        tmpfs,
+        tmpfs_flags,
+        Some(const { crate::cstr_from_nul(b"size=4m,mode=0755\0") }),
+    )
+    .map_err(|errno| TestConfineError::Mount { which: "mount staging /tmp", errno })?;
     mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /tmp/nr", errno })?;
-    mount(tmpfs, Path::new(const { crate::cstr_from_nul(b"/tmp/nr\0") }), tmpfs, tmpfs_flags, Some(const { crate::cstr_from_nul(b"size=4m,mode=0755\0") }))
-        .map_err(|errno| TestConfineError::Mount { which: "mount newroot", errno })?;
+    mount(
+        tmpfs,
+        Path::new(const { crate::cstr_from_nul(b"/tmp/nr\0") }),
+        tmpfs,
+        tmpfs_flags,
+        Some(const { crate::cstr_from_nul(b"size=4m,mode=0755\0") }),
+    )
+    .map_err(|errno| TestConfineError::Mount { which: "mount newroot", errno })?;
     mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr/.old\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /tmp/nr/.old", errno })?;
 
-    let had_target = mirror_dir_into(const { crate::cstr_from_nul(b"/\0") }, b"/", const { crate::cstr_from_nul(b"/tmp/nr\0") }, b"/tmp/nr/", b"target", b".old", b"tmp")?;
+    let had_target = mirror_dir_into(
+        const { crate::cstr_from_nul(b"/\0") },
+        b"/",
+        const { crate::cstr_from_nul(b"/tmp/nr\0") },
+        b"/tmp/nr/",
+        b"target",
+        b".old",
+        b"tmp",
+    )?;
     mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr/target\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /target", errno })?;
     let had_debug = if had_target {
-        mirror_dir_into(const { crate::cstr_from_nul(b"/target\0") }, b"/target/", const { crate::cstr_from_nul(b"/tmp/nr/target\0") }, b"/tmp/nr/target/", b"debug", b"", b"")?
+        mirror_dir_into(
+            const { crate::cstr_from_nul(b"/target\0") },
+            b"/target/",
+            const { crate::cstr_from_nul(b"/tmp/nr/target\0") },
+            b"/tmp/nr/target/",
+            b"debug",
+            b"",
+            b"",
+        )?
     } else {
         false
     };
@@ -879,13 +891,25 @@ fn pivot_root_with_bins(bins_tree: OwnedFd) -> Result<(), TestConfineError> {
     }
     mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr/target/debug/bin\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /target/debug/bin", errno })?;
-    move_mount_empty("move_mount /target/debug/bin", &bins_tree, const { crate::cstr_from_nul(b"/tmp/nr/target/debug/bin\0") })?;
+    move_mount_empty(
+        "move_mount /target/debug/bin",
+        &bins_tree,
+        const { crate::cstr_from_nul(b"/tmp/nr/target/debug/bin\0") },
+    )?;
     drop(bins_tree);
-    mount_setattr_ro("mount_setattr /target/debug/bin ro", const { crate::cstr_from_nul(b"/tmp/nr/target/debug/bin\0") }, true)?;
+    mount_setattr_ro(
+        "mount_setattr /target/debug/bin ro",
+        const { crate::cstr_from_nul(b"/tmp/nr/target/debug/bin\0") },
+        true,
+    )?;
 
-    pivot_root(Path::new(const { crate::cstr_from_nul(b"/tmp/nr\0") }), Path::new(const { crate::cstr_from_nul(b"/tmp/nr/.old\0") }))
-        .map_err(|errno| TestConfineError::Mount { which: "pivot_root", errno })?;
-    chdir(Path::new(const { crate::cstr_from_nul(b"/\0") })).map_err(|errno| TestConfineError::Mount { which: "chdir /", errno })?;
+    pivot_root(
+        Path::new(const { crate::cstr_from_nul(b"/tmp/nr\0") }),
+        Path::new(const { crate::cstr_from_nul(b"/tmp/nr/.old\0") }),
+    )
+    .map_err(|errno| TestConfineError::Mount { which: "pivot_root", errno })?;
+    chdir(Path::new(const { crate::cstr_from_nul(b"/\0") }))
+        .map_err(|errno| TestConfineError::Mount { which: "chdir /", errno })?;
     umount2(Path::new(const { crate::cstr_from_nul(b"/.old\0") }), UnmountFlags::DETACH)
         .map_err(|errno| TestConfineError::Mount { which: "umount2 /.old", errno })?;
     // The old root is detached above; its mount point must not stay behind in the sandbox's `/`.
@@ -938,8 +962,14 @@ pub fn enter_test_sandbox(
     // 3. Isolate mount namespace: `/` recursively read-only, host `/run` & temp dirs masked with
     //    empty read-only tmpfs, `keep_ro` preserved read-only, optional `bins_dir` mounted RO at
     //    `/target/debug/bin`, and `temp` (`$TMPDIR`) mounted RW at `temp_mount`.
-    mount(None, Path::new(const { crate::cstr_from_nul(b"/\0") }), None, MountFlags::RECURSIVE.with(MountFlags::PRIVATE), None)
-        .map_err(|errno| TestConfineError::Mount { which: "MS_PRIVATE /", errno })?;
+    mount(
+        None,
+        Path::new(const { crate::cstr_from_nul(b"/\0") }),
+        None,
+        MountFlags::RECURSIVE.with(MountFlags::PRIVATE),
+        None,
+    )
+    .map_err(|errno| TestConfineError::Mount { which: "MS_PRIVATE /", errno })?;
     let temp_tree = open_tree_clone("open_tree temp", temp)?;
     let bins_tree = match bins_dir {
         Some(path) => Some(open_tree_clone("open_tree bins_dir", path)?),
@@ -973,7 +1003,13 @@ pub fn enter_test_sandbox(
     let tmpfs_flags = MountFlags::NO_SUID.with(MountFlags::NO_DEV);
     let mut i = 0usize;
     while let (Some(&(dir, _)), Some(mounted)) = (MASKED_DIRS.get(i), masked_mounted.get_mut(i)) {
-        match mount(tmpfs, Path::new(dir), tmpfs, tmpfs_flags, Some(const { crate::cstr_from_nul(b"size=16m,mode=0755\0") })) {
+        match mount(
+            tmpfs,
+            Path::new(dir),
+            tmpfs,
+            tmpfs_flags,
+            Some(const { crate::cstr_from_nul(b"size=16m,mode=0755\0") }),
+        ) {
             Ok(()) => *mounted = true,
             Err(Errno::NoEnt) | Err(Errno::NotDir) => {}
             Err(errno) => return Err(TestConfineError::Mount { which: "mount tmpfs mask", errno }),
@@ -1034,22 +1070,19 @@ pub fn enter_test_sandbox(
     let path_flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
     let dir_flags = path_flags.with(OpenFlags::DIRECTORY);
 
-    let add_path = |which: &'static str, path: &CStr, flags: OpenFlags, access: AccessFs| -> Result<(), TestConfineError> {
-        let fd = openat(CWD, Path::new(path), flags, 0).map_err(|errno| TestConfineError::OpenPath { which, errno })?;
-        let rule = PathBeneath { allowed_access: access.bits(), parent_fd: fd.fd().raw() };
-        landlock_add_rule_path(ruleset.fd(), &rule).map_err(|errno| TestConfineError::AddRule { which, errno })
-    };
+    let add_path =
+        |which: &'static str, path: &CStr, flags: OpenFlags, access: AccessFs| -> Result<(), TestConfineError> {
+            let fd =
+                openat(CWD, Path::new(path), flags, 0).map_err(|errno| TestConfineError::OpenPath { which, errno })?;
+            let rule = PathBeneath { allowed_access: access.bits(), parent_fd: fd.fd().raw() };
+            landlock_add_rule_path(ruleset.fd(), &rule).map_err(|errno| TestConfineError::AddRule { which, errno })
+        };
 
     let read_exec = AccessFs::READ_FILE.with(AccessFs::READ_DIR).with(AccessFs::EXECUTE);
     add_path("/", const { crate::cstr_from_nul(b"/\0") }, dir_flags, read_exec)?;
-    let temp_access = AccessFs::from_bits(
-        base_fs.bits() & !(AccessFs::MAKE_CHAR.with(AccessFs::MAKE_BLOCK).bits()),
-    );
+    let temp_access = AccessFs::from_bits(base_fs.bits() & !(AccessFs::MAKE_CHAR.with(AccessFs::MAKE_BLOCK).bits()));
     add_path("temp", temp_mount, dir_flags, temp_access)?;
-    let null_access = AccessFs::READ_FILE
-        .with(AccessFs::WRITE_FILE)
-        .with(AccessFs::TRUNCATE)
-        .with(AccessFs::IOCTL_DEV);
+    let null_access = AccessFs::READ_FILE.with(AccessFs::WRITE_FILE).with(AccessFs::TRUNCATE).with(AccessFs::IOCTL_DEV);
     add_path("/dev/null", const { crate::cstr_from_nul(b"/dev/null\0") }, path_flags, null_access)?;
 
     // 5. Drop all capabilities in the new user namespace before installing no_new_privs/seccomp.
@@ -1067,8 +1100,7 @@ pub fn enter_test_sandbox(
 #[cfg(test)]
 mod tests {
     use super::{
-        CURRENT_SECCOMP_ARCH, Filter, MOST_FILTER, RET_ALLOW, SockFilter, build,
-        build_domain_filter, build_test,
+        CURRENT_SECCOMP_ARCH, Filter, MOST_FILTER, RET_ALLOW, SockFilter, build, build_domain_filter, build_test,
     };
     use crate::effects::{DomainMask, compile_seccomp_bpf};
 
@@ -1093,7 +1125,10 @@ mod tests {
         assert_eq!((last.code, last.k), (0x06, RET_ALLOW));
         for (at, instruction) in filter.iter().enumerate() {
             if instruction.code & 0x07 == 0x05 {
-                assert!(at + 1 + usize::from(instruction.jt.max(instruction.jf)) < filter.len(), "jump at {at} leaves the filter");
+                assert!(
+                    at + 1 + usize::from(instruction.jt.max(instruction.jf)) < filter.len(),
+                    "jump at {at} leaves the filter"
+                );
             }
         }
     }

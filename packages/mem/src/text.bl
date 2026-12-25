@@ -32,9 +32,9 @@ mod unix;
 #[cfg(unix)]
 pub use unix::{OsString, PathBuf};
 
+pub use blaze_own::text::{FromUtf8Error, String};
 #[doc(hidden)]
 pub use blaze_own::text::{format, format_into};
-pub use blaze_own::text::{FromUtf8Error, String};
 
 #[cfg(test)]
 mod tests {

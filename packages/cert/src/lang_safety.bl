@@ -15,22 +15,17 @@ use blaze_own::cap::{String, Vec};
 
 use crate::guarded::{Guarded, format_scratch, guard};
 
-use crate::report::{
-    and_all, expect_step_violation, failed_report, format_counterexample, or_all, prove_invariant,
-};
+use crate::report::{and_all, expect_step_violation, failed_report, format_counterexample, or_all, prove_invariant};
 
-use crate::bv_lrat::{
-    BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv,
-};
+use crate::bv_lrat::{BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv};
 use crate::cic_prelude::{
-    Prelude, check_def as cic_check_def, fresh as cic_fresh, lam as cic_lam,
-    lams as cic_lams, pi as cic_pi, pis as cic_pis,
+    Prelude, check_def as cic_check_def, fresh as cic_fresh, lam as cic_lam, lams as cic_lams, pi as cic_pi,
+    pis as cic_pis,
 };
 use crate::coind_cegis::TransitionSystem;
 use crate::lean_kernel::{Decl, ExprId, KernelEnv, KernelError, NameId, RecRule};
 use crate::pcc::{
-    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, seal_cic_export, serialize_envelope,
-    verify_pcc_envelope,
+    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, seal_cic_export, serialize_envelope, verify_pcc_envelope,
 };
 
 // =================================================================================================
@@ -109,11 +104,7 @@ pub struct BorrowRegionMachine {
 
 impl TransitionSystem for BorrowRegionMachine {
     fn name(&self) -> &str {
-        if self.allow_shared_while_mut {
-            "planted::mut_aliasing_hole"
-        } else {
-            "lang_safety::memory_and_borrow_safety"
-        }
+        if self.allow_shared_while_mut { "planted::mut_aliasing_hole" } else { "lang_safety::memory_and_borrow_safety" }
     }
 
     fn state_widths(&self) -> &[(&str, u8)] {
@@ -182,28 +173,10 @@ impl TransitionSystem for BorrowRegionMachine {
         let region_valid = b.cmp(BvCmp::Uge, max_ref_region, slot_region);
         let frame_safe = b.pred_implies(any_borrow, region_valid);
 
-        and_all(
-            b,
-            &[
-                valid_state,
-                no_ub,
-                mut_bool,
-                xor_mutability,
-                shared_iff,
-                mut_iff,
-                freed_no_borrows,
-                frame_safe,
-            ],
-        )
+        and_all(b, &[valid_state, no_ub, mut_bool, xor_mutability, shared_iff, mut_iff, freed_no_borrows, frame_safe])
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[slot_state, shared_count, mut_active, slot_region, max_ref_region, ub_flag] = state else {
             return b.invalid_pred();
         };
@@ -212,7 +185,8 @@ impl TransitionSystem for BorrowRegionMachine {
             return b.invalid_pred();
         };
 
-        let &[n_slot_state, n_shared_count, n_mut_active, n_slot_region, n_max_ref_region, n_ub_flag] = next_state else {
+        let &[n_slot_state, n_shared_count, n_mut_active, n_slot_region, n_max_ref_region, n_ub_flag] = next_state
+        else {
             return b.invalid_pred();
         };
 
@@ -371,15 +345,19 @@ pub fn prove_memory_and_borrow_safety<'a>() -> LangPropertyReport<'a> using allo
     prove_invariant(
         &machine,
         LangPropertyKind::MemoryAndBorrowSafety,
-        |init, step, _| format_scratch(
-            alloc,
-            format_args!(
-                "coinductively proved XOR mutability, zero UAF/double-free, and frame-region non-dangling (init {} LRAT steps, step {} LRAT steps)",
-                init, step
-            ),
-        ),
+        |init, step, _| {
+            format_scratch(
+                alloc,
+                format_args!(
+                    "coinductively proved XOR mutability, zero UAF/double-free, and frame-region non-dangling (init {} LRAT steps, step {} LRAT steps)",
+                    init, step
+                ),
+            )
+        },
         |phase, ce| format_scratch(alloc, format_args!("{phase} violated borrow invariant: {}", ce)),
-        |phase, conflicts| format_scratch(alloc, format_args!("coind budget exceeded in `{phase}` after {conflicts} conflicts")),
+        |phase, conflicts| {
+            format_scratch(alloc, format_args!("coind budget exceeded in `{phase}` after {conflicts} conflicts"))
+        },
     )
 }
 
@@ -408,12 +386,8 @@ const LIN_OP_MOVE: u64 = 1;
 const LIN_OP_CONSUME: u64 = 2;
 const LIN_OP_SCOPE_EXIT: u64 = 3;
 
-const LINEAR_STATE_WIDTHS: [(&str, u8); 4] = [
-    ("state", 8),
-    ("consume_count", 8),
-    ("leaked", 8),
-    ("double_consumed", 8),
-];
+const LINEAR_STATE_WIDTHS: [(&str, u8); 4] =
+    [("state", 8), ("consume_count", 8), ("leaked", 8), ("double_consumed", 8)];
 const LINEAR_EVENT_WIDTHS: [(&str, u8); 1] = [("op", 8)];
 
 /// `#[blaze::linear]` protocol transition system guaranteeing zero leaks and exact-once
@@ -476,13 +450,7 @@ impl TransitionSystem for LinearResourceMachine {
         and_all(b, &[valid_st, no_leak, no_dbl, consumed_iff_one, unconsumed_imp_zero])
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[st, count, leaked, dbl] = state else {
             return b.invalid_pred();
         };
@@ -563,15 +531,19 @@ pub fn prove_linear_resource_safety<'a>() -> LangPropertyReport<'a> using alloc:
     prove_invariant(
         &machine,
         LangPropertyKind::LinearResourceSafety,
-        |init, step, _| format_scratch(
-            alloc,
-            format_args!(
-                "coinductively proved #[blaze::linear] zero-leak and exact-once consumption (init {} LRAT steps, step {} LRAT steps)",
-                init, step
-            ),
-        ),
+        |init, step, _| {
+            format_scratch(
+                alloc,
+                format_args!(
+                    "coinductively proved #[blaze::linear] zero-leak and exact-once consumption (init {} LRAT steps, step {} LRAT steps)",
+                    init, step
+                ),
+            )
+        },
         |phase, ce| format_scratch(alloc, format_args!("{phase} violated linear invariant: {}", ce)),
-        |phase, conflicts| format_scratch(alloc, format_args!("coind budget exceeded in `{phase}` after {conflicts} conflicts")),
+        |phase, conflicts| {
+            format_scratch(alloc, format_args!("coind budget exceeded in `{phase}` after {conflicts} conflicts"))
+        },
     )
 }
 
@@ -722,12 +694,9 @@ pub fn prove_effect_and_capability_soundness<'a>() -> LangPropertyReport<'a> usi
             format_scratch(alloc, format_args!("effect lattice proof exceeded budget ({conflicts} conflicts)")),
             None,
         ),
-        BvVerdict::Refused { reason } => failed_report(
-            name,
-            LangPropertyKind::EffectAndCapabilitySoundness,
-            reason,
-            None,
-        ),
+        BvVerdict::Refused { reason } => {
+            failed_report(name, LangPropertyKind::EffectAndCapabilitySoundness, reason, None)
+        }
     }
 }
 
@@ -745,9 +714,7 @@ struct CoreBlazeCicHandles {
 /// operational semantics (`step`, `isVal`, `canStep`), and constructive zero-axiom proofs of
 /// Wright-Felleisen Type Preservation (`CoreBlaze.preservation`), Progress (`CoreBlaze.progress`),
 /// and combined Type Soundness (`CoreBlaze.type_soundness`).
-fn build_core_blaze_cic_env<'a>(
-    alloc: Alloc<'a>,
-) -> Result<(KernelEnv<'a>, CoreBlazeCicHandles), KernelError> {
+fn build_core_blaze_cic_env<'a>(alloc: Alloc<'a>) -> Result<(KernelEnv<'a>, CoreBlazeCicHandles), KernelError> {
     let mut env = KernelEnv::new_in(alloc);
     let p = Prelude::install(&mut env)?;
 
@@ -796,8 +763,7 @@ fn build_core_blaze_cic_env<'a>(
         let eq_fx = p.mk_eq(&mut env, one_lvl, bool_c, bf_c, x.expr);
         let hx = cic_fresh(&mut env, eq_fx);
         let eq_motive = cic_lams(&mut env, &[x, hx], disc_x)?;
-        let body =
-            env.mk_apps(eq_rec_01, &[bool_c, bf_c, eq_motive, true_intro_c, bt_c, h_var.expr]);
+        let body = env.mk_apps(eq_rec_01, &[bool_c, bf_c, eq_motive, true_intro_c, bt_c, h_var.expr]);
         let val = cic_lams(&mut env, &[p_var, h_var], body)?;
         cic_check_def(&mut env, false_ne_true_name, &[], ty, val, true)?;
     }
@@ -1026,22 +992,17 @@ fn build_core_blaze_cic_env<'a>(
         let r_vb = cic_lams(&mut env, &[m, f0, f1, f2, f3, f4, rb_arg], rb_body)?;
 
         let ri_arg = cic_fresh(&mut env, expr_c);
-        let ri_ih =
-            env.mk_apps(expr_rec_u, &[m.expr, f0.expr, f1.expr, f2.expr, f3.expr, f4.expr, ri_arg.expr]);
+        let ri_ih = env.mk_apps(expr_rec_u, &[m.expr, f0.expr, f1.expr, f2.expr, f3.expr, f4.expr, ri_arg.expr]);
         let ri_body = env.mk_apps(f2.expr, &[ri_arg.expr, ri_ih]);
         let r_inc = cic_lams(&mut env, &[m, f0, f1, f2, f3, f4, ri_arg], ri_body)?;
 
         let rz_arg = cic_fresh(&mut env, expr_c);
-        let rz_ih =
-            env.mk_apps(expr_rec_u, &[m.expr, f0.expr, f1.expr, f2.expr, f3.expr, f4.expr, rz_arg.expr]);
+        let rz_ih = env.mk_apps(expr_rec_u, &[m.expr, f0.expr, f1.expr, f2.expr, f3.expr, f4.expr, rz_arg.expr]);
         let rz_body = env.mk_apps(f3.expr, &[rz_arg.expr, rz_ih]);
         let r_iz = cic_lams(&mut env, &[m, f0, f1, f2, f3, f4, rz_arg], rz_body)?;
 
         let rnb_arg = cic_fresh(&mut env, expr_c);
-        let rnb_ih = env.mk_apps(
-            expr_rec_u,
-            &[m.expr, f0.expr, f1.expr, f2.expr, f3.expr, f4.expr, rnb_arg.expr],
-        );
+        let rnb_ih = env.mk_apps(expr_rec_u, &[m.expr, f0.expr, f1.expr, f2.expr, f3.expr, f4.expr, rnb_arg.expr]);
         let rnb_body = env.mk_apps(f4.expr, &[rnb_arg.expr, rnb_ih]);
         let r_nb = cic_lams(&mut env, &[m, f0, f1, f2, f3, f4, rnb_arg], rnb_body)?;
 
@@ -1103,8 +1064,7 @@ fn build_core_blaze_cic_env<'a>(
         let f4 = cic_lams(&mut env, &[e4, ih4], bf_c)?;
 
         let e = cic_fresh(&mut env, expr_c);
-        let body =
-            env.mk_apps(expr_rec_1, &[const_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
+        let body = env.mk_apps(expr_rec_1, &[const_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lam(&mut env, e, body)?;
         cic_check_def(&mut env, is_val_name, &[], expr_to_bool, val, false)?;
     }
@@ -1152,10 +1112,7 @@ fn build_core_blaze_cic_env<'a>(
         let f4 = cic_lams(&mut env, &[e4, ih4, t4], and4)?;
 
         let e = cic_fresh(&mut env, expr_c);
-        let body = env.mk_apps(
-            expr_rec_1,
-            &[const_ty_to_bool_over_expr, f0, f1, f2, f3, f4, e.expr],
-        );
+        let body = env.mk_apps(expr_rec_1, &[const_ty_to_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lam(&mut env, e, body)?;
         cic_check_def(&mut env, has_type_name, &[], has_type_ty, val, false)?;
     }
@@ -1189,8 +1146,7 @@ fn build_core_blaze_cic_env<'a>(
         let ih4 = cic_fresh(&mut env, expr_c);
         let f4 = cic_lams(&mut env, &[x4, ih4], cong)?;
 
-        let body =
-            env.mk_apps(expr_rec_1, &[const_expr_over_expr, f0, f1, f2, f3, f4, e.expr]);
+        let body = env.mk_apps(expr_rec_1, &[const_expr_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lams(&mut env, &[e, step_e], body)?;
         cic_check_def(&mut env, step_inc_name, &[], expr2_to_expr, val, false)?;
     }
@@ -1219,8 +1175,7 @@ fn build_core_blaze_cic_env<'a>(
         let ih4 = cic_fresh(&mut env, expr_c);
         let f4 = cic_lams(&mut env, &[x4, ih4], cong)?;
 
-        let body =
-            env.mk_apps(expr_rec_1, &[const_expr_over_expr, f0, f1, f2, f3, f4, e.expr]);
+        let body = env.mk_apps(expr_rec_1, &[const_expr_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lams(&mut env, &[e, step_e], body)?;
         cic_check_def(&mut env, step_is_zero_name, &[], expr2_to_expr, val, false)?;
     }
@@ -1250,8 +1205,7 @@ fn build_core_blaze_cic_env<'a>(
         let ih4 = cic_fresh(&mut env, expr_c);
         let f4 = cic_lams(&mut env, &[x4, ih4], cong)?;
 
-        let body =
-            env.mk_apps(expr_rec_1, &[const_expr_over_expr, f0, f1, f2, f3, f4, e.expr]);
+        let body = env.mk_apps(expr_rec_1, &[const_expr_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lams(&mut env, &[e, step_e], body)?;
         cic_check_def(&mut env, step_not_b_name, &[], expr2_to_expr, val, false)?;
     }
@@ -1283,8 +1237,7 @@ fn build_core_blaze_cic_env<'a>(
         let f4 = cic_lams(&mut env, &[x4, ih4], s4)?;
 
         let e = cic_fresh(&mut env, expr_c);
-        let body =
-            env.mk_apps(expr_rec_1, &[const_expr_over_expr, f0, f1, f2, f3, f4, e.expr]);
+        let body = env.mk_apps(expr_rec_1, &[const_expr_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lam(&mut env, e, body)?;
         cic_check_def(&mut env, step_name, &[], expr_to_expr, val, false)?;
     }
@@ -1318,8 +1271,7 @@ fn build_core_blaze_cic_env<'a>(
         let ih4 = cic_fresh(&mut env, bool_c);
         let f4 = cic_lams(&mut env, &[x4, ih4], ih_step.expr)?;
 
-        let body =
-            env.mk_apps(expr_rec_1, &[const_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
+        let body = env.mk_apps(expr_rec_1, &[const_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lams(&mut env, &[e, ih_step], body)?;
         cic_check_def(&mut env, can_step_nat_arg_name, &[], expr_bool_to_bool, val, false)?;
     }
@@ -1344,8 +1296,7 @@ fn build_core_blaze_cic_env<'a>(
         let ih4 = cic_fresh(&mut env, bool_c);
         let f4 = cic_lams(&mut env, &[x4, ih4], ih_step.expr)?;
 
-        let body =
-            env.mk_apps(expr_rec_1, &[const_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
+        let body = env.mk_apps(expr_rec_1, &[const_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lams(&mut env, &[e, ih_step], body)?;
         cic_check_def(&mut env, can_step_bool_arg_name, &[], expr_bool_to_bool, val, false)?;
     }
@@ -1374,8 +1325,7 @@ fn build_core_blaze_cic_env<'a>(
         let f4 = cic_lams(&mut env, &[x4, ih4], cs4)?;
 
         let e = cic_fresh(&mut env, expr_c);
-        let body =
-            env.mk_apps(expr_rec_1, &[const_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
+        let body = env.mk_apps(expr_rec_1, &[const_bool_over_expr, f0, f1, f2, f3, f4, e.expr]);
         let val = cic_lam(&mut env, e, body)?;
         cic_check_def(&mut env, can_step_name, &[], expr_to_bool, val, false)?;
     }
@@ -1398,21 +1348,22 @@ fn build_core_blaze_cic_env<'a>(
      -> Result<NameId, KernelError> {
         let lemma_name = env.intern_name(lemma_name_str);
 
-        let mk_motive_body = |env: &mut KernelEnv<'a>, u_expr: ExprId| -> Result<(ExprId, ExprId, ExprId, ExprId), KernelError> {
-            let ht_u = env.mk_apps(has_type_c, &[u_expr, arg_ty_c]);
-            let su = env.mk_app(step_c, u_expr);
-            let ht_su = env.mk_apps(has_type_c, &[su, arg_ty_c]);
-            let sop = env.mk_apps(step_op_c, &[u_expr, su]);
-            let ht_sop = env.mk_apps(has_type_c, &[sop, res_ty_c]);
+        let mk_motive_body =
+            |env: &mut KernelEnv<'a>, u_expr: ExprId| -> Result<(ExprId, ExprId, ExprId, ExprId), KernelError> {
+                let ht_u = env.mk_apps(has_type_c, &[u_expr, arg_ty_c]);
+                let su = env.mk_app(step_c, u_expr);
+                let ht_su = env.mk_apps(has_type_c, &[su, arg_ty_c]);
+                let sop = env.mk_apps(step_op_c, &[u_expr, su]);
+                let ht_sop = env.mk_apps(has_type_c, &[sop, res_ty_c]);
 
-            let eq_ht_u = p.mk_eq(env, one_lvl, bool_c, ht_u, bt_c);
-            let eq_ht_su = p.mk_eq(env, one_lvl, bool_c, ht_su, bt_c);
-            let ih_ty = env.mk_arrow(eq_ht_u, eq_ht_su)?;
-            let eq_goal = p.mk_eq(env, one_lvl, bool_c, ht_sop, bt_c);
-            let inner = env.mk_arrow(eq_ht_u, eq_goal)?;
-            let full = env.mk_arrow(ih_ty, inner)?;
-            Ok((ih_ty, eq_ht_u, eq_goal, full))
-        };
+                let eq_ht_u = p.mk_eq(env, one_lvl, bool_c, ht_u, bt_c);
+                let eq_ht_su = p.mk_eq(env, one_lvl, bool_c, ht_su, bt_c);
+                let ih_ty = env.mk_arrow(eq_ht_u, eq_ht_su)?;
+                let eq_goal = p.mk_eq(env, one_lvl, bool_c, ht_sop, bt_c);
+                let inner = env.mk_arrow(eq_ht_u, eq_goal)?;
+                let full = env.mk_arrow(ih_ty, inner)?;
+                Ok((ih_ty, eq_ht_u, eq_goal, full))
+            };
 
         let u = cic_fresh(env, expr_c);
         let (_, _, _, m_body) = mk_motive_body(env, u.expr)?;
@@ -1425,11 +1376,7 @@ fn build_core_blaze_cic_env<'a>(
         let (ih0_ty, hu0_ty, goal0, _) = mk_motive_body(env, vn)?;
         let ih0 = cic_fresh(env, ih0_ty);
         let hu0 = cic_fresh(env, hu0_ty);
-        let body0 = if redex_is_nat {
-            refl_true
-        } else {
-            env.mk_apps(fnt_c, &[goal0, hu0.expr])
-        };
+        let body0 = if redex_is_nat { refl_true } else { env.mk_apps(fnt_c, &[goal0, hu0.expr]) };
         let f0 = cic_lams(env, &[n, ih0, hu0], body0)?;
 
         // Case valBool b
@@ -1438,11 +1385,7 @@ fn build_core_blaze_cic_env<'a>(
         let (ih1_ty, hu1_ty, goal1, _) = mk_motive_body(env, vb)?;
         let ih1 = cic_fresh(env, ih1_ty);
         let hu1 = cic_fresh(env, hu1_ty);
-        let body1 = if redex_is_nat {
-            env.mk_apps(fnt_c, &[goal1, hu1.expr])
-        } else {
-            refl_true
-        };
+        let body1 = if redex_is_nat { env.mk_apps(fnt_c, &[goal1, hu1.expr]) } else { refl_true };
         let f1 = cic_lams(env, &[b, ih1, hu1], body1)?;
 
         // Case inc x
@@ -1485,30 +1428,11 @@ fn build_core_blaze_cic_env<'a>(
         Ok(lemma_name)
     };
 
-    let pres_inc_arg = build_pres_arg_lemma(
-        &mut env,
-        "CoreBlaze.pres_inc_arg",
-        ty_nat_c,
-        ty_nat_c,
-        step_inc_c,
-        true,
-    )?;
-    let pres_iszero_arg = build_pres_arg_lemma(
-        &mut env,
-        "CoreBlaze.pres_iszero_arg",
-        ty_nat_c,
-        ty_bool_c,
-        step_is_zero_c,
-        true,
-    )?;
-    let pres_notb_arg = build_pres_arg_lemma(
-        &mut env,
-        "CoreBlaze.pres_notb_arg",
-        ty_bool_c,
-        ty_bool_c,
-        step_not_b_c,
-        false,
-    )?;
+    let pres_inc_arg = build_pres_arg_lemma(&mut env, "CoreBlaze.pres_inc_arg", ty_nat_c, ty_nat_c, step_inc_c, true)?;
+    let pres_iszero_arg =
+        build_pres_arg_lemma(&mut env, "CoreBlaze.pres_iszero_arg", ty_nat_c, ty_bool_c, step_is_zero_c, true)?;
+    let pres_notb_arg =
+        build_pres_arg_lemma(&mut env, "CoreBlaze.pres_notb_arg", ty_bool_c, ty_bool_c, step_not_b_c, false)?;
 
     let pres_inc_arg_c = env.mk_const(pres_inc_arg, &[]);
     let pres_iszero_arg_c = env.mk_const(pres_iszero_arg, &[]);
@@ -1687,21 +1611,22 @@ fn build_core_blaze_cic_env<'a>(
      -> Result<NameId, KernelError> {
         let lemma_name = env.intern_name(lemma_name_str);
 
-        let mk_motive_body = |env: &mut KernelEnv<'a>, u_expr: ExprId| -> Result<(ExprId, ExprId, ExprId, ExprId), KernelError> {
-            let ht_u = env.mk_apps(has_type_c, &[u_expr, arg_ty_c]);
-            let iv_u = env.mk_app(is_val_c, u_expr);
-            let cs_u = env.mk_app(can_step_c, u_expr);
-            let or_u = env.mk_apps(bor_c, &[iv_u, cs_u]);
-            let csa_u = env.mk_apps(can_step_arg_c, &[u_expr, cs_u]);
+        let mk_motive_body =
+            |env: &mut KernelEnv<'a>, u_expr: ExprId| -> Result<(ExprId, ExprId, ExprId, ExprId), KernelError> {
+                let ht_u = env.mk_apps(has_type_c, &[u_expr, arg_ty_c]);
+                let iv_u = env.mk_app(is_val_c, u_expr);
+                let cs_u = env.mk_app(can_step_c, u_expr);
+                let or_u = env.mk_apps(bor_c, &[iv_u, cs_u]);
+                let csa_u = env.mk_apps(can_step_arg_c, &[u_expr, cs_u]);
 
-            let eq_ht_u = p.mk_eq(env, one_lvl, bool_c, ht_u, bt_c);
-            let eq_prog_u = p.mk_eq(env, one_lvl, bool_c, or_u, bt_c);
-            let ih_ty = env.mk_arrow(eq_ht_u, eq_prog_u)?;
-            let eq_goal = p.mk_eq(env, one_lvl, bool_c, csa_u, bt_c);
-            let inner = env.mk_arrow(eq_ht_u, eq_goal)?;
-            let full = env.mk_arrow(ih_ty, inner)?;
-            Ok((ih_ty, eq_ht_u, eq_goal, full))
-        };
+                let eq_ht_u = p.mk_eq(env, one_lvl, bool_c, ht_u, bt_c);
+                let eq_prog_u = p.mk_eq(env, one_lvl, bool_c, or_u, bt_c);
+                let ih_ty = env.mk_arrow(eq_ht_u, eq_prog_u)?;
+                let eq_goal = p.mk_eq(env, one_lvl, bool_c, csa_u, bt_c);
+                let inner = env.mk_arrow(eq_ht_u, eq_goal)?;
+                let full = env.mk_arrow(ih_ty, inner)?;
+                Ok((ih_ty, eq_ht_u, eq_goal, full))
+            };
 
         let u = cic_fresh(env, expr_c);
         let (_, _, _, m_body) = mk_motive_body(env, u.expr)?;
@@ -1714,11 +1639,7 @@ fn build_core_blaze_cic_env<'a>(
         let (ih0_ty, hu0_ty, goal0, _) = mk_motive_body(env, vn)?;
         let ih0 = cic_fresh(env, ih0_ty);
         let hu0 = cic_fresh(env, hu0_ty);
-        let body0 = if redex_is_nat {
-            refl_true
-        } else {
-            env.mk_apps(fnt_c, &[goal0, hu0.expr])
-        };
+        let body0 = if redex_is_nat { refl_true } else { env.mk_apps(fnt_c, &[goal0, hu0.expr]) };
         let f0 = cic_lams(env, &[n, ih0, hu0], body0)?;
 
         // Case valBool b
@@ -1727,11 +1648,7 @@ fn build_core_blaze_cic_env<'a>(
         let (ih1_ty, hu1_ty, goal1, _) = mk_motive_body(env, vb)?;
         let ih1 = cic_fresh(env, ih1_ty);
         let hu1 = cic_fresh(env, hu1_ty);
-        let body1 = if redex_is_nat {
-            env.mk_apps(fnt_c, &[goal1, hu1.expr])
-        } else {
-            refl_true
-        };
+        let body1 = if redex_is_nat { env.mk_apps(fnt_c, &[goal1, hu1.expr]) } else { refl_true };
         let f1 = cic_lams(env, &[b, ih1, hu1], body1)?;
 
         // Case inc x
@@ -1774,20 +1691,9 @@ fn build_core_blaze_cic_env<'a>(
         Ok(lemma_name)
     };
 
-    let prog_nat_arg = build_prog_arg_lemma(
-        &mut env,
-        "CoreBlaze.progress_nat_arg",
-        ty_nat_c,
-        can_step_nat_c,
-        true,
-    )?;
-    let prog_bool_arg = build_prog_arg_lemma(
-        &mut env,
-        "CoreBlaze.progress_bool_arg",
-        ty_bool_c,
-        can_step_bool_c,
-        false,
-    )?;
+    let prog_nat_arg = build_prog_arg_lemma(&mut env, "CoreBlaze.progress_nat_arg", ty_nat_c, can_step_nat_c, true)?;
+    let prog_bool_arg =
+        build_prog_arg_lemma(&mut env, "CoreBlaze.progress_bool_arg", ty_bool_c, can_step_bool_c, false)?;
 
     let prog_nat_arg_c = env.mk_const(prog_nat_arg, &[]);
     let prog_bool_arg_c = env.mk_const(prog_bool_arg, &[]);
@@ -2190,12 +2096,9 @@ pub fn prove_constant_time_non_interference<'a>() -> LangPropertyReport<'a> usin
             format_scratch(alloc, format_args!("constant-time proof exceeded budget ({conflicts} conflicts)")),
             None,
         ),
-        BvVerdict::Refused { reason } => failed_report(
-            name,
-            LangPropertyKind::ConstantTimeNonInterference,
-            reason,
-            None,
-        ),
+        BvVerdict::Refused { reason } => {
+            failed_report(name, LangPropertyKind::ConstantTimeNonInterference, reason, None)
+        }
     }
 }
 
@@ -2217,10 +2120,7 @@ pub fn verify_planted_secret_timing_control<'a>() -> LangPropertyReport<'a> usin
             let ce_str = format_counterexample(&ce);
             let summary = format_scratch(
                 alloc,
-                format_args!(
-                    "planted secret-dependent branch timing leak refuted via 2-safety ({})",
-                    ce_str.as_str()
-                ),
+                format_args!("planted secret-dependent branch timing leak refuted via 2-safety ({})", ce_str.as_str()),
             );
             LangPropertyReport {
                 name: Guarded::from_str(name),
@@ -2289,7 +2189,10 @@ pub fn prove_incremental_key_soundness<'a>() -> LangPropertyReport<'a> using all
             return failed_report(
                 name,
                 LangPropertyKind::IncrementalKeySoundness,
-                format_scratch(alloc, format_args!("complete incremental key determinism refuted: {}", ce_str.as_str())),
+                format_scratch(
+                    alloc,
+                    format_args!("complete incremental key determinism refuted: {}", ce_str.as_str()),
+                ),
                 Some(ce_str),
             );
         }
@@ -2302,12 +2205,7 @@ pub fn prove_incremental_key_soundness<'a>() -> LangPropertyReport<'a> using all
             );
         }
         BvVerdict::Refused { reason } => {
-            return failed_report(
-                name,
-                LangPropertyKind::IncrementalKeySoundness,
-                reason,
-                None,
-            );
+            return failed_report(name, LangPropertyKind::IncrementalKeySoundness, reason, None);
         }
     };
 
@@ -2411,9 +2309,7 @@ pub fn verify_language_safety_suite<'a>() -> Guarded<'a, Vec<LangPropertyReport<
 mod tests {
     use blaze_own::Alloc;
 
-    use crate::lang_safety::{
-        LangPropertyKind, build_core_blaze_cic_env, verify_language_safety_suite,
-    };
+    use crate::lang_safety::{LangPropertyKind, build_core_blaze_cic_env, verify_language_safety_suite};
     use crate::lean_kernel::KernelEnv;
     use crate::pcc::{EffectManifest, verify_pcc_wire};
 
@@ -2452,10 +2348,8 @@ mod tests {
                     "positive metatheorem `{}` must mint a VerifiedArtifact",
                     report.name.as_str()
                 );
-                let wire = report
-                    .pcc_wire
-                    .as_ref()
-                    .expect("positive metatheorem must carry a BLAZE-PCC-V1 wire envelope");
+                let wire =
+                    report.pcc_wire.as_ref().expect("positive metatheorem must carry a BLAZE-PCC-V1 wire envelope");
                 let rechecked = verify_pcc_wire(wire.as_str(), &manifest, alloc)
                     .expect("BLAZE-PCC-V1 wire envelope must pass fresh zero-trust audit");
                 assert_eq!(rechecked.item(), report.name.as_str());
@@ -2469,33 +2363,25 @@ mod tests {
     #[test]
     fn core_blaze_cic_type_soundness_zero_axioms() {
         let alloc = test_alloc();
-        let (mut env, handles) =
-            build_core_blaze_cic_env(alloc).expect("Core-Blaze CIC environment must type-check");
+        let (mut env, handles) = build_core_blaze_cic_env(alloc).expect("Core-Blaze CIC environment must type-check");
 
         // Verify preservation, progress, and combined soundness with literally ZERO axioms (`&[]`).
-        let v_pres = env
-            .verify_theorem(handles.preservation, &[])
-            .expect("CoreBlaze.preservation must check with 0 axioms");
+        let v_pres =
+            env.verify_theorem(handles.preservation, &[]).expect("CoreBlaze.preservation must check with 0 axioms");
         assert!(v_pres.used_axioms.is_empty());
 
-        let v_prog = env
-            .verify_theorem(handles.progress, &[])
-            .expect("CoreBlaze.progress must check with 0 axioms");
+        let v_prog = env.verify_theorem(handles.progress, &[]).expect("CoreBlaze.progress must check with 0 axioms");
         assert!(v_prog.used_axioms.is_empty());
 
-        let v_sound = env
-            .verify_theorem(handles.type_soundness, &[])
-            .expect("CoreBlaze.type_soundness must check with 0 axioms");
+        let v_sound =
+            env.verify_theorem(handles.type_soundness, &[]).expect("CoreBlaze.type_soundness must check with 0 axioms");
         assert!(v_sound.used_axioms.is_empty());
 
         // Round-trip the self-contained `.export` certificate into a fresh zero-trust KernelEnv.
-        let export = env
-            .export_theorem_cert(handles.type_soundness)
-            .expect("export_theorem_cert must succeed");
+        let export = env.export_theorem_cert(handles.type_soundness).expect("export_theorem_cert must succeed");
         let mut fresh_env = KernelEnv::new_in(alloc);
-        let summary = fresh_env
-            .load_export(export.as_str())
-            .expect("fresh KernelEnv must accept CoreBlaze .export certificate");
+        let summary =
+            fresh_env.load_export(export.as_str()).expect("fresh KernelEnv must accept CoreBlaze .export certificate");
         assert!(summary.decls > 0);
 
         let pres_id = fresh_env

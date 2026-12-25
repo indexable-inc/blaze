@@ -15,8 +15,7 @@ use core::{fmt, num::NonZeroU32, time::Duration};
 
 use blaze_h1::{ContentRange, Range};
 use blaze_machine::{
-    CancelAction, Machine, RaceOutcome, RecordableRequest, Request as MachineRequest, StepCopy,
-    Stopped, Turn,
+    CancelAction, Machine, RaceOutcome, RecordableRequest, Request as MachineRequest, StepCopy, Stopped, Turn,
 };
 use blaze_own::{Alloc, AllocFailure, Vec};
 
@@ -68,22 +67,11 @@ impl core::error::Error for TransportError {}
 pub enum HttpStepReq {
     /// Write bytes `[offset .. offset + len)` of the encoded request wire buffer to `conn`,
     /// bounded by `timeout`.
-    Send {
-        conn: ConnHandle,
-        offset: usize,
-        len: usize,
-        timeout: Duration,
-    },
+    Send { conn: ConnHandle, offset: usize, len: usize, timeout: Duration },
     /// Receive up to `max_bytes` from `conn`, racing against `timeout`.
-    RecvWithTimeout {
-        conn: ConnHandle,
-        max_bytes: usize,
-        timeout: Duration,
-    },
+    RecvWithTimeout { conn: ConnHandle, max_bytes: usize, timeout: Duration },
     /// Close `conn` linearly (emitted on `Ok`, `Err`, and `Stopped` cleanup paths).
-    Close {
-        conn: ConnHandle,
-    },
+    Close { conn: ConnHandle },
 }
 
 /// Typed step answer delivered to [`HttpExchangeMachine::resume`].
@@ -368,19 +356,9 @@ struct Active<'a> {
 /// [`HttpStepReq::Send`], [`HttpStepReq::RecvWithTimeout`], and [`HttpStepReq::Close`].
 pub enum HttpExchangeMachine<'a> {
     Init(Active<'a>),
-    Sending {
-        active: Active<'a>,
-        sent: usize,
-    },
-    Receiving {
-        active: Active<'a>,
-        reads: usize,
-        checked_range: bool,
-        range_out: Option<ContentRange>,
-    },
-    Closing {
-        outcome: Result<HttpExchangeOut<'a>, HttpExchangeError>,
-    },
+    Sending { active: Active<'a>, sent: usize },
+    Receiving { active: Active<'a>, reads: usize, checked_range: bool, range_out: Option<ContentRange> },
+    Closing { outcome: Result<HttpExchangeOut<'a>, HttpExchangeError> },
 }
 
 impl<'a> HttpExchangeMachine<'a> {
@@ -393,21 +371,13 @@ impl<'a> HttpExchangeMachine<'a> {
             }
             Some(_) | None => body_most_u64,
         };
-        let limits = blaze_h1::Limits {
-            most_head: 64 << 10,
-            most_headers: 100,
-            most_body,
-            ..blaze_h1::Limits::SHIPPED
-        };
+        let limits =
+            blaze_h1::Limits { most_head: 64 << 10, most_headers: 100, most_body, ..blaze_h1::Limits::SHIPPED };
         let h1_method = match opts.method {
             Method::Head => blaze_h1::Method::Head,
             Method::Get | Method::Post | Method::Put | Method::Patch | Method::Delete => blaze_h1::Method::Other,
         };
-        let parser = blaze_h1::Response::new(blaze_h1::ResponseOpts {
-            limits,
-            method: h1_method,
-            alloc: opts.alloc,
-        });
+        let parser = blaze_h1::Response::new(blaze_h1::ResponseOpts { limits, method: h1_method, alloc: opts.alloc });
         let body = Vec::new_in(opts.alloc);
         Self::Init(Active {
             conn: opts.conn,
@@ -461,10 +431,7 @@ impl<'a> HttpExchangeMachine<'a> {
         if plant == HttpExchangePlant::SkipCloseOnError {
             Turn::Fail(err)
         } else {
-            Turn::Ask {
-                request: HttpStepReq::Close { conn },
-                next: HttpExchangeMachine::Closing { outcome: Err(err) },
-            }
+            Turn::Ask { request: HttpStepReq::Close { conn }, next: HttpExchangeMachine::Closing { outcome: Err(err) } }
         }
     }
 
@@ -489,10 +456,7 @@ impl<'a> HttpExchangeMachine<'a> {
         if plant == HttpExchangePlant::SkipCloseOnOk {
             Turn::Done(out)
         } else {
-            Turn::Ask {
-                request: HttpStepReq::Close { conn },
-                next: HttpExchangeMachine::Closing { outcome: Ok(out) },
-            }
+            Turn::Ask { request: HttpStepReq::Close { conn }, next: HttpExchangeMachine::Closing { outcome: Ok(out) } }
         }
     }
 
@@ -504,16 +468,12 @@ impl<'a> HttpExchangeMachine<'a> {
         outcome: RaceOutcome<Result<&[u8], TransportError>, ()>,
     ) -> Turn<Self, HttpStepReq, HttpExchangeOut<'a>, HttpExchangeError> {
         match outcome {
-            RaceOutcome::Second(()) => Self::close_with_err(
-                active.conn,
-                HttpExchangeError::Silent { waited: active.wait_most },
-                active.plant,
-            ),
-            RaceOutcome::First(Err(err)) => Self::close_with_err(
-                active.conn,
-                HttpExchangeError::Transport(err),
-                active.plant,
-            ),
+            RaceOutcome::Second(()) => {
+                Self::close_with_err(active.conn, HttpExchangeError::Silent { waited: active.wait_most }, active.plant)
+            }
+            RaceOutcome::First(Err(err)) => {
+                Self::close_with_err(active.conn, HttpExchangeError::Transport(err), active.plant)
+            }
             RaceOutcome::First(Ok(chunk)) => {
                 let next_reads = reads + 1;
                 if active.parser.is_done() {
@@ -522,33 +482,19 @@ impl<'a> HttpExchangeMachine<'a> {
                     return if chunk.is_empty() {
                         Self::close_with_ok(active, range_out)
                     } else {
-                        let err = blaze_h1::Error {
-                            at: active.parser.body_len(),
-                            why: blaze_h1::Why::AfterEnd,
-                        };
-                        Self::close_with_err(
-                            active.conn,
-                            HttpExchangeError::Protocol(err),
-                            active.plant,
-                        )
+                        let err = blaze_h1::Error { at: active.parser.body_len(), why: blaze_h1::Why::AfterEnd };
+                        Self::close_with_err(active.conn, HttpExchangeError::Protocol(err), active.plant)
                     };
                 }
                 if chunk.is_empty() {
                     return match active.parser.closed() {
                         Ok(()) => Self::close_with_ok(active, range_out),
-                        Err(err) => Self::close_with_err(
-                            active.conn,
-                            HttpExchangeError::Protocol(err),
-                            active.plant,
-                        ),
+                        Err(err) => Self::close_with_err(active.conn, HttpExchangeError::Protocol(err), active.plant),
                     };
                 }
 
                 let fed = active.parser.feed(chunk, &mut active.body);
-                let head_over = matches!(
-                    &fed,
-                    Err(blaze_h1::Error { why: blaze_h1::Why::BodyOver { .. }, .. })
-                );
+                let head_over = matches!(&fed, Err(blaze_h1::Error { why: blaze_h1::Why::BodyOver { .. }, .. }));
                 if !checked_range && (active.parser.has_head() || head_over) {
                     checked_range = true;
                     if let Some(asked) = active.range {
@@ -570,9 +516,7 @@ impl<'a> HttpExchangeMachine<'a> {
                 match fed {
                     Err(err) => {
                         let mapped = if head_over {
-                            HttpExchangeError::TooBig {
-                                most: usize::try_from(active.most_body).unwrap_or(usize::MAX),
-                            }
+                            HttpExchangeError::TooBig { most: usize::try_from(active.most_body).unwrap_or(usize::MAX) }
                         } else {
                             HttpExchangeError::Protocol(err)
                         };
@@ -580,15 +524,8 @@ impl<'a> HttpExchangeMachine<'a> {
                     }
                     Ok(fed) => {
                         if fed.consumed < chunk.len() {
-                            let err = blaze_h1::Error {
-                                at: active.parser.body_len(),
-                                why: blaze_h1::Why::AfterEnd,
-                            };
-                            return Self::close_with_err(
-                                active.conn,
-                                HttpExchangeError::Protocol(err),
-                                active.plant,
-                            );
+                            let err = blaze_h1::Error { at: active.parser.body_len(), why: blaze_h1::Why::AfterEnd };
+                            return Self::close_with_err(active.conn, HttpExchangeError::Protocol(err), active.plant);
                         }
                         if fed.done && (!active.await_eof || next_reads >= active.reads_most) {
                             Self::close_with_ok(active, range_out)
@@ -658,14 +595,10 @@ impl<'a> Machine for HttpExchangeMachine<'a> {
                         len: active.req_len,
                         timeout: active.wait_most,
                     };
-                    Turn::Ask {
-                        request: req,
-                        next: HttpExchangeMachine::Sending { active, sent: 0 },
-                    }
+                    Turn::Ask { request: req, next: HttpExchangeMachine::Sending { active, sent: 0 } }
                 }
             }
-            HttpExchangeMachine::Sending { active, .. }
-            | HttpExchangeMachine::Receiving { active, .. } => {
+            HttpExchangeMachine::Sending { active, .. } | HttpExchangeMachine::Receiving { active, .. } => {
                 Self::close_with_err(active.conn, HttpExchangeError::InvalidState, active.plant)
             }
             HttpExchangeMachine::Closing { outcome } => match outcome {
@@ -675,61 +608,50 @@ impl<'a> Machine for HttpExchangeMachine<'a> {
         }
     }
 
-    fn resume(
-        self,
-        answer: HttpStepAns<'_>,
-        _cx: &mut (),
-    ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+    fn resume(self, answer: HttpStepAns<'_>, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         match (self, answer) {
-            (HttpExchangeMachine::Sending { active, sent }, HttpStepAns::Sent(outcome)) => {
-                match outcome {
-                    RaceOutcome::First(Ok(0)) => Self::close_with_err(
-                        active.conn,
-                        HttpExchangeError::Transport(TransportError::WriteFailed),
-                        active.plant,
-                    ),
-                    RaceOutcome::First(Ok(n)) => {
-                        let next_sent = sent.saturating_add(n);
-                        if next_sent < active.req_len {
-                            let req = HttpStepReq::Send {
-                                conn: active.conn,
-                                offset: next_sent,
-                                len: active.req_len - next_sent,
-                                timeout: active.wait_most,
-                            };
-                            Turn::Ask {
-                                request: req,
-                                next: HttpExchangeMachine::Sending { active, sent: next_sent },
-                            }
-                        } else {
-                            let req = HttpStepReq::RecvWithTimeout {
-                                conn: active.conn,
-                                max_bytes: active.recv_chunk,
-                                timeout: active.wait_most,
-                            };
-                            Turn::Ask {
-                                request: req,
-                                next: HttpExchangeMachine::Receiving {
-                                    active,
-                                    reads: 0,
-                                    checked_range: false,
-                                    range_out: None,
-                                },
-                            }
+            (HttpExchangeMachine::Sending { active, sent }, HttpStepAns::Sent(outcome)) => match outcome {
+                RaceOutcome::First(Ok(0)) => Self::close_with_err(
+                    active.conn,
+                    HttpExchangeError::Transport(TransportError::WriteFailed),
+                    active.plant,
+                ),
+                RaceOutcome::First(Ok(n)) => {
+                    let next_sent = sent.saturating_add(n);
+                    if next_sent < active.req_len {
+                        let req = HttpStepReq::Send {
+                            conn: active.conn,
+                            offset: next_sent,
+                            len: active.req_len - next_sent,
+                            timeout: active.wait_most,
+                        };
+                        Turn::Ask { request: req, next: HttpExchangeMachine::Sending { active, sent: next_sent } }
+                    } else {
+                        let req = HttpStepReq::RecvWithTimeout {
+                            conn: active.conn,
+                            max_bytes: active.recv_chunk,
+                            timeout: active.wait_most,
+                        };
+                        Turn::Ask {
+                            request: req,
+                            next: HttpExchangeMachine::Receiving {
+                                active,
+                                reads: 0,
+                                checked_range: false,
+                                range_out: None,
+                            },
                         }
                     }
-                    RaceOutcome::First(Err(err)) => Self::close_with_err(
-                        active.conn,
-                        HttpExchangeError::Transport(err),
-                        active.plant,
-                    ),
-                    RaceOutcome::Second(()) => Self::close_with_err(
-                        active.conn,
-                        HttpExchangeError::Silent { waited: active.wait_most },
-                        active.plant,
-                    ),
                 }
-            }
+                RaceOutcome::First(Err(err)) => {
+                    Self::close_with_err(active.conn, HttpExchangeError::Transport(err), active.plant)
+                }
+                RaceOutcome::Second(()) => Self::close_with_err(
+                    active.conn,
+                    HttpExchangeError::Silent { waited: active.wait_most },
+                    active.plant,
+                ),
+            },
 
             (
                 HttpExchangeMachine::Receiving { active, reads, checked_range, range_out },
@@ -748,13 +670,11 @@ impl<'a> Machine for HttpExchangeMachine<'a> {
                 Self::handle_recv(active, reads, checked_range, range_out, borrowed)
             }
 
-            (HttpExchangeMachine::Closing { outcome }, HttpStepAns::Closed(close_res)) => {
-                match (outcome, close_res) {
-                    (Ok(out), Ok(())) => Turn::Done(out),
-                    (Ok(_), Err(close_err)) => Turn::Fail(HttpExchangeError::Transport(close_err)),
-                    (Err(primary), _) => Turn::Fail(primary),
-                }
-            }
+            (HttpExchangeMachine::Closing { outcome }, HttpStepAns::Closed(close_res)) => match (outcome, close_res) {
+                (Ok(out), Ok(())) => Turn::Done(out),
+                (Ok(_), Err(close_err)) => Turn::Fail(HttpExchangeError::Transport(close_err)),
+                (Err(primary), _) => Turn::Fail(primary),
+            },
 
             (HttpExchangeMachine::Init(active), _)
             | (HttpExchangeMachine::Sending { active, .. }, _)
@@ -768,11 +688,7 @@ impl<'a> Machine for HttpExchangeMachine<'a> {
         }
     }
 
-    fn on_cancel(
-        self,
-        stopped: Stopped,
-        _cx: &mut (),
-    ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+    fn on_cancel(self, stopped: Stopped, _cx: &mut ()) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
         match self {
             HttpExchangeMachine::Init(active)
             | HttpExchangeMachine::Sending { active, .. }
@@ -782,9 +698,7 @@ impl<'a> Machine for HttpExchangeMachine<'a> {
                 } else {
                     CancelAction::Cleanup(Turn::Ask {
                         request: HttpStepReq::Close { conn: active.conn },
-                        next: HttpExchangeMachine::Closing {
-                            outcome: Err(HttpExchangeError::Stopped(stopped)),
-                        },
+                        next: HttpExchangeMachine::Closing { outcome: Err(HttpExchangeError::Stopped(stopped)) },
                     })
                 }
             }
@@ -808,18 +722,15 @@ pub enum NetHttpHandlerError {
 impl fmt::Display for NetHttpHandlerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            NetHttpHandlerError::UnknownHandle { expected, got } => write!(
-                f,
-                "net http handler handle mismatch: expected {:?}, got {:?}",
-                expected, got
-            ),
+            NetHttpHandlerError::UnknownHandle { expected, got } => {
+                write!(f, "net http handler handle mismatch: expected {:?}, got {:?}", expected, got)
+            }
             NetHttpHandlerError::AlreadyClosed { conn } => {
                 write!(f, "net http handler connection {:?} is already closed", conn)
             }
-            NetHttpHandlerError::SendOutOfBounds { offset, len, wire_len } => write!(
-                f,
-                "net http handler send range {offset}..+{len} out of bounds for wire len {wire_len}"
-            ),
+            NetHttpHandlerError::SendOutOfBounds { offset, len, wire_len } => {
+                write!(f, "net http handler send range {offset}..+{len} out of bounds for wire len {wire_len}")
+            }
         }
     }
 }
@@ -938,24 +849,13 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
         match request {
             HttpStepReq::Send { conn, offset, len, timeout } => {
                 if conn != self.expected {
-                    return Err(NetHttpHandlerError::UnknownHandle {
-                        expected: self.expected,
-                        got: conn,
-                    });
+                    return Err(NetHttpHandlerError::UnknownHandle { expected: self.expected, got: conn });
                 }
                 let Some(end) = offset.checked_add(len) else {
-                    return Err(NetHttpHandlerError::SendOutOfBounds {
-                        offset,
-                        len,
-                        wire_len: self.wire.len(),
-                    });
+                    return Err(NetHttpHandlerError::SendOutOfBounds { offset, len, wire_len: self.wire.len() });
                 };
                 let Some(slice) = self.wire.get(offset..end) else {
-                    return Err(NetHttpHandlerError::SendOutOfBounds {
-                        offset,
-                        len,
-                        wire_len: self.wire.len(),
-                    });
+                    return Err(NetHttpHandlerError::SendOutOfBounds { offset, len, wire_len: self.wire.len() });
                 };
                 let wait = self.step_cx(timeout);
                 let own_timeout = wait.deadline() != self.cx.deadline();
@@ -965,40 +865,29 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                 match net_conn.send_all(&wait, slice) {
                     Ok(()) => {
                         self.bytes_sent = self.bytes_sent.saturating_add(slice.len());
-                        Ok(deliver(Perform::Answered(HttpStepAns::Sent(
-                            RaceOutcome::First(Ok(slice.len())),
-                        ))))
+                        Ok(deliver(Perform::Answered(HttpStepAns::Sent(RaceOutcome::First(Ok(slice.len()))))))
                     }
                     Err(err) => match super::net_stop(&err.kind) {
-                        Some(blaze_stop::Stopped::Deadline { .. })
-                            if own_timeout =>
-                        {
-                            Ok(deliver(Perform::Answered(HttpStepAns::Sent(
-                                RaceOutcome::Second(()),
-                            ))))
+                        Some(blaze_stop::Stopped::Deadline { .. }) if own_timeout => {
+                            Ok(deliver(Perform::Answered(HttpStepAns::Sent(RaceOutcome::Second(())))))
                         }
                         Some(blaze_stop::Stopped::Cancelled { .. }) => {
-                            Ok(deliver(Perform::Stopped(Stopped::cancelled(
-                                GraceBudget::DEFAULT,
-                            ))))
+                            Ok(deliver(Perform::Stopped(Stopped::cancelled(GraceBudget::DEFAULT))))
                         }
                         Some(blaze_stop::Stopped::Deadline { .. })
                         | Some(blaze_stop::Stopped::OutOfMemory { .. })
                         | Some(blaze_stop::Stopped::Stalled { .. }) => {
                             Ok(deliver(Perform::Stopped(Stopped::deadline(GraceBudget::DEFAULT))))
                         }
-                        None => Ok(deliver(Perform::Answered(HttpStepAns::Sent(
-                            RaceOutcome::First(Err(TransportError::WriteFailed)),
-                        )))),
+                        None => Ok(deliver(Perform::Answered(HttpStepAns::Sent(RaceOutcome::First(Err(
+                            TransportError::WriteFailed,
+                        )))))),
                     },
                 }
             }
             HttpStepReq::RecvWithTimeout { conn, max_bytes, timeout } => {
                 if conn != self.expected {
-                    return Err(NetHttpHandlerError::UnknownHandle {
-                        expected: self.expected,
-                        got: conn,
-                    });
+                    return Err(NetHttpHandlerError::UnknownHandle { expected: self.expected, got: conn });
                 }
                 let wait = self.step_cx(timeout);
                 let own_timeout = wait.deadline() != self.cx.deadline();
@@ -1007,39 +896,30 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                 };
                 let mut received = self.cx.bytes();
                 match net_conn.recv(&wait, max_bytes, &mut received) {
-                    Ok(_) => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
-                        RaceOutcome::First(Ok(received.as_slice())),
-                    )))),
+                    Ok(_) => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(RaceOutcome::First(Ok(
+                        received.as_slice(),
+                    )))))),
                     Err(err) => match super::net_stop(&err.kind) {
-                        Some(blaze_stop::Stopped::Deadline { .. })
-                            if own_timeout =>
-                        {
-                            Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
-                                RaceOutcome::Second(()),
-                            ))))
+                        Some(blaze_stop::Stopped::Deadline { .. }) if own_timeout => {
+                            Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(RaceOutcome::Second(())))))
                         }
                         Some(blaze_stop::Stopped::Cancelled { .. }) => {
-                            Ok(deliver(Perform::Stopped(Stopped::cancelled(
-                                GraceBudget::DEFAULT,
-                            ))))
+                            Ok(deliver(Perform::Stopped(Stopped::cancelled(GraceBudget::DEFAULT))))
                         }
                         Some(blaze_stop::Stopped::Deadline { .. })
                         | Some(blaze_stop::Stopped::OutOfMemory { .. })
                         | Some(blaze_stop::Stopped::Stalled { .. }) => {
                             Ok(deliver(Perform::Stopped(Stopped::deadline(GraceBudget::DEFAULT))))
                         }
-                        None => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
-                            RaceOutcome::First(Err(TransportError::ReadFailed)),
-                        )))),
+                        None => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(RaceOutcome::First(Err(
+                            TransportError::ReadFailed,
+                        )))))),
                     },
                 }
             }
             HttpStepReq::Close { conn } => {
                 if conn != self.expected {
-                    return Err(NetHttpHandlerError::UnknownHandle {
-                        expected: self.expected,
-                        got: conn,
-                    });
+                    return Err(NetHttpHandlerError::UnknownHandle { expected: self.expected, got: conn });
                 }
                 let res = match blaze_own::replace_linear(&mut self.conn, Connection::Closed) {
                     Connection::Open(net_conn) => net_conn.finish(self.cx).map_err(|_| TransportError::CloseFailed),
@@ -1105,10 +985,7 @@ impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
         match request {
             HttpStepReq::Send { conn, offset, len, .. } => {
                 if conn != self.expected {
-                    return Err(NetHttpHandlerError::UnknownHandle {
-                        expected: self.expected,
-                        got: conn,
-                    });
+                    return Err(NetHttpHandlerError::UnknownHandle { expected: self.expected, got: conn });
                 }
                 if self.closed {
                     return Err(NetHttpHandlerError::AlreadyClosed { conn });
@@ -1117,10 +994,7 @@ impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
             }
             HttpStepReq::RecvWithTimeout { conn, max_bytes, timeout } => {
                 if conn != self.expected {
-                    return Err(NetHttpHandlerError::UnknownHandle {
-                        expected: self.expected,
-                        got: conn,
-                    });
+                    return Err(NetHttpHandlerError::UnknownHandle { expected: self.expected, got: conn });
                 }
                 if self.closed {
                     return Err(NetHttpHandlerError::AlreadyClosed { conn });
@@ -1129,16 +1003,12 @@ impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
                 let own_timeout = wait.deadline() != self.cx.deadline();
                 self.received.clear();
                 match self.conn.recv(&wait, max_bytes, &mut self.received) {
-                    Ok(_) => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
-                        RaceOutcome::First(Ok(self.received.as_slice())),
-                    )))),
+                    Ok(_) => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(RaceOutcome::First(Ok(self
+                        .received
+                        .as_slice())))))),
                     Err(err) => match super::net_stop(&err.kind) {
-                        Some(blaze_stop::Stopped::Deadline { .. })
-                            if own_timeout =>
-                        {
-                            Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
-                                RaceOutcome::Second(()),
-                            ))))
+                        Some(blaze_stop::Stopped::Deadline { .. }) if own_timeout => {
+                            Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(RaceOutcome::Second(())))))
                         }
                         None
                         | Some(blaze_stop::Stopped::Deadline { .. })
@@ -1146,19 +1016,16 @@ impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
                         | Some(blaze_stop::Stopped::OutOfMemory { .. })
                         | Some(blaze_stop::Stopped::Stalled { .. }) => {
                             self.last_net_err = Some(err);
-                            Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
-                                RaceOutcome::First(Err(TransportError::ReadFailed)),
-                            ))))
+                            Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(RaceOutcome::First(Err(
+                                TransportError::ReadFailed,
+                            ))))))
                         }
                     },
                 }
             }
             HttpStepReq::Close { conn } => {
                 if conn != self.expected {
-                    return Err(NetHttpHandlerError::UnknownHandle {
-                        expected: self.expected,
-                        got: conn,
-                    });
+                    return Err(NetHttpHandlerError::UnknownHandle { expected: self.expected, got: conn });
                 }
                 if self.closed {
                     return Err(NetHttpHandlerError::AlreadyClosed { conn });
@@ -1181,15 +1048,8 @@ pub fn drive_exchange_over_net<'a>(
     handle: ConnHandle,
     opts: blaze_machine::DriveOpts,
 ) -> Result<HttpExchangeOut<'a>, NetExchangeError> {
-    let mut handler =
-        NetHttpHandler::connect(cx, net, at, handle, wire).map_err(NetExchangeError::Connect)?;
-    let driven = cx.drive_machine(
-        "runtime.requests.net_exchange",
-        &mut handler,
-        &mut (),
-        machine,
-        opts,
-    );
+    let mut handler = NetHttpHandler::connect(cx, net, at, handle, wire).map_err(NetExchangeError::Connect)?;
+    let driven = cx.drive_machine("runtime.requests.net_exchange", &mut handler, &mut (), machine, opts);
     let finish_res = handler.finish();
     match driven {
         Ok(out) => match finish_res {
@@ -1204,9 +1064,7 @@ pub fn drive_exchange_over_net<'a>(
 mod tests {
     use core::{num::NonZeroU32, time::Duration};
 
-    use blaze_machine::{
-        CancelReason, DriveError, DriveOpts, GraceBudget, Script, ScriptError, Stopped, drive,
-    };
+    use blaze_machine::{CancelReason, DriveError, DriveOpts, GraceBudget, Script, ScriptError, Stopped, drive};
 
     use super::*;
     use blaze_runtime::{
@@ -1296,13 +1154,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
         let out = cx
-            .drive_machine(
-                "runtime.requests.http_exchange",
-                &mut script,
-                &mut (),
-                machine,
-                DriveOpts { max_steps: 16 },
-            )
+            .drive_machine("runtime.requests.http_exchange", &mut script, &mut (), machine, DriveOpts { max_steps: 16 })
             .expect("chunked exchange succeeds");
 
         assert_eq!(out.status, 200);
@@ -1319,10 +1171,8 @@ mod tests {
 
         // 1. Malformed status line -> Close -> Fail(Protocol(StatusLine)).
         let mut malformed_script = Script::new();
-        malformed_script.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT },
-            HttpScriptAns::sent(16),
-        );
+        malformed_script
+            .expect_answer(HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT }, HttpScriptAns::sent(16));
         malformed_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(b"GARBAGE_NOT_HTTP\r\n\r\n"),
@@ -1358,10 +1208,8 @@ mod tests {
 
         // 2. Receive timeout -> Close -> Fail(Silent).
         let mut timeout_script = Script::new();
-        timeout_script.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT },
-            HttpScriptAns::sent(16),
-        );
+        timeout_script
+            .expect_answer(HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT }, HttpScriptAns::sent(16));
         timeout_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv_timeout(),
@@ -1391,10 +1239,8 @@ mod tests {
 
         // 3. External cancellation (`Stopped`) -> on_cancel Cleanup -> Close -> Fail(Stopped).
         let mut cancel_script = Script::new();
-        cancel_script.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT },
-            HttpScriptAns::sent(16),
-        );
+        cancel_script
+            .expect_answer(HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT }, HttpScriptAns::sent(16));
         cancel_script.expect_stop(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             Stopped::cancelled(GraceBudget::DEFAULT),
@@ -1419,10 +1265,7 @@ mod tests {
         assert!(
             matches!(
                 res,
-                Err(DriveError::Machine(HttpExchangeError::Stopped(Stopped {
-                    reason: CancelReason::Cancelled,
-                    ..
-                })))
+                Err(DriveError::Machine(HttpExchangeError::Stopped(Stopped { reason: CancelReason::Cancelled, .. })))
             ),
             "expected Stopped(Cancelled), got {res:?}"
         );
@@ -1438,10 +1281,7 @@ mod tests {
 
         // Plant 1: skip Close on malformed response.
         let mut s1 = Script::new();
-        s1.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
-            HttpScriptAns::sent(8),
-        );
+        s1.expect_answer(HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT }, HttpScriptAns::sent(8));
         s1.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(b"BAD\r\n\r\n"),
@@ -1468,10 +1308,7 @@ mod tests {
 
         // Plant 2: skip Close on receive timeout.
         let mut s2 = Script::new();
-        s2.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
-            HttpScriptAns::sent(8),
-        );
+        s2.expect_answer(HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT }, HttpScriptAns::sent(8));
         s2.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv_timeout(),
@@ -1498,10 +1335,7 @@ mod tests {
 
         // Plant 3: skip Close on Ok response.
         let mut s3 = Script::new();
-        s3.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
-            HttpScriptAns::sent(8),
-        );
+        s3.expect_answer(HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT }, HttpScriptAns::sent(8));
         s3.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
@@ -1535,10 +1369,8 @@ mod tests {
 
         // 1. Close-delimited response (completes on EOF, then closes).
         let mut close_script = Script::new();
-        close_script.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
-            HttpScriptAns::sent(8),
-        );
+        close_script
+            .expect_answer(HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT }, HttpScriptAns::sent(8));
         close_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nab"),
@@ -1567,8 +1399,7 @@ mod tests {
                 plant: HttpExchangePlant::None,
             },
         );
-        let out = drive(&mut close_script, &mut (), m, DriveOpts { max_steps: 16 })
-            .expect("close-delimited succeeds");
+        let out = drive(&mut close_script, &mut (), m, DriveOpts { max_steps: 16 }).expect("close-delimited succeeds");
         assert_eq!(out.status, 200);
         assert_eq!(out.body.as_slice(), b"abcd");
         assert_eq!(close_script.finish(), Ok(()));
@@ -1576,10 +1407,8 @@ mod tests {
         // 2. Ranged 206 response checks Content-Range and closes.
         let asked = Range { first: 10, last: Some(13) };
         let mut range_script = Script::new();
-        range_script.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
-            HttpScriptAns::sent(8),
-        );
+        range_script
+            .expect_answer(HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT }, HttpScriptAns::sent(8));
         range_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(
@@ -1602,22 +1431,16 @@ mod tests {
                 plant: HttpExchangePlant::None,
             },
         );
-        let out = drive(&mut range_script, &mut (), m, DriveOpts { max_steps: 16 })
-            .expect("ranged 206 succeeds");
+        let out = drive(&mut range_script, &mut (), m, DriveOpts { max_steps: 16 }).expect("ranged 206 succeeds");
         assert_eq!(out.status, 206);
         assert_eq!(out.body.as_slice(), b"WXYZ");
-        assert_eq!(
-            out.range,
-            Some(ContentRange { first: 10, last: 13, complete: Some(100) })
-        );
+        assert_eq!(out.range, Some(ContentRange { first: 10, last: 13, complete: Some(100) }));
         assert_eq!(range_script.finish(), Ok(()));
 
         // 3. Body exceeding `body_most` returns TooBig and still closes linearly.
         let mut big_script = Script::new();
-        big_script.expect_answer(
-            HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
-            HttpScriptAns::sent(8),
-        );
+        big_script
+            .expect_answer(HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT }, HttpScriptAns::sent(8));
         big_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"),
@@ -1671,9 +1494,7 @@ mod tests {
                 match request {
                     HttpStepReq::Send { len, .. } => {
                         let written = len.min(14);
-                        Ok(deliver(Perform::Answered(HttpStepAns::Sent(RaceOutcome::First(Ok(
-                            written,
-                        ))))))
+                        Ok(deliver(Perform::Answered(HttpStepAns::Sent(RaceOutcome::First(Ok(written))))))
                     }
                     HttpStepReq::RecvWithTimeout { .. } => {
                         let chunk = if self.next_chunk < self.chunks.len() {
@@ -1685,13 +1506,11 @@ mod tests {
                         };
                         let n = chunk.len();
                         self.scratch[..n].copy_from_slice(chunk);
-                        Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
-                            RaceOutcome::First(Ok(&self.scratch[..n])),
-                        ))))
+                        Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(RaceOutcome::First(Ok(
+                            &self.scratch[..n]
+                        ))))))
                     }
-                    HttpStepReq::Close { .. } => {
-                        Ok(deliver(Perform::Answered(HttpStepAns::Closed(Ok(())))))
-                    }
+                    HttpStepReq::Close { .. } => Ok(deliver(Perform::Answered(HttpStepAns::Closed(Ok(()))))),
                 }
             }
         }
@@ -1767,13 +1586,7 @@ mod tests {
         // Replay deterministically via zero-IO `Script` built from the recorded transcript.
         let mut replay = recorder.into_script();
         let replay_out = cx
-            .drive_machine(
-                "runtime.requests.replay",
-                &mut replay,
-                &mut (),
-                make_machine(),
-                DriveOpts { max_steps: 24 },
-            )
+            .drive_machine("runtime.requests.replay", &mut replay, &mut (), make_machine(), DriveOpts { max_steps: 24 })
             .expect("replayed chunked exchange succeeds");
 
         assert_eq!(replay_out.status, live_out.status);
@@ -2008,9 +1821,7 @@ mod tests {
         let mut redir_script = Script::new();
         redir_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
-            HttpScriptAns::recv(
-                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/next\r\nContent-Length: 0\r\n\r\n",
-            ),
+            HttpScriptAns::recv(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/next\r\nContent-Length: 0\r\n\r\n"),
         );
         redir_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
@@ -2032,13 +1843,9 @@ mod tests {
             },
             false,
         );
-        let out = drive(&mut redir_script, &mut (), m, DriveOpts { max_steps: 16 })
-            .expect("redirect succeeds");
+        let out = drive(&mut redir_script, &mut (), m, DriveOpts { max_steps: 16 }).expect("redirect succeeds");
         assert_eq!(out.status, 302);
-        assert_eq!(
-            out.location.as_ref().map(|v| v.as_slice()),
-            Some(b"http://127.0.0.1/next".as_slice())
-        );
+        assert_eq!(out.location.as_ref().map(|v| v.as_slice()), Some(b"http://127.0.0.1/next".as_slice()));
         assert_eq!(redir_script.finish(), Ok(()));
 
         // 3. `range_unchecked = true` skips `Content-Range` validation for the planted control.
@@ -2070,8 +1877,8 @@ mod tests {
             },
             true,
         );
-        let out = drive(&mut plant_script, &mut (), m, DriveOpts { max_steps: 16 })
-            .expect("range_unchecked skips mismatch");
+        let out =
+            drive(&mut plant_script, &mut (), m, DriveOpts { max_steps: 16 }).expect("range_unchecked skips mismatch");
         assert_eq!(out.status, 206);
         assert_eq!(out.range, None);
         assert_eq!(out.body.as_slice(), b"WXYZ");

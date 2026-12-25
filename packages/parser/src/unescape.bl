@@ -166,11 +166,7 @@ impl Unit for MixedUnit {
 
     fn hex(byte: u8) -> Result<MixedUnit, EscapeError> {
         let byte = NonZero::new(byte).ok_or(EscapeError::NulInCStr)?;
-        if byte.get().is_ascii() {
-            MixedUnit::char(char::from(byte.get()))
-        } else {
-            Ok(MixedUnit::HighByte(byte))
-        }
+        if byte.get().is_ascii() { MixedUnit::char(char::from(byte.get())) } else { Ok(MixedUnit::HighByte(byte)) }
     }
 
     fn unicode(c: Result<char, EscapeError>) -> Result<MixedUnit, EscapeError> {
@@ -235,7 +231,9 @@ pub fn check_raw_c_str(src: &str, callback: impl FnMut(Range<usize>, Result<NonZ
 
 /// Only the errors (and warnings) of a literal of `mode`, with their ranges.
 pub fn check_for_errors(src: &str, mode: Mode, mut error: impl FnMut(Range<usize>, EscapeError)) {
-    fn errors<T>(error: &mut impl FnMut(Range<usize>, EscapeError)) -> impl FnMut(Range<usize>, Result<T, EscapeError>) {
+    fn errors<T>(
+        error: &mut impl FnMut(Range<usize>, EscapeError),
+    ) -> impl FnMut(Range<usize>, Result<T, EscapeError>) {
         move |range, value| {
             if let Err(e) = value {
                 error(range, e);

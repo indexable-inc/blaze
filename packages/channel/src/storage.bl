@@ -13,10 +13,7 @@ pub trait Storage {
 }
 
 /// A dedicated, trusted local directory. Keep its path stable while in use.
-pub type Disk(
-    root: PathBuf,
-    sync: bool,
-)
+pub type Disk(root: PathBuf, sync: bool)
 
 impl Disk {
     pub fn new(move root: PathBuf, sync: bool) -> Self {
@@ -95,7 +92,9 @@ impl Disk {
         for entry in move entries {
             let file = entry?.file_name();
             let key = file.to_str().ok_or_else(crate::invalid)?;
-            if key.starts_with('.') || key.contains('-') || key.contains('_') { continue; }
+            if key.starts_with('.') || key.contains('-') || key.contains('_') {
+                continue;
+            }
             if !key.bytes().all(|b| b.is_ascii_hexdigit()) || key.len() % 2 != 0 {
                 return Err(crate::invalid());
             }
@@ -105,7 +104,9 @@ impl Disk {
                 decoded.push(char::from(b));
             }
             check(&decoded)?;
-            if key.bytes().any(|b| b.is_ascii_uppercase()) { return Err(crate::invalid()); }
+            if key.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(crate::invalid());
+            }
             schemas.push((decoded, key.to_string()));
         }
         schemas.sort();

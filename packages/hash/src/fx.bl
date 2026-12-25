@@ -100,7 +100,9 @@ fn mix(bytes: &[u8]) -> u64 {
     if bytes.len() > 16 {
         let mut rest = bytes;
         // The last block is read from the end, so one that ends there is left to it.
-        while rest.len() > 16 && let Some((block, after)) = take_block::<16>(rest) {
+        while rest.len() > 16
+            && let Some((block, after)) = take_block::<16>(rest)
+        {
             let (x, y) = halves(u128::from_le_bytes(block));
             let mixed = folded_multiply(s0 ^ x, NO_COLLAPSE ^ y);
             s0 = s1;
@@ -118,8 +120,7 @@ fn mix(bytes: &[u8]) -> u64 {
     } else if let Some((first, last)) = ends::<4>(bytes) {
         s0 ^= u64::from(u32::from_le_bytes(first));
         s1 ^= u64::from(u32::from_le_bytes(last));
-    } else if let (Some(&first), Some(&middle), Some(&last)) =
-        (bytes.first(), bytes.get(bytes.len() / 2), bytes.last())
+    } else if let (Some(&first), Some(&middle), Some(&last)) = (bytes.first(), bytes.get(bytes.len() / 2), bytes.last())
     {
         s0 ^= u64::from(first);
         s1 ^= (u64::from(last) << 8) | u64::from(middle);

@@ -155,10 +155,7 @@ impl BuchiAutomaton {
     #[blaze::limit(panic, alloc, block)]
     pub const fn new(acceptance_sets: u8) -> Result<BuchiAutomaton, BuchiError> {
         if acceptance_sets > MAX_ACCEPTANCE_SETS {
-            return Err(BuchiError::TooManyAcceptanceSets {
-                count: acceptance_sets,
-                max: MAX_ACCEPTANCE_SETS,
-            });
+            return Err(BuchiError::TooManyAcceptanceSets { count: acceptance_sets, max: MAX_ACCEPTANCE_SETS });
         }
         Ok(BuchiAutomaton {
             state_count: 0,
@@ -170,18 +167,13 @@ impl BuchiAutomaton {
     }
 
     /// Adds a state with state-level acceptance mask `accept_mask`, returning its [`BuchiState`].
-    pub fn add_state(
-        &mut self,
-        accept_mask: u64,
-        is_initial: bool,
-    ) -> Result<BuchiState, BuchiError> using alloc: Alloc<'_> {
+    pub fn add_state(&mut self, accept_mask: u64, is_initial: bool) -> Result<BuchiState, BuchiError>
+    using alloc: Alloc<'_> {
         if self.state_count == u16::MAX {
             return Err(BuchiError::TooManyStates);
         }
         let id = BuchiState(self.state_count);
-        self.state_accept_masks
-            .try_push(accept_mask)
-            .map_err(|_| BuchiError::AllocFailure)?;
+        self.state_accept_masks.try_push(accept_mask).map_err(|_| BuchiError::AllocFailure)?;
         if is_initial {
             if self.initial_states.try_push(id).is_err() {
                 let _ = self.state_accept_masks.pop();
@@ -213,10 +205,8 @@ impl BuchiAutomaton {
 
     /// Builds the 2-state negation Büchi automaton for the response liveness property
     /// `G(req -> F resp)` — i.e., accepts iff `F(req && G !resp)` (some request is never answered).
-    pub fn negate_always_eventually_response(
-        req_bit: u8,
-        resp_bit: u8,
-    ) -> Result<BuchiAutomaton, BuchiError> using alloc: Alloc<'_> {
+    pub fn negate_always_eventually_response(req_bit: u8, resp_bit: u8) -> Result<BuchiAutomaton, BuchiError>
+    using alloc: Alloc<'_> {
         Self::negate_weakly_fair_response(req_bit, resp_bit, &[])
     }
 
@@ -230,27 +220,16 @@ impl BuchiAutomaton {
     ) -> Result<BuchiAutomaton, BuchiError> using alloc: Alloc<'_> {
         let req = PropMask::bit(req_bit)?;
         let resp = PropMask::bit(resp_bit)?;
-        let fair_len = u8::try_from(fair_bits.len()).map_err(|_| {
-            BuchiError::TooManyAcceptanceSets {
-                count: MAX_ACCEPTANCE_SETS,
-                max: MAX_ACCEPTANCE_SETS,
-            }
-        })?;
-        let total_sets = fair_len.checked_add(1).ok_or(BuchiError::TooManyAcceptanceSets {
-            count: MAX_ACCEPTANCE_SETS,
-            max: MAX_ACCEPTANCE_SETS,
-        })?;
+        let fair_len = u8::try_from(fair_bits.len())
+            .map_err(|_| BuchiError::TooManyAcceptanceSets { count: MAX_ACCEPTANCE_SETS, max: MAX_ACCEPTANCE_SETS })?;
+        let total_sets = fair_len
+            .checked_add(1)
+            .ok_or(BuchiError::TooManyAcceptanceSets { count: MAX_ACCEPTANCE_SETS, max: MAX_ACCEPTANCE_SETS })?;
         if total_sets > MAX_ACCEPTANCE_SETS {
-            return Err(BuchiError::TooManyAcceptanceSets {
-                count: total_sets,
-                max: MAX_ACCEPTANCE_SETS,
-            });
+            return Err(BuchiError::TooManyAcceptanceSets { count: total_sets, max: MAX_ACCEPTANCE_SETS });
         }
 
-        let mut aut = LinearGuard::new(
-            BuchiAutomaton::new(total_sets)?,
-            move |a: BuchiAutomaton| a.drop_with(alloc),
-        );
+        let mut aut = LinearGuard::new(BuchiAutomaton::new(total_sets)?, move |a: BuchiAutomaton| a.drop_with(alloc));
         let q_wait = aut.add_state(0, true)?;
         // `q_starved` satisfies acceptance set `0` (`F_0`: permanently unanswered request).
         let q_starved = aut.add_state(1u64 << 0, false)?;
@@ -258,40 +237,23 @@ impl BuchiAutomaton {
         aut.add_transition(q_wait, PropGuard::TRUE, q_wait, 0)?;
         aut.add_transition(q_wait, PropGuard::new(req, resp), q_starved, 0)?;
         // Base self-loop in `q_starved` when `!resp` holds (satisfies `F_0`).
-        aut.add_transition(
-            q_starved,
-            PropGuard::new(PropMask::EMPTY, resp),
-            q_starved,
-            1u64 << 0,
-        )?;
+        aut.add_transition(q_starved, PropGuard::new(PropMask::EMPTY, resp), q_starved, 1u64 << 0)?;
 
         // Each fairness bit gets a self-loop marking its own acceptance set.
         for (i, &bit) in fair_bits.iter().enumerate() {
             let fair_mask = PropMask::bit(bit)?;
-            let set_idx = u32::try_from(i + 1).map_err(|_| BuchiError::TooManyAcceptanceSets {
-                count: total_sets,
-                max: MAX_ACCEPTANCE_SETS,
-            })?;
-            aut.add_transition(
-                q_starved,
-                PropGuard::new(fair_mask, resp),
-                q_starved,
-                (1u64 << 0) | (1u64 << set_idx),
-            )?;
+            let set_idx = u32::try_from(i + 1)
+                .map_err(|_| BuchiError::TooManyAcceptanceSets { count: total_sets, max: MAX_ACCEPTANCE_SETS })?;
+            aut.add_transition(q_starved, PropGuard::new(fair_mask, resp), q_starved, (1u64 << 0) | (1u64 << set_idx))?;
         }
 
         Ok(LinearGuard::dismiss(aut))
     }
 
     /// Builds the 2-state negation Büchi automaton for `GF prop` (accepts iff `FG !prop`).
-    pub fn negate_always_eventually(
-        prop_bit: u8,
-    ) -> Result<BuchiAutomaton, BuchiError> using alloc: Alloc<'_> {
+    pub fn negate_always_eventually(prop_bit: u8) -> Result<BuchiAutomaton, BuchiError> using alloc: Alloc<'_> {
         let prop = PropMask::bit(prop_bit)?;
-        let mut aut = LinearGuard::new(
-            BuchiAutomaton::new(1)?,
-            move |a: BuchiAutomaton| a.drop_with(alloc),
-        );
+        let mut aut = LinearGuard::new(BuchiAutomaton::new(1)?, move |a: BuchiAutomaton| a.drop_with(alloc));
         let q0 = aut.add_state(0, true)?;
         let q1 = aut.add_state(1u64 << 0, false)?;
         aut.add_transition(q0, PropGuard::TRUE, q0, 0)?;
@@ -324,24 +286,15 @@ impl BuchiAutomaton {
             return 0;
         }
         let base = if counter == k { 0 } else { counter };
-        if (eff_acc & 1u64.wrapping_shl(u32::from(base))) != 0 {
-            base.wrapping_add(1)
-        } else {
-            base
-        }
+        if (eff_acc & 1u64.wrapping_shl(u32::from(base))) != 0 { base.wrapping_add(1) } else { base }
     }
 }
 
 impl<'a> DropWith<Alloc<'a>> for BuchiAutomaton {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let BuchiAutomaton {
-            state_count: _,
-            acceptance_sets: _,
-            initial_states,
-            state_accept_masks,
-            transitions,
-        } = self;
+        let BuchiAutomaton { state_count: _, acceptance_sets: _, initial_states, state_accept_masks, transitions } =
+            self;
         initial_states.drop_with(alloc);
         state_accept_masks.drop_with(alloc);
         transitions.drop_with(alloc);
@@ -360,11 +313,8 @@ pub trait TransitionSystem {
     fn propositions(&self, state: &Self::State) -> PropMask;
 
     /// Appends all direct successor states of `state` into `out`.
-    fn successors(
-        &self,
-        state: &Self::State,
-        out: &mut CompactVec<Self::State>,
-    ) -> Result<(), BuchiError> using alloc: Alloc<'_>;
+    fn successors(&self, state: &Self::State, out: &mut CompactVec<Self::State>) -> Result<(), BuchiError>
+    using alloc: Alloc<'_>;
 }
 
 /// Explicit exploration bounds for [`check_liveness`].
@@ -512,11 +462,8 @@ impl<'a, S> DropWith<Alloc<'a>> for ProductGraph<S> {
 }
 
 impl<S> ProductGraph<S> {
-    fn intern(
-        &mut self,
-        cand: ProdState<S>,
-        max_states: usize,
-    ) -> Result<Option<usize>, BuchiError> using alloc: Alloc<'_>
+    fn intern(&mut self, cand: ProdState<S>, max_states: usize) -> Result<Option<usize>, BuchiError>
+    using alloc: Alloc<'_>
     where
         S: Eq,
     {
@@ -527,30 +474,19 @@ impl<S> ProductGraph<S> {
             return Ok(None);
         }
         let id = self.states.len();
-        self.states
-            .try_push(cand)
-            .map_err(|_| BuchiError::AllocFailure)?;
+        self.states.try_push(cand).map_err(|_| BuchiError::AllocFailure)?;
         self.edge_ranges
             .try_push(EdgeRange { start: 0, end: 0, expanded: false })
             .map_err(|_| BuchiError::AllocFailure)?;
-        self.blue_visited
-            .try_push(0)
-            .map_err(|_| BuchiError::AllocFailure)?;
-        self.on_blue_stack
-            .try_push(0)
-            .map_err(|_| BuchiError::AllocFailure)?;
-        self.red_visited
-            .try_push(0)
-            .map_err(|_| BuchiError::AllocFailure)?;
+        self.blue_visited.try_push(0).map_err(|_| BuchiError::AllocFailure)?;
+        self.on_blue_stack.try_push(0).map_err(|_| BuchiError::AllocFailure)?;
+        self.red_visited.try_push(0).map_err(|_| BuchiError::AllocFailure)?;
         Ok(Some(id))
     }
 
     // An out-of-bounds traversal cannot establish a liveness verdict.
     fn bound_error(&self) -> BuchiError {
-        BuchiError::BoundExceeded {
-            product_states: self.states.len(),
-            transitions: self.edges.len(),
-        }
+        BuchiError::BoundExceeded { product_states: self.states.len(), transitions: self.edges.len() }
     }
 
     /// Lazily materializes all product outgoing edges of `node` on first visit.
@@ -561,7 +497,8 @@ impl<S> ProductGraph<S> {
         system: &T,
         automaton: &BuchiAutomaton,
         config: BuchiConfig,
-    ) -> Result<bool, BuchiError> using alloc: Alloc<'_>
+    ) -> Result<bool, BuchiError>
+    using alloc: Alloc<'_>
     where
         S: Clone + Eq,
     {
@@ -575,12 +512,11 @@ impl<S> ProductGraph<S> {
         let buchi_state = state.buchi;
         let acc_counter = state.acc_counter;
         let props = system.propositions(&sys_state);
-        let state_acc = *automaton.state_accept_masks.as_slice()
+        let state_acc = *automaton
+            .state_accept_masks
+            .as_slice()
             .get(usize::from(buchi_state.0))
-            .ok_or(BuchiError::InvalidState {
-                state: buchi_state,
-                state_count: automaton.state_count,
-            })?;
+            .ok_or(BuchiError::InvalidState { state: buchi_state, state_count: automaton.state_count })?;
 
         self.sys_succ_scratch.clear();
         system.successors(&sys_state, &mut self.sys_succ_scratch)?;
@@ -603,9 +539,7 @@ impl<S> ProductGraph<S> {
                     else {
                         return Ok(false);
                     };
-                    self.edges
-                        .try_push(target_id)
-                        .map_err(|_| BuchiError::AllocFailure)?;
+                    self.edges.try_push(target_id).map_err(|_| BuchiError::AllocFailure)?;
                     si += 1;
                 }
             }
@@ -616,10 +550,8 @@ impl<S> ProductGraph<S> {
         Ok(true)
     }
 
-    fn build_lasso(
-        &self,
-        cycle_entry: usize,
-    ) -> Result<LassoCounterexample<S>, BuchiError> using alloc: Alloc<'_>
+    fn build_lasso(&self, cycle_entry: usize) -> Result<LassoCounterexample<S>, BuchiError>
+    using alloc: Alloc<'_>
     where
         S: Clone,
     {
@@ -660,17 +592,13 @@ pub fn check_liveness<T: TransitionSystem>(
     neg_property: &BuchiAutomaton,
     config: BuchiConfig,
 ) -> Result<LivenessOutcome<T::State>, BuchiError> using alloc: Alloc<'_> {
-    let mut graph = LinearGuard::new(
-        ProductGraph::<T::State>::new(),
-        move |g: ProductGraph<T::State>| g.drop_with(alloc),
-    );
+    let mut graph =
+        LinearGuard::new(ProductGraph::<T::State>::new(), move |g: ProductGraph<T::State>| g.drop_with(alloc));
 
     let init_sys = system.initial_state();
     for &buchi in neg_property.initial_states.as_slice() {
-        let Some(root_id) = graph.intern(
-            ProdState { sys: init_sys.clone(), buchi, acc_counter: 0 },
-            config.max_product_states,
-        )?
+        let Some(root_id) =
+            graph.intern(ProdState { sys: init_sys.clone(), buchi, acc_counter: 0 }, config.max_product_states)?
         else {
             return Ok(LivenessOutcome::BoundExceeded {
                 product_states: graph.states.len(),
@@ -698,9 +626,7 @@ pub fn check_liveness<T: TransitionSystem>(
             .map_err(|_| BuchiError::AllocFailure)?;
 
         // Outer iterative Blue DFS.
-        while let Some(&DfsEntry { node: u, edge_cursor: cursor }) =
-            graph.blue_stack.as_slice().last()
-        {
+        while let Some(&DfsEntry { node: u, edge_cursor: cursor }) = graph.blue_stack.as_slice().last() {
             let bounds = graph.bound_error();
             let range = *graph.edge_ranges.as_slice().get(u).ok_or(bounds)?;
 
@@ -735,9 +661,7 @@ pub fn check_liveness<T: TransitionSystem>(
                     .try_push(DfsEntry { node: u, edge_cursor: range.start })
                     .map_err(|_| BuchiError::AllocFailure)?;
 
-                while let Some(&DfsEntry { node: ru, edge_cursor: rcur }) =
-                    graph.red_stack.as_slice().last()
-                {
+                while let Some(&DfsEntry { node: ru, edge_cursor: rcur }) = graph.red_stack.as_slice().last() {
                     let bounds = graph.bound_error();
                     let rrange = *graph.edge_ranges.as_slice().get(ru).ok_or(bounds)?;
 
@@ -749,10 +673,10 @@ pub fn check_liveness<T: TransitionSystem>(
                         // Schwoon-Esparza optimization: any edge from Red DFS back to ANY node
                         // currently on the Blue stack closes an accepting cycle passing through `u`!
                         if *graph.on_blue_stack.as_slice().get(rv).ok_or(bounds)? != 0 {
-                            let lasso = LinearGuard::new(
-                                graph.build_lasso(rv)?,
-                                move |l: LassoCounterexample<T::State>| l.drop_with(alloc),
-                            );
+                            let lasso =
+                                LinearGuard::new(graph.build_lasso(rv)?, move |l: LassoCounterexample<T::State>| {
+                                    l.drop_with(alloc)
+                                });
                             // Dropping user-defined states may unwind before ownership transfers.
                             drop(init_sys);
                             drop(graph);
@@ -783,10 +707,7 @@ pub fn check_liveness<T: TransitionSystem>(
         }
     }
 
-    Ok(LivenessOutcome::Holds {
-        product_states: graph.states.len(),
-        transitions: graph.edges.len(),
-    })
+    Ok(LivenessOutcome::Holds { product_states: graph.states.len(), transitions: graph.edges.len() })
 }
 
 /// Finite trace with a lasso back-edge (`props[..loop_start]` stem, `props[loop_start..]` cycle)
@@ -810,17 +731,10 @@ impl TransitionSystem for TraceLassoSystem<'_> {
         state.1
     }
 
-    fn successors(
-        &self,
-        state: &Self::State,
-        out: &mut CompactVec<Self::State>,
-    ) -> Result<(), BuchiError> using alloc: Alloc<'_> {
+    fn successors(&self, state: &Self::State, out: &mut CompactVec<Self::State>) -> Result<(), BuchiError>
+    using alloc: Alloc<'_> {
         let index = state.0.saturating_add(1);
-        let next = if let Some(&mask) = self.props.get(index) {
-            (index, mask)
-        } else {
-            self.cycle_entry
-        };
+        let next = if let Some(&mask) = self.props.get(index) { (index, mask) } else { self.cycle_entry };
         out.try_push(next).map_err(|_| BuchiError::AllocFailure)
     }
 }
@@ -847,10 +761,7 @@ pub fn check_trace_lasso(
         LivenessOutcome::Violated(_) => Ok(true),
         LivenessOutcome::Holds { .. } => Ok(false),
         LivenessOutcome::BoundExceeded { product_states, transitions } => {
-            Err(BuchiError::BoundExceeded {
-                product_states: *product_states,
-                transitions: *transitions,
-            })
+            Err(BuchiError::BoundExceeded { product_states: *product_states, transitions: *transitions })
         }
     };
     outcome.drop_with(alloc);

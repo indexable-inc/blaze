@@ -1,8 +1,8 @@
 use core::sync::atomic::AtomicBool;
 
 use super::{
-    LockFault, LockStep, NativeRootDir, SharedBoundedRead, open_and_try_lock_beneath,
-    publish_under_lock_sync, read_bounded_under_lock_sync, std,
+    LockFault, LockStep, NativeRootDir, SharedBoundedRead, open_and_try_lock_beneath, publish_under_lock_sync,
+    read_bounded_under_lock_sync, std,
 };
 
 /// Exercise each system's flag validation on real descriptors, including the missing-parent retry.
@@ -16,7 +16,9 @@ fn lock_publish_read_rejects_symlinks() {
     let cancelled = AtomicBool::new(false);
     publish_under_lock_sync(&root, "refs/head", b"main", false, &cancelled).expect("publish ref");
     let read = |path: &str| read_bounded_under_lock_sync(&root, path, 4, false, &cancelled);
-    assert!(matches!(read("refs/head").expect("read ref"), SharedBoundedRead::Whole(bytes) if bytes.as_slice() == b"main"));
+    assert!(
+        matches!(read("refs/head").expect("read ref"), SharedBoundedRead::Whole(bytes) if bytes.as_slice() == b"main")
+    );
 
     // Both links point at existing targets, so following either would succeed.
     std::os::unix::fs::symlink("refs", dir.join("alias")).expect("directory link");

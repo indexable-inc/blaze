@@ -10,7 +10,11 @@ use blaze_data::Int;
 use blaze_memchr::simd::{find_json_string_special, skip_json_whitespace};
 use blaze_typed::{Source, Take};
 
-use crate::{Error, Expected, Limits, What, number::Number, read::{Reader, escape, unexpected}};
+use crate::{
+    Error, Expected, Limits, What,
+    number::Number,
+    read::{Reader, escape, unexpected},
+};
 
 /// JSON text from which a type is taken. Between two calls it stands at the first byte of a value or
 /// of a key, or behind a value.
@@ -194,7 +198,9 @@ impl<'t> Text<'t> {
     #[inline]
     fn colon(&mut self) -> Result<(), Error> {
         // A single space needs no whitespace scan. Leave every other spelling to it.
-        if let Some([b':', b' ', next, ..]) = self.text.as_bytes().get(self.at..) && *next > b' ' {
+        if let Some([b':', b' ', next, ..]) = self.text.as_bytes().get(self.at..)
+            && *next > b' '
+        {
             self.at += 2;
             return Ok(());
         }

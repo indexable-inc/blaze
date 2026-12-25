@@ -20,16 +20,30 @@ pub type Config<'a>(deck: &'a Deck, running: bool)
 impl core::fmt::Display for Config<'_> {
     fn fmt(self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let deck = self.deck;
-        if !deck.loaded() { return out.write_str("null"); }
-        write!(out, r#"{{"play":{},"rate":{},"loop":{},"seek":{},"time":{},"moved":{}}}"#,
-            self.running, deck.speed / 100.0, deck.looping, deck.seek, deck.position, deck.moved)
+        if !deck.loaded() {
+            return out.write_str("null");
+        }
+        write!(
+            out,
+            r#"{{"play":{},"rate":{},"loop":{},"seek":{},"time":{},"moved":{}}}"#,
+            self.running,
+            deck.speed / 100.0,
+            deck.looping,
+            deck.seek,
+            deck.position,
+            deck.moved
+        )
     }
 }
 
 impl Deck {
-    pub fn loaded(self) -> bool { self.duration > 0.0 }
+    pub fn loaded(self) -> bool {
+        self.duration > 0.0
+    }
 
-    pub fn config(self, running: bool) -> Config<'_> { Config { deck: &self, running } }
+    pub fn config(self, running: bool) -> Config<'_> {
+        Config { deck: &self, running }
+    }
 
     // The browser seeks only when this counter changes. A time report must never cause another seek.
     fn seek_to(mut self, time: f32) {
@@ -127,9 +141,15 @@ impl Mixer {
             13 => {
                 let turn = core::f32::consts::TAU;
                 let mut delta = value - deck.angle;
-                if delta > turn / 2.0 { delta -= turn; }
-                if delta < -turn / 2.0 { delta += turn; }
-                if !deck.moved && delta.abs() < 0.09 { return Ok(()); }
+                if delta > turn / 2.0 {
+                    delta -= turn;
+                }
+                if delta < -turn / 2.0 {
+                    delta += turn;
+                }
+                if !deck.moved && delta.abs() < 0.09 {
+                    return Ok(());
+                }
                 deck.angle = value;
                 deck.moved = true;
                 deck.seek_to(deck.position + delta * SECONDS_PER_TURN / turn);

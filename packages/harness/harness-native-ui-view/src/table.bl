@@ -20,10 +20,12 @@ use std::borrow::Cow;
 use harness_native_api::HoverAmt;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Tooltip};
-use harness_native_ui_layout_api::{AlignmentGuide, Flex, Intrinsic, Justify, ScrollState, Size, SizeKind, Sizing, count_f32};
+use harness_native_ui_layout_api::{
+    AlignmentGuide, Flex, Intrinsic, Justify, ScrollState, Size, SizeKind, Sizing, count_f32,
+};
 use harness_native_ui_look_api::TextStyle;
-use harness_native_ui_text_api::TextRange;
 use harness_native_ui_node_api::Laid;
+use harness_native_ui_text_api::TextRange;
 
 use crate::{View, for_each_of, lazy_for_each, prefab};
 
@@ -93,14 +95,17 @@ impl Cell {
     /// The url a press on it opens: a url cell's own (http or https only).
     #[must_use]
     pub fn link(&self) -> Option<&str> {
-        (self.kind == Kind::Url && (self.text.starts_with("https://") || self.text.starts_with("http://"))).then_some(self.text.as_str())
+        (self.kind == Kind::Url && (self.text.starts_with("https://") || self.text.starts_with("http://")))
+            .then_some(self.text.as_str())
     }
 
     /// The cell as markdown source, for a copy: markdown as written, anything else with its pipes escaped.
     fn markdown(&self) -> String {
         match self.kind {
             Kind::Markdown => self.text.clone(),
-            Kind::Text | Kind::Code | Kind::Number | Kind::Bool | Kind::Url | Kind::Dim => self.text.replace('|', "\\|").replace('\n', " "),
+            Kind::Text | Kind::Code | Kind::Number | Kind::Bool | Kind::Url | Kind::Dim => {
+                self.text.replace('|', "\\|").replace('\n', " ")
+            }
         }
     }
 }
@@ -155,7 +160,10 @@ impl Table {
         match self.cols.get(c).map_or(Align::Start, |col| col.align) {
             Align::Auto => {
                 let kinds = || {
-                    self.rows.iter().filter_map(|r| r.get(c)).filter(|x| !(x.text.is_empty() || (x.kind == Kind::Dim && x.text == "null")))
+                    self.rows
+                        .iter()
+                        .filter_map(|r| r.get(c))
+                        .filter(|x| !(x.text.is_empty() || (x.kind == Kind::Dim && x.text == "null")))
                 };
                 if kinds().next().is_none() {
                     Align::Start
@@ -173,7 +181,9 @@ impl Table {
 
     fn head_markdown(&self) -> String {
         let names: Vec<String> = self.cols.iter().map(|c| c.name.replace('|', "\\|")).collect();
-        let rule: Vec<&str> = self.cols.iter()
+        let rule: Vec<&str> = self
+            .cols
+            .iter()
             .map(|col| match col.align {
                 Align::Start => ":--",
                 Align::Center => ":-:",
@@ -358,8 +368,9 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     let head_pf = format!("{look}Head");
     let head_style = style_of(w, &head_pf, "text");
     // Each kind's style, once.
-    let [text, markdown, code, number, mark, url, dim] = [Kind::Text, Kind::Markdown, Kind::Code, Kind::Number, Kind::Bool, Kind::Url, Kind::Dim]
-        .map(|k| style_of(w, &cell_prefab(look, k), "text"));
+    let [text, markdown, code, number, mark, url, dim] =
+        [Kind::Text, Kind::Markdown, Kind::Code, Kind::Number, Kind::Bool, Kind::Url, Kind::Dim]
+            .map(|k| style_of(w, &cell_prefab(look, k), "text"));
     let of = |k: Kind| match k {
         Kind::Text => &text,
         Kind::Markdown => &markdown,
@@ -374,7 +385,10 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     let pad = head_row.entity().try_cloned::<&harness_native_ui_layout_api::Padding>().map_or(0.0, |p| p.l + p.r);
     // What shows across: the sideways scroll's width as last laid (none before the first layout).
     let view_w = scroll.entity().try_cloned::<&Laid>().map_or(0.0, |l| l.w);
-    let measured: Vec<(f32, f32)> = data.cols.iter().enumerate()
+    let measured: Vec<(f32, f32)> = data
+        .cols
+        .iter()
+        .enumerate()
         .map(|(c, col)| {
             let head = if data.head { measure(&col.name, &head_style, false) } else { 0.0 };
             let widest = (0..shown.min(MEASURED_ROWS))
@@ -393,7 +407,9 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     let gaps = gap * count_f32(n.saturating_sub(1));
     let left = view_w - pad - gaps - short_w;
     let mut shares = allot(&long, left).into_iter();
-    let widths: Vec<Width> = measured.into_iter().zip(&needs)
+    let widths: Vec<Width> = measured
+        .into_iter()
+        .zip(&needs)
         .map(|((head, widest), &need)| {
             let share = if Width::short(need, em) { 0.0 } else { shares.next().unwrap_or(0.0) };
             Width::of(head, widest, em, share)
@@ -411,7 +427,11 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         let rows = (0..if stacked { shown } else { 0 }).flat_map(|r| {
             let md = n > 0 && data.cell(r, 0).kind == Kind::Markdown;
             let rule = (r > 0).then(|| (format!("d{r}"), "ui.TableStackRule", (r, false)));
-            rule.into_iter().chain(core::iter::once((format!("s{r}"), if md { "ui.TableStackRowMd" } else { "ui.TableStackRow" }, (r, true))))
+            rule.into_iter().chain(core::iter::once((
+                format!("s{r}"),
+                if md { "ui.TableStackRowMd" } else { "ui.TableStackRow" },
+                (r, true),
+            )))
         });
         for_each_of(stack, rows, |v, (r, row), _| {
             if !row {
@@ -474,7 +494,11 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         set_size(head_row, Size { w: Sizing::GROW, h: Sizing::fixed(0.0) });
         set_size(rule, Size { w: Sizing::GROW, h: Sizing::fixed(0.0) });
     }
-    let heads = data.cols.iter().enumerate().take(if data.head && !stacked { n } else { 0 })
+    let heads = data
+        .cols
+        .iter()
+        .enumerate()
+        .take(if data.head && !stacked { n } else { 0 })
         .map(|(c, col)| (format!("c{c}"), head_pf.as_str(), (c, col)));
     for_each_of(head_row, heads, |v, (c, col), _| {
         if let Some(x) = v.part("text") {
@@ -548,18 +572,23 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     let first = open.map_or(shown, |o| o + 1);
     for (parent, offset, count) in [(body, 0, first), (rest, first, shown - first)] {
         let row_index = |i: u32| offset.saturating_add(usize::try_from(i).unwrap_or(usize::MAX));
-        lazy_for_each(parent, "ui.TableRow", u32::try_from(count).unwrap_or(u32::MAX), |i| format!("r{}", row_index(i)), |row, i, fresh| {
-            fill_row(row, row_index(i), fresh);
-        });
+        lazy_for_each(
+            parent,
+            "ui.TableRow",
+            u32::try_from(count).unwrap_or(u32::MAX),
+            |i| format!("r{}", row_index(i)),
+            |row, i, fresh| {
+                fill_row(row, row_index(i), fresh);
+            },
+        );
     }
     // The open row as a record below it: each field's name, then its value whole, wrapped.
-    let fields = open
-        .into_iter()
-        .flat_map(|o| data.cols.iter().enumerate().map(move |(c, col)| (o, c, col)))
-        .map(|(o, c, col)| {
+    let fields = open.into_iter().flat_map(|o| data.cols.iter().enumerate().map(move |(c, col)| (o, c, col))).map(
+        |(o, c, col)| {
             let pf = if data.cell(o, c).kind == Kind::Markdown { field_md.as_str() } else { field.as_str() };
             (format!("f{c}"), pf, (o, c, col))
-        });
+        },
+    );
     // As wide as what shows across, not the rows' whole width, and held in view as they scroll sideways under it: its words
     // wrap where they can be read.
     let open_w = if view_w > 0.0 { Sizing::fixed(view_w) } else { Sizing::GROW };
@@ -609,7 +638,9 @@ fn table_of(e: EntityView<'_>) -> Option<EntityView<'_>> {
 #[must_use]
 pub fn row_under(e: EntityView<'_>) -> Option<(EntityView<'_>, usize)> {
     let row = core::iter::successors(Some(e), |n| n.parent()).take(6).find(|n| {
-        n.parent().is_some_and(|p| matches!(p.name().as_str(), "body" | "rest") && p.parent().is_some_and(|i| i.name() == "inner"))
+        n.parent().is_some_and(|p| {
+            matches!(p.name().as_str(), "body" | "rest") && p.parent().is_some_and(|i| i.name() == "inner")
+        })
     })?;
     let Ok(r) = row.name().strip_prefix('r')?.parse::<usize>() else { return None };
     Some((table_of(row)?, r))
@@ -628,7 +659,9 @@ pub fn row_node(e: EntityView<'_>, r: usize) -> Option<EntityView<'_>> {
             return None;
         }
         if let Some(inner) = n.lookup_child("scroll").and_then(|s| s.lookup_child("inner")) {
-            return ["body", "rest"].iter().find_map(|part| inner.lookup_child(part).and_then(|p| p.lookup_child(&name)));
+            return ["body", "rest"]
+                .iter()
+                .find_map(|part| inner.lookup_child(part).and_then(|p| p.lookup_child(&name)));
         }
         n.each_child(|c| stack.push(c));
     }
@@ -672,7 +705,11 @@ pub fn results(list: View<'_>, items: &[Result], item: &str) {
                 t.set(HoverAmt::default());
             }
             t.text(if r.title.is_empty() { &r.url } else { &r.title });
-            let open = if r.url.starts_with("https://") || r.url.starts_with("http://") { format!("open:{}", r.url) } else { String::new() };
+            let open = if r.url.starts_with("https://") || r.url.starts_with("http://") {
+                format!("open:{}", r.url)
+            } else {
+                String::new()
+            };
             t.action(&open);
             if t.entity().try_cloned::<&Tooltip>().map_or(true, |x| x.text.as_str() != r.url) {
                 t.set(Tooltip { text: r.url.as_str().into() });
@@ -728,8 +765,14 @@ mod tests {
     #[test]
     fn a_row_copies_as_markdown() {
         let t = Table {
-            cols: vec![Column { name: "a|b".into(), align: Align::End }, Column { name: "c".into(), align: Align::Auto }],
-            rows: vec![vec![Cell::new(Kind::Number, "1"), Cell::new(Kind::Markdown, "**x** \\| y")], vec![Cell::new(Kind::Text, "p|q")]],
+            cols: vec![
+                Column { name: "a|b".into(), align: Align::End },
+                Column { name: "c".into(), align: Align::Auto },
+            ],
+            rows: vec![
+                vec![Cell::new(Kind::Number, "1"), Cell::new(Kind::Markdown, "**x** \\| y")],
+                vec![Cell::new(Kind::Text, "p|q")],
+            ],
             head: true,
         };
         assert_eq!(t.row_markdown(0), "| a\\|b | c |\n| --: | --- |\n| 1 | **x** \\| y |");

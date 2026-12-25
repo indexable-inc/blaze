@@ -1,14 +1,13 @@
 use super::ITEM_RECOVERY_SET;
 use crate::SyntaxKind::{
-    COLON, COLON2, COMMA, CONST_ARG, ENUM, ENUM_KW, EOF, EQ, ERROR, IDENT, L_CURLY, L_PAREN, MUT_KW,
-    MUT_RESTRICTION, PIPE, RECORD_FIELD, RECORD_FIELD_LIST, R_CURLY, R_PAREN, SEMICOLON, STRUCT,
-    STRUCT_KW, TUPLE_FIELD, TUPLE_FIELD_LIST, UNDERSCORE, UNION, UNION_KW, UNSAFE_KW, VARIANT,
-    VARIANT_LIST, WHERE_KW,
+    COLON, COLON2, COMMA, CONST_ARG, ENUM, ENUM_KW, EOF, EQ, ERROR, IDENT, L_CURLY, L_PAREN, MUT_KW, MUT_RESTRICTION,
+    PIPE, R_CURLY, R_PAREN, RECORD_FIELD, RECORD_FIELD_LIST, SEMICOLON, STRUCT, STRUCT_KW, TUPLE_FIELD,
+    TUPLE_FIELD_LIST, UNDERSCORE, UNION, UNION_KW, UNSAFE_KW, VARIANT, VARIANT_LIST, WHERE_KW,
 };
 use crate::grammar::{
-    Marker, Parser, Sink, SyntaxKind, TokenSet, VISIBILITY_FIRST, attributes::{self, OUTER_ATTR_FIRST},
-    delimited, error_block, expressions, generic_params, name, name_r, opt_visibility,
-    opt_visibility_inner, types,
+    Marker, Parser, Sink, SyntaxKind, TokenSet, VISIBILITY_FIRST,
+    attributes::{self, OUTER_ATTR_FIRST},
+    delimited, error_block, expressions, generic_params, name, name_r, opt_visibility, opt_visibility_inner, types,
 };
 
 // test struct_item
@@ -224,8 +223,7 @@ fn named_field<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     m.complete(p, RECORD_FIELD);
 }
 
-const TUPLE_FIELD_FIRST: TokenSet =
-    types::TYPE_FIRST.union(OUTER_ATTR_FIRST).union(VISIBILITY_FIRST);
+const TUPLE_FIELD_FIRST: TokenSet = types::TYPE_FIRST.union(OUTER_ATTR_FIRST).union(VISIBILITY_FIRST);
 
 // test_err tuple_field_list_recovery
 // struct S(struct S;

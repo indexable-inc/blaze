@@ -14,7 +14,9 @@ use harness_native_api::settle;
 use harness_native_api::spring::{Spring, Tune};
 use harness_native_flecs::prelude::*;
 use harness_native_scroll_physics::{Engine, Input, Mutation, Phase, SurfaceConfig, Vec2};
-use harness_native_ui_layout_api::{CaretScroll, ScrollAxis, ScrollExtent, ScrollState, ScrollerGrip, overflows, scroll_quietly};
+use harness_native_ui_layout_api::{
+    CaretScroll, ScrollAxis, ScrollExtent, ScrollState, ScrollerGrip, overflows, scroll_quietly,
+};
 use harness_native_ui_node_api::{Laid, narrow_f32};
 
 /// One growing text area's scroll: its physics, the origin it shows, a glide to the caret, and where the caret's line was.
@@ -81,12 +83,27 @@ impl FieldScroll {
     /// A scroll event over `area`: deltas in view points when `precise`, else lines, with AppKit's gesture and momentum
     /// phases (`NSEventPhase` bits). It takes it only while the area has more words than it shows (else the wheel is the
     /// pane's); whether it did. A wheel lets go of a glide to the caret.
-    pub fn wheel(&mut self, area: EntityView<'_>, delta: [f32; 2], precise: bool, phase: usize, momentum: usize) -> bool {
+    pub fn wheel(
+        &mut self,
+        area: EntityView<'_>,
+        delta: [f32; 2],
+        precise: bool,
+        phase: usize,
+        momentum: usize,
+    ) -> bool {
         self.wheel_at(self.since_made(), area, delta, precise, phase, momentum)
     }
 
     /// [`FieldScroll::wheel`] at `now` (nanoseconds on the host's monotonic clock, the same clock every call of this scroll uses).
-    pub fn wheel_at(&mut self, now: u64, area: EntityView<'_>, delta: [f32; 2], precise: bool, phase: usize, momentum: usize) -> bool {
+    pub fn wheel_at(
+        &mut self,
+        now: u64,
+        area: EntityView<'_>,
+        delta: [f32; 2],
+        precise: bool,
+        phase: usize,
+        momentum: usize,
+    ) -> bool {
         let Some(l) = area.try_cloned::<&Laid>() else { return false };
         let content = area.try_cloned::<&ScrollExtent>().map_or(l.h, |x| x.h);
         if !overflows([l.w, l.h], [l.w, content], ScrollAxis::Y) {
@@ -136,13 +153,17 @@ impl FieldScroll {
         let shown = area.try_cloned::<&ScrollState>().unwrap_or_default();
         let line = caret.filter(|_| look.is_some()).map(|[top, foot]| [top - l.y + shown.y, foot - l.y + shown.y]);
         let moved = match (line, self.caret) {
-            (Some([top, foot]), Some([old_top, old_foot])) => (top - old_top).abs() > 0.5 || (foot - old_foot).abs() > 0.5,
+            (Some([top, foot]), Some([old_top, old_foot])) => {
+                (top - old_top).abs() > 0.5 || (foot - old_foot).abs() > 0.5
+            }
             (None, None) => false,
             (None, Some(_)) | (Some(_), None) => true,
         };
         self.caret = line;
         // A drag or a page on the overlay scroller moved it: that is the origin now (and the caret stays where it is put).
-        if (shown.y - self.y).abs() > 0.01 && area.try_cloned::<&ScrollerGrip>().is_some_and(|g| g.drag != 0 || g.page != 0) {
+        if (shown.y - self.y).abs() > 0.01
+            && area.try_cloned::<&ScrollerGrip>().is_some_and(|g| g.drag != 0 || g.page != 0)
+        {
             self.y = shown.y;
             self.glide = None;
             self.rev = self.rev.wrapping_add(1);

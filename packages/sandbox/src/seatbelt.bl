@@ -40,15 +40,18 @@ use core::time::Duration;
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::NoPlant};
 
-use blaze_sandbox_plan::{Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, Usage};
-use super::{StartView, native::{Confiner, NativePort, run_spec},
-    run_through};
+use super::{
+    StartView,
+    native::{Confiner, NativePort, run_spec},
+    run_through,
+};
 use blaze_clock::Clock;
 use blaze_process::{Run, Spawner, Started, Streams};
 use blaze_runtime::cx::Cx;
+use blaze_sandbox_plan::{Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, Usage};
 
-use blaze_sandbox_plan::plan::profile;
 use blaze_roots::seatbelt::MACOS_SYSTEM;
+use blaze_sandbox_plan::plan::profile;
 
 /// `sandbox-exec`, the OS's own.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -83,7 +86,14 @@ struct Seatbelt {
 const GROUP_PID_CAP: usize = 256;
 
 impl Confiner for Seatbelt {
-    fn start(&mut self, spawner: &Spawner, cx: &Cx, start: &StartView<'_>, streams: Streams, alloc: Alloc<'_>) -> Result<Started<Run>, Fault> {
+    fn start(
+        &mut self,
+        spawner: &Spawner,
+        cx: &Cx,
+        start: &StartView<'_>,
+        streams: Streams,
+        alloc: Alloc<'_>,
+    ) -> Result<Started<Run>, Fault> {
         let spec = start.spec;
         let plan = start.plan()?;
         let Program::Stored { path, .. } = spec.program() else {

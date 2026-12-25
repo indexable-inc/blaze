@@ -10,9 +10,9 @@ use std::num::NonZeroUsize;
 
 use blaze_sim::{Broke, Config, Tape};
 
+use crate::par::{self, Grain, ParError};
 use blaze_runtime::test::{CONTROL_SEEDS, root};
 use blaze_runtime::{Cx, task::Scope};
-use crate::par::{self, Grain, ParError};
 
 /// Each chunk's task's frame: the tests' chunks allocate nothing in it.
 const SCRATCH: usize = 1 << 16;
@@ -97,7 +97,8 @@ fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(),
     }
 
     let mut doubled = vec![0u64; items.len()];
-    par::map_into(cx, scope, items, &mut doubled, grain, |item| item * 2).map_err(|error| Broke::Oracle(format!("map_into: {error}")))?;
+    par::map_into(cx, scope, items, &mut doubled, grain, |item| item * 2)
+        .map_err(|error| Broke::Oracle(format!("map_into: {error}")))?;
     if let Some(at) = (0..items.len()).find(|&at| doubled[at] != items[at] * 2) {
         return Err(Broke::Oracle(format!("map_into wrote {} at {at}, for item {}", doubled[at], items[at])));
     }
@@ -116,16 +117,18 @@ fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(),
     let mut short = vec![0u64; items.len() + 1];
     match par::map_into(cx, scope, items, &mut short, grain, |item| *item) {
         Err(ParError::Ragged { .. }) => Ok(()),
-        other => Err(Broke::Oracle(format!("columns of {} and {} items were not refused: {other:?}", items.len(), short.len()))),
+        other => Err(Broke::Oracle(format!(
+            "columns of {} and {} items were not refused: {other:?}",
+            items.len(),
+            short.len()
+        ))),
     }
 }
 
 /// The invariant: `par`'s results are the sequential ones in every order the halves ran.
 #[test]
 fn par_gives_the_sequential_result_in_every_order() {
-    blaze_sim::check(Config::cases(200), |tape| {
-        blaze_sim::case(plan(tape), false, run)
-    });
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), false, run));
 }
 
 #[test]

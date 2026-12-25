@@ -7,18 +7,18 @@ const SHADOW_RADIUS: f32 = 2304.0;
 const COMPRESSION: f32 = 0.90;
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
-    writeln!(out,"const shadowRadius: f32 = {};",SHADOW_RADIUS)?;
-    writeln!(out,"const shadowCompression: f32 = {};",COMPRESSION)
+    writeln!(out, "const shadowRadius: f32 = {};", SHADOW_RADIUS)?;
+    writeln!(out, "const shadowCompression: f32 = {};", COMPRESSION)
 }
 
 test shadow_projection_preserves_deck_resolution_and_reaches_the_horizon {
-    let step = SHADOW_RADIUS * gpu::volume::compress_distance(2.0/192.0,-COMPRESSION);
+    let step = SHADOW_RADIUS * gpu::volume::compress_distance(2.0 / 192.0, -COMPRESSION);
     assert!(step >= 24.0 && step < 25.0);
     let mut previous = -1.0;
-    for metres in [-21000.0,-4100.0,-10.0,0.0,10.0,4100.0,21000.0] {
-        let x = gpu::volume::compress_distance(metres / SHADOW_RADIUS,COMPRESSION);
+    for metres in [-21000.0, -4100.0, -10.0, 0.0, 10.0, 4100.0, 21000.0] {
+        let x = gpu::volume::compress_distance(metres / SHADOW_RADIUS, COMPRESSION);
         assert!(x > previous && x < 1.0);
-        assert!((SHADOW_RADIUS * gpu::volume::compress_distance(x,-COMPRESSION) - metres).abs() < 0.05);
+        assert!((SHADOW_RADIUS * gpu::volume::compress_distance(x, -COMPRESSION) - metres).abs() < 0.05);
         previous = x;
     }
 }
@@ -26,8 +26,8 @@ test shadow_projection_preserves_deck_resolution_and_reaches_the_horizon {
 test cloud_shader_uses_one_volume_library_with_a_fixed_ray_budget {
     let mut out = std::string::String::new();
     crate::wgsl(mut out).unwrap();
-    assert_eq!(out.matches("fn compress_distance(").count(),1);
-    assert_eq!(out.matches("fn filter_width(").count(),1);
+    assert_eq!(out.matches("fn compress_distance(").count(), 1);
+    assert_eq!(out.matches("fn filter_width(").count(), 1);
     assert!(out.contains("max(filter_width("));
     assert!(out.contains("densityAt(column,point,h,storm,lod,(hi-lo)*inverseDepth)"));
     assert!(out.contains("compress_distance(axis.x,-shadowCompression)"));

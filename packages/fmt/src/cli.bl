@@ -16,8 +16,8 @@ use crate::getopts::{Fail, Matches, Options};
 
 use crate::term;
 use crate::{
-    CliOptions, Color, Config, Edition, EmitMode, ErrorKind, FileLines, FileName,
-    FormatReportFormatter, Input, Session, StyleEdition, Verbosity, Version, load_config,
+    CliOptions, Color, Config, Edition, EmitMode, ErrorKind, FileLines, FileName, FormatReportFormatter, Input,
+    Session, StyleEdition, Verbosity, Version, load_config,
 };
 
 /// Runs rustfmt's command line on `args` (without the program name) and returns its exit code.
@@ -131,9 +131,9 @@ impl core::fmt::Display for OperationError<'_> {
             OperationError::UnknownPrintConfigTopic(topic) => {
                 write!(f, "Unknown print-config option: `{topic}`.")
             }
-            OperationError::MinimalPathWithStdin => f.write_str(
-                "The `--print-config=minimal` option doesn't work with standard input.",
-            ),
+            OperationError::MinimalPathWithStdin => {
+                f.write_str("The `--print-config=minimal` option doesn't work with standard input.")
+            }
             OperationError::IoError(e) => write!(f, "{e}"),
             OperationError::StdinBadEmit(mode) => {
                 write!(f, "Emit mode {mode} not supported with standard output.")
@@ -142,27 +142,18 @@ impl core::fmt::Display for OperationError<'_> {
             OperationError::FileLines(e) => write!(f, "{e}"),
             OperationError::Config(e) => write!(f, "{e}"),
             OperationError::ToToml(e) => write!(f, "{e}"),
-            OperationError::CurrentConfigWithoutPath => {
-                f.write_str("PATH required for `--print-config current`")
-            }
-            OperationError::VerboseAndQuiet => {
-                f.write_str("Can't use both `--verbose` and `--quiet`")
-            }
+            OperationError::CurrentConfigWithoutPath => f.write_str("PATH required for `--print-config current`"),
+            OperationError::VerboseAndQuiet => f.write_str("Can't use both `--verbose` and `--quiet`"),
             OperationError::UnstableWithoutFeatures(options) => {
                 let s = if options.len() == 1 { "" } else { "s" };
-                write!(
-                    f,
-                    "Unstable option{s} ({}) used without `--unstable-features`",
-                    options.join(", ")
-                )
+                write!(f, "Unstable option{s} ({}) used without `--unstable-features`", options.join(", "))
             }
             OperationError::InvalidKeyVal(key_val) => {
                 write!(f, "invalid key=val pair: `{key_val}`")
             }
-            OperationError::ConfigNotKeyVal(key_val) => write!(
-                f,
-                "--config expects comma-separated list of key=val pairs, found `{key_val}`"
-            ),
+            OperationError::ConfigNotKeyVal(key_val) => {
+                write!(f, "--config expects comma-separated list of key=val pairs, found `{key_val}`")
+            }
             OperationError::EmitAndCheck => f.write_str("Invalid to use `--emit` and `--check`"),
             OperationError::EmitModeConfigAndCheck => {
                 f.write_str("Invalid to use `--config=emit_mode=<mode>` and `--check`")
@@ -176,9 +167,7 @@ impl core::fmt::Display for OperationError<'_> {
             ),
             OperationError::InvalidColor(color) => write!(f, "Invalid color: {color}"),
             OperationError::InvalidEdition => f.write_str("Invalid value for `--edition`"),
-            OperationError::InvalidStyleEdition => {
-                f.write_str("Invalid value for `--style-edition`")
-            }
+            OperationError::InvalidStyleEdition => f.write_str("Invalid value for `--style-edition`"),
             OperationError::InvalidEmit => f.write_str("Invalid value for `--emit`"),
         }
     }
@@ -192,12 +181,24 @@ impl core::error::Error for OperationError<'_> {
             OperationError::FileLines(e) => Some(e),
             OperationError::Config(e) => Some(e),
             // A TOML write error borrows its allocator: no `'static` source; `Display` says it.
-            Self::ToToml(_) | Self::UnknownHelpTopic(_) | Self::UnknownPrintConfigTopic(_)
-            | Self::MinimalPathWithStdin | Self::StdinBadEmit(_) | Self::CurrentConfigWithoutPath
-            | Self::VerboseAndQuiet | Self::UnstableWithoutFeatures(_) | Self::InvalidKeyVal(_)
-            | Self::ConfigNotKeyVal(_) | Self::EmitAndCheck | Self::EmitModeConfigAndCheck
-            | Self::EmitModeConfigAndEmit | Self::UnstableEmit | Self::InvalidColor(_)
-            | Self::InvalidEdition | Self::InvalidStyleEdition | Self::InvalidEmit => None,
+            Self::ToToml(_)
+            | Self::UnknownHelpTopic(_)
+            | Self::UnknownPrintConfigTopic(_)
+            | Self::MinimalPathWithStdin
+            | Self::StdinBadEmit(_)
+            | Self::CurrentConfigWithoutPath
+            | Self::VerboseAndQuiet
+            | Self::UnstableWithoutFeatures(_)
+            | Self::InvalidKeyVal(_)
+            | Self::ConfigNotKeyVal(_)
+            | Self::EmitAndCheck
+            | Self::EmitModeConfigAndCheck
+            | Self::EmitModeConfigAndEmit
+            | Self::UnstableEmit
+            | Self::InvalidColor(_)
+            | Self::InvalidEdition
+            | Self::InvalidStyleEdition
+            | Self::InvalidEmit => None,
         }
     }
 }
@@ -251,11 +252,7 @@ pub(crate) fn make_opts() -> Options {
          with 1 and prints a diff if formatting is required.",
     );
     let is_nightly = crate::is_nightly_channel();
-    let emit_opts = if is_nightly {
-        "[files|stdout|coverage|checkstyle|json]"
-    } else {
-        "[files|stdout]"
-    };
+    let emit_opts = if is_nightly { "[files|stdout|coverage|checkstyle|json]" } else { "[files|stdout]" };
     opts.optopt("", "emit", "What data to emit and how", emit_opts);
     opts.optflag("", "backup", "Backup any modified files.");
     opts.optopt(
@@ -265,18 +262,8 @@ pub(crate) fn make_opts() -> Options {
          found reverts to the input file path",
         "[Path for the configuration file]",
     );
-    opts.optopt(
-        "",
-        "edition",
-        "Rust edition to use",
-        "[2015|2018|2021|2024]",
-    );
-    opts.optopt(
-        "",
-        "color",
-        "Use colored output (if supported)",
-        "[always|never|auto]",
-    );
+    opts.optopt("", "edition", "Rust edition to use", "[2015|2018|2021|2024]");
+    opts.optopt("", "color", "Use colored output (if supported)", "[always|never|auto]");
     opts.optopt(
         "",
         "print-config",
@@ -297,19 +284,10 @@ pub(crate) fn make_opts() -> Options {
         "Set options from command line. These settings take priority over .rustfmt.toml",
         "[key1=val1,key2=val2...]",
     );
-    opts.optopt(
-        "",
-        "style-edition",
-        "The edition of the Style Guide.",
-        "[2015|2018|2021|2024]",
-    );
+    opts.optopt("", "style-edition", "The edition of the Style Guide.", "[2015|2018|2021|2024]");
 
     if is_nightly {
-        opts.optflag(
-            "",
-            "unstable-features",
-            "Enables unstable features. Only available on nightly channel.",
-        );
+        opts.optflag("", "unstable-features", "Enables unstable features. Only available on nightly channel.");
         opts.optopt(
             "",
             "file-lines",
@@ -323,21 +301,13 @@ pub(crate) fn make_opts() -> Options {
             "Error if unable to get comments or string literals within max_width, \
              or they are left with trailing whitespaces (unstable).",
         );
-        opts.optflag(
-            "",
-            "skip-children",
-            "Don't reformat child modules (unstable).",
-        );
+        opts.optflag("", "skip-children", "Don't reformat child modules (unstable).");
     }
 
     opts.optflag("v", "verbose", "Print verbose output");
     opts.optflag("q", "quiet", "Print less output");
     opts.optflag("V", "version", "Show version information");
-    let help_topics = if is_nightly {
-        "`config` or `file-lines`"
-    } else {
-        "`config`"
-    };
+    let help_topics = if is_nightly { "`config` or `file-lines`" } else { "`config`" };
     let mut help_topic_msg = "Show this message or help about a specific topic: ".to_owned();
     help_topic_msg.push_str(help_topics);
 
@@ -347,13 +317,7 @@ pub(crate) fn make_opts() -> Options {
 }
 
 // Returned i32 is an exit code
-fn execute<'a>(
-    opts: &Options,
-    args: Vec<String>,
-    sources: Sources,
-    quiet: bool,
-    alloc: Alloc<'a>,
-) -> Result<'a, i32> {
+fn execute<'a>(opts: &Options, args: Vec<String>, sources: Sources, quiet: bool, alloc: Alloc<'a>) -> Result<'a, i32> {
     let matches = opts.parse(args)?;
     let mut options = GetOptsOptions::from_matches(&matches)?;
     let mut sink = io::sink();
@@ -428,9 +392,8 @@ fn format_string<'a>(
     if options.check {
         config.set_cli().emit_mode(EmitMode::Diff);
     } else {
-        let requested = options.emit_mode.or_else(|| {
-            options.inline_config.contains_key("emit_mode").then(|| config.emit_mode())
-        });
+        let requested =
+            options.emit_mode.or_else(|| options.inline_config.contains_key("emit_mode").then(|| config.emit_mode()));
         match requested {
             // Emit modes which work with standard input
             // None means default, which is Stdout.
@@ -531,26 +494,22 @@ fn format<'a>(
                 options.edition = edition;
                 blaze = crate::source_file::is_blaze(&file);
                 let dir = file.parent().ok_or_else(|| ConfigError::NoParent { file: file.clone() })?;
-                let (local_config, config_path) =
-                    config_for(blaze, Some(dir), &options, alloc)?;
+                let (local_config, config_path) = config_for(blaze, Some(dir), &options, alloc)?;
                 if session.minimal_config_target.is_some() {
                     local_config.inherit_usage(&session.config);
                 }
                 if local_config.verbose() == Verbosity::Verbose {
                     if let Some(path) = config_path {
-                        eprintln!(
-                            "Using rustfmt config file {} for {}",
-                            path.display(),
-                            file.display()
-                        );
+                        eprintln!("Using rustfmt config file {} for {}", path.display(), file.display());
                     }
                 }
 
                 if local_config.emit_mode() != session.config.emit_mode() {
-                    return Err(IoError::new(io::ErrorKind::InvalidInput, format!(
-                        "{} selects a different emit mode, specify a common --emit mode",
-                        file.display()
-                    )).into());
+                    return Err(IoError::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} selects a different emit mode, specify a common --emit mode", file.display()),
+                    )
+                    .into());
                 }
                 // Keep one framed document across the run. Other emitters
                 // capture per-file backup and display settings.
@@ -590,10 +549,7 @@ fn format_and_emit_report<T: Write>(session: &mut Session<'_, T>, input: Input, 
             if report.has_warnings() {
                 eprintln!(
                     "{}",
-                    FormatReportFormatter {
-                        report: &report,
-                        enable_colors: should_print_with_colors(session),
-                    }
+                    FormatReportFormatter { report: &report, enable_colors: should_print_with_colors(session) }
                 );
             }
         }
@@ -614,9 +570,7 @@ fn format_and_emit_report<T: Write>(session: &mut Session<'_, T>, input: Input, 
 
 fn should_print_with_colors<T: Write>(session: &mut Session<'_, T>) -> bool {
     term::stderr().is_some_and(|t| {
-        session.config.color().use_colored_tty()
-            && t.supports_color()
-            && t.supports_attr(term::Attr::Bold)
+        session.config.color().use_colored_tty() && t.supports_color() && t.supports_attr(term::Attr::Bold)
     })
 }
 
@@ -670,16 +624,16 @@ fn determine_operation<'a>(
             return Err(IoError::new(
                 io::ErrorKind::InvalidInput,
                 format!("--print-config {kind} takes at most one path"),
-            ).into());
+            )
+            .into());
         }
         match kind.as_str() {
             "default" => return Ok(Operation::ConfigOutputDefault { path }),
             "current" => return Ok(Operation::ConfigOutputCurrent { path }),
             "minimal" => {
-                minimal_config_path = Some(path.ok_or_else(|| IoError::new(
-                    io::ErrorKind::InvalidInput,
-                    "PATH required for `--print-config minimal`",
-                ))?);
+                minimal_config_path = Some(path.ok_or_else(|| {
+                    IoError::new(io::ErrorKind::InvalidInput, "PATH required for `--print-config minimal`")
+                })?);
             }
             _ => {
                 return Err(OperationError::UnknownPrintConfigTopic(kind));
@@ -694,18 +648,16 @@ fn determine_operation<'a>(
     // Only positional arguments left after parsing belong to edition discovery.
     // In particular, a help topic or minimal-config destination is never a source.
     let groups = match sources {
-        Sources::Named if options.edition().is_none() => {
-            crate::command::by_edition(free_matches.by_ref(), alloc)?
-        }
+        Sources::Named if options.edition().is_none() => crate::command::by_edition(free_matches.by_ref(), alloc)?,
         Sources::Direct | Sources::Named => BTreeMap::new(),
         Sources::Workspace(groups) => groups,
     };
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     let mut add_file = |path: &str, edition| -> io::Result<()> {
-        let path = Path::new(path).canonicalize().map_err(|error| {
-            IoError::new(error.kind(), format!("resolving {path}: {error}"))
-        })?;
+        let path = Path::new(path)
+            .canonicalize()
+            .map_err(|error| IoError::new(error.kind(), format!("resolving {path}: {error}")))?;
         if seen.insert(path.clone()) {
             files.push((path, edition));
         }
@@ -760,18 +712,15 @@ fn determine_operation<'a>(
             return Err(IoError::new(
                 io::ErrorKind::InvalidInput,
                 format!("refusing to overwrite input {path} with minimal config"),
-            ).into());
+            )
+            .into());
         }
         Some(output)
     } else {
         None
     };
     options.verify_file_lines(&seen);
-    Ok(Operation::Format {
-        files,
-        each_alone,
-        minimal_config_output,
-    })
+    Ok(Operation::Format { files, each_alone, minimal_config_output })
 }
 
 const STABLE_EMIT_MODES: [EmitMode; 3] = [EmitMode::Files, EmitMode::Stdout, EmitMode::Diff];
@@ -844,9 +793,8 @@ impl GetOptsOptions {
             .iter()
             .flat_map(|config| config.split(','))
             .map(|key_val| {
-                let (key, val) = key_val
-                    .split_once('=')
-                    .ok_or_else(|| OperationError::ConfigNotKeyVal(key_val.to_owned()))?;
+                let (key, val) =
+                    key_val.split_once('=').ok_or_else(|| OperationError::ConfigNotKeyVal(key_val.to_owned()))?;
                 if !Config::is_valid_key_val(key, val) {
                     return Err(OperationError::InvalidKeyVal(key_val.to_owned()));
                 }
@@ -873,13 +821,11 @@ impl GetOptsOptions {
         }
 
         if let Some(edition) = matches.opt_str("edition") {
-            options.edition =
-                Some(Edition::parse_variant(&edition).ok_or(OperationError::InvalidEdition)?);
+            options.edition = Some(Edition::parse_variant(&edition).ok_or(OperationError::InvalidEdition)?);
         }
         if let Some(edition) = matches.opt_str("style-edition") {
-            options.style_edition = Some(
-                StyleEdition::parse_variant(&edition).ok_or(OperationError::InvalidStyleEdition)?,
-            );
+            options.style_edition =
+                Some(StyleEdition::parse_variant(&edition).ok_or(OperationError::InvalidStyleEdition)?);
         }
         options.backup = matches.opt_present("backup");
         options.print_misformatted_file_names = matches.opt_present("files-with-diff");
@@ -893,8 +839,7 @@ impl GetOptsOptions {
         }
 
         if let Some(color) = matches.opt_str("color") {
-            options.color =
-                Some(Color::parse_variant(&color).ok_or(OperationError::InvalidColor(color))?);
+            options.color = Some(Color::parse_variant(&color).ok_or(OperationError::InvalidColor(color))?);
         }
 
         Ok(options)
@@ -967,21 +912,15 @@ impl CliOptions for GetOptsOptions {
     }
 
     fn edition(&self) -> Option<Edition> {
-        self.inline_config
-            .get("edition")
-            .map_or(self.edition, |e| Edition::parse_variant(e))
+        self.inline_config.get("edition").map_or(self.edition, |e| Edition::parse_variant(e))
     }
 
     fn style_edition(&self) -> Option<StyleEdition> {
-        self.inline_config
-            .get("style_edition")
-            .map_or(self.style_edition, |e| StyleEdition::parse_variant(e))
+        self.inline_config.get("style_edition").map_or(self.style_edition, |e| StyleEdition::parse_variant(e))
     }
 
     fn version(&self) -> Option<Version> {
-        self.inline_config
-            .get("version")
-            .and_then(|v| Version::parse_variant(v))
+        self.inline_config.get("version").and_then(|v| Version::parse_variant(v))
     }
 }
 

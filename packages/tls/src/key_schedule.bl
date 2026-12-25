@@ -255,13 +255,7 @@ fn expand_blocks(alg: HashAlgorithm, prk: &[u8], info: &[&[u8]], out: &mut [u8])
 /// ```
 /// Returns `false` for an empty secret, an invalid label, or oversized context or output.
 #[must_use]
-pub fn hkdf_expand_label(
-    alg: HashAlgorithm,
-    secret: &[u8],
-    label: &[u8],
-    context: &[u8],
-    out: &mut [u8],
-) -> bool {
+pub fn hkdf_expand_label(alg: HashAlgorithm, secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) -> bool {
     const PREFIX: &[u8] = b"tls13 ";
     let Ok(out_len_u16) = u16::try_from(out.len()) else {
         return false;
@@ -277,14 +271,7 @@ pub fn hkdf_expand_label(
     if secret.is_empty() || label.is_empty() || out.len() > alg.hash_len().saturating_mul(255) {
         return false;
     }
-    let info: &[&[u8]] = &[
-        &out_len_u16.to_be_bytes(),
-        &[label_len_u8],
-        PREFIX,
-        label,
-        &[ctx_len_u8],
-        context,
-    ];
+    let info: &[&[u8]] = &[&out_len_u16.to_be_bytes(), &[label_len_u8], PREFIX, label, &[ctx_len_u8], context];
     expand_blocks(alg, secret, info, out);
     true
 }
@@ -314,11 +301,7 @@ impl FixedOutput for [u8; 32] {
     const LEN: u16 = 32;
 }
 
-pub(crate) fn expand_fixed_label<const N: usize>(
-    alg: HashAlgorithm,
-    secret: &SecretBytes,
-    label: FixedLabel,
-) -> [u8; N]
+pub(crate) fn expand_fixed_label<const N: usize>(alg: HashAlgorithm, secret: &SecretBytes, label: FixedLabel) -> [u8; N]
 where
     [u8; N]: FixedOutput,
 {
@@ -339,12 +322,7 @@ where
 ///
 /// Returns a zero-length secret for an empty key, invalid label or oversized context.
 #[must_use]
-pub fn derive_secret(
-    alg: HashAlgorithm,
-    secret: &[u8],
-    label: &[u8],
-    transcript_hash: &[u8],
-) -> SecretBytes {
+pub fn derive_secret(alg: HashAlgorithm, secret: &[u8], label: &[u8], transcript_hash: &[u8]) -> SecretBytes {
     let mut result = SecretBytes::zeros(alg.hash_len());
     let Some(out) = result.bytes.get_mut(..result.len) else {
         return SecretBytes::zeros(0);
@@ -373,13 +351,11 @@ pub fn compute_finished_verify_data(
     }
     let out = match alg {
         HashAlgorithm::Sha256 => {
-            let tag = HmacSha256Key::new(finished_key.as_bytes())
-                .sign_parts(&[transcript_hash.as_bytes()]);
+            let tag = HmacSha256Key::new(finished_key.as_bytes()).sign_parts(&[transcript_hash.as_bytes()]);
             Digest::from_sha256(tag)
         }
         HashAlgorithm::Sha384 => {
-            let tag = HmacSha384Key::new(finished_key.as_bytes())
-                .sign_parts(&[transcript_hash.as_bytes()]);
+            let tag = HmacSha384Key::new(finished_key.as_bytes()).sign_parts(&[transcript_hash.as_bytes()]);
             Digest::from_sha384(tag)
         }
     };
@@ -536,11 +512,7 @@ impl KeySchedule {
     /// An empty PSK leaves the schedule unusable. Use `new` for a handshake without PSK.
     #[must_use]
     pub fn new_with_psk(alg: HashAlgorithm, psk: &[u8]) -> Self {
-        let early_secret = if psk.is_empty() {
-            SecretBytes::zeros(0)
-        } else {
-            hkdf_extract(alg, &[], psk)
-        };
+        let early_secret = if psk.is_empty() { SecretBytes::zeros(0) } else { hkdf_extract(alg, &[], psk) };
         Self { alg, current_secret: early_secret }
     }
 
@@ -576,29 +548,14 @@ impl KeySchedule {
         ch_to_sh_hash: &Digest,
     ) -> (SecretBytes, SecretBytes) {
         let empty = self.alg.empty_hash();
-        let derived = derive_secret(
-            self.alg,
-            self.current_secret.as_bytes(),
-            b"derived",
-            empty.as_bytes(),
-        );
+        let derived = derive_secret(self.alg, self.current_secret.as_bytes(), b"derived", empty.as_bytes());
         if derived.len() == 0 || ch_to_sh_hash.len() == 0 {
             self.current_secret = SecretBytes::zeros(0);
             return (SecretBytes::zeros(0), SecretBytes::zeros(0));
         }
         let handshake_secret = hkdf_extract(self.alg, derived.as_bytes(), shared_secret);
-        let client_hs = derive_secret(
-            self.alg,
-            handshake_secret.as_bytes(),
-            b"c hs traffic",
-            ch_to_sh_hash.as_bytes(),
-        );
-        let server_hs = derive_secret(
-            self.alg,
-            handshake_secret.as_bytes(),
-            b"s hs traffic",
-            ch_to_sh_hash.as_bytes(),
-        );
+        let client_hs = derive_secret(self.alg, handshake_secret.as_bytes(), b"c hs traffic", ch_to_sh_hash.as_bytes());
+        let server_hs = derive_secret(self.alg, handshake_secret.as_bytes(), b"s hs traffic", ch_to_sh_hash.as_bytes());
         // Replace (and zeroize old) current_secret with handshake_secret.
         self.current_secret = handshake_secret;
         (client_hs, server_hs)
@@ -607,10 +564,7 @@ impl KeySchedule {
     /// Advance from `handshake_secret` -> `master_secret` and consume the schedule,
     /// returning `(client_application_traffic_secret_0, server_application_traffic_secret_0)`.
     #[must_use]
-    pub fn derive_application_traffic_secrets(
-        self,
-        ch_to_sf_hash: &Digest,
-    ) -> (SecretBytes, SecretBytes) {
+    pub fn derive_application_traffic_secrets(self, ch_to_sf_hash: &Digest) -> (SecretBytes, SecretBytes) {
         let (c, s, _master) = self.derive_application_and_master_secrets(ch_to_sf_hash);
         (c, s)
     }
@@ -624,30 +578,15 @@ impl KeySchedule {
         ch_to_sf_hash: &Digest,
     ) -> (SecretBytes, SecretBytes, MasterSecret) {
         let empty = self.alg.empty_hash();
-        let derived = derive_secret(
-            self.alg,
-            self.current_secret.as_bytes(),
-            b"derived",
-            empty.as_bytes(),
-        );
+        let derived = derive_secret(self.alg, self.current_secret.as_bytes(), b"derived", empty.as_bytes());
         if derived.len() == 0 || ch_to_sf_hash.len() == 0 {
             let master = MasterSecret { alg: self.alg, secret: SecretBytes::zeros(0) };
             return (SecretBytes::zeros(0), SecretBytes::zeros(0), master);
         }
         let zeros = SecretBytes::zeros(self.alg.hash_len());
         let master_secret = hkdf_extract(self.alg, derived.as_bytes(), zeros.as_bytes());
-        let client_ap = derive_secret(
-            self.alg,
-            master_secret.as_bytes(),
-            b"c ap traffic",
-            ch_to_sf_hash.as_bytes(),
-        );
-        let server_ap = derive_secret(
-            self.alg,
-            master_secret.as_bytes(),
-            b"s ap traffic",
-            ch_to_sf_hash.as_bytes(),
-        );
+        let client_ap = derive_secret(self.alg, master_secret.as_bytes(), b"c ap traffic", ch_to_sf_hash.as_bytes());
+        let server_ap = derive_secret(self.alg, master_secret.as_bytes(), b"s ap traffic", ch_to_sf_hash.as_bytes());
         (client_ap, server_ap, MasterSecret { alg: self.alg, secret: master_secret })
     }
 }

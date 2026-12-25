@@ -1,66 +1,79 @@
 //! A tiller rope laid across the helm shaft. The oak barrel turns under
 //! the rope. The two falls stay in their deck bushings as the wheel turns.
-use super::{Mesh,Section,Color,turn_count,radial,CENTER,SOLE,X,Y,Z,BRASS,BRONZE,IRON,WALNUT,OAK};
+use super::{BRASS, BRONZE, CENTER, Color, IRON, Mesh, OAK, SOLE, Section, WALNUT, X, Y, Z, radial, turn_count};
 use math::Vec3;
 
-const HUB:f64 = 0.116;
-const HEMP:f64 = 0.0095;
-const START:f64 = 0.167;
-const LINE:Color = [0.39,0.207,0.091];
-const DRUM:&[Section] = &[
-    (0.095,0.071,IRON),(0.095,0.094,BRONZE),(0.133,0.125,WALNUT),
-    (0.139,0.147,BRASS),(0.149,0.147,BRONZE),(0.155,HUB,OAK),
-    (0.246,HUB,WALNUT),(0.250,0.147,BRASS),(0.255,0.147,BRONZE),
-    (0.258,0.071,IRON),
+const HUB: f64 = 0.116;
+const HEMP: f64 = 0.0095;
+const START: f64 = 0.167;
+const LINE: Color = [0.39, 0.207, 0.091];
+const DRUM: &[Section] = &[
+    (0.095, 0.071, IRON),
+    (0.095, 0.094, BRONZE),
+    (0.133, 0.125, WALNUT),
+    (0.139, 0.147, BRASS),
+    (0.149, 0.147, BRONZE),
+    (0.155, HUB, OAK),
+    (0.246, HUB, WALNUT),
+    (0.250, 0.147, BRASS),
+    (0.255, 0.147, BRONZE),
+    (0.258, 0.071, IRON),
 ];
-const BUSH:&[Section] = &[
-    (-0.002,0.023,BRONZE),(0.006,0.023,BRASS),(0.010,0.020,BRASS),
-    (0.010,0.014,BRONZE),(0.007,0.012,IRON),(0.002,0.012,IRON),(0.002,0.0,IRON),
+const BUSH: &[Section] = &[
+    (-0.002, 0.023, BRONZE),
+    (0.006, 0.023, BRASS),
+    (0.010, 0.020, BRASS),
+    (0.010, 0.014, BRONZE),
+    (0.007, 0.012, IRON),
+    (0.002, 0.012, IRON),
+    (0.002, 0.0, IRON),
 ];
-const SIDES:usize = 16;
-const STEPS:usize = 7*SIDES/2;
+const SIDES: usize = 16;
+const STEPS: usize = 7 * SIDES / 2;
 // Include both the contact with the barrel and the two axial contacts
 // with adjacent turns in every section.
-const SECTION:usize = 8;
-const COUNT:usize = turn_count(SIDES,DRUM)+2*turn_count(10,BUSH)+(STEPS+2)*SECTION*6;
+const SECTION: usize = 8;
+const COUNT: usize = turn_count(SIDES, DRUM) + 2 * turn_count(10, BUSH) + (STEPS + 2) * SECTION * 6;
 
 // An odd number of half turns leaves the rope vertical on opposite
 // sides. Moving one diameter per turn puts adjacent turns in contact.
-fn winding(i:usize) -> (Vec3,Vec3) {
-    let ray = radial(Y,Z,i,SIDES);
-    let lead = START + 2.0*HEMP*i as f64/SIDES as f64;
-    (CENTER+X*lead+ray*(HUB+HEMP),ray)
+fn winding(i: usize) -> (Vec3, Vec3) {
+    let ray = radial(Y, Z, i, SIDES);
+    let lead = START + 2.0 * HEMP * i as f64 / SIDES as f64;
+    (CENTER + X * lead + ray * (HUB + HEMP), ray)
 }
 
-fn ring(p:Vec3, ray:Vec3) -> [(Vec3,Vec3);SECTION] {
-    core::array::from_fn(|j:usize| {
-        let n = radial(X,ray,j,SECTION);
-        (p+n*HEMP,n)
+fn ring(p: Vec3, ray: Vec3) -> [(Vec3, Vec3); SECTION] {
+    core::array::from_fn(|j: usize| {
+        let n = radial(X, ray, j, SECTION);
+        (p + n * HEMP, n)
     })
 }
 
 impl Mesh<'_> {
     fn steering_drum(mut self) {
         self.material = 8.0;
-        self.turn(CENTER,X,Y,SIDES,DRUM);
+        self.turn(CENTER, X, Y, SIDES, DRUM);
         self.material = 7.0;
         // Share the end cross sections with both straight runs. The wrap
         // around the shaft and the two legs form one unbroken tube.
-        let (mut foot,first) = winding(0);
+        let (mut foot, first) = winding(0);
         foot.z = SOLE;
-        self.turn(foot,Z,X,10,BUSH);
-        let mut previous = ring(foot,first);
-        for i in 0..STEPS+2 {
-            let (mut center,ray) = winding(i.min(STEPS));
-            if i>STEPS {
+        self.turn(foot, Z, X, 10, BUSH);
+        let mut previous = ring(foot, first);
+        for i in 0..STEPS + 2 {
+            let (mut center, ray) = winding(i.min(STEPS));
+            if i > STEPS {
                 center.z = SOLE;
-                self.turn(center,Z,X,10,BUSH);
+                self.turn(center, Z, X, 10, BUSH);
             }
-            let next = ring(center,ray);
+            let next = ring(center, ray);
             for j in 0..SECTION {
-                let k = (j+1)%SECTION;
-                let (a,b,c,d) = (previous[j],previous[k],next[k],next[j]);
-                for (p,n) in [a,b,c,a,c,d] { self.emit(p,n,LINE); }
+                let k = (j + 1) % SECTION;
+                let (a, b, c, d) = (previous[j], previous[k], next[k], next[j]);
+                for (p, n) in [a, b, c, a, c, d] {
+                    self.emit(p, n, LINE);
+                }
             }
             previous = next;
         }
@@ -70,30 +83,36 @@ impl Mesh<'_> {
 #[test]
 fn both_falls_pass_into_the_sole_clear_of_the_spokes_and_bearing() {
     let mut vertices = crate::test_vertices(COUNT);
-    let mut mesh = Mesh { vertices:vertices.as_mut_slice(),cursor:0,material:7.0 };
+    let mut mesh = Mesh { vertices: vertices.as_mut_slice(), cursor: 0, material: 7.0 };
     mesh.steering_drum();
-    assert_eq!(mesh.cursor,COUNT);
-    let mut seated = [0;2];
+    assert_eq!(mesh.cursor, COUNT);
+    let mut seated = [0; 2];
     let mut contacts = 0;
     for p in mesh.vertices.iter() {
-        let offset = p[0] as f64-CENTER.x;
-        assert!(offset>0.090 && offset<0.260);
-        if p[8]==8.0 { continue; }
-        assert!(p[0]> -12.947 && p[1].abs()<0.26);
-        if p[10]!=LINE[0] { continue; }
+        let offset = p[0] as f64 - CENTER.x;
+        assert!(offset > 0.090 && offset < 0.260);
+        if p[8] == 8.0 {
+            continue;
+        }
+        assert!(p[0] > -12.947 && p[1].abs() < 0.26);
+        if p[10] != LINE[0] {
+            continue;
+        }
         let z = p[2] as f64;
-        let radius = Vec3::new(0.0,p[1] as f64,z-CENTER.z).length();
-        assert!(radius>=HUB-0.00001);
-        if radius<HUB+0.00001 { contacts += 1; }
-        if z<SOLE+0.00001 {
-            let side = (p[1]<0.0) as usize;
-            let (center,_) = winding(side*STEPS);
-            let d = Vec3::new(p[0] as f64-center.x,p[1] as f64-center.y,z-SOLE);
-            assert!((d.length()-HEMP).abs()<0.00001);
+        let radius = Vec3::new(0.0, p[1] as f64, z - CENTER.z).length();
+        assert!(radius >= HUB - 0.00001);
+        if radius < HUB + 0.00001 {
+            contacts += 1;
+        }
+        if z < SOLE + 0.00001 {
+            let side = (p[1] < 0.0) as usize;
+            let (center, _) = winding(side * STEPS);
+            let d = Vec3::new(p[0] as f64 - center.x, p[1] as f64 - center.y, z - SOLE);
+            assert!((d.length() - HEMP).abs() < 0.00001);
             seated[side] += 1;
         }
     }
-    assert_eq!(seated,[SECTION*3;2]);
+    assert_eq!(seated, [SECTION * 3; 2]);
     // Both adjoining strips include three copies of each point.
-    assert_eq!(contacts,6*(STEPS+1));
+    assert_eq!(contacts, 6 * (STEPS + 1));
 }

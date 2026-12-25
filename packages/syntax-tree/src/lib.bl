@@ -29,10 +29,10 @@ pub use blaze_text_size::{TextLen, TextRange, TextSize};
 
 pub use crate::{
     api::{
-        Language, SyntaxElement, SyntaxElementChildren, SyntaxNode, SyntaxNodeChildren,
-        SyntaxNodeChildrenWhere, SyntaxToken,
+        Language, SyntaxElement, SyntaxElementChildren, SyntaxNode, SyntaxNodeChildren, SyntaxNodeChildrenWhere,
+        SyntaxToken,
     },
-    flat::{Expand, FlatTree, FlatTreeBuilder, FlatTreeSink, ImageError, Splice, IMAGE_LAYOUT},
+    flat::{Expand, FlatTree, FlatTreeBuilder, FlatTreeSink, IMAGE_LAYOUT, ImageError, Splice},
     syntax_text::SyntaxText,
     utility_types::{Direction, NodeOrToken, TokenAtOffset, WalkEvent},
 };

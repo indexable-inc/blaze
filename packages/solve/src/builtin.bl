@@ -43,8 +43,8 @@ use crate::facts::{AdtFlags, Facts, FnSigDef, ImplFlags, ImplPolarity, Portable,
 use crate::fold::{self, Scratch};
 use crate::guarded::guard;
 use crate::term::{
-    AliasKind, Certainty, Children, Def, Flags, GoalSource, Lang, List, Mutbl, Polarity, Pred, Rigid, Safety, Shape, Ty, TyKind,
-    UintTy, Var, VarKind, children, CLOSURE_FN, CLOSURE_FN_MUT, CLOSURE_FN_ONCE,
+    AliasKind, CLOSURE_FN, CLOSURE_FN_MUT, CLOSURE_FN_ONCE, Certainty, Children, Def, Flags, GoalSource, Lang, List,
+    Mutbl, Polarity, Pred, Rigid, Safety, Shape, Ty, TyKind, UintTy, Var, VarKind, children,
 };
 use crate::trait_goals::TraitGoal;
 use crate::tys::{Relate, Tys};
@@ -146,7 +146,9 @@ impl ClosureKind {
 /// `panic!("unexpected type")` and `unwrap`s, and a lang item the rule requires that the crates
 /// in scope do not define, `require_trait_lang_item`).
 #[track_caller]
-pub(crate) fn malformed() -> Stop { Stop::Error(SolveError::Malformed(crate::error::bad_pred())) }
+pub(crate) fn malformed() -> Stop {
+    Stop::Error(SolveError::Malformed(crate::error::bad_pred()))
+}
 
 /// A builtin candidate of `rule` from `source`.
 pub(crate) fn cand(source: BuiltinSource, rule: CandRule) -> Cand {
@@ -309,9 +311,15 @@ fn on_self<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, p: Pred, self_ty: Ty) -> boo
             al
         }
         Pred::TypeOutlives { ty, .. } => return ty == self_ty,
-        Pred::NormalizesTo { .. } | Pred::RegionOutlives { .. } | Pred::WellFormed(_)
-        | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
-        | Pred::DynCompatible(_) | Pred::ConstHolds { .. } | Pred::ConstArgHasType { .. }
+        Pred::NormalizesTo { .. }
+        | Pred::RegionOutlives { .. }
+        | Pred::WellFormed(_)
+        | Pred::ConstEvaluatable(_)
+        | Pred::Subtype { .. }
+        | Pred::Coerce { .. }
+        | Pred::DynCompatible(_)
+        | Pred::ConstHolds { .. }
+        | Pred::ConstArgHasType { .. }
         | Pred::Eq { .. } => return true,
     };
     args.len != 0 && cx.arg(args, 0) == self_ty
@@ -337,7 +345,8 @@ pub(crate) fn object_args_start<T: Tys>(tys: &T, query: List, witness: List, sta
         return Some(start);
     }
     let region = |l, i| crate::term::is_region(tys.kind(tys.list_get(l, i)));
-    if offset < start || (1..query.len).any(|i| region(query, i))
+    if offset < start
+        || (1..query.len).any(|i| region(query, i))
         || !(start..offset).all(|i| region(witness, i))
         || (offset < witness.len && region(witness, offset))
     {
@@ -373,7 +382,8 @@ pub(crate) fn dyn_compatible<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, d: Def
 }
 
 pub(crate) fn non_type(k: TyKind) -> bool {
-    crate::term::is_region(k) || crate::term::is_const(k)
+    crate::term::is_region(k)
+        || crate::term::is_const(k)
         || matches!(k, TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_))
 }
 
@@ -393,12 +403,31 @@ pub fn assemble<T: Tys, F: Facts>(
     // The unary builtins below do not relate a complete trait ref to an impl header.
     // Check their domain before any unconditional candidate (including error recovery).
     // Items with erased lifetime arguments, e.g. TryAsDyn, have no such fixed arity.
-    if matches!(def.lang, Some(
-        Lang::Sized | Lang::MetaSized | Lang::PointeeSized | Lang::Copy | Lang::Clone
-        | Lang::Send | Lang::Sync | Lang::Unpin | Lang::Tuple | Lang::FnPtrTrait
-        | Lang::Pointee | Lang::DiscriminantKind | Lang::Destruct | Lang::Future
-        | Lang::Enum | Lang::UnitEnum | Lang::Eq | Lang::Hash | Lang::Debug
-    )) && g.args.len != 1 {
+    if matches!(
+        def.lang,
+        Some(
+            Lang::Sized
+                | Lang::MetaSized
+                | Lang::PointeeSized
+                | Lang::Copy
+                | Lang::Clone
+                | Lang::Send
+                | Lang::Sync
+                | Lang::Unpin
+                | Lang::Tuple
+                | Lang::FnPtrTrait
+                | Lang::Pointee
+                | Lang::DiscriminantKind
+                | Lang::Destruct
+                | Lang::Future
+                | Lang::Enum
+                | Lang::UnitEnum
+                | Lang::Eq
+                | Lang::Hash
+                | Lang::Debug
+        )
+    ) && g.args.len != 1
+    {
         return Err(malformed());
     }
     if non_type(k) {
@@ -414,7 +443,10 @@ pub fn assemble<T: Tys, F: Facts>(
         // `consider_trait_alias_candidate`.
         if positive {
             let packed = pack_args(cx, g.args, self_ty)?;
-            cx.push_candidate(out, seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::TraitAlias)), self_ty, packed, g.trait_))?;
+            cx.push_candidate(
+                out,
+                seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::TraitAlias)), self_ty, packed, g.trait_),
+            )?;
         }
     } else {
         match def.lang {
@@ -434,12 +466,15 @@ pub fn assemble<T: Tys, F: Facts>(
                 // `consider_builtin_copy_clone_candidate`.
                 if positive {
                     let packed = pack_args(cx, g.args, self_ty)?;
-                    cx.push_candidate(out, seeded(
-                        cand(BuiltinSource::Misc, CandRule::Builtin(Rule::CopyClone)),
-                        self_ty,
-                        packed,
-                        g.trait_,
-                    ))?;
+                    cx.push_candidate(
+                        out,
+                        seeded(
+                            cand(BuiltinSource::Misc, CandRule::Builtin(Rule::CopyClone)),
+                            self_ty,
+                            packed,
+                            g.trait_,
+                        ),
+                    )?;
                 }
             }
             Some(Lang::Fn) => assemble_fn_trait(cx, g, self_ty, ClosureKind::Fn, out)?,
@@ -484,19 +519,24 @@ pub fn assemble<T: Tys, F: Facts>(
             Some(Lang::PartialEq | Lang::Eq | Lang::Hash | Lang::Debug) => {
                 if positive && matches!(k, TyKind::Adt(..)) {
                     let packed = pack_args(cx, g.args, self_ty)?;
-                    cx.push_candidate(out, seeded(
-                        cand(BuiltinSource::Misc, CandRule::Builtin(Rule::AutoPubStructural)),
-                        self_ty,
-                        packed,
-                        g.trait_,
-                    ))?;
+                    cx.push_candidate(
+                        out,
+                        seeded(
+                            cand(BuiltinSource::Misc, CandRule::Builtin(Rule::AutoPubStructural)),
+                            self_ty,
+                            packed,
+                            g.trait_,
+                        ),
+                    )?;
                 }
             }
-            None | Some(Lang::Send | Lang::Sync | Lang::Unpin | Lang::FnOnceOutput
-                | Lang::Metadata | Lang::DynMetadata | Lang::Discriminant | Lang::Drop
-                | Lang::Unsize | Lang::CoerceUnsized | Lang::DispatchFromDyn | Lang::PhantomData
-                | Lang::OwnedBox | Lang::ManuallyDrop | Lang::FutureOutput | Lang::AsyncFnOnceOutput
-                | Lang::CallOnceFuture | Lang::CallRefFuture) => {}
+            None
+            | Some(
+                Lang::Send | Lang::Sync | Lang::Unpin | Lang::FnOnceOutput | Lang::Metadata | Lang::DynMetadata
+                | Lang::Discriminant | Lang::Drop | Lang::Unsize | Lang::CoerceUnsized | Lang::DispatchFromDyn
+                | Lang::PhantomData | Lang::OwnedBox | Lang::ManuallyDrop | Lang::FutureOutput
+                | Lang::AsyncFnOnceOutput | Lang::CallOnceFuture | Lang::CallRefFuture,
+            ) => {}
         }
     }
     if def.lang == Some(Lang::Unsize) {
@@ -570,14 +610,20 @@ fn assemble_sizedness<T: Tys, F: Facts>(
         return Ok(());
     }
     let packed = pack_args(cx, g.args, self_ty)?;
-    cx.push_candidate(out, seeded(cand(BuiltinSource::Trivial, CandRule::Builtin(Rule::Sizedness { meta })), self_ty, packed, g.trait_))?;
+    cx.push_candidate(
+        out,
+        seeded(cand(BuiltinSource::Trivial, CandRule::Builtin(Rule::Sizedness { meta })), self_ty, packed, g.trait_),
+    )?;
     Ok(())
 }
 
 /// `consider_builtin_fn_ptr_trait_candidate` (trait_goals.bl): `impl FnPtr for fn(..)`, and
 /// `impl !FnPtr for T` where `T` is rigid and not a fn pointer (`is_known_rigid`).
 fn assemble_fn_ptr_trait<T: Tys, F: Facts>(
-    cx: &Cx<'_, '_, T, F>, g: TraitGoal, k: TyKind, out: &mut CapVec<Cand>,
+    cx: &Cx<'_, '_, T, F>,
+    g: TraitGoal,
+    k: TyKind,
+    out: &mut CapVec<Cand>,
 ) -> Result<(), Stop> {
     let is_fn_ptr = matches!(k, TyKind::FnPtr(..));
     let holds = match g.polarity {
@@ -635,7 +681,11 @@ pub(crate) enum Callable {
 ///
 /// A closure's signature (the second-to-last of its args) is the reference's "rust-call" form:
 /// its one input is the tuple of the closure's arguments (`sig.inputs().get(0)`).
-pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty, goal_kind: ClosureKind) -> Result<Callable, Stop> {
+pub(crate) fn callable<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>,
+    self_ty: Ty,
+    goal_kind: ClosureKind,
+) -> Result<Callable, Stop> {
     match cx.kind(self_ty) {
         TyKind::FnDef(d, args) => {
             let sig: FnSigDef<'_> = cx.fn_sig(d)?;
@@ -681,7 +731,9 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
             let TyKind::FnPtr(io, header) = cx.kind(sig) else { return Err(malformed()) };
             // A closure signature has exactly one tupled input. Never discard extra
             // arguments or let a non-tuple witness satisfy FnOnce<Args: Tuple>.
-            if io.len != 2 || header.c_variadic || header.safety != Safety::Safe
+            if io.len != 2
+                || header.c_variadic
+                || header.safety != Safety::Safe
                 || !matches!(header.abi, crate::term::Abi::Rust | crate::term::Abi::RustCall)
             {
                 return Ok(Callable::No);
@@ -699,21 +751,49 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
         TyKind::Bound(..) | TyKind::Canonical(_) => Err(malformed()),
         TyKind::Infer(Var { kind: VarKind::Ty, .. }) => Ok(Callable::Ambiguous),
         TyKind::Infer(Var { kind: VarKind::Int | VarKind::Float | VarKind::Const | VarKind::Region, .. })
-        | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-        | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-        | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-        | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
-        | TyKind::Coroutine(..) | TyKind::Dynamic(..) | TyKind::Alias(..) | TyKind::Param(_)
-        | TyKind::Placeholder(..) | TyKind::Error | TyKind::ReStatic | TyKind::ReParam(_)
-        | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..) | TyKind::ConstValue(..)
-        | TyKind::ConstParam(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) => Ok(Callable::No),
+        | TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Str
+        | TyKind::Never
+        | TyKind::Tuple(_)
+        | TyKind::Record(..)
+        | TyKind::Union(_)
+        | TyKind::Ref(..)
+        | TyKind::OutRef(..)
+        | TyKind::RawPtr(..)
+        | TyKind::Array(..)
+        | TyKind::Slice(_)
+        | TyKind::Pat(..)
+        | TyKind::Adt(..)
+        | TyKind::Foreign(_)
+        | TyKind::Coroutine(..)
+        | TyKind::Dynamic(..)
+        | TyKind::Alias(..)
+        | TyKind::Param(_)
+        | TyKind::Placeholder(..)
+        | TyKind::Error
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_)
+        | TyKind::ExTrait(..)
+        | TyKind::ExProj(..)
+        | TyKind::ExAuto(_) => Ok(Callable::No),
     }
 }
 
 /// Function items and existential predicates have no explicit slot count.
 /// Count uses across all operands before opening their shared binder.
 pub(crate) fn operand_width<T: Tys, F: Facts>(
-    cx: &mut Cx<'_, '_, T, F>, args: List, term: Option<Ty>,
+    cx: &mut Cx<'_, '_, T, F>,
+    args: List,
+    term: Option<Ty>,
 ) -> Result<u32, Stop> {
     let mut width = match term {
         Some(t) => fold::bound_width(cx.tys, cx.scratch, t)?,
@@ -728,9 +808,7 @@ pub(crate) fn operand_width<T: Tys, F: Facts>(
 
 /// Even a nullary signature needs a type as its output. Check operand sorts
 /// before opening bound slots or skipping leaves during well-formedness.
-pub(crate) fn signature_width<T: Tys, F: Facts>(
-    cx: &mut Cx<'_, '_, T, F>, sig: Ty, io: List,
-) -> Result<u32, Stop> {
+pub(crate) fn signature_width<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, sig: Ty, io: List) -> Result<u32, Stop> {
     if io.len == 0 {
         return Err(malformed());
     }
@@ -751,7 +829,9 @@ pub(crate) fn signature_width<T: Tys, F: Facts>(
 /// Instantiate an assumption once, sharing each late-bound slot across all operands.
 /// Existential arguments can include lifetimes and consts and have no signature.
 pub(crate) fn open_assumption<T: Tys, F: Facts>(
-    cx: &mut Cx<'_, '_, T, F>, io: List, signature: Option<Ty>,
+    cx: &mut Cx<'_, '_, T, F>,
+    io: List,
+    signature: Option<Ty>,
 ) -> Result<List, Stop> {
     let width = match signature {
         Some(sig) => signature_width(cx, sig, io)?,
@@ -792,7 +872,12 @@ fn assemble_fn_trait<T: Tys, F: Facts>(
             let packed = pack_args(cx, g.args, self_ty)?;
             let io = cx.mk_list(&[inputs, output])?;
             let c = cx.mk(TyKind::Tuple(io))?;
-            let row = seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::FnTrait(goal_kind))), self_ty, packed, g.trait_);
+            let row = seeded(
+                cand(BuiltinSource::Misc, CandRule::Builtin(Rule::FnTrait(goal_kind))),
+                self_ty,
+                packed,
+                g.trait_,
+            );
             cx.push_candidate(out, Cand { c, ..row })?;
         }
     }
@@ -816,7 +901,10 @@ fn assemble_unsize<T: Tys, F: Facts>(
     let b_ty = cx.resolve(cx.arg(g.args, 1));
     let (ka, kb) = (cx.tys.kind(self_ty), cx.tys.kind(b_ty));
     let packed = pack_args(cx, g.args, self_ty)?;
-    let row = |rule: Rule, source: BuiltinSource| Cand { c: b_ty, ..seeded(cand(source, CandRule::Builtin(rule)), self_ty, packed, g.trait_) };
+    let row = |rule: Rule, source: BuiltinSource| Cand {
+        c: b_ty,
+        ..seeded(cand(source, CandRule::Builtin(rule)), self_ty, packed, g.trait_)
+    };
     if is_ty_var(ka) || is_ty_var(kb) || matches!(kb, TyKind::Alias(Rigid::No, ..)) {
         cx.push_candidate(out, certain(Certainty::Ambiguous))?;
     } else if let (TyKind::Dynamic(a_preds, _), TyKind::Dynamic(b_preds, _)) = (ka, kb) {
@@ -839,9 +927,8 @@ fn assemble_unsize<T: Tys, F: Facts>(
             }
         }
         let mut supers = guard(CapVec::new(), cx.alloc);
-        let needs_auto = (0..b_preds.len).any(|i| {
-            matches!(cx.tys.kind(cx.arg(b_preds, i)), TyKind::ExAuto(d) if !autos.contains(&d))
-        });
+        let needs_auto = (0..b_preds.len)
+            .any(|i| matches!(cx.tys.kind(cx.arg(b_preds, i)), TyKind::ExAuto(d) if !autos.contains(&d)));
         if !same || needs_auto {
             let Some((ad, al)) = a_principal else { return Ok(()) };
             let args = with_self(cx, self_ty, al)?;
@@ -1000,10 +1087,13 @@ fn assemble_from<T: Tys, F: Facts>(
         return Ok(());
     }
     let packed = pack_args(cx, g.args, self_ty)?;
-    cx.push_candidate(out, Cand {
-        c: src_ty,
-        ..seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::FromUnion)), self_ty, packed, g.trait_)
-    })?;
+    cx.push_candidate(
+        out,
+        Cand {
+            c: src_ty,
+            ..seeded(cand(BuiltinSource::Misc, CandRule::Builtin(Rule::FromUnion)), self_ty, packed, g.trait_)
+        },
+    )?;
     Ok(())
 }
 
@@ -1041,11 +1131,7 @@ impl<K, T> Drop for ProbeBuckets<'_, K, T> {
 
 /// Different rigid heads cannot unify. A flexible target would have to be considered
 /// in every bucket, so leave those unions on the general probe path.
-fn union_heads<'a, T: Tys>(
-    tys: &T,
-    dst: &[Ty],
-    alloc: Alloc<'a>,
-) -> Option<ProbeBuckets<'a, Shape, Ty>> {
+fn union_heads<'a, T: Tys>(tys: &T, dst: &[Ty], alloc: Alloc<'a>) -> Option<ProbeBuckets<'a, Shape, Ty>> {
     let mut heads = ProbeBuckets::new_in(alloc);
     for &member in dst {
         let kind = tys.kind(tys.shallow_resolve(member));
@@ -1416,7 +1502,8 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
 }
 
 fn portable_usize(value: u32) -> Result<usize, Stop> {
-    usize::try_from(value).map_err(|cause| Stop::Error(SolveError::Malformed(Malformed::PortableWidth { value, cause })))
+    usize::try_from(value)
+        .map_err(|cause| Stop::Error(SolveError::Malformed(Malformed::PortableWidth { value, cause })))
 }
 
 pub(crate) fn assoc_bounds<'a>(pool: &'a [Pred], at: &crate::facts::AssocTy) -> Result<&'a [Pred], Stop> {
@@ -1435,8 +1522,7 @@ fn portable_adt_all_distinct_params(p: Portable<'_>, hl: List, alloc: Alloc<'_>)
     };
     // Keep ordinary parameter lists allocation-free, even when checking for duplicates.
     let mut low = 0u64;
-    let mut high: Set<u32, FixedState, Alloc<'_>> =
-        Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    let mut high: Set<u32, FixedState, Alloc<'_>> = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     for &t in items {
         let idx = portable_usize(t.0)?;
         let Some(&k) = p.nodes.get(idx) else {
@@ -1507,9 +1593,18 @@ pub(crate) fn discriminant_ty<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_
     let k = match cx.kind(self_ty) {
         TyKind::Param(_) | TyKind::Placeholder(..) | TyKind::Alias(..) | TyKind::Bound(..) => return Ok(None),
         TyKind::Infer(Var { kind: VarKind::Region | VarKind::Const, .. })
-        | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-        | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
-        | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) | TyKind::Canonical(_) | TyKind::Infer(Var { kind: VarKind::Ty, .. }) => return Err(malformed()),
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_)
+        | TyKind::ExTrait(..)
+        | TyKind::ExProj(..)
+        | TyKind::ExAuto(_)
+        | TyKind::Canonical(_)
+        | TyKind::Infer(Var { kind: VarKind::Ty, .. }) => return Err(malformed()),
         TyKind::Coroutine(..) => TyKind::Uint(UintTy::U32),
         TyKind::Adt(d, _) => {
             let adt = cx.adt(d)?;
@@ -1524,11 +1619,28 @@ pub(crate) fn discriminant_ty<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_
             }
         }
         TyKind::Infer(Var { kind: VarKind::Int | VarKind::Float, .. })
-        | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-        | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-        | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-        | TyKind::Pat(..) | TyKind::Foreign(_) | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..)
-        | TyKind::Str | TyKind::Slice(_) | TyKind::Dynamic(..) | TyKind::Error => TyKind::Uint(UintTy::U8),
+        | TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Never
+        | TyKind::Tuple(_)
+        | TyKind::Record(..)
+        | TyKind::Union(_)
+        | TyKind::Ref(..)
+        | TyKind::OutRef(..)
+        | TyKind::RawPtr(..)
+        | TyKind::Array(..)
+        | TyKind::Pat(..)
+        | TyKind::Foreign(_)
+        | TyKind::FnDef(..)
+        | TyKind::FnPtr(..)
+        | TyKind::Closure(..)
+        | TyKind::Str
+        | TyKind::Slice(_)
+        | TyKind::Dynamic(..)
+        | TyKind::Error => TyKind::Uint(UintTy::U8),
     };
     Ok(Some(cx.mk(k)?))
 }
@@ -1595,14 +1707,37 @@ pub(crate) fn metadata_ty<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: 
             TyKind::Infer(Var { kind: VarKind::Ty, .. }) => return Ok(Metadata::Ambiguous),
             TyKind::Error => return Ok(Metadata::Is(t)),
             TyKind::Infer(Var { kind: VarKind::Region | VarKind::Const, .. })
-            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
-            | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) | TyKind::Canonical(_) | TyKind::Bound(..) => return Err(malformed()),
+            | TyKind::ReStatic
+            | TyKind::ReParam(_)
+            | TyKind::ReErased
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::ConstValue(..)
+            | TyKind::ConstParam(_)
+            | TyKind::ExTrait(..)
+            | TyKind::ExProj(..)
+            | TyKind::ExAuto(_)
+            | TyKind::Canonical(_)
+            | TyKind::Bound(..) => return Err(malformed()),
             TyKind::Infer(Var { kind: VarKind::Int | VarKind::Float, .. })
-            | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-            | TyKind::Pat(..) | TyKind::Foreign(_) | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..)
+            | TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::Tuple(_)
+            | TyKind::Record(..)
+            | TyKind::Union(_)
+            | TyKind::Ref(..)
+            | TyKind::OutRef(..)
+            | TyKind::RawPtr(..)
+            | TyKind::Array(..)
+            | TyKind::Pat(..)
+            | TyKind::Foreign(_)
+            | TyKind::FnDef(..)
+            | TyKind::FnPtr(..)
+            | TyKind::Closure(..)
             | TyKind::Coroutine(..) => TyKind::Tuple(List::EMPTY),
         };
         return Ok(Metadata::Is(cx.mk(k)?));
@@ -1624,7 +1759,11 @@ pub(crate) enum Metadata {
     Normalize(Ty),
 }
 
-pub(crate) fn normalize_future_output<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty, term: Ty) -> Result<Step, Stop> {
+pub(crate) fn normalize_future_output<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>,
+    self_ty: Ty,
+    term: Ty,
+) -> Result<Step, Stop> {
     let TyKind::Coroutine(_, args) = cx.kind(self_ty) else { return Ok(Step::No) };
     if args.len < 2 {
         return Err(malformed());
@@ -1882,15 +2021,43 @@ fn step_unsize_to_dyn<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
                 (Pred::Projection { alias, term }, bound)
             }
             TyKind::ExAuto(d) => (trait_pred(cx, d, &[a])?, 0),
-            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
-            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
-            | TyKind::Dynamic(..) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::Placeholder(..)
-            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
-            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => return Err(malformed()),
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Tuple(_)
+            | TyKind::Record(..)
+            | TyKind::Union(_)
+            | TyKind::Ref(..)
+            | TyKind::OutRef(..)
+            | TyKind::RawPtr(..)
+            | TyKind::Array(..)
+            | TyKind::Slice(_)
+            | TyKind::Pat(..)
+            | TyKind::Adt(..)
+            | TyKind::Foreign(_)
+            | TyKind::FnDef(..)
+            | TyKind::FnPtr(..)
+            | TyKind::Closure(..)
+            | TyKind::Coroutine(..)
+            | TyKind::Dynamic(..)
+            | TyKind::Alias(..)
+            | TyKind::Param(_)
+            | TyKind::Placeholder(..)
+            | TyKind::Bound(..)
+            | TyKind::Canonical(_)
+            | TyKind::Infer(_)
+            | TyKind::Error
+            | TyKind::ReStatic
+            | TyKind::ReParam(_)
+            | TyKind::ReErased
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::ConstValue(..)
+            | TyKind::ConstParam(_) => return Err(malformed()),
         };
         cx.add_bound(GoalSource::ImplWhereBound, p, bound)?;
     }
@@ -1949,15 +2116,43 @@ fn step_upcast<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
             }
             // Already proved for every candidate by assemble_unsize.
             TyKind::ExAuto(_) => {}
-            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
-            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
-            | TyKind::Dynamic(..) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::Placeholder(..)
-            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
-            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => return Err(malformed()),
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Tuple(_)
+            | TyKind::Record(..)
+            | TyKind::Union(_)
+            | TyKind::Ref(..)
+            | TyKind::OutRef(..)
+            | TyKind::RawPtr(..)
+            | TyKind::Array(..)
+            | TyKind::Slice(_)
+            | TyKind::Pat(..)
+            | TyKind::Adt(..)
+            | TyKind::Foreign(_)
+            | TyKind::FnDef(..)
+            | TyKind::FnPtr(..)
+            | TyKind::Closure(..)
+            | TyKind::Coroutine(..)
+            | TyKind::Dynamic(..)
+            | TyKind::Alias(..)
+            | TyKind::Param(_)
+            | TyKind::Placeholder(..)
+            | TyKind::Bound(..)
+            | TyKind::Canonical(_)
+            | TyKind::Infer(_)
+            | TyKind::Error
+            | TyKind::ReStatic
+            | TyKind::ReParam(_)
+            | TyKind::ReErased
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::ConstValue(..)
+            | TyKind::ConstParam(_) => return Err(malformed()),
         }
     }
     cx.add(GoalSource::ImplWhereBound, Pred::RegionOutlives { a: a_region, b: b_region })?;
@@ -1990,7 +2185,8 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
     // The masks use type/const ordinals. Lifetimes precede those arguments
     // in each ADT list and must be preserved by the final equality check.
     let regions = fold::region_prefix(a_args.len, |i| Some(cx.kind(cx.arg(a_args, i))))?;
-    if a_args.len != b_args.len || a_args.len - regions != adt.generics
+    if a_args.len != b_args.len
+        || a_args.len - regions != adt.generics
         || fold::region_prefix(b_args.len, |i| Some(cx.kind(cx.arg(b_args, i))))? != regions
     {
         return Ok(Step::No);
@@ -2067,9 +2263,9 @@ pub(crate) fn params_reached(
         *work.get_mut(at).ok_or_else(bad_heap)? = node;
         Ok(())
     };
-    let bad_node = |node| SolveError::Malformed(Malformed::PortableIndex {
-        node, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
-    });
+    let bad_node = |node| {
+        SolveError::Malformed(Malformed::PortableIndex { node, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX) })
+    };
     work.clear();
     for t in roots {
         if crate::index(t.0) >= p.nodes.len() {
@@ -2132,7 +2328,8 @@ pub(crate) fn params_reached(
                 let at = l.start.checked_add(j).ok_or(SolveError::Limit(Limit::Walk))?;
                 let Some(&c) = p.lists.get(crate::index(at)) else {
                     return Err(SolveError::Malformed(Malformed::PortableIndex {
-                        node: at, len: u32::try_from(p.lists.len()).unwrap_or(u32::MAX),
+                        node: at,
+                        len: u32::try_from(p.lists.len()).unwrap_or(u32::MAX),
                     }));
                 };
                 mark(c)?;
@@ -2164,7 +2361,6 @@ pub(crate) fn usize_ty<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>) -> Result<Ty
 #[cfg(test)]
 mod tests {
     use super::{portable_params, union_heads};
-    use blaze_own::Vec;
     use crate::error::{Malformed, SolveError, Stop};
     use crate::facts::Portable;
     use crate::fold::Scratch;
@@ -2172,6 +2368,7 @@ mod tests {
     use crate::testing::parse::parse_file;
     use crate::testing::run::{PRELUDE, Report, run_text};
     use crate::tys::Tys;
+    use blaze_own::Vec;
 
     #[test]
     fn builtin_witnesses() -> crate::testing::parse::Parsed<()> {
@@ -2253,7 +2450,12 @@ goal <?f0 as Pointee>::Metadata == () => yes
             let explicit = tys.mk_list(&[obj, first, second])?;
             let partial = tys.mk_list(&[obj, second])?;
             let wrong = tys.mk_list(&[obj, second, first])?;
-            for (args, answer) in [(implicit, expected), (explicit, expected), (partial, Answer::No), (wrong, Answer::No)] {
+            for (args, answer) in [
+                (implicit, expected),
+                (explicit, expected),
+                (partial, Answer::No),
+                (wrong, Answer::No),
+            ] {
                 let pred = Pred::Trait { trait_, args, polarity: Polarity::Positive };
                 let goal = Goal { env, pred, bound: 0 };
                 assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads)?, answer);
@@ -2292,8 +2494,11 @@ goal <?f0 as Pointee>::Metadata == () => yes
         let placeholder = tys.mk(TyKind::Placeholder(1, crate::term::CONST_SLOT))?;
         let const_self = tys.mk_list(&[placeholder])?;
         for (name, args) in [
-            ("Tuple", extra), ("Sized", extra), ("Copy", extra),
-            ("PointeeSized", invalid), ("PointeeSized", const_self),
+            ("Tuple", extra),
+            ("Sized", extra),
+            ("Copy", extra),
+            ("PointeeSized", invalid),
+            ("PointeeSized", const_self),
         ] {
             let mut solver = Solver::new_in(alloc);
             let mut reads = Vec::new_in(alloc);

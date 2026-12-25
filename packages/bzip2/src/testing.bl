@@ -144,8 +144,7 @@ pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) 
 }
 
 fn encode_blocks<A: Allocator>(bits: &mut Bits<'_, A>, data: &[u8], opts: EncodeOpts) -> Result<(), AllocFailure>
-using alloc: Alloc<'_>
-{
+using alloc: Alloc<'_> {
     let level = opts.level.clamp(1, 9);
     let magic = if opts.fault == Fault::Magic { *b"BZx" } else { *b"BZh" };
     let level_byte = if let Fault::Level(byte) = opts.fault { byte } else { b'0' + level };

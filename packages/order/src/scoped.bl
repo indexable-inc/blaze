@@ -25,9 +25,7 @@ pub fn is_sorted<T, O: OrdStrategy<T>>(slice: &[T]) -> bool using ord: &O {
 
 /// Binary-searches `slice` under the lexically active `ord` strategy.
 #[inline]
-pub fn binary_search<T, O: OrdStrategy<T>>(slice: &[T], target: &T) -> Result<usize, usize>
-using ord: &O
-{
+pub fn binary_search<T, O: OrdStrategy<T>>(slice: &[T], target: &T) -> Result<usize, usize> using ord: &O {
     binary_search_with(slice, target, ord)
 }
 

@@ -27,14 +27,16 @@ fn main() {
         let ops = u64::from(size);
         let run = |snapshot: bool| {
             bench::ns_per_op(ops, || {
-                let mut uf: UnionFind<u32, (), _> = UnionFind::try_with_capacity_in(blaze_int::idx(size), System).unwrap_or_else(|e| panic!("{e}"));
+                let mut uf: UnionFind<u32, (), _> =
+                    UnionFind::try_with_capacity_in(blaze_int::idx(size), System).unwrap_or_else(|e| panic!("{e}"));
                 for _ in 0..size {
                     uf.new_key(());
                 }
                 let open = snapshot.then(|| uf.snapshot());
                 let mut hits = 0u64;
                 for &(a, b) in &pairs {
-                    uf.unify(a, b, |(), ()| Ok::<(), std::convert::Infallible>(())).unwrap_or_else(|never| match never {});
+                    uf.unify(a, b, |(), ()| Ok::<(), std::convert::Infallible>(()))
+                        .unwrap_or_else(|never| match never {});
                     hits += u64::from(uf.find(a) == uf.find(b));
                 }
                 if let Some(open) = open {
@@ -55,6 +57,9 @@ fn main() {
             }
             hits
         });
-        bench::row(blaze_int::idx(size), &[("UnionFind", plain), ("in a snapshot (+ rollback)", logged), ("naive", naive)]);
+        bench::row(
+            blaze_int::idx(size),
+            &[("UnionFind", plain), ("in a snapshot (+ rollback)", logged), ("naive", naive)],
+        );
     }
 }

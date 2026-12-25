@@ -68,7 +68,10 @@ impl<T> Flight<T> {
     }
 
     /// Due at `due`: not delivered before it.
-    #[blaze::limit(block, trusted = "Vec::push uses usize RawParts for the in-memory queue and the test root for growth")]
+    #[blaze::limit(
+        block,
+        trusted = "Vec::push uses usize RawParts for the in-memory queue and the test root for growth"
+    )]
     pub fn ask_at(&mut self, due: Nanos, answer: T) {
         with alloc = crate::root_alloc() {
             self.waiting.push((due, answer));
@@ -110,12 +113,7 @@ impl<T> Flight<T> {
             return None;
         }
         let nth = tape.index(due, DELIVER);
-        let (place, _) = self
-            .waiting
-            .iter()
-            .enumerate()
-            .filter(|&(_, &(at, _))| at <= now)
-            .nth(nth)?;
+        let (place, _) = self.waiting.iter().enumerate().filter(|&(_, &(at, _))| at <= now).nth(nth)?;
         #[cfg(test)]
         {
             if self.plant == Plant::SwapRemove {
@@ -128,9 +126,18 @@ impl<T> Flight<T> {
 
     /// A kill: everything in flight is gone. How many were.
     /// Answers must drop without panicking, allocating, or blocking.
-    #[blaze::limit(panic, trusted = "Vec::clear truncates to 0 without underflow; in-flight elements do not panic on drop")]
-    #[blaze::limit(alloc, trusted = "Vec::clear retains usize RawParts storage and requires in-flight answers to drop without allocation")]
-    #[blaze::limit(block, trusted = "Vec::clear updates usize RawParts in place and requires in-flight answers to drop without blocking")]
+    #[blaze::limit(
+        panic,
+        trusted = "Vec::clear truncates to 0 without underflow; in-flight elements do not panic on drop"
+    )]
+    #[blaze::limit(
+        alloc,
+        trusted = "Vec::clear retains usize RawParts storage and requires in-flight answers to drop without allocation"
+    )]
+    #[blaze::limit(
+        block,
+        trusted = "Vec::clear updates usize RawParts in place and requires in-flight answers to drop without blocking"
+    )]
     pub fn kill(&mut self) -> usize {
         let gone = self.waiting.len();
         self.waiting.clear();

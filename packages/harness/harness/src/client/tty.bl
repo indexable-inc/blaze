@@ -1,5 +1,9 @@
 //! The stream attached to a daemon session carries PTY bytes in both directions.
-use blaze_sys::{Fd, Path, posix::io, tty::{self, RawMode, Termios, TtyError}};
+use blaze_sys::{
+    Fd, Path,
+    posix::io,
+    tty::{self, RawMode, Termios, TtyError},
+};
 
 use crate::err::Result;
 
@@ -93,9 +97,11 @@ fn tput(field: &str) -> Option<u16> {
 }
 
 fn dimension(bytes: &[u8]) -> Option<u16> {
-    let n = bytes.iter().copied().filter(u8::is_ascii_digit).try_fold(0u16, |n, b| {
-        n.checked_mul(10)?.checked_add(u16::from(b - b'0'))
-    })?;
+    let n = bytes
+        .iter()
+        .copied()
+        .filter(u8::is_ascii_digit)
+        .try_fold(0u16, |n, b| n.checked_mul(10)?.checked_add(u16::from(b - b'0')))?;
     (n > 0).then_some(n)
 }
 

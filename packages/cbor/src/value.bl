@@ -24,7 +24,11 @@ pub fn to_vec_in<A: Allocator, B: Allocator + Copy>(value: &Value<A>, alloc: B) 
 
 /// `value`'s deterministic CBOR appended to `out`; the walk's stack and each map's key order
 /// are kept in `scratch`. Every `Value` has a CBOR form, so this cannot fail.
-pub fn write_into<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Value<A>, out: &mut Vec<u8, B>, scratch: S) {
+pub fn write_into<A: Allocator, B: Allocator, S: Allocator + Clone>(
+    value: &Value<A>,
+    out: &mut Vec<u8, B>,
+    scratch: S,
+) {
     write_into_planted(value, scratch, NoPlant, |head, payload| {
         head.append(out, payload);
     });

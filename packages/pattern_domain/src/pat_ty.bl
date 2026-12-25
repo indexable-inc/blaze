@@ -2,11 +2,7 @@
 
 use crate::{PatternDomain, Semver, SemverDomain};
 
-const VERSIONS: [Semver; 3] = [
-    Semver::new(1, 1, 1),
-    Semver::new(1, 2, 2),
-    Semver::new(3, 4, 5),
-];
+const VERSIONS: [Semver; 3] = [Semver::new(1, 1, 1), Semver::new(1, 2, 2), Semver::new(3, 4, 5)];
 const LEGACY_VERSIONS: [Semver; 2] = [Semver::new(1, 1, 1), Semver::new(1, 2, 2)];
 
 #[test]

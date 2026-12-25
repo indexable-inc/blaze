@@ -49,7 +49,11 @@ impl Events {
                     if *second == if map { b'}' } else { b']' } {
                         at = inside + 1;
                         self.next = if self.open.is_empty() { Next::Value } else { Next::Separator };
-                        return Ok(Some(self.event(Some(if map { Value::map(Map::default()) } else { Value::list(Vec::new()) }))));
+                        return Ok(Some(self.event(Some(if map {
+                            Value::map(Map::default())
+                        } else {
+                            Value::list(Vec::new())
+                        }))));
                     }
                     if self.open.len() == MOST_OPEN {
                         return Err(Fault::Wrong { what: "Exceeds depth limit for parsing", at });
@@ -95,7 +99,13 @@ impl Events {
         let map = matches!(self.open.last(), Some(Place::Key(_)));
         let (more, next) = separator(text, end, map)?;
         at = next;
-        self.next = if !more { Next::End } else if map { Next::Key } else { Next::Value };
+        self.next = if !more {
+            Next::End
+        } else if map {
+            Next::Key
+        } else {
+            Next::Value
+        };
         if let (true, Some(Place::At(place))) = (more, self.open.last_mut()) {
             *place += 1;
         }

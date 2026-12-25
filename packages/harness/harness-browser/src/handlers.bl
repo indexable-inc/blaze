@@ -22,8 +22,14 @@ impl Show for ExtensionDir<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::NotUtf8(d) => out.str("the unpacked extension directory ").show(d).str(" is not UTF-8"),
-            Self::Comma(d) => out.str("the unpacked extension directory ").str(d).str(" has a comma, which --load-extension cannot carry"),
-            Self::Control(d) => out.str("the unpacked extension directory ").escaped(d).str(" has a control byte, which --load-extension cannot carry"),
+            Self::Comma(d) => out
+                .str("the unpacked extension directory ")
+                .str(d)
+                .str(" has a comma, which --load-extension cannot carry"),
+            Self::Control(d) => out
+                .str("the unpacked extension directory ")
+                .escaped(d)
+                .str(" has a control byte, which --load-extension cannot carry"),
         };
     }
 }
@@ -73,8 +79,12 @@ fn main_display() -> Option<Rect> {
         }
         CGDisplayBounds(display)
     };
-    ((1.0..=f64::from(i32::MAX)).contains(&r.w) && (1.0..=f64::from(i32::MAX)).contains(&r.h))
-        .then(|| Rect { x: 0, y: 0, width: host::cef_coordinate(r.w), height: host::cef_coordinate(r.h) })
+    ((1.0..=f64::from(i32::MAX)).contains(&r.w) && (1.0..=f64::from(i32::MAX)).contains(&r.h)).then(|| Rect {
+        x: 0,
+        y: 0,
+        width: host::cef_coordinate(r.w),
+        height: host::cef_coordinate(r.h),
+    })
 }
 
 // ---------------------------------------------------------------- the app and the browser process
@@ -302,7 +312,13 @@ wrap_client! {
 
 /// The client of view `view`.
 pub fn view_client(view: u64) -> Client {
-    ViewClient::new(ViewRender::new(view), ViewDisplay::new(view), ViewLoad::new(view), ViewLife::new(view), ViewRequest::new(view))
+    ViewClient::new(
+        ViewRender::new(view),
+        ViewDisplay::new(view),
+        ViewLoad::new(view),
+        ViewLife::new(view),
+        ViewRequest::new(view),
+    )
 }
 
 /// Only the accelerated paint callback can lend the host a live CEF surface.

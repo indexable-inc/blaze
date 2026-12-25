@@ -3,69 +3,88 @@
 #[test]
 fn exploring_the_ship_does_not_change_the_helm_or_steal_keys_on_exit() {
     let mut d = Deck::default();
-    assert!(!d.key("w",true));
+    assert!(!d.key("w", true));
     d.explore();
-    d.key("w",true);
-    assert!(!d.key("Control",true));
-    assert!(d.key("w",false));
-    assert_eq!(d.keys,0);
-    d.key("w",true);
+    d.key("w", true);
+    assert!(!d.key("Control", true));
+    assert!(d.key("w", false));
+    assert_eq!(d.keys, 0);
+    d.key("w", true);
     let pool = own::Inline::<81920>::new();
     let store = own::Erased::new(&pool);
     let mut room = with alloc = store.handle() { page_ship::cabin::Interior::new().unwrap() };
-    d.follow(0.1,page_ship::Watch::default(),mut room).unwrap();
+    d.follow(0.1, page_ship::Watch::default(), mut room).unwrap();
     d.change_level();
-    assert_eq!(d.keys,0);
+    assert_eq!(d.keys, 0);
     assert!(d.walk.as_ref().unwrap().inside);
-    d.pointer(1,0.0,0.0,0.0,0,false);
-    d.pointer(0,0.5,0.2,0.0,0,false);
-    d.pointer(2,0.5,0.2,0.0,0,false);
-    assert_eq!(d.steer,0.0);
+    d.pointer(1, 0.0, 0.0, 0.0, 0, false);
+    d.pointer(0, 0.5, 0.2, 0.0, 0, false);
+    d.pointer(2, 0.5, 0.2, 0.0, 0, false);
+    assert_eq!(d.steer, 0.0);
     d.change_level();
     assert!(!d.walk.as_ref().unwrap().inside);
-    assert!(d.key("Escape",true));
-    assert!(!d.key("ArrowUp",true));
+    assert!(d.key("Escape", true));
+    assert!(!d.key("ArrowUp", true));
     assert!(d.walk.is_none());
 }
 
 #[derive(Default)]
-type Lens(eye: [f64;3], forward: [f64;3], right: [f64;3], up: [f64;3],
-    body: [f64;9], lift: f64, tall: f64)
+type Lens(eye: [f64; 3], forward: [f64; 3], right: [f64; 3], up: [f64; 3], body: [f64; 9], lift: f64, tall: f64)
 
-fn dot(a: [f64;3], b: [f64;3]) -> f64 {
-    a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 impl Lens {
-    fn project(self, at: [f32;3]) -> Option<[f64;2]> {
+    fn project(self, at: [f32; 3]) -> Option<[f64; 2]> {
         // A sailor's station is at deck level. Aim at the chest.
-        self.point([at[0] as f64,at[1] as f64,at[2] as f64+1.0])
+        self.point([at[0] as f64, at[1] as f64, at[2] as f64 + 1.0])
     }
 
-    fn point(self, at: [f64;3]) -> Option<[f64;2]> {
-        let [x,y,z] = at;
-        let mut p = [0.0;3];
+    fn point(self, at: [f64; 3]) -> Option<[f64; 2]> {
+        let [x, y, z] = at;
+        let mut p = [0.0; 3];
         for j in 0..3 {
-            p[j] = x*self.body[j]+y*self.body[3+j]+z*self.body[6+j]-self.eye[j];
+            p[j] = x * self.body[j] + y * self.body[3 + j] + z * self.body[6 + j] - self.eye[j];
         }
         p[2] += self.lift;
-        let depth = dot(p,self.forward)*self.tall;
-        if depth <= 0.0 { return None; }
-        Some([dot(p,self.right)/depth,dot(p,self.up)/depth])
+        let depth = dot(p, self.forward) * self.tall;
+        if depth <= 0.0 {
+            return None;
+        }
+        Some([dot(p, self.right) / depth, dot(p, self.up) / depth])
     }
 }
 
 #[derive(Default)]
-type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, pointing:bool, down: bool, x: f64, y: f64,
-    walk:Option<page_ship::walk::Walker>, keys:u32, pitch:f64,
-    drive:Option<f64>, swipe:f64,
-    travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64, bolt_y:f64,
-    sheets:crate::lightning::Canvas, contact:Option<crate::lightning::Contact>)
+type Deck(
+    lens: Lens,
+    actors: page_ship::Formation,
+    selected: usize,
+    hover: usize,
+    pointing: bool,
+    down: bool,
+    x: f64,
+    y: f64,
+    walk: Option<page_ship::walk::Walker>,
+    keys: u32,
+    pitch: f64,
+    drive: Option<f64>,
+    swipe: f64,
+    travel: f64,
+    steer: f64,
+    dirty: bool,
+    next: f64,
+    bolt: f64,
+    bolt_y: f64,
+    sheets: crate::lightning::Canvas,
+    contact: Option<crate::lightning::Contact>,
+)
 
 impl Deck {
     /// Follow the clicked triangle as the rig moves, without casting
     /// through a different camera when the view or hull changes.
-    pub fn strike(self) -> Option<[f64;3]> {
+    pub fn strike(self) -> Option<[f64; 3]> {
         self.contact?.point(self.sheets)
     }
 
@@ -88,16 +107,22 @@ impl Deck {
     }
 
     fn change_level(mut self) {
-        let Some(w) = self.walk.as_ref() else { return; };
-        if w.inside { self.explore(); } else {
+        let Some(w) = self.walk.as_ref() else {
+            return;
+        };
+        if w.inside {
+            self.explore();
+        } else {
             self.choose(0);
             self.pitch = -0.22;
             self.walk = Some(page_ship::walk::Walker::cabin());
         }
     }
 
-    fn key(mut self, label:&str, down:bool) -> bool {
-        if self.walk.is_none() { return false; }
+    fn key(mut self, label: &str, down: bool) -> bool {
+        if self.walk.is_none() {
+            return false;
+        }
         let bit = match label {
             "w" | "W" => 1,
             "s" | "S" => 2,
@@ -109,34 +134,48 @@ impl Deck {
             "ArrowRight" => 32,
             "i" | "I" => 64,
             "k" | "K" => 128,
-            "Escape" => { if down { self.choose(0); } return true; },
+            "Escape" => {
+                if down {
+                    self.choose(0);
+                }
+                return true;
+            }
             _ => return false,
         };
-        if down { self.keys |= bit; } else { self.keys &= !bit; }
+        if down {
+            self.keys |= bit;
+        } else {
+            self.keys &= !bit;
+        }
         true
     }
 
-    fn follow(mut self, dt:f64, crew:page_ship::Watch, room:&mut page_ship::cabin::Interior<'_>) -> Result<(),ecs::EcsError> {
+    fn follow(
+        mut self,
+        dt: f64,
+        crew: page_ship::Watch,
+        room: &mut page_ship::cabin::Interior<'_>,
+    ) -> Result<(), ecs::EcsError> {
         if let Some(walker) = self.walk.as_mut() {
             let bits = self.keys;
-            let axis = |bit:u32| (bits&bit!=0) as u32 as f64-(bits&(bit<<1)!=0) as u32 as f64;
+            let axis = |bit: u32| (bits & bit != 0) as u32 as f64 - (bits & (bit << 1) != 0) as u32 as f64;
             // Touch starts on the left to move. Hold the drag to keep
             // walking. With a stopped clock consume only fresh finger travel.
-            let drive = self.drive.map_or(0.0,|start| ((self.y-start)*3.0).clamp(-1.0,1.0));
-            if dt==0.0 && self.swipe!=0.0 {
-                walker.advance(self.swipe.abs(),self.swipe.signum(),0.0,0.0,crew,mut *room)?;
+            let drive = self.drive.map_or(0.0, |start| ((self.y - start) * 3.0).clamp(-1.0, 1.0));
+            if dt == 0.0 && self.swipe != 0.0 {
+                walker.advance(self.swipe.abs(), self.swipe.signum(), 0.0, 0.0, crew, mut *room)?;
             } else {
-                let forward = (axis(1)+axis(256)+drive).clamp(-1.0,1.0);
-                walker.advance(dt,forward,axis(4),axis(16),crew,mut *room)?;
+                let forward = (axis(1) + axis(256) + drive).clamp(-1.0, 1.0);
+                walker.advance(dt, forward, axis(4), axis(16), crew, mut *room)?;
             }
             self.swipe = 0.0;
-            self.pitch = (self.pitch+axis(64)*1.3*dt).clamp(-1.35,1.35);
+            self.pitch = (self.pitch + axis(64) * 1.3 * dt).clamp(-1.35, 1.35);
         }
         Ok(())
     }
 
     fn check(mut self) {
-        if self.selected > 0 && self.actors.station(self.selected-1).is_none() {
+        if self.selected > 0 && self.actors.station(self.selected - 1).is_none() {
             self.choose(0);
         }
     }
@@ -144,21 +183,36 @@ impl Deck {
     // Reproject a stationary pointer as the ship, crew and lens move.
     // The highlight is in the frame. Only a cursor change needs the panel.
     fn refresh_hover(mut self) {
-        let next = if self.pointing { self.hit(self.x,self.y,false) } else { 0 };
-        if (next==0)!=(self.hover==0) { self.dirty = true; }
+        let next = if self.pointing { self.hit(self.x, self.y, false) } else { 0 };
+        if (next == 0) != (self.hover == 0) {
+            self.dirty = true;
+        }
         self.hover = next;
     }
 
-    fn hit(self, x: f64, y: f64, touch:bool) -> usize {
-        let radius = if self.selected!=0 { 0.20 } else if touch { 0.12 } else { 0.07 };
+    fn hit(self, x: f64, y: f64, touch: bool) -> usize {
+        let radius = if self.selected != 0 {
+            0.20
+        } else if touch {
+            0.12
+        } else {
+            0.07
+        };
         let mut nearest = 0;
-        let mut best = radius*radius;
+        let mut best = radius * radius;
         // Sailors are still visible while they make their way below deck.
-        for (i,slot) in self.actors.stations.iter().enumerate() {
-            let Some(actor) = slot else { continue; };
-            let Some(p) = self.lens.project(actor.at) else { continue; };
-            let d = (x-p[0])*(x-p[0])+(y-p[1])*(y-p[1]);
-            if d < best { nearest = i+1; best = d; }
+        for (i, slot) in self.actors.stations.iter().enumerate() {
+            let Some(actor) = slot else {
+                continue;
+            };
+            let Some(p) = self.lens.project(actor.at) else {
+                continue;
+            };
+            let d = (x - p[0]) * (x - p[0]) + (y - p[1]) * (y - p[1]);
+            if d < best {
+                nearest = i + 1;
+                best = d;
+            }
         }
         nearest
     }
@@ -168,26 +222,30 @@ impl Deck {
         if let Some(walker) = self.walk.as_mut() {
             // Lock the gesture to its starting half even if it crosses
             // the middle. Mouse drag and right-thumb drag always look.
-            if kind==1 {
+            if kind == 1 {
                 self.down = true;
-                self.drive = (touch && x<0.0).then_some(y);
-            }
-            else if kind==3 || kind==2 {
+                self.drive = (touch && x < 0.0).then_some(y);
+            } else if kind == 3 || kind == 2 {
                 self.down = false;
                 self.drive = None;
-                if kind==3 { self.swipe = 0.0; }
+                if kind == 3 {
+                    self.swipe = 0.0;
+                }
+            } else if self.down && self.drive.is_some() {
+                self.swipe += y - self.y;
+            } else if self.down {
+                walker.yaw += (x - self.x) * 1.4;
+                self.pitch = (self.pitch + self.y - y).clamp(-1.35, 1.35);
             }
-            else if self.down && self.drive.is_some() { self.swipe += y-self.y; }
-            else if self.down {
-                walker.yaw += (x-self.x)*1.4;
-                self.pitch = (self.pitch+self.y-y).clamp(-1.35,1.35);
-            }
-            self.x=x;
-            self.y=y;
+            self.x = x;
+            self.y = y;
             return false;
         }
-        self.pointing = kind==0 && !self.down && !touch;
-        if self.pointing { self.x=x; self.y=y; }
+        self.pointing = kind == 0 && !self.down && !touch;
+        if self.pointing {
+            self.x = x;
+            self.y = y;
+        }
         self.refresh_hover();
         if kind == 1 {
             self.down = true;
@@ -195,25 +253,31 @@ impl Deck {
             self.x = x;
             self.y = y;
         }
-        if kind == 3 { self.down = false; }
+        if kind == 3 {
+            self.down = false;
+        }
         if self.down {
-            let dx = x-self.x;
-            self.travel += dx.abs()+(y-self.y).abs();
+            let dx = x - self.x;
+            self.travel += dx.abs() + (y - self.y).abs();
             self.x = x;
             self.y = y;
-            if self.travel > 0.03 { self.steer += dx*1.1; }
+            if self.travel > 0.03 {
+                self.steer += dx * 1.1;
+            }
             if kind == 2 {
                 self.down = false;
-                if self.travel > 0.03 { return false; }
-                let hit = self.hit(x,y,touch);
+                if self.travel > 0.03 {
+                    return false;
+                }
+                let hit = self.hit(x, y, touch);
                 if hit > 0 && hit != self.selected {
                     self.choose(hit);
-                } else if self.selected!=0 {
+                } else if self.selected != 0 {
                     self.choose(0);
                 } else {
                     self.bolt = x;
                     self.bolt_y = y;
-                    self.contact = self.sheets.pick(self.lens,x,y);
+                    self.contact = self.sheets.pick(self.lens, x, y);
                     return true;
                 }
             }
@@ -230,20 +294,22 @@ impl Deck {
 fn click_each_sailor_in_the_current_view() {
     let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
-    crate::render(mut out,mut ship,0.0,18,40,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    crate::render(mut out, mut ship, 0.0, 18, 40, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
     for index in 0..40 {
-        let Some(station) = ship.deck.actors.station(index) else { continue; };
+        let Some(station) = ship.deck.actors.station(index) else {
+            continue;
+        };
         let point = ship.deck.lens.project(station.at).unwrap();
         let x = point[0];
         let y = point[1];
-        assert!(!ship.deck.pointer(0,x,y,0.0,40,false));
+        assert!(!ship.deck.pointer(0, x, y, 0.0, 40, false));
         // Two hands waiting for a vacancy can share the hatch. The first
         // hand at an equal distance wins both hover and click.
         let hit = ship.deck.hover;
-        assert_eq!(ship.deck.actors.station(hit-1).unwrap().at,station.at);
-        assert!(!ship.deck.pointer(1,x,y,0.0,40,false));
-        assert!(!ship.deck.pointer(2,x,y,0.0,40,false));
-        assert_eq!(ship.deck.selected,hit);
+        assert_eq!(ship.deck.actors.station(hit - 1).unwrap().at, station.at);
+        assert!(!ship.deck.pointer(1, x, y, 0.0, 40, false));
+        assert!(!ship.deck.pointer(2, x, y, 0.0, 40, false));
+        assert_eq!(ship.deck.selected, hit);
         ship.deck.choose(0);
     }
 }
@@ -252,45 +318,47 @@ fn click_each_sailor_in_the_current_view() {
 fn a_stationary_pointer_tracks_the_main_lens_until_it_leaves() {
     let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
-    crate::render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    crate::render(mut out, mut ship, 0.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
     let at = ship.deck.actors.station(1).unwrap().at;
-    let [x,y] = ship.deck.lens.project(at).unwrap();
-    ship.deck.pointer(0,x,y,0.0,24,false);
+    let [x, y] = ship.deck.lens.project(at).unwrap();
+    ship.deck.pointer(0, x, y, 0.0, 24, false);
     let hit = ship.deck.hover;
-    assert!(hit>0);
+    assert!(hit > 0);
     ship.deck.dirty = false;
     ship.deck.refresh_hover();
     assert!(!ship.deck.dirty);
     for i in 0..3 {
-        ship.deck.lens.eye[i] += 1000.0*ship.deck.lens.right[i];
+        ship.deck.lens.eye[i] += 1000.0 * ship.deck.lens.right[i];
     }
     ship.deck.refresh_hover();
-    assert_eq!(ship.deck.hover,0);
+    assert_eq!(ship.deck.hover, 0);
     assert!(ship.deck.dirty);
     out.clear();
-    crate::render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
-    assert_eq!(ship.deck.hover,hit);
-    ship.deck.pointer(3,x,y,0.0,24,false);
+    crate::render(mut out, mut ship, 0.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
+    assert_eq!(ship.deck.hover, hit);
+    ship.deck.pointer(3, x, y, 0.0, 24, false);
     ship.deck.refresh_hover();
-    assert_eq!(ship.deck.hover,0);
+    assert_eq!(ship.deck.hover, 0);
 }
 
 #[test]
 fn departing_sailors_can_be_followed_until_they_go_below() {
     let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
-    for (t,n) in [(0.0,24),(0.03,4)] {
-        crate::render(mut out,mut ship,t,18,n,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    for (t, n) in [(0.0, 24), (0.03, 4)] {
+        crate::render(mut out, mut ship, t, 18, n, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
     }
     let actor = ship.deck.actors.station(4).unwrap();
-    let [x,y] = ship.deck.lens.project(actor.at).unwrap();
-    ship.deck.pointer(1,x,y,0.03,4,false);
-    ship.deck.pointer(2,x,y,0.03,4,false);
-    assert_eq!(ship.deck.selected,5);
-    for _ in 0..600 { ship.watch.step(1.0/30.0,4,18.0,0.606414,0.0,0.0); }
-    ship.deck.actors.update(ship.watch,0.0,0.0,[0.0,0.0,1.0],1.32);
+    let [x, y] = ship.deck.lens.project(actor.at).unwrap();
+    ship.deck.pointer(1, x, y, 0.03, 4, false);
+    ship.deck.pointer(2, x, y, 0.03, 4, false);
+    assert_eq!(ship.deck.selected, 5);
+    for _ in 0..600 {
+        ship.watch.step(1.0 / 30.0, 4, 18.0, 0.606414, 0.0, 0.0);
+    }
+    ship.deck.actors.update(ship.watch, 0.0, 0.0, [0.0, 0.0, 1.0], 1.32);
     ship.deck.check();
-    assert_eq!(ship.deck.selected,0);
+    assert_eq!(ship.deck.selected, 0);
 }
 
 #[test]
@@ -303,71 +371,71 @@ fn touch_walk_keeps_look_separate_and_only_consumes_a_swipe_once() {
     d.explore();
     let start = d.walk.as_ref().unwrap().eye();
     let pitch = d.pitch;
-    d.pointer(1,-0.3,0.0,0.0,0,true);
-    d.pointer(0,0.1,0.3,0.0,0,true);
-    d.follow(0.0,crew,mut room).unwrap();
+    d.pointer(1, -0.3, 0.0, 0.0, 0, true);
+    d.pointer(0, 0.1, 0.3, 0.0, 0, true);
+    d.follow(0.0, crew, mut room).unwrap();
     let moved = d.walk.as_ref().unwrap().eye();
-    assert!(moved[0]>start[0]);
-    assert_eq!(d.pitch,pitch);
-    assert_eq!(d.walk.as_ref().unwrap().yaw,0.0);
-    d.follow(0.0,crew,mut room).unwrap();
-    assert_eq!(d.walk.as_ref().unwrap().eye(),moved);
-    d.follow(0.1,crew,mut room).unwrap();
-    assert!(d.walk.as_ref().unwrap().eye()[0]>moved[0]);
-    d.pointer(3,0.1,0.3,0.0,0,true);
+    assert!(moved[0] > start[0]);
+    assert_eq!(d.pitch, pitch);
+    assert_eq!(d.walk.as_ref().unwrap().yaw, 0.0);
+    d.follow(0.0, crew, mut room).unwrap();
+    assert_eq!(d.walk.as_ref().unwrap().eye(), moved);
+    d.follow(0.1, crew, mut room).unwrap();
+    assert!(d.walk.as_ref().unwrap().eye()[0] > moved[0]);
+    d.pointer(3, 0.1, 0.3, 0.0, 0, true);
     assert!(d.drive.is_none() && !d.down);
-    d.pointer(1,0.2,0.0,0.0,0,true);
-    d.pointer(0,-0.2,0.1,0.0,0,true);
-    assert_ne!(d.pitch,pitch);
-    assert_ne!(d.walk.as_ref().unwrap().yaw,0.0);
+    d.pointer(1, 0.2, 0.0, 0.0, 0, true);
+    d.pointer(0, -0.2, 0.1, 0.0, 0, true);
+    assert_ne!(d.pitch, pitch);
+    assert_ne!(d.walk.as_ref().unwrap().yaw, 0.0);
     assert!(d.drive.is_none());
-    d.pointer(2,-0.2,0.1,0.0,0,true);
-    d.pointer(1,-0.3,0.0,0.0,0,true);
+    d.pointer(2, -0.2, 0.1, 0.0, 0, true);
+    d.pointer(1, -0.3, 0.0, 0.0, 0, true);
     d.change_level();
     assert!(d.drive.is_none() && !d.down);
-    assert_eq!(d.steer,0.0);
+    assert_eq!(d.steer, 0.0);
 }
 
 #[test]
 fn drag_never_triggers_a_strike() {
     let mut deck = Deck::default();
-    deck.pointer(1,0.0,0.0,0.0,24,false);
-    deck.pointer(0,0.25,0.0,0.0,24,false);
-    assert!(!deck.pointer(2,0.26,0.0,0.0,24,false));
-    assert!(deck.steer>0.0);
-    deck.pointer(1,0.7,0.4,0.0,24,false);
-    assert!(deck.pointer(2,0.7,0.4,0.0,24,false));
-    assert_eq!(deck.bolt,0.7);
-    assert_eq!(deck.bolt_y,0.4);
+    deck.pointer(1, 0.0, 0.0, 0.0, 24, false);
+    deck.pointer(0, 0.25, 0.0, 0.0, 24, false);
+    assert!(!deck.pointer(2, 0.26, 0.0, 0.0, 24, false));
+    assert!(deck.steer > 0.0);
+    deck.pointer(1, 0.7, 0.4, 0.0, 24, false);
+    assert!(deck.pointer(2, 0.7, 0.4, 0.0, 24, false));
+    assert_eq!(deck.bolt, 0.7);
+    assert_eq!(deck.bolt_y, 0.4);
     assert!(deck.strike().is_none());
     deck.choose(2);
-    deck.pointer(1,0.7,0.4,0.0,24,false);
-    assert!(!deck.pointer(2,0.7,0.4,0.0,24,false));
-    assert_eq!(deck.selected,0);
+    deck.pointer(1, 0.7, 0.4, 0.0, 24, false);
+    assert!(!deck.pointer(2, 0.7, 0.4, 0.0, 24, false));
+    assert_eq!(deck.selected, 0);
 }
 
 #[test]
 fn the_strike_stays_at_the_clicked_sail_when_the_camera_moves() {
     let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
-    crate::render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
-    let trim = ship.trim(0.0,true);
+    crate::render(mut out, mut ship, 0.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
+    let trim = ship.trim(0.0, true);
     ship.deck.sheets.trim = trim;
-    ship.deck.sheets.set = [1.0;12];
+    ship.deck.sheets.set = [1.0; 12];
     let mut deck = ship.deck;
-    let (x,y) = (-0.42,0.196);
-    assert!(!deck.pointer(1,x,y,0.0,24,false));
-    assert!(deck.pointer(2,x,y,0.0,24,false));
+    let (x, y) = (-0.42, 0.196);
+    assert!(!deck.pointer(1, x, y, 0.0, 24, false));
+    assert!(deck.pointer(2, x, y, 0.0, 24, false));
     let hit = deck.strike().unwrap();
-    assert!(hit[0]>8.0 && hit[0]<12.0 && hit[2]>20.0 && hit[2]<23.0);
+    assert!(hit[0] > 8.0 && hit[0] < 12.0 && hit[2] > 20.0 && hit[2] < 23.0);
     let point = deck.lens.point(hit).unwrap();
-    assert!((point[0]-x).abs()+(point[1]-y).abs()<0.00001);
-    deck.lens.eye[0]+=1.0;
-    assert_eq!(deck.strike(),Some(hit));
+    assert!((point[0] - x).abs() + (point[1] - y).abs() < 0.00001);
+    deck.lens.eye[0] += 1.0;
+    assert_eq!(deck.strike(), Some(hit));
     let moved = deck.lens.point(hit).unwrap();
-    assert!((moved[0]-x).abs() > 0.001);
-    assert_eq!([deck.bolt,deck.bolt_y],[x,y]);
-    deck.pointer(1,1.2,-0.42,0.0,24,false);
-    assert!(deck.pointer(2,1.2,-0.42,0.0,24,false));
+    assert!((moved[0] - x).abs() > 0.001);
+    assert_eq!([deck.bolt, deck.bolt_y], [x, y]);
+    deck.pointer(1, 1.2, -0.42, 0.0, 24, false);
+    assert!(deck.pointer(2, 1.2, -0.42, 0.0, 24, false));
     assert!(deck.strike().is_none());
 }

@@ -200,7 +200,10 @@ mod tests {
     use core::time::Duration;
 
     use blaze_core::Driver;
-    use blaze_own::{Erased, testing::{FailAt, heap}};
+    use blaze_own::{
+        Erased,
+        testing::{FailAt, heap},
+    };
 
     use super::{AllocFailure, Inbox, Scratch, Unanswered, answer, chan, latch};
 
@@ -223,7 +226,10 @@ mod tests {
         drop((tx, other));
         assert_eq!(answer("the test's items", &rx, THERE), Ok(Some(1)));
         assert_eq!(answer("the test's items", &rx, THERE), Ok(Some(2)));
-        assert_eq!(answer("the test's items", &rx, NEVER), Err(Unanswered::TimedOut { what: "the test's items", within: NEVER }));
+        assert_eq!(
+            answer("the test's items", &rx, NEVER),
+            Err(Unanswered::TimedOut { what: "the test's items", within: NEVER })
+        );
         drop(alive);
         assert_eq!(answer("the test's items", &rx, THERE), Ok(None));
     }
@@ -234,9 +240,15 @@ mod tests {
     fn a_latch_is_read_by_every_waiter() {
         let (set, latch) = latch(heap().shared());
         let other = latch.clone();
-        assert_eq!(latch.wait("the test's latch", NEVER), Err(Unanswered::TimedOut { what: "the test's latch", within: NEVER }));
+        assert_eq!(
+            latch.wait("the test's latch", NEVER),
+            Err(Unanswered::TimedOut { what: "the test's latch", within: NEVER })
+        );
         set.set(4);
-        assert_eq!((latch.wait("the test's latch", THERE), other.wait("the test's latch", THERE)), (Ok(Some(4)), Ok(Some(4))));
+        assert_eq!(
+            (latch.wait("the test's latch", THERE), other.wait("the test's latch", THERE)),
+            (Ok(Some(4)), Ok(Some(4)))
+        );
         let (set, latch) = super::latch::<u8>(heap().shared());
         drop(set);
         assert_eq!(latch.wait("the test's latch", THERE), Ok(None));

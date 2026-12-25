@@ -200,7 +200,8 @@ impl Paths {
         self.intern(parent, name, Some(alias))
     }
 
-    fn intern(&mut self, parent: usize, name: &[u8], alias: Option<usize>) -> Result<usize, Why> using alloc: Alloc<'_> {
+    fn intern(&mut self, parent: usize, name: &[u8], alias: Option<usize>) -> Result<usize, Why> using alloc: Alloc<'_>
+    {
         self.key.0 = parent;
         self.key.1.clear();
         self.key.1.try_extend_from_slice(name).map_err(Why::Alloc)?;
@@ -223,12 +224,7 @@ impl Paths {
                 return Err(Why::Alloc(refused.why));
             }
         }
-        self.nodes.push(Node {
-            parent,
-            role: Role::Vacant,
-            alias: alias.unwrap_or(id),
-            alias_role: AliasRole::Vacant,
-        });
+        self.nodes.push(Node { parent, role: Role::Vacant, alias: alias.unwrap_or(id), alias_role: AliasRole::Vacant });
         Ok(id)
     }
 
@@ -251,7 +247,8 @@ impl Paths {
         Ok(())
     }
 
-    fn walk(&mut self, path: VerifiedPath<'_>, plant: impl Planted<TarPlant>) -> Result<usize, Why> using alloc: Alloc<'_> {
+    fn walk(&mut self, path: VerifiedPath<'_>, plant: impl Planted<TarPlant>) -> Result<usize, Why>
+    using alloc: Alloc<'_> {
         let mut id = 0;
         for part in path.bytes().split(|&b| b == b'/') {
             self.directory(id, Role::Parent, plant)?;
@@ -274,7 +271,8 @@ impl Paths {
         plant: impl Planted<TarPlant>,
     ) -> Result<IndexedEntry, Why> using alloc: Alloc<'_> {
         if self.nodes.is_empty() {
-            self.nodes.try_push(Node { parent: 0, role: Role::Directory, alias: 0, alias_role: AliasRole::Occupied })
+            self.nodes
+                .try_push(Node { parent: 0, role: Role::Directory, alias: 0, alias_role: AliasRole::Occupied })
                 .map_err(|e| Why::Alloc(e.why))?;
         }
         let id = self.walk(path, plant)?;
@@ -347,9 +345,12 @@ impl Paths {
                 id = self.child(id, part)?;
                 self.directory(id, Role::TargetParent, plant)
             },
-        )?.bytes();
+        )?
+        .bytes();
         let space = link.len().checked_add(target.len()).ok_or(Why::Alloc(AllocFailure::CapacityOverflow {
-            what: "resolved tar link", len: link.len(), additional: target.len(),
+            what: "resolved tar link",
+            len: link.len(),
+            additional: target.len(),
         }))?;
         out.try_reserve(space).map_err(Why::Alloc)?;
         if let Some(slash) = link.iter().rposition(|&b| b == b'/') {

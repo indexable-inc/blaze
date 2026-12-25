@@ -91,11 +91,7 @@ impl From<AllocFailure> for StlReadError {
 /// Auto-detect Binary vs ASCII STL and strictly parse `bytes` into [`LoadedStl`].
 pub fn read_stl<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedStl, StlReadError> {
     check_byte_limit(bytes, opts.limits)?;
-    if looks_like_ascii_stl(bytes) {
-        read_stl_ascii(bytes, opts)
-    } else {
-        read_stl_binary(bytes, opts)
-    }
+    if looks_like_ascii_stl(bytes) { read_stl_ascii(bytes, opts) } else { read_stl_binary(bytes, opts) }
 }
 
 fn binary_count(bytes: &[u8]) -> Result<u32, StlReadError> {
@@ -266,10 +262,9 @@ pub fn read_stl_ascii<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedS
                         let tri_i = u32::try_from(corners.len()).unwrap_or(u32::MAX);
                         return Err(StlReadError::NonFinite { triangle: tri_i, slot: 3 + got * 3 });
                     }
-                    let slot = cur_verts.get_mut(usize::from(got)).ok_or(StlReadError::Syntax {
-                        line: line_no,
-                        expected: "three vertices",
-                    })?;
+                    let slot = cur_verts
+                        .get_mut(usize::from(got))
+                        .ok_or(StlReadError::Syntax { line: line_no, expected: "three vertices" })?;
                     *slot = plus_zeros(vf);
                     state = State::InLoop { got: got + 1 };
                 } else {
@@ -325,10 +320,7 @@ pub fn read_stl_welded<'a>(
     )?;
     let mut mlimits = MeshLimits::SHIPPED;
     mlimits.most_triangles = opts.max_triangles;
-    let result = weld(
-        loaded.as_soup(),
-        WeldOpts { twins: Twins::Keep, limits: mlimits, alloc: opts.alloc, scratch },
-    );
+    let result = weld(loaded.as_soup(), WeldOpts { twins: Twins::Keep, limits: mlimits, alloc: opts.alloc, scratch });
     loaded.drop_with(scratch);
     result.map_err(StlReadError::Weld)
 }
@@ -360,10 +352,7 @@ fn looks_like_ascii_stl(bytes: &[u8]) -> bool {
         return false;
     };
     let trimmed = text.trim_start();
-    let starts_solid = trimmed
-        .split_ascii_whitespace()
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("solid"));
+    let starts_solid = trimmed.split_ascii_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("solid"));
     if !starts_solid {
         return false;
     }
@@ -390,11 +379,7 @@ fn parse_vec3<'a>(tokens: &mut impl Iterator<Item = &'a str>, line: u32) -> Resu
         let Some(tok) = tokens.next() else {
             return Err(StlReadError::Syntax { line, expected: "3 floats" });
         };
-        if tok.is_empty()
-            || !tok
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
-        {
+        if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E')) {
             return Err(StlReadError::BadFloat { line });
         }
         let Ok(v) = tok.parse::<f64>() else {

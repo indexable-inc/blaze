@@ -184,7 +184,11 @@ pub fn quantize_positions_planted<'a>(
         }
         push(&mut values, q)?;
     }
-    Ok(QuantizedPositions { values: values.into_vec(), dequantize: Dequantize { offset: if b.is_empty() { [0.0; 3] } else { b.min }, scale }, bound })
+    Ok(QuantizedPositions {
+        values: values.into_vec(),
+        dequantize: Dequantize { offset: if b.is_empty() { [0.0; 3] } else { b.min }, scale },
+        bound,
+    })
 }
 
 /// How many bits each octahedral component has.
@@ -223,11 +227,7 @@ fn oct_square(n: D3) -> [f64; 2] {
     let [x, y, z] = n;
     let l1 = x.abs() + y.abs() + z.abs();
     let (x, y) = (x / l1, y / l1);
-    if z >= 0.0 {
-        [x, y]
-    } else {
-        [(1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y)]
-    }
+    if z >= 0.0 { [x, y] } else { [(1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y)] }
 }
 
 /// The unit vector of a square point.

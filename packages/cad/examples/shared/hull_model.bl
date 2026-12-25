@@ -39,23 +39,30 @@ pub(crate) fn build(model: &mut Model<'_>, gap: f64) -> Result<(Hull, PartId), M
     let g = model.graph();
     let along_x = Placement::rotation(Axis::Y, Angle::degrees(90.0));
     // Everything under the deck: a box, so the cuts keep each part exact inside.
-    let below = g.cuboid(BoxOpts { size: mm3(LENGTH + 200.0, 2.0 * RADIUS + 200.0, RADIUS + 100.0), name: Some("below the deck"), .. })?;
+    let below = g.cuboid(BoxOpts {
+        size: mm3(LENGTH + 200.0, 2.0 * RADIUS + 200.0, RADIUS + 100.0),
+        name: Some("below the deck"),
+        ..
+    })?;
     let below = g.place(below, up(-(RADIUS + 100.0) / 2.0))?;
 
     // The skin: a tube cut to its lower half, open at both ends.
     let outer = g.cylinder(CylinderOpts { radius: mm(RADIUS), height: mm(LENGTH), name: Some("skin outside") })?;
-    let inner = g.cylinder(CylinderOpts { radius: mm(RADIUS - SKIN), height: mm(LENGTH + 200.0), name: Some("skin inside") })?;
+    let inner =
+        g.cylinder(CylinderOpts { radius: mm(RADIUS - SKIN), height: mm(LENGTH + 200.0), name: Some("skin inside") })?;
     let tube = g.difference(outer, inner)?;
     let tube = g.place(tube, along_x)?;
     let skin = g.intersect(tube, below)?;
 
     // The frames: one ring against the skin, its lower half, repeated along the keel.
     let ring_out = g.cylinder(CylinderOpts { radius: mm(RADIUS - SKIN), height: mm(FRAME_THICKNESS), .. })?;
-    let ring_in = g.cylinder(CylinderOpts { radius: mm(RADIUS - SKIN - FRAME_DEPTH), height: mm(FRAME_THICKNESS + 20.0), .. })?;
+    let ring_in =
+        g.cylinder(CylinderOpts { radius: mm(RADIUS - SKIN - FRAME_DEPTH), height: mm(FRAME_THICKNESS + 20.0), .. })?;
     let ring = g.difference(ring_out, ring_in)?;
     let ring = g.place(ring, along_x)?;
     let frame = g.intersect(ring, below)?;
-    let frames = g.linear_repeat(frame, RepeatOpts { axis: Axis::X, step: mm(FRAME_STEP), count: FRAMES, name: Some("frames") })?;
+    let frames = g
+        .linear_repeat(frame, RepeatOpts { axis: Axis::X, step: mm(FRAME_STEP), count: FRAMES, name: Some("frames") })?;
     let first = -FRAME_STEP * f64::from(FRAMES - 1) / 2.0;
     let frames = g.place(frames, Placement::shift(mm(first), Length::ZERO, Length::ZERO))?;
 
@@ -64,11 +71,8 @@ pub(crate) fn build(model: &mut Model<'_>, gap: f64) -> Result<(Hull, PartId), M
     let plate = g.cuboid(BoxOpts { size: mm3(LENGTH, 2.0 * RADIUS, DECK), name: Some("deck plate"), .. })?;
     let plate = g.place(plate, up(DECK / 2.0))?;
     let [width, height] = OPENING;
-    let opening = g.cuboid(BoxOpts {
-        size: mm3(width, height, 100.0),
-        round: mm(OPENING_CORNER),
-        name: Some("hatch opening"),
-    })?;
+    let opening =
+        g.cuboid(BoxOpts { size: mm3(width, height, 100.0), round: mm(OPENING_CORNER), name: Some("hatch opening") })?;
     let opening = g.place(opening, up(DECK / 2.0))?;
     let deck = g.difference(plate, opening)?;
 

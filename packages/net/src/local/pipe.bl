@@ -3,12 +3,9 @@ use core::{fmt, num::NonZero};
 
 use blaze_core::lock::Lock;
 
+use blaze_runtime::{cx::Cx, mem::Bytes};
 use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
-use blaze_runtime::{
-    cx::Cx,
-    mem::Bytes,
-};
 
 /// What a call on an [`End`] was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +39,9 @@ impl fmt::Display for LocalError {
             LocalKind::Closed => {
                 write!(f, "blaze_net::local {op:?} on pair {pair}: the other end was finished ({moved} bytes moved)")
             }
-            LocalKind::Stopped(stopped) => write!(f, "blaze_net::local {op:?} on pair {pair}: {stopped} ({moved} bytes moved)"),
+            LocalKind::Stopped(stopped) => {
+                write!(f, "blaze_net::local {op:?} on pair {pair}: {stopped} ({moved} bytes moved)")
+            }
         }
     }
 }
@@ -196,7 +195,8 @@ impl End {
     /// pipe is empty it waits for the other end to write, until `cx`'s deadline.
     pub fn read(&self, cx: &Cx, most: usize, into: &mut Bytes<'_>) -> Result<usize, LocalError> {
         let name = self.half.link.name;
-        let refuse = |stopped| LocalError { op: LocalOp::Read, pair: name, kind: LocalKind::Stopped(stopped), moved: 0 };
+        let refuse =
+            |stopped| LocalError { op: LocalOp::Read, pair: name, kind: LocalKind::Stopped(stopped), moved: 0 };
         cx.bound().check().map_err(refuse)?;
         if most == 0 {
             return Ok(0);

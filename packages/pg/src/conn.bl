@@ -46,12 +46,12 @@ use blaze_sql::desc::{Storage, ValueRef};
 
 use crate::codec::{self, ValueError};
 use crate::error::{
-    AuthError, Error, Fatal, ProtocolError, QueryId, Refused, Returns, Round, ServerError, Stage,
-    State, StatementId, Text, What,
+    AuthError, Error, Fatal, ProtocolError, QueryId, Refused, Returns, Round, ServerError, Stage, State, StatementId,
+    Text, What,
 };
 use crate::proto::{
-    self, DECIMAL, INT32_BYTES, MESSAGE_MOST, NONCE_BYTES, NONCE_CHARS, PROTOCOL_3_0, Reader,
-    STARTUP_MESSAGE_MOST, put_cstr, put_i32, put_u16, put_u32,
+    self, DECIMAL, INT32_BYTES, MESSAGE_MOST, NONCE_BYTES, NONCE_CHARS, PROTOCOL_3_0, Reader, STARTUP_MESSAGE_MOST,
+    put_cstr, put_i32, put_u16, put_u32,
 };
 use crate::scram;
 
@@ -155,18 +155,10 @@ impl ParamType {
     pub fn oid(self) -> u32 {
         match self {
             ParamType::Scalar(
-                storage @ (Storage::Boolean
-                | Storage::Integer
-                | Storage::Real
-                | Storage::Text
-                | Storage::Blob),
+                storage @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
             ) => codec::scalar_oid(storage),
             ParamType::Array(
-                storage @ (Storage::Boolean
-                | Storage::Integer
-                | Storage::Real
-                | Storage::Text
-                | Storage::Blob),
+                storage @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
             ) => codec::array_oid(storage),
         }
     }
@@ -285,8 +277,7 @@ impl<'a> Iterator for Values<'a> {
     #[blaze::limit(alloc, block, suspend, positions, state)]
     fn next(&mut self) -> Option<Result<ValueRef<'a>, ValueError>> {
         let storage = *self.storages.next()?;
-        let value = codec::split_value(&mut self.rest, VALUE)
-            .and_then(|value| codec::decode(storage, value));
+        let value = codec::split_value(&mut self.rest, VALUE).and_then(|value| codec::decode(storage, value));
         if value.is_err() {
             // An error ends the row: nothing after it is read.
             let none: &[Storage] = &[];
@@ -525,12 +516,8 @@ fn frame_prefix(tag: u8, body: usize, prefix: &[u8], state: State) -> Result<(),
         b'K' if body != KEY_BYTES => Err(What::KeyLength { len: body }),
         b'Z' if body > 1 => Err(What::Trailing { bytes: body - 1 }),
         b'R' if body < INT32_BYTES => Err(What::Truncated { field: "authentication code" }),
-        b'R' if matches!(state, State::Starting | State::Idle | State::Round { .. }) => {
-            Err(What::NotAllowed)
-        }
-        b'C' if !matches!(state, State::Round { stage: Stage::Rows | Stage::Skipping, .. }) => {
-            Err(What::NotAllowed)
-        }
+        b'R' if matches!(state, State::Starting | State::Idle | State::Round { .. }) => Err(What::NotAllowed),
+        b'C' if !matches!(state, State::Round { stage: Stage::Rows | Stage::Skipping, .. }) => Err(What::NotAllowed),
         b't' | b'T' | b'D' => {
             if body < COUNT_BYTES {
                 return Err(What::Truncated { field: "count" });
@@ -551,9 +538,7 @@ fn frame_prefix(tag: u8, body: usize, prefix: &[u8], state: State) -> Result<(),
             if available != 0 && available < width {
                 return Err(What::Truncated { field: "fields" });
             }
-            if tag == b't'
-                && (available > usize::from(u16::MAX) * INT32_BYTES || available % INT32_BYTES != 0)
-            {
+            if tag == b't' && (available > usize::from(u16::MAX) * INT32_BYTES || available % INT32_BYTES != 0) {
                 return Err(What::NotAllowed);
             }
             let Ok(count) = Reader::new(prefix).u16("count") else { return Ok(()) };
@@ -610,8 +595,7 @@ fn changed_of(tag: &[u8]) -> Result<Option<u64>, What> {
     let (Some(count), None) = (words.nth(skip), words.next()) else {
         return Err(What::Tag);
     };
-    if count.is_empty() || count.len() > COUNT_DIGITS_MOST || !count.iter().all(u8::is_ascii_digit)
-    {
+    if count.is_empty() || count.len() > COUNT_DIGITS_MOST || !count.iter().all(u8::is_ascii_digit) {
         return Err(What::Tag);
     }
     // At most `COUNT_DIGITS_MOST` digits: below `u64::MAX`.
@@ -672,19 +656,14 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             plant: None,
         };
         let refused = if config.password.len() > scram::PASSWORD_MOST {
-            Some(StoredFatal::StartupTooLong {
-                len: config.password.len().saturating_add(INT32_BYTES + 1),
-            })
+            Some(StoredFatal::StartupTooLong { len: config.password.len().saturating_add(INT32_BYTES + 1) })
         } else if config.password.as_bytes().contains(&0) {
             Some(StoredFatal::Nul { field: "password" })
         } else if config.user.as_bytes().contains(&0) {
             Some(StoredFatal::Nul { field: USER })
         } else if config.database.as_bytes().contains(&0) {
             Some(StoredFatal::Nul { field: DATABASE })
-        } else if !matches!(
-            blaze_base64::STANDARD.encode_into(&nonce, &mut connection.nonce),
-            Ok(NONCE_CHARS)
-        ) {
+        } else if !matches!(blaze_base64::STANDARD.encode_into(&nonce, &mut connection.nonce), Ok(NONCE_CHARS)) {
             Some(StoredFatal::Auth(AuthError::Nonce))
         } else {
             connection.write_startup(config).err()
@@ -733,8 +712,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         let here = self.read_to();
         match self.phase {
             Phase::Closed => {}
-            Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok)
-            | Phase::Starting => {
+            Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok) | Phase::Starting => {
                 if now >= self.startup_deadline {
                     let deadline = self.startup_deadline;
                     self.close(here, StoredFatal::StartupDeadline { deadline, now });
@@ -743,19 +721,14 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) => {
                 let late = self.rounds.iter().position(|r| r.deadline.is_some_and(|d| d <= now));
                 let Some(late) = late else { return };
-                let Some(&InFlight { round, deadline: Some(deadline), .. }) = self.rounds.get(late)
-                else {
+                let Some(&InFlight { round, deadline: Some(deadline), .. }) = self.rounds.get(late) else {
                     return;
                 };
                 let why = StoredFatal::Deadline { round, deadline, now };
                 // Each round not ended fails in the order it was sent: the late one naming its
                 // deadline, the rest naming the close it caused.
                 for index in 0..self.rounds.len() {
-                    let error = if index == late {
-                        Stored::Deadline { deadline, now }
-                    } else {
-                        Stored::Closed(why)
-                    };
+                    let error = if index == late { Stored::Deadline { deadline, now } } else { Stored::Closed(why) };
                     self.end_failed(index, here, error);
                 }
                 self.close(here, why);
@@ -846,8 +819,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     pub fn next_deadline(&self) -> Option<u64> {
         match self.phase {
             Phase::Closed => None,
-            Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok)
-            | Phase::Starting => Some(self.startup_deadline),
+            Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok) | Phase::Starting => {
+                Some(self.startup_deadline)
+            }
             Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) => {
                 self.rounds.iter().filter_map(|r| r.deadline).min()
             }
@@ -881,14 +855,10 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         }
         let round = match pending.kind {
             Kind::Done { id, .. } | Kind::Failed { id, .. } => Some(Round::Query(id)),
-            Kind::Prepared { statement, .. } | Kind::PrepareFailed { statement, .. } => {
-                Some(Round::Prepare(statement))
-            }
+            Kind::Prepared { statement, .. } | Kind::PrepareFailed { statement, .. } => Some(Round::Prepare(statement)),
             Kind::Ready | Kind::Notice(..) | Kind::Row { .. } | Kind::Close(..) => None,
         };
-        if let Some(flight) = round.and_then(|round| {
-            self.rounds.iter_mut().find(|r| r.round == round && !r.told)
-        }) {
+        if let Some(flight) = round.and_then(|round| self.rounds.iter_mut().find(|r| r.round == round && !r.told)) {
             flight.told = true;
         }
         Some(self.render(pending.kind))
@@ -899,8 +869,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         match self.phase {
             Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) => {}
             Phase::Closed => return Err(Refused::Closed),
-            Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok)
-            | Phase::Starting => {
+            Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok) | Phase::Starting => {
                 return Err(Refused::NotReady);
             }
         }
@@ -953,10 +922,8 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         if columns.len() > COLUMNS_MOST {
             return Err(Refused::TooManyColumns { count: columns.len() });
         }
-        let column_count = u16::try_from(columns.len())
-            .map_err(|_| Refused::TooManyColumns { count: columns.len() })?;
-        let names_len =
-            columns.iter().fold(0usize, |sum, (name, _)| sum.saturating_add(name.len()));
+        let column_count = u16::try_from(columns.len()).map_err(|_| Refused::TooManyColumns { count: columns.len() })?;
+        let names_len = columns.iter().fold(0usize, |sum, (name, _)| sum.saturating_add(name.len()));
         let overhead = INT32_BYTES + COUNT_BYTES + columns.len() * COLUMN_BYTES;
         if names_len > MESSAGE_MOST - overhead {
             return Err(Refused::NamesTooLong { len: names_len });
@@ -1207,8 +1174,10 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             Phase::Auth(Auth::ScramFinal(_)) => State::ScramFinal,
             Phase::Auth(Auth::Ok) => State::AuthenticationOk,
             Phase::Starting => State::Starting,
-            Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed)
-            | Phase::Closed => match self.rounds.get(self.answering) {
+            Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) | Phase::Closed => match self
+                .rounds
+                .get(self.answering)
+            {
                 Some(flight) => State::Round { round: flight.round, stage: flight.stage },
                 None => State::Idle,
             },
@@ -1225,11 +1194,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             let Ok(len) = header.u32("message length") else { break };
             let size = idx(len);
             let from = self.read_to();
-            let most = if matches!(self.phase, Phase::Ready(_)) {
-                MESSAGE_MOST
-            } else {
-                STARTUP_MESSAGE_MOST
-            };
+            let most = if matches!(self.phase, Phase::Ready(_)) { MESSAGE_MOST } else { STARTUP_MESSAGE_MOST };
             let what = if size < INT32_BYTES {
                 Some(What::Length { len })
             } else if size > most {
@@ -1252,9 +1217,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             self.parsed = end;
             let state = self.state();
             let handled = match self.phase {
-                Phase::Auth(
-                    auth @ (Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok),
-                ) => self.on_auth(tag, from, start, end, auth),
+                Phase::Auth(auth @ (Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok)) => {
+                    self.on_auth(tag, from, start, end, auth)
+                }
                 Phase::Starting => self.on_starting(tag, from, start, end),
                 Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) => {
                     self.on_ready(tag, from, start, end)
@@ -1267,8 +1232,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                     // Keep events in wire order ahead of any failures and Close.
                     if let Some(first) = self.events.front() {
                         let through = self.read_to();
-                        let bytes = usize::try_from(through.wrapping_sub(first.from))
-                            .unwrap_or(usize::MAX);
+                        let bytes = usize::try_from(through.wrapping_sub(first.from)).unwrap_or(usize::MAX);
                         let records = self.events.len().saturating_mul(size_of::<Pending>());
                         let held = bytes.saturating_add(records);
                         let alone = first.from == from && self.events.len() == 1;
@@ -1325,10 +1289,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             }
             let at = reader.at();
             let value = reader.cstr("field value")?;
-            let span = Span {
-                at: from.wrapping_add((HEADER_BYTES + at).widen_to::<u64>()),
-                len: value.len(),
-            };
+            let span = Span { at: from.wrapping_add((HEADER_BYTES + at).widen_to::<u64>()), len: value.len() };
             match field {
                 b'S' if severity.is_some() => return Err(What::NotAllowed),
                 b'C' if code.is_some() => return Err(What::NotAllowed),
@@ -1361,14 +1322,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         Ok(())
     }
 
-    fn on_auth(
-        &mut self,
-        tag: u8,
-        from: u64,
-        start: usize,
-        end: usize,
-        auth: Auth,
-    ) -> Result<(), Fail> {
+    fn on_auth(&mut self, tag: u8, from: u64, start: usize, end: usize, auth: Auth) -> Result<(), Fail> {
         match tag {
             b'R' => {}
             b'E' => {
@@ -1385,9 +1339,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         let body = body_of(&self.inbox, start..end);
         let mut reader = Reader::new(body);
         let code = reader.u32("authentication code")?;
-        let refuse = |method: &'static str| {
-            Err(Fail::Fatal(StoredFatal::Auth(AuthError::Method { method })))
-        };
+        let refuse = |method: &'static str| Err(Fail::Fatal(StoredFatal::Auth(AuthError::Method { method })));
         match (auth, code) {
             (Auth::Request | Auth::Ok, 0) => {
                 reader.end()?;
@@ -1420,8 +1372,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 }
                 reader.end()?;
                 if !scram {
-                    let error =
-                        if plus { AuthError::ChannelBindingOnly } else { AuthError::NoScram };
+                    let error = if plus { AuthError::ChannelBindingOnly } else { AuthError::NoScram };
                     return Err(Fail::Fatal(StoredFatal::Auth(error)));
                 }
                 let (mark, at) = self.begin_password()?;
@@ -1457,8 +1408,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 let out = &mut self.outbox;
                 let mark = out.len();
                 let at = proto::begin(out, b'p');
-                let written =
-                    scram::client_final(&self.password, &bare, server_first, &self.nonce, out);
+                let written = scram::client_final(&self.password, &bare, server_first, &self.nonce, out);
                 if written.is_err() {
                     out.truncate(mark);
                 }
@@ -1549,11 +1499,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     // change the transaction. Failed rounds use the server's status at Sync.
     fn metadata_ready(&self, body: &[u8]) -> Result<(), What> {
         let status = ready_status(body)?;
-        if matches!(self.phase, Phase::Ready(previous) if previous == status) {
-            Ok(())
-        } else {
-            Err(What::NotAllowed)
-        }
+        if matches!(self.phase, Phase::Ready(previous) if previous == status) { Ok(()) } else { Err(What::NotAllowed) }
     }
 
     fn on_ready(&mut self, tag: u8, from: u64, start: usize, end: usize) -> Result<(), Fail> {
@@ -1618,9 +1564,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             ) => {}
         }
         match round {
-            Round::Prepare(statement) => {
-                self.on_prepare(index, statement, key, stage, tag, from, start, end)
-            }
+            Round::Prepare(statement) => self.on_prepare(index, statement, key, stage, tag, from, start, end),
             Round::Query(id) => self.on_query(index, id, key, stage, tag, from, start, end),
             Round::Close(_) if tag == b'E' => {
                 let fields = self.fields(from, start..end)?;
@@ -1694,8 +1638,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 Reader::new(body).end()?;
                 if held.rows {
                     let columns = held.column_count;
-                    let error =
-                        Stored::Returns { expected: Returns::Rows(columns), got: Returns::Count };
+                    let error = Stored::Returns { expected: Returns::Rows(columns), got: Returns::Count };
                     self.fail(index, from, error);
                 } else {
                     self.set_stage(index, Stage::ReadyForQuery);
@@ -1967,9 +1910,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 deadline,
                 now,
             } => Fatal::Deadline { round, deadline, now },
-            StoredFatal::StartupDeadline { deadline, now } => {
-                Fatal::StartupDeadline { deadline, now }
-            }
+            StoredFatal::StartupDeadline { deadline, now } => Fatal::StartupDeadline { deadline, now },
             StoredFatal::PeerClosed { buffered } => Fatal::PeerClosed { buffered },
             StoredFatal::Protocol(error) => Fatal::Protocol(error),
             StoredFatal::Auth(
@@ -2034,8 +1975,7 @@ fn write_prepare<A: Allocator>(
 ) -> Result<(), Refused> {
     let at = proto::begin(out, b'P');
     put_server_name(out, statement);
-    let len = (out.len() - at + 1 + COUNT_BYTES + params.len() * INT32_BYTES)
-        .saturating_add(text.len());
+    let len = (out.len() - at + 1 + COUNT_BYTES + params.len() * INT32_BYTES).saturating_add(text.len());
     if len > MESSAGE_MOST {
         return Err(Refused::TooLong { message: "Parse", len });
     }
@@ -2093,11 +2033,7 @@ fn write_query<A: Allocator>(
             }
             (
                 ParamType::Scalar(
-                    storage @ (Storage::Boolean
-                    | Storage::Integer
-                    | Storage::Real
-                    | Storage::Text
-                    | Storage::Blob),
+                    storage @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
                 ),
                 Bound::Value(
                     value @ (ValueRef::Boolean(..)
@@ -2109,11 +2045,7 @@ fn write_query<A: Allocator>(
             ) if value.storage() == Some(storage) => codec::encode(value, out),
             (
                 ParamType::Array(
-                    storage @ (Storage::Boolean
-                    | Storage::Integer
-                    | Storage::Real
-                    | Storage::Text
-                    | Storage::Blob),
+                    storage @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
                 ),
                 Bound::Array(items),
             ) => codec::encode_array(storage, items, out),
@@ -2127,9 +2059,7 @@ fn write_query<A: Allocator>(
                         | ValueRef::Text(..)
                         | ValueRef::Blob(..)),
                     ) => value.storage().map_or(0, codec::scalar_oid),
-                    Bound::Array(items) => {
-                        items.iter().find_map(ValueRef::storage).map_or(0, codec::array_oid)
-                    }
+                    Bound::Array(items) => items.iter().find_map(ValueRef::storage).map_or(0, codec::array_oid),
                 };
                 return Err(Refused::ValueType { index, expected: param.oid(), got });
             }
@@ -2159,10 +2089,7 @@ fn write_close<A: Allocator>(out: &mut Vec<u8, A>, statement: StatementId) -> Re
 
 /// Compares a `ParameterDescription` with the statement's parameters: the first difference, or
 /// `None`.
-fn parameter_description<A: Allocator>(
-    held: &Statement<A>,
-    body: &[u8],
-) -> Result<Option<Stored>, What> {
+fn parameter_description<A: Allocator>(held: &Statement<A>, body: &[u8]) -> Result<Option<Stored>, What> {
     let mut reader = Reader::new(body);
     let count = reader.u16("parameter count")?;
     let mut mismatch = None;
@@ -2183,11 +2110,7 @@ fn parameter_description<A: Allocator>(
 
 /// Compares a `RowDescription` with what the statement expects: the first difference, or
 /// `None`.
-fn row_description<A: Allocator>(
-    held: &Statement<A>,
-    from: u64,
-    body: &[u8],
-) -> Result<Option<Stored>, What> {
+fn row_description<A: Allocator>(held: &Statement<A>, from: u64, body: &[u8]) -> Result<Option<Stored>, What> {
     let mut reader = Reader::new(body);
     let count = reader.u16("column count")?;
     let mut mismatch = None;
@@ -2214,10 +2137,7 @@ fn row_description<A: Allocator>(
         }
         let i = usize::from(index);
         if name != held.name(i) {
-            let got = Span {
-                at: from.wrapping_add((HEADER_BYTES + at).widen_to::<u64>()),
-                len: name.len(),
-            };
+            let got = Span { at: from.wrapping_add((HEADER_BYTES + at).widen_to::<u64>()), len: name.len() };
             mismatch = Some(Stored::ColumnName { index, got });
         } else {
             let expected = held.storages.get(i).copied().map(codec::scalar_oid);

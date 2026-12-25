@@ -1,12 +1,14 @@
 //! Optional Darwin entry points and the packed directory attribute request.
 
+use super::{
+    ATTR_BIT_MAP_COUNT, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+    ATTR_FILE_DATALENGTH, CloneFlags, attrgroup_t, attrlist, getattrlistbulk, said,
+};
+use crate::posix::thread::{RTLD_DEFAULT, symbol};
+use crate::{Errno, Fd, Path};
 use core::ffi::{CStr, c_char, c_void};
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use crate::{Errno, Fd, Path};
-use crate::posix::thread::{RTLD_DEFAULT, symbol};
-use super::{ATTR_BIT_MAP_COUNT, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
-    ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, CloneFlags, attrgroup_t, attrlist, getattrlistbulk, said};
 
 fn lookup(name: &CStr) -> Result<*mut c_void, Errno> {
     // SAFETY: the process-wide lookup handle is always live.
@@ -67,11 +69,7 @@ impl DarwinCaps {
 /// Each record starts with its byte length and returned attribute bitmap. Consult
 /// that bitmap before reading the name reference, object type, mtime and data size.
 pub fn directory_batch(dir: Fd, buffer: &mut [u8]) -> Result<usize, Errno> {
-    let wanted = Attributes {
-        common: ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME,
-        directory: 0,
-        file: ATTR_FILE_DATALENGTH,
-    };
+    let wanted = Attributes { common: ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME, directory: 0, file: ATTR_FILE_DATALENGTH };
     attribute_batch(dir, wanted, buffer)
 }
 
@@ -98,9 +96,8 @@ pub fn attribute_batch(dir: Fd, wanted: Attributes, buffer: &mut [u8]) -> Result
         ..attrlist::default()
     };
     // SAFETY: the request and exclusive output buffer live through the synchronous call.
-    let count = unsafe {
-        getattrlistbulk(dir.raw(), (&raw mut attrs).cast(), buffer.as_mut_ptr().cast(), buffer.len(), 0)
-    };
+    let count =
+        unsafe { getattrlistbulk(dir.raw(), (&raw mut attrs).cast(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
     usize::try_from(said(count)?).map_err(crate::overflow)
 }
 

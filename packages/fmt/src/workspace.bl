@@ -64,9 +64,7 @@ impl core::error::Error for WorkspaceError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             WorkspaceError::Io { error, .. } => Some(error),
-            WorkspaceError::NotUtf8 { .. }
-            | WorkspaceError::Layout { .. }
-            | WorkspaceError::Passes { .. } => None,
+            WorkspaceError::NotUtf8 { .. } | WorkspaceError::Layout { .. } | WorkspaceError::Passes { .. } => None,
         }
     }
 }
@@ -102,10 +100,9 @@ pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>)
     // in the filesystem anchor so parent searches stay on the same volume.
     let anchor = manifest.ancestors().last().unwrap_or(&manifest);
     let dir = manifest.parent().unwrap_or(anchor);
-    let relative = dir.strip_prefix(anchor).map_err(|error| WorkspaceError::Layout {
-        manifest: manifest.clone(),
-        message: error.to_string(),
-    })?;
+    let relative = dir
+        .strip_prefix(anchor)
+        .map_err(|error| WorkspaceError::Layout { manifest: manifest.clone(), message: error.to_string() })?;
     let Some(start) = relative.to_str() else {
         return Err(WorkspaceError::NotUtf8 { dir: dir.to_owned() });
     };
@@ -113,14 +110,14 @@ pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>)
     let normalized = start.replace('\\', "/");
     #[cfg(windows)]
     let start = normalized.as_str();
-    let refused =
-        |e: LayoutError<'_>| WorkspaceError::Layout { manifest: manifest.clone(), message: e.to_string() };
+    let refused = |e: LayoutError<'_>| WorkspaceError::Layout { manifest: manifest.clone(), message: e.to_string() };
     let mut layout = Layout::new(start, alloc).map_err(refused)?.with_test_targets();
     for _ in 0..PASSES {
         let needs = match layout.pass().map_err(refused)? {
-            Pass::Done(units) => return packages(anchor, &units).map_err(|message| {
-                WorkspaceError::Layout { manifest: manifest.clone(), message }
-            }),
+            Pass::Done(units) => {
+                return packages(anchor, &units)
+                    .map_err(|message| WorkspaceError::Layout { manifest: manifest.clone(), message })
+            }
             Pass::Need(needs) => needs,
         };
         for need in needs.iter() {
@@ -152,9 +149,9 @@ pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>)
                         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                         Err(error) => return Err(WorkspaceError::Io { path: at, error }),
                     };
-                    let entries: Option<Vec<Entry<'_>>> = listed.as_ref().map(|names| {
-                        names.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect()
-                    });
+                    let entries: Option<Vec<Entry<'_>>> = listed
+                        .as_ref()
+                        .map(|names| names.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect());
                     layout.listing(dir.as_str(), entries.as_deref());
                 }
             }
@@ -166,9 +163,10 @@ pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>)
 /// The root's directory and the members, their paths absolute under `anchor`.
 fn packages(anchor: &Path, units: &Units<'_>) -> Result<(PathBuf, Vec<Package>), String> {
     let manifest_of = |id: blaze_manifest::layout::ManifestId| {
-        let index = usize::try_from(id.0)
-            .map_err(|err| format!("workspace manifest index {}: {err}", id.0))?;
-        units.manifests.get(index)
+        let index = usize::try_from(id.0).map_err(|err| format!("workspace manifest index {}: {err}", id.0))?;
+        units
+            .manifests
+            .get(index)
             .map(|path| anchor.join(path.as_str()))
             .ok_or_else(|| format!("missing manifest for workspace index {}", id.0))
     };

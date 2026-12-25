@@ -11,8 +11,9 @@ use core::alloc::Allocator;
 #[cfg(all(target_arch = "x86_64", not(mblaze)))]
 use blaze_blake3::cpu::{self, Feature};
 use blaze_blake3::{
-    CHUNK_END, CHUNK_START, DERIVE_KEY_MATERIAL, ROOT, broadcast, bytes_of, words_of,
+    CHUNK_END, CHUNK_START, DERIVE_KEY_MATERIAL, ROOT, broadcast, bytes_of,
     lanes::{block_words, columns, padded_words, rows_of},
+    words_of,
 };
 use blaze_int::{Int, idx};
 use blaze_own::{Erased, cap::Vec as CapVec};
@@ -28,13 +29,7 @@ use crate::{
 pub(crate) trait Leading {
     /// The chaining value after the first `blocks` blocks (1 to 15) of each of `members`, a
     /// lane each, written to `cvs` in their order.
-    fn leading_blocks(
-        key: &[u32; 8],
-        inputs: &[&[u8]],
-        members: &[u32],
-        blocks: usize,
-        cvs: &mut [[u32; 8]],
-    );
+    fn leading_blocks(key: &[u32; 8], inputs: &[&[u8]], members: &[u32], blocks: usize, cvs: &mut [[u32; 8]]);
 
     /// The derived key of `input`, longer than a chunk, under the context key `key`.
     fn long(key: &ContextKey, input: &[u8]) -> [u8; 32];
@@ -142,13 +137,7 @@ enum Start<'a> {
 /// Each of `members`' last block, the bytes from block `group` on, compressed from `start` as
 /// its chunk's end and the root, its content ID written to `out`: 16 lanes in AVX-512 registers
 /// and 8 in AVX2 ones where the CPU has them, else [`LANES`] at the target's baseline.
-fn last_blocks(
-    inputs: &[&[u8]],
-    members: &[u32],
-    start: Start<'_>,
-    group: usize,
-    out: &mut [ContentId],
-) {
+fn last_blocks(inputs: &[&[u8]], members: &[u32], start: Start<'_>, group: usize, out: &mut [ContentId]) {
     #[cfg(all(target_arch = "x86_64", not(mblaze)))]
     {
         if cpu::has(Feature::Avx512f) {
@@ -194,10 +183,7 @@ fn last_blocks_of<const N: usize>(
         for ((row, len), &at) in rows.iter_mut().zip(&mut block_len).zip(batch) {
             let input = inputs.get(idx(at)).ok_or("missing input")?;
             let offset = group.checked_mul(BLOCK_LEN).ok_or("block offset overflow")?;
-            let last = input
-                .get(offset..)
-                .filter(|last| last.len() <= BLOCK_LEN)
-                .ok_or("invalid final block")?;
+            let last = input.get(offset..).filter(|last| last.len() <= BLOCK_LEN).ok_or("invalid final block")?;
             *len = last.len().narrow_or_stop::<u32>();
             *row = padded_words(last);
         }
@@ -230,13 +216,7 @@ fn compress_lanes<const N: usize>(
 
 /// [`Leading::leading_blocks`] by [`compress_lanes`]: 16 members at a time in AVX-512 registers
 /// where the CPU has them, 8 in AVX2 ones, else [`LANES`].
-pub(crate) fn leading_lanes(
-    key: &[u32; 8],
-    inputs: &[&[u8]],
-    members: &[u32],
-    blocks: usize,
-    cvs: &mut [[u32; 8]],
-) {
+pub(crate) fn leading_lanes(key: &[u32; 8], inputs: &[&[u8]], members: &[u32], blocks: usize, cvs: &mut [[u32; 8]]) {
     #[cfg(all(target_arch = "x86_64", not(mblaze)))]
     {
         if cpu::has(Feature::Avx512f) {
@@ -308,10 +288,7 @@ mod x86 {
         blocks: usize,
         cvs: &mut [[u32; 8]],
     ) {
-        assert!(
-            cpu::has(Feature::Avx512f),
-            "AVX-512F lanes on a CPU without it"
-        );
+        assert!(cpu::has(Feature::Avx512f), "AVX-512F lanes on a CPU without it");
         // SAFETY: cpu::has confirms AVX-512F and OS support for ZMM and opmask state.
         unsafe { leading_wide(key, inputs, members, blocks, cvs) }
     }
@@ -335,10 +312,7 @@ mod x86 {
         group: usize,
         out: &mut [ContentId],
     ) {
-        assert!(
-            cpu::has(Feature::Avx512f),
-            "AVX-512F lanes on a CPU without it"
-        );
+        assert!(cpu::has(Feature::Avx512f), "AVX-512F lanes on a CPU without it");
         // SAFETY: cpu::has confirms AVX-512F and OS support for ZMM and opmask state.
         unsafe { last_wide(inputs, members, start, group, out) }
     }
@@ -356,46 +330,22 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f")]
-    fn leading_wide(
-        key: &[u32; 8],
-        inputs: &[&[u8]],
-        members: &[u32],
-        blocks: usize,
-        cvs: &mut [[u32; 8]],
-    ) {
+    fn leading_wide(key: &[u32; 8], inputs: &[&[u8]], members: &[u32], blocks: usize, cvs: &mut [[u32; 8]]) {
         super::leading_lanes_of::<16>(key, inputs, members, blocks, cvs);
     }
 
     #[target_feature(enable = "avx2")]
-    fn leading_narrow(
-        key: &[u32; 8],
-        inputs: &[&[u8]],
-        members: &[u32],
-        blocks: usize,
-        cvs: &mut [[u32; 8]],
-    ) {
+    fn leading_narrow(key: &[u32; 8], inputs: &[&[u8]], members: &[u32], blocks: usize, cvs: &mut [[u32; 8]]) {
         super::leading_lanes_of::<8>(key, inputs, members, blocks, cvs);
     }
 
     #[target_feature(enable = "avx512f")]
-    fn last_wide(
-        inputs: &[&[u8]],
-        members: &[u32],
-        start: Start<'_>,
-        group: usize,
-        out: &mut [ContentId],
-    ) {
+    fn last_wide(inputs: &[&[u8]], members: &[u32], start: Start<'_>, group: usize, out: &mut [ContentId]) {
         super::last_blocks_of::<16>(inputs, members, start, group, out);
     }
 
     #[target_feature(enable = "avx2")]
-    fn last_narrow(
-        inputs: &[&[u8]],
-        members: &[u32],
-        start: Start<'_>,
-        group: usize,
-        out: &mut [ContentId],
-    ) {
+    fn last_narrow(inputs: &[&[u8]], members: &[u32], start: Start<'_>, group: usize, out: &mut [ContentId]) {
         super::last_blocks_of::<8>(inputs, members, start, group, out);
     }
 }
@@ -407,8 +357,28 @@ fn chunk_and_parent_batches_match_scalar_digests() {
 
     let bytes: Vec<u8> = (0..65538usize).map(|i| (i ^ (i >> 8) ^ (i >> 11)).truncate_to::<u8>()).collect();
     const LENGTHS: &[usize] = &[
-        0, 1, 63, 64, 65, 1024, 1025, 2048, 4095, 4096, 4097, 8191, 8192, 8193,
-        11 * CHUNK_LEN, 16383, 16384, 16385, 27 * CHUNK_LEN + 63, 65535, 65536, 65537,
+        0,
+        1,
+        63,
+        64,
+        65,
+        1024,
+        1025,
+        2048,
+        4095,
+        4096,
+        4097,
+        8191,
+        8192,
+        8193,
+        11 * CHUNK_LEN,
+        16383,
+        16384,
+        16385,
+        27 * CHUNK_LEN + 63,
+        65535,
+        65536,
+        65537,
     ];
     let mut inputs: [&[u8]; LENGTHS.len()] = [&[]; LENGTHS.len()];
     for (input, &n) in inputs.iter_mut().zip(LENGTHS) {

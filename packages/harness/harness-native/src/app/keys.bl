@@ -4,8 +4,8 @@
 use super::archive::SearchEdit;
 use super::*;
 use crate::keys::{self, Chord, Keymap};
-use std::path::PathBuf;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 /// What a key or a menu item came to.
@@ -67,15 +67,11 @@ const HANDLERS: &[(&str, Handler)] = &[
     ("WebReload", |a, _, _| a.web_nav(harness_proto::browser::Nav::Reload)),
     // cmd+K: the palette, or closed again (over the picker, the palette takes its place).
     ("Palette", |a, _, _| {
-        a.palette = if a.palette.as_ref().is_some_and(|p| p.mode == Mode::Commands) {
-            None
-        } else {
-            Some(Palette::new(a.time))
-        }
+        a.palette =
+            if a.palette.as_ref().is_some_and(|p| p.mode == Mode::Commands) { None } else { Some(Palette::new(a.time)) }
     }),
     ("Zoom", |a, act, _| {
-        let step =
-            a.world.entity_from_id(act).try_cloned::<&keys::ZoomStep>().map_or(1, |z| z.step);
+        let step = a.world.entity_from_id(act).try_cloned::<&keys::ZoomStep>().map_or(1, |z| z.step);
         a.step_zoom(step.signum());
     }),
     ("ZoomReset", |a, _, _| a.step_zoom(0)),
@@ -187,10 +183,7 @@ impl App {
         let user = std::fs::read_to_string(&self.key_file.path).ok();
         match self.run_keys(user.as_deref()) {
             Err(e) if user.is_some() => {
-                eprintln!(
-                    "harness-native: {}: {e}; using the default keys",
-                    self.key_file.path.display()
-                );
+                eprintln!("harness-native: {}: {e}; using the default keys", self.key_file.path.display());
                 self.run_keys(None)?;
             }
             Err(e) => return Err(e),
@@ -205,7 +198,9 @@ impl App {
     fn run_keys(&mut self, user: Option<&str>) -> Result<(), String> {
         if let Some(src) = user {
             if !src.trim().is_empty() {
-                return Err("legacy .flecs user key files are no longer supported after migration to blaze-ecs".to_owned());
+                return Err(
+                    "legacy .flecs user key files are no longer supported after migration to blaze-ecs".to_owned()
+                );
             }
         }
         let w = self.world.world_ref();
@@ -225,10 +220,7 @@ impl App {
     pub(super) fn reload_keys_if_changed(&mut self) {
         if self.key_file.changed.swap(false, Ordering::AcqRel) {
             match self.load_keys() {
-                Ok(()) => eprintln!(
-                    "harness-native: keys reloaded ({} bindings)",
-                    self.keymap.binds.len()
-                ),
+                Ok(()) => eprintln!("harness-native: keys reloaded ({} bindings)", self.keymap.binds.len()),
                 Err(e) => eprintln!("harness-native: keys: {e}"),
             }
         }
@@ -283,8 +275,7 @@ impl App {
         if let Some(sel) = &act.selector {
             return Outcome::Selector(sel.clone());
         }
-        let handler =
-            act.names.iter().find_map(|n| HANDLERS.iter().find(|(h, _)| h == n).map(|(_, f)| *f));
+        let handler = act.names.iter().find_map(|n| HANDLERS.iter().find(|(h, _)| h == n).map(|(_, f)| *f));
         match handler {
             Some(f) => {
                 f(self, id, chord);

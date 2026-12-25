@@ -62,18 +62,13 @@ impl MappedFileIo {
         let fd = retry_intr(|| open(path, flags, 0o644))
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "open", e))?;
 
-        let stat = retry_intr(|| stat_fd(fd.fd()))
-            .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fstat", e))?;
+        let stat =
+            retry_intr(|| stat_fd(fd.fd())).map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fstat", e))?;
         let current_bytes = u64::try_from(stat.st_size).map_err(|_| {
             errno_err(&DirName::Root, BlockOp::Open, None, BlockKind::InvalidArg { what: "negative file size" })
         })?;
         if current_bytes % BlockSize::PAGE.bytes() != 0 {
-            return Err(errno_err(
-                &DirName::Root,
-                BlockOp::Open,
-                None,
-                BlockKind::Short { moved: current_bytes },
-            ));
+            return Err(errno_err(&DirName::Root, BlockOp::Open, None, BlockKind::Short { moved: current_bytes }));
         }
 
         let min_bytes = min_blocks.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
@@ -91,13 +86,7 @@ impl MappedFileIo {
         }
 
         let total_pages = Blocks(target_bytes / BlockSize::PAGE.bytes());
-        let mut io = Self {
-            fd,
-            map_ptr: None,
-            map_len: 0,
-            total_pages,
-            device: DirName::Root,
-        };
+        let mut io = Self { fd, map_ptr: None, map_len: 0, total_pages, device: DirName::Root };
         io.remap_read_only(target_bytes, BlockOp::Open)?;
         Ok(io)
     }
@@ -165,16 +154,9 @@ impl MappedFileIo {
 
     fn check_range(&self, op: BlockOp, at: Lba, pages: Blocks) -> Result<u64, BlockError> {
         match at.plus(pages) {
-            Some(end) if end.0 <= self.total_pages.0 => {
-                at.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
-                    errno_err(
-                        &self.device,
-                        op,
-                        Some(Range { at, len: pages }),
-                        BlockKind::Past { size: self.total_pages },
-                    )
-                })
-            }
+            Some(end) if end.0 <= self.total_pages.0 => at.0.checked_mul(BlockSize::PAGE.bytes()).ok_or_else(|| {
+                errno_err(&self.device, op, Some(Range { at, len: pages }), BlockKind::Past { size: self.total_pages })
+            }),
             Some(_) | None => Err(errno_err(
                 &self.device,
                 op,
@@ -240,7 +222,9 @@ impl BlockIo for MappedFileIo {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(Errno::Intr) => continue,
-                Err(e) => return Err(sys_err(&self.device, BlockOp::Write, Some(Range { at, len: pages }), "pwrite", e)),
+                Err(e) => {
+                    return Err(sys_err(&self.device, BlockOp::Write, Some(Range { at, len: pages }), "pwrite", e))
+                }
             }
         }
         if done == bytes.len() {
@@ -289,8 +273,7 @@ fn preallocate_and_extend(
     if delta > 0 {
         #[cfg(target_os = "macos")]
         {
-            blaze_sys::macos_block::preallocate(fd, delta)
-                .map_err(|e| sys_err(device, op, None, "F_PREALLOCATE", e))?;
+            blaze_sys::macos_block::preallocate(fd, delta).map_err(|e| sys_err(device, op, None, "F_PREALLOCATE", e))?;
         }
         #[cfg(target_os = "linux")]
         {
@@ -313,13 +296,7 @@ fn sync_fd(fd: Fd, device: &DirName, op: BlockOp) -> Result<(), BlockError> {
     }
 }
 
-fn sys_err(
-    device: &DirName,
-    op: BlockOp,
-    range: Option<Range>,
-    call: &'static str,
-    errno: Errno,
-) -> BlockError {
+fn sys_err(device: &DirName, op: BlockOp, range: Option<Range>, call: &'static str, errno: Errno) -> BlockError {
     errno_err(device, op, range, BlockKind::Errno { call, code: errno.raw() })
 }
 

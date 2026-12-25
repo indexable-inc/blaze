@@ -114,16 +114,19 @@ use blaze_own::{Alloc, AllocFailure, DropWith, cap::Heap4};
 
 use blaze_units::Length;
 
-use crate::{MeshLimits, item, slot as entry};
 use crate::check::{CheckOpts, Defect, Verified};
 use crate::feature::{FeatureProtect, FeatureZone};
-use crate::geom::{D3, M3, P3, add, cross, distance, dot, length, length_up, narrow, plus_zeros, scale, solve3, sqrt, sub, tri_normal, unit, wide};
+use crate::geom::{
+    D3, M3, P3, add, cross, distance, dot, length, length_up, narrow, plus_zeros, scale, solve3, sqrt, sub, tri_normal,
+    unit, wide,
+};
 use crate::ids::{MaterialRole, PartId, TriId, VertexId, VertexPair};
 use crate::mesh::{Column, Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::plant::DecimatePlant;
 use crate::shade::{ShadeError, ShadeOpts, shade};
 use crate::vecs::{V, at, counting, edge_runs, extend, filled, halves, len32, push, spots};
 use crate::weld::least_first;
+use crate::{MeshLimits, item, slot as entry};
 
 /// When to stop.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -387,11 +390,7 @@ impl Quadric {
     fn eval(&self, p: D3) -> f64 {
         let [x, y, z] = p;
         let [xx, xy, xz, yy, yz, zz, dx, dy, dz, dd] = self.0;
-        let ax = [
-            xx * x + xy * y + xz * z,
-            xy * x + yy * y + yz * z,
-            xz * x + yz * y + zz * z,
-        ];
+        let ax = [xx * x + xy * y + xz * z, xy * x + yy * y + yz * z, xz * x + yz * y + zz * z];
         dot(p, ax) + 2.0 * (dx * x + dy * y + dz * z) + dd
     }
 
@@ -622,7 +621,9 @@ impl Work<'_, '_> {
     /// The side `{x, y}` of triangle `t`, as its corner number.
     fn side(&self, t: u32, x: u32, y: u32) -> Option<u32> {
         let &[a, b, c] = self.tri.as_slice().get(at(t))?;
-        [(a, b), (b, c), (c, a)].into_iter().zip(0..3u32)
+        [(a, b), (b, c), (c, a)]
+            .into_iter()
+            .zip(0..3u32)
             .find(|&((a, b), _)| (a == x && b == y) || (a == y && b == x))
             .map(|(_, k)| t * 3 + k)
     }
@@ -708,7 +709,8 @@ pub fn decimate_planted<'a>(
             }
         }
         if !z.region.is_valid()
-            || !z.cost_weight.is_finite() || z.cost_weight < 1.0
+            || !z.cost_weight.is_finite()
+            || z.cost_weight < 1.0
             || z.min_cos_sq.is_some_and(|mc| !(0.0..=1.0).contains(&mc))
         {
             return Err(DecimateError::BadZone { index });
@@ -742,7 +744,8 @@ pub fn decimate_planted<'a>(
     let mut mark = filled(at(triangles) * 3, false, s)?;
     for (t, &[x, y, z]) in tri.as_slice().iter().enumerate() {
         for (k, (a, b)) in [(x, y), (y, z), (z, x)].into_iter().enumerate() {
-            *entry(mark.as_mut_slice(), t * 3 + k)? = marked.as_slice().binary_search(&if a <= b { (a, b) } else { (b, a) }).is_ok();
+            *entry(mark.as_mut_slice(), t * 3 + k)? =
+                marked.as_slice().binary_search(&if a <= b { (a, b) } else { (b, a) }).is_ok();
         }
     }
     // Quadrics, summed in the canonical triangle order.
@@ -758,7 +761,11 @@ pub fn decimate_planted<'a>(
         // and which corner the input listed first is input order.
         let v = least_first(item(tri.as_slice(), at(t))?);
         let [ia, ib, ic] = v;
-        let (a, b, c) = (wide(item(pos.as_slice(), at(ia))?), wide(item(pos.as_slice(), at(ib))?), wide(item(pos.as_slice(), at(ic))?));
+        let (a, b, c) = (
+            wide(item(pos.as_slice(), at(ia))?),
+            wide(item(pos.as_slice(), at(ib))?),
+            wide(item(pos.as_slice(), at(ic))?),
+        );
         let nrm = tri_normal(a, b, c);
         let Some(u) = unit(nrm) else {
             return Err(DecimateError::Degenerate { tri: TriId(t) });
@@ -815,7 +822,10 @@ pub fn decimate_planted<'a>(
     let mut own: V<'_, (u32, u32)> = V::try_with_capacity_in(at(triangles), s)?;
     for t in 0..triangles {
         push(&mut own, (t, 1))?;
-        push(&mut pieces, Piece { first: t * 3, len: 3, squashed: false, base: 0.0, src: item(rank.as_slice(), at(t))? })?;
+        push(
+            &mut pieces,
+            Piece { first: t * 3, len: 3, squashed: false, base: 0.0, src: item(rank.as_slice(), at(t))? },
+        )?;
         for &v in &least_first(item(tri.as_slice(), at(t))?) {
             let q = wide(item(pos.as_slice(), at(v))?);
             push(&mut corr, Corr { cur: q, orig: q })?;
@@ -961,7 +971,9 @@ pub fn decimate_planted<'a>(
                 last_lo = h.lo;
             }
             w.star(h.hi, &mut lists.star_b)?;
-            with alloc = s { queue.offer_from_stars(&w, (h.lo, h.hi), lists.star_a.as_slice(), lists.star_b.as_slice()) }?;
+            with alloc = s {
+                queue.offer_from_stars(&w, (h.lo, h.hi), lists.star_a.as_slice(), lists.star_b.as_slice())
+            }?;
         }
     }
     // Two seeds of at most three edges per triangle, plus at most two sides
@@ -999,11 +1011,7 @@ pub fn decimate_planted<'a>(
                         }
                         continue;
                     }
-                    break if over_ceiling > 0 {
-                        Stop::ErrorCeiling
-                    } else {
-                        Stop::NoValidCollapse
-                    };
+                    break if over_ceiling > 0 { Stop::ErrorCeiling } else { Stop::NoValidCollapse };
                 }
             }
         };
@@ -1044,13 +1052,7 @@ pub fn decimate_planted<'a>(
             match opts.target {
                 Target::Error(_) => edge_zlim,
                 Target::Budget { .. } if !budget_phase2 => edge_zlim,
-                Target::Triangles(_) | Target::Budget { .. } => {
-                    if edge_pinned {
-                        edge_zlim
-                    } else {
-                        edge_zlim * 2.0
-                    }
-                }
+                Target::Triangles(_) | Target::Budget { .. } => if edge_pinned { edge_zlim } else { edge_zlim * 2.0 },
             }
         } else {
             f64::INFINITY
@@ -1100,11 +1102,7 @@ pub fn decimate_planted<'a>(
             Target::Error(_) => eff_limit,
             Target::Triangles(_) => (error_bound - w.allowance).min(eff_limit),
             Target::Budget { .. } => {
-                if !budget_phase2 {
-                    eff_limit
-                } else {
-                    (error_bound - w.allowance).min(eff_limit)
-                }
+                if !budget_phase2 { eff_limit } else { (error_bound - w.allowance).min(eff_limit) }
             }
         };
         let freeze_ref = if eff_limit.is_finite() {
@@ -1152,11 +1150,19 @@ fn output<'s>(w: &Work<'_, '_>, triangles: u32, s: Alloc<'s>) -> Result<Mesh<'s>
         if w.alive(t)? {
             let v = item(w.tri.as_slice(), at(t))?;
             let [a, b, c] = v;
-            let mapped = [item(new_index.as_slice(), at(a))?, item(new_index.as_slice(), at(b))?, item(new_index.as_slice(), at(c))?];
+            let mapped = [
+                item(new_index.as_slice(), at(a))?,
+                item(new_index.as_slice(), at(b))?,
+                item(new_index.as_slice(), at(c))?,
+            ];
             push(&mut keyed, (least_first(mapped), item(w.parts, at(t))?, item(w.roles, at(t))?))?;
             for k in 0..3 {
                 if item(w.mark.as_slice(), at(t * 3 + k))? {
-                    crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(VertexId(item(&mapped, at(k))?), VertexId(item(&mapped, at((k + 1) % 3))?)))?;
+                    crate::vecs::append(
+                        out.alloc,
+                        &mut out.data.creases,
+                        VertexPair::new(VertexId(item(&mapped, at(k))?), VertexId(item(&mapped, at((k + 1) % 3))?)),
+                    )?;
                 }
             }
         }
@@ -1174,7 +1180,8 @@ fn output<'s>(w: &Work<'_, '_>, triangles: u32, s: Alloc<'s>) -> Result<Mesh<'s>
 
 impl<P: Planted<DecimatePlant>> Queue<P> {
     /// `edge`'s collapse queued at its cost, when the feature rule allows one.
-    fn offer(&mut self, w: &Work<'_, '_>, lists: &mut Lists<'_>, edge: (u32, u32)) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn offer(&mut self, w: &Work<'_, '_>, lists: &mut Lists<'_>, edge: (u32, u32)) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
         let Some(plan) = self.evaluate(w, lists, edge)? else {
             return Ok(());
         };
@@ -1220,7 +1227,8 @@ impl<P: Planted<DecimatePlant>> Queue<P> {
         self.push_plan(w, edge, plan.cost)
     }
 
-    fn push_plan(&mut self, w: &Work<'_, '_>, edge: (u32, u32), cost: f64) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn push_plan(&mut self, w: &Work<'_, '_>, edge: (u32, u32), cost: f64) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
         let tie = if self.plant.has(DecimatePlant::TieByInsertion) { self.pushed } else { 0 };
         self.pushed += 1;
         let cand = Cand {
@@ -1234,7 +1242,12 @@ impl<P: Planted<DecimatePlant>> Queue<P> {
         self.heap.try_push(cand).map_err(|refused| refused.why)
     }
 
-    fn evaluate(&self, w: &Work<'_, '_>, lists: &mut Lists<'_>, edge: (u32, u32)) -> Result<Option<Plan>, AllocFailure> {
+    fn evaluate(
+        &self,
+        w: &Work<'_, '_>,
+        lists: &mut Lists<'_>,
+        edge: (u32, u32),
+    ) -> Result<Option<Plan>, AllocFailure> {
         evaluate(w, lists, edge, self.plant)
     }
 }
@@ -1384,7 +1397,11 @@ fn valid(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, min_cos_sq: f64) 
             let v = least_first(item(w.tri.as_slice(), at(t))?);
             let [ia, ib, ic] = v;
             let mut moved = v;
-            let mut corners = [wide(item(w.pos.as_slice(), at(ia))?), wide(item(w.pos.as_slice(), at(ib))?), wide(item(w.pos.as_slice(), at(ic))?)];
+            let mut corners = [
+                wide(item(w.pos.as_slice(), at(ia))?),
+                wide(item(w.pos.as_slice(), at(ib))?),
+                wide(item(w.pos.as_slice(), at(ic))?),
+            ];
             let [x, y, z] = corners;
             let before = tri_normal(x, y, z);
             for (id, corner) in moved.iter_mut().zip(&mut corners) {
@@ -1450,7 +1467,9 @@ fn folds(w: &Work<'_, '_>, lists: &mut Lists<'_>, (a, b): (u32, u32)) -> Result<
         for j in 0..i {
             let next = item(lists.triples.as_slice(), j)?;
             // Both hold the merged vertex, so one more is a side.
-            if tri.iter().filter(|v| next.contains(v)).count() == 2 && opposed(normal, item(lists.normals.as_slice(), j)?) {
+            if tri.iter().filter(|v| next.contains(v)).count() == 2
+                && opposed(normal, item(lists.normals.as_slice(), j)?)
+            {
                 return Ok(true);
             }
         }
@@ -1462,7 +1481,11 @@ fn folds(w: &Work<'_, '_>, lists: &mut Lists<'_>, (a, b): (u32, u32)) -> Result<
             let t = c / 3;
             if w.contains(t, y) && !w.contains(t, a) && !w.contains(t, b) {
                 let [i, j, k] = item(w.tri.as_slice(), at(t))?;
-                let [i, j, k] = [wide(item(w.pos.as_slice(), at(i))?), wide(item(w.pos.as_slice(), at(j))?), wide(item(w.pos.as_slice(), at(k))?)];
+                let [i, j, k] = [
+                    wide(item(w.pos.as_slice(), at(i))?),
+                    wide(item(w.pos.as_slice(), at(j))?),
+                    wide(item(w.pos.as_slice(), at(k))?),
+                ];
                 if opposed(normal, tri_normal(i, j, k)) {
                     return Ok(true);
                 }
@@ -1542,11 +1565,7 @@ fn remap(
                 let pn = wide(item(w.pos.as_slice(), at(nb))?);
                 let seg = sub(pn, np);
                 let seg_len = length(seg);
-                let mut shift = if seg_len > 1e-12 {
-                    length(cross(moved, seg)) / seg_len
-                } else {
-                    length(moved)
-                };
+                let mut shift = if seg_len > 1e-12 { length(cross(moved, seg)) / seg_len } else { length(moved) };
                 if dot(sub(pn, pv), seg) < 0.0 {
                     shift = shift.max(length(moved));
                 }
@@ -1683,10 +1702,7 @@ fn eval_cut<const SNAP: bool, const NEG: bool>(line: Line, tau: f64, x: [f64; 2]
 #[inline(always)]
 fn lerp_vtx(x: Vtx, y: Vtx, s: f64) -> Vtx {
     let ([ax, ay], [bx, by]) = (x.at, y.at);
-    Vtx {
-        at: [ax + s * (bx - ax), ay + s * (by - ay)],
-        orig: add(x.orig, scale(sub(y.orig, x.orig), s)),
-    }
+    Vtx { at: [ax + s * (bx - ax), ay + s * (by - ay)], orig: add(x.orig, scale(sub(y.orig, x.orig), s)) }
 }
 
 /// The short polygon path writes into fixed arrays. Larger pieces grow scratch
@@ -1698,7 +1714,9 @@ trait ClipBuffer<T> {
 }
 
 impl<T> ClipBuffer<T> for [T; 24] {
-    fn entries(&self) -> &[T] { self }
+    fn entries(&self) -> &[T] {
+        self
+    }
     fn reset(&mut self) {}
 
     #[inline(always)]
@@ -1709,7 +1727,9 @@ impl<T> ClipBuffer<T> for [T; 24] {
 }
 
 impl<T> ClipBuffer<T> for V<'_, T> {
-    fn entries(&self) -> &[T] { self.as_slice() }
+    fn entries(&self) -> &[T] {
+        self.as_slice()
+    }
     fn reset(&mut self) {
         self.clear();
     }
@@ -1830,8 +1850,12 @@ impl Clip<'_, '_> {
             Projected if self.projected.len() <= 11 => {
                 cut_line::<SNAP, NEG>(self.projected, line, tau, self.stack_vals, self.stack_a)?
             }
-            StackA(n) => cut_line::<SNAP, NEG>(stack_polygon(self.stack_a, n)?, line, tau, self.stack_vals, self.stack_b)?,
-            StackB(n) => cut_line::<SNAP, NEG>(stack_polygon(self.stack_b, n)?, line, tau, self.stack_vals, self.stack_a)?,
+            StackA(n) => {
+                cut_line::<SNAP, NEG>(stack_polygon(self.stack_a, n)?, line, tau, self.stack_vals, self.stack_b)?
+            }
+            StackB(n) => {
+                cut_line::<SNAP, NEG>(stack_polygon(self.stack_b, n)?, line, tau, self.stack_vals, self.stack_a)?
+            }
             Projected => cut_line::<SNAP, NEG>(self.projected, line, tau, self.vals, self.poly_a)?,
             HeapA => cut_line::<SNAP, NEG>(self.poly_a.as_slice(), line, tau, self.vals, self.poly_b)?,
             HeapB => cut_line::<SNAP, NEG>(self.poly_b.as_slice(), line, tau, self.vals, self.poly_a)?,
@@ -1879,7 +1903,8 @@ fn barycentric(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64)
             let Some(&c) = t.iter().find(|&&x| x != a && x != b) else {
                 return Ok(None);
             };
-            let found = lists.region.as_slice().iter().find(|&&(o, _)| o.contains(&c) && !(o.contains(&a) && o.contains(&b)));
+            let found =
+                lists.region.as_slice().iter().find(|&&(o, _)| o.contains(&c) && !(o.contains(&a) && o.contains(&b)));
             match found {
                 Some(&(_, s)) => s,
                 None => return Ok(None),
@@ -1888,7 +1913,11 @@ fn barycentric(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64)
             slot
         };
         let [ia, ib, ic] = t;
-        let x = [wide(item(w.pos.as_slice(), at(ia))?), wide(item(w.pos.as_slice(), at(ib))?), wide(item(w.pos.as_slice(), at(ic))?)];
+        let x = [
+            wide(item(w.pos.as_slice(), at(ia))?),
+            wide(item(w.pos.as_slice(), at(ib))?),
+            wide(item(w.pos.as_slice(), at(ic))?),
+        ];
         let mut y = x;
         for (id, pos) in t.into_iter().zip(&mut y) {
             if id == a || id == b {
@@ -1922,7 +1951,10 @@ fn barycentric(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64)
                 return Ok(Some(err));
             }
             let squashed = piece.squashed || edge;
-            push(&mut lists.new_pieces, (owner, Piece { first: start, len: piece.len, squashed, base: piece.base, src: piece.src }, e))?;
+            push(
+                &mut lists.new_pieces,
+                (owner, Piece { first: start, len: piece.len, squashed, base: piece.base, src: piece.src }, e),
+            )?;
         }
     }
     Ok(Some(err))
@@ -1969,7 +2001,10 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
     // Closed around `p`: every link vertex once as a spoke out and once in.
     lists.outs.as_mut_slice().sort_unstable();
     lists.ins.as_mut_slice().sort_unstable();
-    if lists.fan.is_empty() || lists.outs.as_slice() != lists.ins.as_slice() || lists.outs.as_slice().windows(2).any(|x| x.first() == x.last()) {
+    if lists.fan.is_empty()
+        || lists.outs.as_slice() != lists.ins.as_slice()
+        || lists.outs.as_slice().windows(2).any(|x| x.first() == x.last())
+    {
         return Ok(None);
     }
     lists.normals.clear();
@@ -2017,7 +2052,8 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
     let pp = proj(p);
     // The fan winds once about `p`: its sectors, half-open, cross the ray along `+u` once.
     let [_, py] = pp;
-    let crossings = lists.fan2.as_slice().iter().filter(|&&[_, [_, y1], [_, y2]]| y1 - py <= 0.0 && y2 - py > 0.0).count();
+    let crossings =
+        lists.fan2.as_slice().iter().filter(|&&[_, [_, y1], [_, y2]]| y1 - py <= 0.0 && y2 - py > 0.0).count();
     if crossings != 1 {
         return Ok(None);
     }
@@ -2089,7 +2125,8 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
             let p_end = next + at(piece.len);
             next = p_end;
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-            let projected = lists.proj.as_slice().get(p_start..p_end).ok_or_else(|| range_error(lists.proj.len(), p_end))?;
+            let projected =
+                lists.proj.as_slice().get(p_start..p_end).ok_or_else(|| range_error(lists.proj.len(), p_end))?;
             for x in projected {
                 include_point(&mut lo, &mut hi, x.at);
             }
@@ -2160,7 +2197,12 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
             }
         }
     }
-    if !covered.get(..lists.fan.len()).ok_or_else(|| range_error(covered.len(), lists.fan.len()))?.iter().all(|&hit| hit) {
+    if !covered
+        .get(..lists.fan.len())
+        .ok_or_else(|| range_error(covered.len(), lists.fan.len()))?
+        .iter()
+        .all(|&hit| hit)
+    {
         return Ok(None);
     }
     Ok(Some(err))
@@ -2178,7 +2220,11 @@ impl OwnerFrame {
     fn of(w: &Work<'_, '_>, slot: u32) -> Option<OwnerFrame> {
         // The owner's plane, from its least vertex (as every per-triangle float).
         let [i, j, k] = least_first(w.tri.as_slice().get(at(slot)).copied()?);
-        let (o, b, c) = (wide(w.pos.as_slice().get(at(i)).copied()?), wide(w.pos.as_slice().get(at(j)).copied()?), wide(w.pos.as_slice().get(at(k)).copied()?));
+        let (o, b, c) = (
+            wide(w.pos.as_slice().get(at(i)).copied()?),
+            wide(w.pos.as_slice().get(at(j)).copied()?),
+            wide(w.pos.as_slice().get(at(k)).copied()?),
+        );
         let edge = sub(b, o);
         let (u, n) = (unit(edge)?, unit(tri_normal(o, b, c))?);
         let vv = unit(cross(n, u))?;
@@ -2246,7 +2292,16 @@ fn place<'s>(
             let mergeable = run.len() > 1 && src != NONE;
             let kept = if mergeable {
                 match frame {
-                    Some(fr) => merge(w, fr, run, lists.new_pieces.as_slice(), lists.new_corr.as_slice(), &mut lists.pts, &mut lists.hull, limit)?,
+                    Some(fr) => merge(
+                        w,
+                        fr,
+                        run,
+                        lists.new_pieces.as_slice(),
+                        lists.new_corr.as_slice(),
+                        &mut lists.pts,
+                        &mut lists.hull,
+                        limit,
+                    )?,
                     None => None,
                 }
             } else {
@@ -2266,7 +2321,11 @@ fn place<'s>(
                     let (_, piece, e) = item(lists.new_pieces.as_slice(), at(idx))?;
                     let start = corner_start(w.corr.len(), at(piece.len))?;
                     let end = at(piece.first + piece.len);
-                    let rows = lists.new_corr.as_slice().get(at(piece.first)..end).ok_or_else(|| range_error(lists.new_corr.len(), end))?;
+                    let rows = lists
+                        .new_corr
+                        .as_slice()
+                        .get(at(piece.first)..end)
+                        .ok_or_else(|| range_error(lists.new_corr.len(), end))?;
                     extend(&mut w.corr, rows)?;
                     push(&mut w.pieces, Piece { first: start, ..piece })?;
                     count += 1;
@@ -2487,8 +2546,12 @@ fn collapse(w: &mut Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan) -> Result<
         let v = item(w.tri.as_slice(), at(t))?;
         let third = v.iter().copied().find(|&x| x != keep && x != gone).unwrap_or(NONE);
         let across = |ring: &V<'_, u32>, end: u32| -> Option<u32> {
-            ring.as_slice().iter().map(|&c| c / 3)
-                .find(|&o| o != t && w.contains(o, end) && w.contains(o, third) && !w.contains(o, if end == gone { keep } else { gone }))
+            ring.as_slice().iter().map(|&c| c / 3).find(|&o| {
+                o != t
+                    && w.contains(o, end)
+                    && w.contains(o, third)
+                    && !w.contains(o, if end == gone { keep } else { gone })
+            })
         };
         let n_gone = across(&lists.ring_b, gone);
         let n_keep = across(&lists.ring_a, keep);
@@ -2559,10 +2622,14 @@ fn collapse(w: &mut Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan) -> Result<
     *entry(w.quad.as_mut_slice(), at(keep))? = plan.q;
     if w.has_zones() {
         let (k, g) = (at(keep), at(gone));
-        *entry(w.zone_limit.as_mut_slice(), k)? = item(w.zone_limit.as_slice(), k)?.min(item(w.zone_limit.as_slice(), g)?);
-        *entry(w.zone_min_cos_sq.as_mut_slice(), k)? = item(w.zone_min_cos_sq.as_slice(), k)?.max(item(w.zone_min_cos_sq.as_slice(), g)?);
-        *entry(w.zone_weight.as_mut_slice(), k)? = item(w.zone_weight.as_slice(), k)?.max(item(w.zone_weight.as_slice(), g)?);
-        *entry(w.zone_pinned.as_mut_slice(), k)? = item(w.zone_pinned.as_slice(), k)? || item(w.zone_pinned.as_slice(), g)?;
+        *entry(w.zone_limit.as_mut_slice(), k)? =
+            item(w.zone_limit.as_slice(), k)?.min(item(w.zone_limit.as_slice(), g)?);
+        *entry(w.zone_min_cos_sq.as_mut_slice(), k)? =
+            item(w.zone_min_cos_sq.as_slice(), k)?.max(item(w.zone_min_cos_sq.as_slice(), g)?);
+        *entry(w.zone_weight.as_mut_slice(), k)? =
+            item(w.zone_weight.as_slice(), k)?.max(item(w.zone_weight.as_slice(), g)?);
+        *entry(w.zone_pinned.as_mut_slice(), k)? =
+            item(w.zone_pinned.as_slice(), k)? || item(w.zone_pinned.as_slice(), g)?;
     }
     *entry(w.parent.as_mut_slice(), at(gone))? = keep;
     *entry(w.version.as_mut_slice(), at(keep))? += 1;

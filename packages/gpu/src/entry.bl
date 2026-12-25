@@ -46,14 +46,7 @@ impl ValueTy {
     pub const fn is_integer(self) -> bool {
         matches!(
             self,
-            Self::U32
-                | Self::UVec2
-                | Self::UVec3
-                | Self::UVec4
-                | Self::I32
-                | Self::IVec2
-                | Self::IVec3
-                | Self::IVec4
+            Self::U32 | Self::UVec2 | Self::UVec3 | Self::UVec4 | Self::I32 | Self::IVec2 | Self::IVec3 | Self::IVec4
         )
     }
 }
@@ -396,25 +389,33 @@ pub const fn check(e: &EntryDesc) -> Result<(), &'static str> {
             storage = true;
         }
         match (e.stage, kind) {
-            (Stage::Vertex, Kind::Varyings(_)) => return Err("a vertex stage takes no varyings: they are what it returns"),
+            (Stage::Vertex, Kind::Varyings(_)) => {
+                return Err("a vertex stage takes no varyings: they are what it returns")
+            }
             (Stage::Fragment, Kind::VertexIndex | Kind::InstanceIndex) => {
                 return Err("a fragment stage takes no VertexIndex or InstanceIndex: carry it in a Flat varying")
             }
             (Stage::Compute { .. }, Kind::VertexIndex | Kind::InstanceIndex | Kind::Varyings(_)) => {
                 return Err("a kernel takes no VertexIndex, InstanceIndex or varyings: its identity is a Thread")
             }
-            (Stage::Vertex | Stage::Fragment, Kind::Thread) => return Err("only a kernel (#[gpu::kernel]) takes a Thread"),
+            (Stage::Vertex | Stage::Fragment, Kind::Thread) => {
+                return Err("only a kernel (#[gpu::kernel]) takes a Thread")
+            }
             (Stage::Vertex | Stage::Fragment, Kind::RawOut { .. }) => {
                 return Err("only a kernel (#[gpu::kernel]) writes a RawOut: a graphics stage's writes are its outputs")
             }
             (Stage::Vertex | Stage::Fragment, Kind::Texture2dWrite) => {
-                return Err("only a kernel (#[gpu::kernel]) writes a Texture2dWrite: a graphics stage's writes are its outputs")
+                return Err(
+                    "only a kernel (#[gpu::kernel]) writes a Texture2dWrite: a graphics stage's writes are its outputs",
+                )
             }
             (Stage::Vertex, Kind::VertexIndex | Kind::InstanceIndex)
             | (Stage::Fragment, Kind::Varyings(_))
             | (Stage::Compute { .. }, Kind::Thread | Kind::RawOut { .. } | Kind::Texture2dWrite)
-            | (Stage::Vertex | Stage::Fragment | Stage::Compute { .. },
-               Kind::Uniform { .. } | Kind::Storage { .. } | Kind::Texture2d | Kind::Sampler | Kind::Tlas) => {}
+            | (
+                Stage::Vertex | Stage::Fragment | Stage::Compute { .. },
+                Kind::Uniform { .. } | Kind::Storage { .. } | Kind::Texture2d | Kind::Sampler | Kind::Tlas,
+            ) => {}
         }
     }
     if storage {
@@ -438,7 +439,9 @@ pub const fn check(e: &EntryDesc) -> Result<(), &'static str> {
                 return Err("a vertex stage's varyings need exactly one Position field");
             }
         }
-        (Stage::Vertex, Out::Color) => return Err("a vertex stage returns a #[derive(gpu::Varyings)] struct, not a colour"),
+        (Stage::Vertex, Out::Color) => {
+            return Err("a vertex stage returns a #[derive(gpu::Varyings)] struct, not a colour")
+        }
         (Stage::Fragment, Out::Color) => {}
         (Stage::Fragment, Out::Varyings(_) | Out::Nothing) => return Err("a fragment stage returns a colour (Vec4)"),
         (Stage::Vertex, Out::Nothing) => return Err("a vertex stage returns a #[derive(gpu::Varyings)] struct"),
@@ -486,8 +489,9 @@ pub const fn layout<const N: usize>(
     let mut kinds = kinds.as_slice();
     let mut slots = out.as_mut_slice();
     while let Some((dest, rest)) = slots.split_first_mut() {
-        let (Some((&name, more_names)), Some((&kind, more_kinds))) = (names.split_first(), kinds.split_first())
-        else { return Err("incomplete parameter layout") };
+        let (Some((&name, more_names)), Some((&kind, more_kinds))) = (names.split_first(), kinds.split_first()) else {
+            return Err("incomplete parameter layout")
+        };
         let slot = match kind {
             Kind::Uniform { size: 0 } | Kind::Storage { stride: 0 } | Kind::RawOut { stride: 0 } => {
                 return Err("GPU element size must fit a nonzero u32");
@@ -566,8 +570,9 @@ pub const fn layout_fields<const N: usize>(
     let mut kinds = kinds.as_slice();
     let mut fields = out.as_mut_slice();
     while let Some((dest, rest)) = fields.split_first_mut() {
-        let (Some((&name, more_names)), Some((&kind, more_kinds))) = (names.split_first(), kinds.split_first())
-        else { return Err("incomplete varying layout") };
+        let (Some((&name, more_names)), Some((&kind, more_kinds))) = (names.split_first(), kinds.split_first()) else {
+            return Err("incomplete varying layout")
+        };
         let location = match kind {
             FieldKind::Position => {
                 positions += 1;
@@ -836,11 +841,7 @@ impl<T: Pod> RawOut<T> {
     // sharing this view across threads and the host loader checks the slice index.
     #[inline]
     pub unsafe fn read(&self, i: usize) -> T {
-        if i < self.len() {
-            self.load(i)
-        } else {
-            Self::zero()
-        }
+        if i < self.len() { self.load(i) } else { Self::zero() }
     }
 
     /// Writes `v` at element `i`. Out-of-bounds host writes do nothing.
@@ -1042,7 +1043,8 @@ impl Texture2d {
         mip_levels: u32,
         pixels: &[Vec4],
     ) -> Result<HostTexture2d<'_>, &'static str> {
-        let needed = mip_chain_texels(width, height, mip_levels).ok_or("invalid texture dimensions or mip size overflow")?;
+        let needed =
+            mip_chain_texels(width, height, mip_levels).ok_or("invalid texture dimensions or mip size overflow")?;
         if pixels.len() < needed {
             return Err("Texture2d pixel slice too small");
         }
@@ -1131,8 +1133,12 @@ const fn mip_prefix(mut w: u32, mut h: u32, mut levels: u32) -> Option<(usize, u
         let Some(count) = usize_from_u32(w).checked_mul(usize_from_u32(h)) else { return None };
         let Some(end) = total.checked_add(count) else { return None };
         total = end;
-        if w > 1 { w >>= 1; }
-        if h > 1 { h >>= 1; }
+        if w > 1 {
+            w >>= 1;
+        }
+        if h > 1 {
+            h >>= 1;
+        }
         levels -= 1;
     }
     match total.checked_add(usize_from_u32(levels)) {
@@ -1187,12 +1193,7 @@ impl Texture2dWrite {
             return Err("Texture2dWrite pixel slice too small");
         }
         Ok(HostTexture2dWrite {
-            inner: Texture2dWrite {
-                width,
-                height,
-                ptr: pixels.as_mut_ptr(),
-                writing: AtomicBool::new(false),
-            },
+            inner: Texture2dWrite { width, height, ptr: pixels.as_mut_ptr(), writing: AtomicBool::new(false) },
             _borrow: PhantomData,
         })
     }
@@ -1227,8 +1228,8 @@ impl Param for &Texture2dWrite {
 #[cfg(test)]
 mod tests {
     use super::{
-        EntryDesc, Kind, Out, ParamDesc, Slot, Stage, Table, Texture2d, Texture2dWrite, Thread,
-        check, layout, mip_chain_texels, sizes_slot,
+        EntryDesc, Kind, Out, ParamDesc, Slot, Stage, Table, Texture2d, Texture2dWrite, Thread, check, layout,
+        mip_chain_texels, sizes_slot,
     };
     use crate::usize_from_u32;
     use crate::vec::Vec4;
@@ -1246,13 +1247,16 @@ mod tests {
 
     #[test]
     fn workgroup_volume_cannot_wrap_to_zero() {
-        assert!(check(&EntryDesc {
-            name: "oversized",
-            stage: Stage::Compute { x: 1 << 31, y: 1 << 31, z: 4 },
-            params: &[],
-            out: Out::Nothing,
-            sizes: None,
-        }).is_err());
+        assert!(
+            check(&EntryDesc {
+                name: "oversized",
+                stage: Stage::Compute { x: 1 << 31, y: 1 << 31, z: 4 },
+                params: &[],
+                out: Out::Nothing,
+                sizes: None,
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1265,11 +1269,14 @@ mod tests {
 
     #[test]
     fn sizes_slot_cannot_wrap_into_a_resource_slot() {
-        assert!(sizes_slot(&[ParamDesc {
-            name: "src",
-            kind: Kind::Storage { stride: 4 },
-            slot: Slot { table: Table::Buffer, index: u32::MAX },
-        }]).is_none());
+        assert!(
+            sizes_slot(&[ParamDesc {
+                name: "src",
+                kind: Kind::Storage { stride: 4 },
+                slot: Slot { table: Table::Buffer, index: u32::MAX },
+            }])
+            .is_none()
+        );
     }
 
     #[test]

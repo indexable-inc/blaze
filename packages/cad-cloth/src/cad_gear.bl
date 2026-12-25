@@ -30,26 +30,14 @@ use blaze_units::{Angle, Length};
 use crate::detail::{GarmentMesh, PanelKind};
 
 /// Default `[width, height, thickness]` for the Tactical Cobra Belt Buckle (`54 × 42 × 10 mm`).
-pub const COBRA_BUCKLE_DEFAULT: [Length; 3] = [
-    Length::nm(54_000_000),
-    Length::nm(42_000_000),
-    Length::nm(10_000_000),
-];
+pub const COBRA_BUCKLE_DEFAULT: [Length; 3] = [Length::nm(54_000_000), Length::nm(42_000_000), Length::nm(10_000_000)];
 
 /// Default `[width, height, thickness]` for the Spacefarer Chest Comms / Telemetry Beacon
 /// (`44 × 64 × 12 mm`).
-pub const CHEST_BEACON_DEFAULT: [Length; 3] = [
-    Length::nm(44_000_000),
-    Length::nm(64_000_000),
-    Length::nm(12_000_000),
-];
+pub const CHEST_BEACON_DEFAULT: [Length; 3] = [Length::nm(44_000_000), Length::nm(64_000_000), Length::nm(12_000_000)];
 
 /// Default `[width, height, thickness]` for the Collar Magnetic Clasp (`38 × 14 × 6 mm`).
-pub const COLLAR_CLASP_DEFAULT: [Length; 3] = [
-    Length::nm(38_000_000),
-    Length::nm(14_000_000),
-    Length::nm(6_000_000),
-];
+pub const COLLAR_CLASP_DEFAULT: [Length; 3] = [Length::nm(38_000_000), Length::nm(14_000_000), Length::nm(6_000_000)];
 
 /// Errors produced when building, compiling, or meshing hard-surface CAD gear solids.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -172,11 +160,8 @@ pub fn build_cobra_buckle_tape_at<'a>(
 
     // 3. Proud central lock bar with subtle recessed release channel.
     let bar_size = [scaled_pos(width, 0.28), scaled_pos(height, 0.86), scaled_pos(thickness, 1.16)];
-    let bar_raw = g.cuboid(BoxOpts {
-        size: bar_size,
-        round: clamped_box_round(bar_size, 0.32),
-        name: Some("cobra_lock_bar"),
-    })?;
+    let bar_raw =
+        g.cuboid(BoxOpts { size: bar_size, round: clamped_box_round(bar_size, 0.32), name: Some("cobra_lock_bar") })?;
     let bar = g.place(bar_raw, Placement::shift(Length::ZERO, Length::ZERO, scaled_pos(thickness, 0.56)))?;
     let body = g.chamfer_union(
         frame_slotted,
@@ -240,11 +225,8 @@ pub fn build_chest_beacon_tape_at<'a>(
 
     // 1. Bevelled rectangular comms housing.
     let body_size = [width, height, thickness];
-    let housing_raw = g.cuboid(BoxOpts {
-        size: body_size,
-        round: clamped_box_round(body_size, 0.34),
-        name: Some("beacon_housing"),
-    })?;
+    let housing_raw =
+        g.cuboid(BoxOpts { size: body_size, round: clamped_box_round(body_size, 0.34), name: Some("beacon_housing") })?;
     let half_t = scaled_pos(thickness, 0.50);
     let housing = g.place(housing_raw, Placement::shift(Length::ZERO, Length::ZERO, half_t))?;
 
@@ -252,18 +234,10 @@ pub fn build_chest_beacon_tape_at<'a>(
     let min_xy = if width.as_nm() < height.as_nm() { width } else { height };
     let bezel_r = scaled_pos(min_xy, 0.27);
     let bezel_h = scaled_pos(thickness, 0.38);
-    let bezel_raw = g.cylinder(CylinderOpts {
-        radius: bezel_r,
-        height: bezel_h,
-        name: Some("beacon_sensor_bezel"),
-    })?;
+    let bezel_raw = g.cylinder(CylinderOpts { radius: bezel_r, height: bezel_h, name: Some("beacon_sensor_bezel") })?;
     let sensor_y = scaled_signed(height, 0.16);
     let bezel = g.place(bezel_raw, Placement::shift(Length::ZERO, sensor_y, thickness))?;
-    let with_bezel = g.chamfer_union(
-        housing,
-        bezel,
-        BlendOpts { radius: scaled_pos(thickness, 0.10), name: None },
-    )?;
+    let with_bezel = g.chamfer_union(housing, bezel, BlendOpts { radius: scaled_pos(thickness, 0.10), name: None })?;
 
     let lens_raw = g.cylinder(CylinderOpts {
         radius: scaled_pos(min_xy, 0.18),
@@ -275,20 +249,11 @@ pub fn build_chest_beacon_tape_at<'a>(
 
     // 3. Lower tactile status / push-to-talk telemetry bar.
     let ptt_size = [scaled_pos(width, 0.62), scaled_pos(height, 0.15), scaled_pos(thickness, 0.26)];
-    let ptt_raw = g.cuboid(BoxOpts {
-        size: ptt_size,
-        round: clamped_box_round(ptt_size, 0.35),
-        name: Some("beacon_ptt_bar"),
-    })?;
-    let ptt = g.place(
-        ptt_raw,
-        Placement::shift(Length::ZERO, scaled_signed(height, -0.25), scaled_pos(thickness, 0.98)),
-    )?;
-    let with_ptt = g.chamfer_union(
-        with_lens,
-        ptt,
-        BlendOpts { radius: scaled_pos(thickness, 0.08), name: None },
-    )?;
+    let ptt_raw =
+        g.cuboid(BoxOpts { size: ptt_size, round: clamped_box_round(ptt_size, 0.35), name: Some("beacon_ptt_bar") })?;
+    let ptt =
+        g.place(ptt_raw, Placement::shift(Length::ZERO, scaled_signed(height, -0.25), scaled_pos(thickness, 0.98)))?;
+    let with_ptt = g.chamfer_union(with_lens, ptt, BlendOpts { radius: scaled_pos(thickness, 0.08), name: None })?;
 
     // 4. Recessed antenna pocket at top edge + coaxial antenna nub protruding along +Y.
     let ant_x = scaled_signed(width, 0.24);
@@ -311,11 +276,8 @@ pub fn build_chest_beacon_tape_at<'a>(
     })?;
     let nub_p = Placement::shift(ant_x, scaled_signed(height, 0.54), ant_z).then_after(&rot_y);
     let nub = g.place(nub_raw, nub_p)?;
-    let full = g.round_union(
-        with_recess,
-        nub,
-        BlendOpts { radius: scaled_pos(thickness, 0.08), name: Some("chest_beacon") },
-    )?;
+    let full =
+        g.round_union(with_recess, nub, BlendOpts { radius: scaled_pos(thickness, 0.08), name: Some("chest_beacon") })?;
     let placed = g.place(full, placement)?;
 
     Ok(compile(&g, placed.id(), CompileOpts { alloc, .. })?)
@@ -347,11 +309,8 @@ pub fn build_collar_clasp_tape_at<'a>(
 
     // 1. Sleek low-profile chamfered clasp bar.
     let bar_size = [width, height, thickness];
-    let bar_raw = g.cuboid(BoxOpts {
-        size: bar_size,
-        round: clamped_box_round(bar_size, 0.36),
-        name: Some("collar_clasp_bar"),
-    })?;
+    let bar_raw =
+        g.cuboid(BoxOpts { size: bar_size, round: clamped_box_round(bar_size, 0.36), name: Some("collar_clasp_bar") })?;
     let half_t = scaled_pos(thickness, 0.50);
     let bar = g.place(bar_raw, Placement::shift(Length::ZERO, Length::ZERO, half_t))?;
 
@@ -459,10 +418,8 @@ pub fn build_chest_beacon_dual_tapes<'a>(
             name: Some("beacon_bezel_inner"),
         })?;
         let bezel_ring_raw = g.difference(bezel_outer, bezel_inner)?;
-        let bezel_ring = g.place(
-            bezel_ring_raw,
-            Placement::shift(Length::ZERO, sensor_y, scaled_pos(thickness, 1.08)),
-        )?;
+        let bezel_ring =
+            g.place(bezel_ring_raw, Placement::shift(Length::ZERO, sensor_y, scaled_pos(thickness, 1.08)))?;
 
         let ptt_size = [scaled_pos(width, 0.64), scaled_pos(height, 0.14), scaled_pos(thickness, 0.28)];
         let ptt_raw = g.cuboid(BoxOpts {
@@ -470,10 +427,8 @@ pub fn build_chest_beacon_dual_tapes<'a>(
             round: clamped_box_round(ptt_size, 0.35),
             name: Some("beacon_ptt_titanium"),
         })?;
-        let ptt = g.place(
-            ptt_raw,
-            Placement::shift(Length::ZERO, scaled_signed(height, -0.25), scaled_pos(thickness, 1.02)),
-        )?;
+        let ptt = g
+            .place(ptt_raw, Placement::shift(Length::ZERO, scaled_signed(height, -0.25), scaled_pos(thickness, 1.02)))?;
 
         let nub_raw = g.cylinder(CylinderOpts {
             radius: scaled_pos(thickness, 0.20),
@@ -564,11 +519,8 @@ pub fn build_cobra_buckle_dual_tapes<'a>(
         })?;
         let frame = g.place(frame_raw, Placement::shift(Length::ZERO, Length::ZERO, half_t))?;
         let slot_size = [scaled_pos(width, 0.17), scaled_pos(height, 0.72), scaled_pos(thickness, 1.50)];
-        let slot_raw = g.cuboid(BoxOpts {
-            size: slot_size,
-            round: clamped_box_round(slot_size, 0.35),
-            name: Some("cobra_slot"),
-        })?;
+        let slot_raw =
+            g.cuboid(BoxOpts { size: slot_size, round: clamped_box_round(slot_size, 0.35), name: Some("cobra_slot") })?;
         let slot_x = scaled_pos(width, 0.31);
         let slot_l = g.place(slot_raw, Placement::shift(-slot_x, Length::ZERO, half_t))?;
         let slot_r = g.place(slot_raw, Placement::shift(slot_x, Length::ZERO, half_t))?;
@@ -651,9 +603,7 @@ pub fn append_cad_solid_to_garment(
     let nx = tv_n.cross(nrm_n) * (1.0 / det);
     let ny = nrm_n.cross(tu_n) * (1.0 / det);
     let nz = tu_n.cross(tv_n) * (1.0 / det);
-    let map_normal = |&[x, y, z]: &[f32; 3]| {
-        unit(nx * f64::from(x) + ny * f64::from(y) + nz * f64::from(z))
-    };
+    let map_normal = |&[x, y, z]: &[f32; 3]| unit(nx * f64::from(x) + ny * f64::from(y) + nz * f64::from(z));
     let min_feat = Length::nm((tolerance.as_nm().saturating_mul(4)).max(1_000_000));
     let grid = auto_grid(&tape.aabb(), tolerance, Some(min_feat));
     let meshed = contour_mesh(
@@ -684,10 +634,17 @@ pub fn append_cad_solid_to_garment(
     let nt = src_tris.len();
     if base.checked_add(nv).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
         || faces.checked_add(nt).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
-        || src_nrm.len() != nv || src_tris.iter().flatten().any(|&v| blaze_int::idx(v) >= nv)
-        || geometry.normals.len() != base || geometry.uvs.len() != base || geometry.rest_pos_m.len() != base
-        || geometry.colors.len() != base || geometry.rigid_anchor.len() != base || geometry.weld_rep.len() != base
-        || geometry.tri_fabric.len() != faces || geometry.tri_panel.len() != faces || geometry.tri_layer.len() != faces
+        || src_nrm.len() != nv
+        || src_tris.iter().flatten().any(|&v| blaze_int::idx(v) >= nv)
+        || geometry.normals.len() != base
+        || geometry.uvs.len() != base
+        || geometry.rest_pos_m.len() != base
+        || geometry.colors.len() != base
+        || geometry.rigid_anchor.len() != base
+        || geometry.weld_rep.len() != base
+        || geometry.tri_fabric.len() != faces
+        || geometry.tri_panel.len() != faces
+        || geometry.tri_layer.len() != faces
     {
         return Err(MeshError::OutOfRange.into());
     }
@@ -703,10 +660,18 @@ pub fn append_cad_solid_to_garment(
         }
         map_normal(n)?;
         let [x, y, _] = p.map(f64::from);
-        if x < min_x { min_x = x; }
-        if x > max_x { max_x = x; }
-        if y < min_y { min_y = y; }
-        if y > max_y { max_y = y; }
+        if x < min_x {
+            min_x = x;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
     }
     let span_x = (max_x - min_x).max(1e-6);
     let span_y = (max_y - min_y).max(1e-6);
@@ -729,11 +694,8 @@ pub fn append_cad_solid_to_garment(
     }
 
     for &[a, b, c] in src_tris.iter() {
-        let tri = if flip_winding {
-            [base_v + a, base_v + c, base_v + b]
-        } else {
-            [base_v + a, base_v + b, base_v + c]
-        };
+        let tri =
+            if flip_winding { [base_v + a, base_v + c, base_v + b] } else { [base_v + a, base_v + b, base_v + c] };
         garment.append_triangle(tri, fabric_idx, 3, Some(cad_panel_id))?;
     }
 

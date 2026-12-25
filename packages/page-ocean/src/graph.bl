@@ -1,29 +1,33 @@
 //! A render pass names its destination and the pipelines to draw there.
 //! Each pipeline lists the bindings that its entry points actually read.
 //! The host only allocates resources and records the requested GPU commands.
-use math::{cos,sin};
+use math::{cos, sin};
 
 const BANDS: u32 = 3;
 const EDGE: u32 = 256;
 
 // Half-open vertex spans of the original CAD mesh after replacing the
 // doors, deck guns, wheel, capstan and bower. Picking consumes the same spans.
-const HULL_SPANS:[(usize,usize);7] = [
-    (0,page_ship::helm::AFT_DOORS),
-    (page_ship::helm::AFT_DOORS+72,page_ship::helm::FORE_DOORS),
-    (page_ship::helm::FORE_DOORS+72,page_ship::gunnery::FIRST),
-    (page_ship::helm::END,page_ship::helm::CAPSTAN_FIRST),
-    (page_ship::helm::CAPSTAN_END,66666),
-    (66858,66906), // Keep the cathead between the old bower and its strop.
-    (66936,page_ship::SOLID as usize),
+const HULL_SPANS: [(usize, usize); 7] = [
+    (0, page_ship::helm::AFT_DOORS),
+    (page_ship::helm::AFT_DOORS + 72, page_ship::helm::FORE_DOORS),
+    (page_ship::helm::FORE_DOORS + 72, page_ship::gunnery::FIRST),
+    (page_ship::helm::END, page_ship::helm::CAPSTAN_FIRST),
+    (page_ship::helm::CAPSTAN_END, 66666),
+    (66858, 66906), // Keep the cathead between the old bower and its strop.
+    (66936, page_ship::SOLID as usize),
 ];
 
 fn resized(out: &mut impl core::fmt::Write, width: u32, height: u32) -> core::fmt::Result {
     let half = |n: u32| (n / 2).max(32);
     let quarter = |n: u32| (n / 4).max(32);
-    let (w,h) = (half(width),half(height));
-    write!(out, r#""targets":{{"mirror":[{w},{h},"rgba16float",1,1,true],"radiance":[{w},{h},"rgba16float",1,1,true],"ghost":[{},{},"rgba8unorm"]}},"#,
-        quarter(width), quarter(height))
+    let (w, h) = (half(width), half(height));
+    write!(
+        out,
+        r#""targets":{{"mirror":[{w},{h},"rgba16float",1,1,true],"radiance":[{w},{h},"rgba16float",1,1,true],"ghost":[{},{},"rgba8unorm"]}},"#,
+        quarter(width),
+        quarter(height)
+    )
 }
 
 fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
@@ -33,11 +37,13 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let wheel = page_ship::helm::VERTICES;
     let guns = page_ship::gunnery::VERTICES;
     let standing = page_ship::standing::VERTICES;
-    let lines = (all-solid)/2;
-    let offset = solid*56;
+    let lines = (all - solid) / 2;
+    let offset = solid * 56;
     let curve = crate::rope::VERTICES;
-    let limb = page_ship::capsule().len()/core::mem::size_of::<[f32;4]>();
-    write!(out, r#"{{"buffers":{{
+    let limb = page_ship::capsule().len() / core::mem::size_of::<[f32; 4]>();
+    write!(
+        out,
+        r#"{{"buffers":{{
   "ship":[{all},[3,3,2,2,4]],
   "cabin":[{inside},[3,3,2,2,4]],
   "helm_mesh":[{wheel},[3,3,2,2,4]],
@@ -49,11 +55,14 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   {{"shaderLocation":0,"offset":0,"format":"float32x3"}},
   {{"shaderLocation":1,"offset":56,"format":"float32x3"}}]}}]}},
 "ranges":{{
-  "solid":["#)?;
-    for (first,end) in HULL_SPANS {
-        write!(out,r#"["ship",{first},{}],"#,end-first)?;
+  "solid":["#
+    )?;
+    for (first, end) in HULL_SPANS {
+        write!(out, r#"["ship",{first},{}],"#, end - first)?;
     }
-    write!(out,r#"["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}],["standing_mesh",0,{standing}]],
+    write!(
+        out,
+        r#"["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}],["standing_mesh",0,{standing}]],
   "anchor":[null,0,"iron"],
   "room":["cabin",0,{inside}],
   "rope":["lines",0,{curve}],
@@ -64,45 +73,50 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   "embers":[null,0,"incident_count","triangle-list",6],
   "strike":[null,0,"bolt_count"],
   "mist":[null,0,"points","triangle-list",6]
-}},"#)?;
+}},"#
+    )?;
     // Three vec4s per site, then the crew's ship-space water origins.
-    let nozzles = 356+12*page_ship::fire::SITES;
-    write!(out,r#""floats":{},"layout":{{"nozzles":[{nozzles}],"#,nozzles+4*page_ship::fire::SITES)?;
+    let nozzles = 356 + 12 * page_ship::fire::SITES;
+    write!(out, r#""floats":{},"layout":{{"nozzles":[{nozzles}],"#, nozzles + 4 * page_ship::fire::SITES)?;
     out.write_str(SETUP)?;
-    let levels = EDGE.ilog2()+1;
-    for name in ["past","slope","disp"] {
+    let levels = EDGE.ilog2() + 1;
+    for name in ["past", "slope", "disp"] {
         write!(out, r#""{name}":[{EDGE},{EDGE},"rgba16float",{BANDS},{levels}],"#)?;
     }
-    write!(out,r#""noise":[{},{EDGE},"rgba32float"]}},"#,EDGE*BANDS)?;
+    write!(out, r#""noise":[{},{EDGE},"rgba32float"]}},"#, EDGE * BANDS)?;
     out.write_str(r#""waves":[["draw","a",[["spectrum"]],"b"]"#)?;
-    for axis in [1,0] {
+    for axis in [1, 0] {
         for level in 1..levels {
-            let (target,other,read) = if level%2 == 1 { ("c","d","ab") } else { ("a","b","cd") };
+            let (target, other, read) = if level % 2 == 1 { ("c", "d", "ab") } else { ("a", "b", "cd") };
             let stage = 1 << level;
-            write!(out,r#",["draw","{target}",[["{read}",{{"stage":{stage},"flat_":{axis}}}]],"{other}"]"#)?;
+            write!(out, r#",["draw","{target}",[["{read}",{{"stage":{stage},"flat_":{axis}}}]],"{other}"]"#)?;
         }
     }
     for band in 0..BANDS {
-        write!(out,r#",["draw","disp",[["keep",{{"layer":{band}}}]],"slope",{band}]"#)?;
+        write!(out, r#",["draw","disp",[["keep",{{"layer":{band}}}]],"slope",{band}]"#)?;
     }
     out.write_str(ONCE)?;
     // Only foam retains an earlier wave sample. Sample densely toward the
     // opening pose, keeping every step of the independently advected wake.
     let mut last = 0;
     for n in (0..10).rev() {
-        let tick = 70-(7*n*n+5)/10;
-        let time = 40.0+tick as f64*crate::voyage::STEP;
-        let dt = (tick-last) as f64*crate::voyage::STEP;
-        write!(out,r#",["group","waves",{{"time":{time},"dt":{dt}}}],["swap","past","disp"]"#)?;
+        let tick = 70 - (7 * n * n + 5) / 10;
+        let time = 40.0 + tick as f64 * crate::voyage::STEP;
+        let dt = (tick - last) as f64 * crate::voyage::STEP;
+        write!(out, r#",["group","waves",{{"time":{time},"dt":{dt}}}],["swap","past","disp"]"#)?;
         last = tick;
     }
     let dt = crate::voyage::STEP;
     let mut speed = 5.5;
     for _ in 0..70 {
-        speed = crate::voyage::sail(speed,18.0,1.0,dt);
-        let travel = speed*dt;
-        let by = [cos(crate::voyage::COURSE)*travel,sin(crate::voyage::COURSE)*travel];
-        write!(out,r#",["draw","wake",[["churn",{{"dt":{dt},"by":{:?},"speed":{speed}}}]],null],["swap","trail","wake"]"#,by)?;
+        speed = crate::voyage::sail(speed, 18.0, 1.0, dt);
+        let travel = speed * dt;
+        let by = [cos(crate::voyage::COURSE) * travel, sin(crate::voyage::COURSE) * travel];
+        write!(
+            out,
+            r#",["draw","wake",[["churn",{{"dt":{dt},"by":{:?},"speed":{speed}}}]],null],["swap","trail","wake"]"#,
+            by
+        )?;
     }
     out.write_str(PASSES)
 }
@@ -227,8 +241,8 @@ fn incident_particles_and_lightning_share_the_storm_frame() {
     assert!(out.contains("nozzles: array<vec4f,FIRE_SITES>,"));
     assert!(out.contains("vec2f(u.A,1.)-u.bolt_tip"));
     assert!(out.contains("rnd(floor(bolt.xy*200.)+bolt.z)"));
-    for name in ["fireIndex","incidentVertex","incidentPixel","incidentLight"] {
-        assert_eq!(out.matches(&std::format!("fn {name}(")).count(),1);
+    for name in ["fireIndex", "incidentVertex", "incidentPixel", "incidentLight"] {
+        assert_eq!(out.matches(&std::format!("fn {name}(")).count(), 1);
     }
 }
 
@@ -242,25 +256,25 @@ fn spray_and_receiver_offsets_follow_the_current_lens() {
     // Direct light, deck irradiance and the half-resolution bounce use
     // the same receiver bias, measured against the actual depth texture.
     assert!(out.contains("68. / f32(textureDimensions(dark).x)"));
-    assert_eq!(out.matches("shadowReceiver(").count(),4);
+    assert_eq!(out.matches("shadowReceiver(").count(), 4);
 }
 
 #[test]
 fn reflection_and_sky_share_one_cloud_field() {
     let mut out = std::string::String::new();
     write(mut out).unwrap();
-    assert_eq!(out.matches(r#"["draw","weather","#).count(),1);
+    assert_eq!(out.matches(r#"["draw","weather","#).count(), 1);
     assert!(out.contains(r#""dome":["full","dome",[0,13,20]]"#));
     assert!(out.contains(r#""heaven":["flatScreen","heaven",[0,13,20]]"#));
     // All ship surfaces, including anchor and crew, consume the same sky
     // in both lenses. Bind both its texture and its wrapping sampler.
-    for (entry,bound) in [
-        (r#","front","#,r#""front",[0,6,9,14,15,16,17,19,21]"#),
-        (r#","glass","#,r#""glass",[0,6,9,14,16,17,21]"#),
+    for (entry, bound) in [
+        (r#","front","#, r#""front",[0,6,9,14,15,16,17,19,21]"#),
+        (r#","glass","#, r#""glass",[0,6,9,14,16,17,21]"#),
     ] {
         let passes = out.matches(entry).count();
-        assert!(passes>=4);
-        assert_eq!(out.matches(bound).count(),passes);
+        assert!(passes >= 4);
+        assert_eq!(out.matches(bound).count(), passes);
     }
     assert!(out.find(r#"["mips","dome"]"#).unwrap() < out.find(r#"["draw","mirror","#).unwrap());
 }
@@ -273,7 +287,7 @@ fn bounced_light_is_a_half_size_visible_surface_buffer() {
     assert!(gather > out.find(r#"["draw","dark","#).unwrap());
     assert!(gather < out.find(r#"["draw",null,"#).unwrap());
     out.clear();
-    resized(mut out,1341,743).unwrap();
+    resized(mut out, 1341, 743).unwrap();
     assert!(out.contains(r#""radiance":[670,371,"rgba16float",1,1,true]"#));
 }
 
@@ -294,9 +308,9 @@ fn deck_contacts_share_the_quarter_size_silhouette() {
     assert!(out.contains(r#""cut":["flatScreen","paper",[0,6,15],null,"#));
     assert!(out.contains(r#""soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}]"#));
     out.clear();
-    resized(mut out,1340,742).unwrap();
+    resized(mut out, 1340, 742).unwrap();
     assert!(out.contains(r#""ghost":[335,185,"rgba8unorm"]"#));
     out.clear();
-    resized(mut out,76,48).unwrap();
+    resized(mut out, 76, 48).unwrap();
     assert!(out.contains(r#""ghost":[32,32,"rgba8unorm"]"#));
 }

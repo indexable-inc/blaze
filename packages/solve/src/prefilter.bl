@@ -22,8 +22,8 @@
 
 #![blaze::host_glue]
 
-use core::simd::cmp::SimdPartialEq;
 use core::simd::Simd;
+use core::simd::cmp::SimdPartialEq;
 
 use blaze_hash::{Fnv1a64, cap::Set};
 use blaze_own::{Alloc, Vec, cap};
@@ -168,10 +168,21 @@ fn head(k: TyKind, impl_side: bool) -> Option<u64> {
         TyKind::Alias(Rigid::Yes, _, d, _) if !impl_side => wide(20, d.0),
         TyKind::Param(i) | TyKind::ConstParam(i) if !impl_side => (21, u64::from(i), 0),
         TyKind::Placeholder(u, i) => (22, u64::from(u), u64::from(i)),
-        TyKind::Infer(_) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::ConstParam(_)
-        | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Error | TyKind::ReStatic
-        | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..)
-        | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) => return None,
+        TyKind::Infer(_)
+        | TyKind::Alias(..)
+        | TyKind::Param(_)
+        | TyKind::ConstParam(_)
+        | TyKind::Bound(..)
+        | TyKind::Canonical(_)
+        | TyKind::Error
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ExTrait(..)
+        | TyKind::ExProj(..)
+        | TyKind::ExAuto(_) => return None,
     };
     let mut h = tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ a;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd) ^ b;
@@ -274,7 +285,10 @@ fn deep_hash(
             | TyKind::Param(_)
             | TyKind::ConstParam(_)
             | TyKind::Placeholder(..) => {}
-            TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) | TyKind::RawPtr(pointee, _) | TyKind::Slice(pointee) => {
+            TyKind::Ref(_, pointee, _)
+            | TyKind::OutRef(_, pointee)
+            | TyKind::RawPtr(pointee, _)
+            | TyKind::Slice(pointee) => {
                 *stack.get_mut(sp)? = (pointee, next_depth);
                 sp += 1;
             }
@@ -307,11 +321,23 @@ fn deep_hash(
                     sp += 1;
                 }
             }
-            TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
-            | TyKind::Alias(..) | TyKind::Infer(_) | TyKind::Bound(..) | TyKind::Canonical(_)
-            | TyKind::Error | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased
-            | TyKind::ReBound(..) | TyKind::RePlaceholder(..) | TyKind::ExTrait(..)
-            | TyKind::ExProj(..) | TyKind::ExAuto(_) => return None,
+            TyKind::FnPtr(..)
+            | TyKind::Dynamic(..)
+            | TyKind::Closure(..)
+            | TyKind::Coroutine(..)
+            | TyKind::Alias(..)
+            | TyKind::Infer(_)
+            | TyKind::Bound(..)
+            | TyKind::Canonical(_)
+            | TyKind::Error
+            | TyKind::ReStatic
+            | TyKind::ReParam(_)
+            | TyKind::ReErased
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::ExTrait(..)
+            | TyKind::ExProj(..)
+            | TyKind::ExAuto(_) => return None,
         }
     }
     Some(acc)
@@ -415,12 +441,8 @@ pub fn header_may_match<T: Tys>(
     }
     let pget = |l: List, i: u32| -> Result<Ty, SolveError> {
         let len = u32::try_from(p.lists.len()).unwrap_or(u32::MAX);
-        let at = l.start.checked_add(i).ok_or(SolveError::Malformed(Malformed::PortableIndex {
-            node: l.start, len,
-        }))?;
-        p.lists.get(crate::index(at)).copied().ok_or(SolveError::Malformed(Malformed::PortableIndex {
-            node: at, len,
-        }))
+        let at = l.start.checked_add(i).ok_or(SolveError::Malformed(Malformed::PortableIndex { node: l.start, len }))?;
+        p.lists.get(crate::index(at)).copied().ok_or(SolveError::Malformed(Malformed::PortableIndex { node: at, len }))
     };
     work.clear();
     if crate::index(goal.len) > crate::fold::MAX_WALK {
@@ -441,7 +463,8 @@ pub fn header_may_match<T: Tys>(
             continue;
         }
         let hk = *p.nodes.get(crate::index(h.0)).ok_or(SolveError::Malformed(Malformed::PortableIndex {
-            node: h.0, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
+            node: h.0,
+            len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
         }))?;
         let Some(hh) = head(hk, true) else { continue };
         let gk = tys.kind(g);
@@ -644,15 +667,9 @@ mod head_byte_tests {
         assert!(matches!(check(goal, args), Err(SolveError::Allocation(_))));
         assert_eq!(check(goal, args), Ok(true));
         let bad = List { start: u32::MAX, len: 1 };
-        assert!(matches!(
-            check(goal, bad),
-            Err(SolveError::Malformed(Malformed::PortableIndex { .. }))
-        ));
+        assert!(matches!(check(goal, bad), Err(SolveError::Malformed(Malformed::PortableIndex { .. }))));
         let huge = List { start: 0, len: u32::MAX };
-        assert_eq!(
-            check(huge, huge),
-            Err(SolveError::Limit(Limit::Walk))
-        );
+        assert_eq!(check(huge, huge), Err(SolveError::Limit(Limit::Walk)));
         Ok(())
     }
 
@@ -703,11 +720,10 @@ mod head_byte_tests {
         let b1_idx = Ty(2);
         nodes.push(TyKind::Adt(B1, List::EMPTY));
 
-        let build_portable_uint = |
-            mut n: u32,
-            nodes: &mut alloc::vec::Vec<TyKind>,
-            lists: &mut alloc::vec::Vec<Ty>
-        | -> Result<Ty, SolveError> {
+        let build_portable_uint = |mut n: u32,
+                                   nodes: &mut alloc::vec::Vec<TyKind>,
+                                   lists: &mut alloc::vec::Vec<Ty>|
+         -> Result<Ty, SolveError> {
             if n == 0 {
                 return Ok(uterm_idx);
             }

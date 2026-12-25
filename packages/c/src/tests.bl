@@ -14,18 +14,17 @@
 //! - the differential compare names the first difference (planted: offsets, types or macro
 //!   values not compared).
 
-use core::fmt;
 use alloc::{format, string::String as StdString, vec::Vec as StdVec};
+use core::fmt;
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Erased};
 use blaze_own::cap::String;
 use blaze_own::testing::{Counting, TestHeap};
+use blaze_own::{Alloc, Erased};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
-use crate::{must_err, must_ok, must_some};
 use crate::canon::{CanonPlant, encode};
-use crate::differ::{Column, Difference, DifferPlant, Part, first_difference};
+use crate::differ::{Column, DifferPlant, Difference, Part, first_difference};
 use crate::front::{FrontFault, ModelFrontEnd, ModelInclude, abi_row};
 use crate::grammar::{Arg, Expected, GrammarError, GrammarFault, Request, Tok, TokKind, parse};
 use crate::import::{Files, ImportError, ImportOpts, import};
@@ -34,13 +33,14 @@ use crate::key::{
     Scalar, UnitKey,
 };
 use crate::model::{
-    CType, Conv, DeclKind, DeclsBuilder, DeclsOpts, EnumConst, Field, Bitfield, FnAttrs, Function, IntKind, Linkage,
+    Bitfield, CType, Conv, DeclKind, DeclsBuilder, DeclsOpts, EnumConst, Field, FnAttrs, Function, IntKind, Linkage,
     MacroValue, MethodKind, ModelError, Name, NsId, Origin, Quals, RecordBody, RecordKind, Relocation, TypeId,
     Unexpressed, VarAttrs, VarInit, Variable, content_digest,
 };
 use crate::place::{Place, PlaceError, RelPath, Root};
 use crate::render::{MacroFnFault, RenderError, render};
 use crate::view::{DeclsView, Table};
+use crate::{must_err, must_ok, must_some};
 
 /// A test text's offset as the `u32` the grammar takes.
 fn offset(n: usize) -> u32 {
@@ -73,7 +73,8 @@ const ABI: CAbi = CAbi {
     max_align: 8,
 };
 
-const TARGET: CTarget<'static> = CTarget { triple: "aarch64-apple-darwin", abi: ABI, sdk: ContentId([2; 32]), macos_min: None };
+const TARGET: CTarget<'static> =
+    CTarget { triple: "aarch64-apple-darwin", abi: ABI, sdk: ContentId([2; 32]), macos_min: None };
 
 fn builder() -> DeclsBuilder<'static> {
     DeclsBuilder::new(DeclsOpts { abi: abi_row(&ABI), alloc: heap() })
@@ -134,10 +135,7 @@ fn parse_error(text: &'static str) -> GrammarError {
 }
 
 /// The C scalars, made once or at every use.
-type Types(
-    fresh: bool,
-    cache: StdVec<(u8, TypeId)>,
-)
+type Types(fresh: bool, cache: StdVec<(u8, TypeId)>)
 
 impl Types {
     fn new(fresh: bool) -> Types {
@@ -150,7 +148,13 @@ impl Types {
                 return Ok(*id);
             }
         }
-        let int = |kind: IntKind, size: u32, signed: bool, quals: Quals| CType::Int { kind, size, align: size, signed, quals };
+        let int = |kind: IntKind, size: u32, signed: bool, quals: Quals| CType::Int {
+            kind,
+            size,
+            align: size,
+            signed,
+            quals,
+        };
         let ty = match which {
             0 => CType::Void { quals: Quals::NONE },
             1 => int(IntKind::Int, 4, true, Quals::NONE),
@@ -233,7 +237,13 @@ fn function_of(
 }
 
 /// A variable `name` of type `ty`, of `linkage` and `init`.
-fn variable(b: &mut DeclsBuilder<'_>, name: &str, move ty: TypeId, move linkage: Linkage, move init: VarInit) -> Result<crate::model::VarId, ModelError> {
+fn variable(
+    b: &mut DeclsBuilder<'_>,
+    name: &str,
+    move ty: TypeId,
+    move linkage: Linkage,
+    move init: VarInit,
+) -> Result<crate::model::VarId, ModelError> {
     let name = b.name(name)?;
     let origin = origin(mut b, 0)?;
     b.variable(Variable { name, ns: NsId::GLOBAL, symbol: name, ty, attrs: VarAttrs::NONE, linkage, init, origin })
@@ -247,7 +257,13 @@ fn field(move name: Option<Name>, move ty: TypeId, offset_bits: u64) -> Field {
     Field { name, ty, offset_bits, bitfield: None, at: 0, len: 0 }
 }
 
-fn body<'l>(size: u64, align: u32, move pack: Option<u32>, fields: &'l [Field], units: &'l [(u32, u32)]) -> RecordBody<'l> {
+fn body<'l>(
+    size: u64,
+    align: u32,
+    move pack: Option<u32>,
+    fields: &'l [Field],
+    units: &'l [(u32, u32)],
+) -> RecordBody<'l> {
     RecordBody { size, align, pack, fields, units, bases: &[], relocation: Relocation::TriviallyCopyable }
 }
 
@@ -270,7 +286,11 @@ fn rendered(b: &DeclsBuilder<'_>, args: &'static str) -> (StdString, StdVec<crat
 }
 
 /// The rendering of `b` for `args`, bound to `unit`.
-fn rendered_in(b: &DeclsBuilder<'_>, args: &'static str, move unit: Option<UnitKey>) -> (StdString, StdVec<crate::finding::Finding>) {
+fn rendered_in(
+    b: &DeclsBuilder<'_>,
+    args: &'static str,
+    move unit: Option<UnitKey>,
+) -> (StdString, StdVec<crate::finding::Finding>) {
     let record = encoded(b);
     let request = request(args);
     let out = must_ok(with alloc = heap() { render(record.as_slice(), &request, unit) }, "the record renders");
@@ -310,7 +330,8 @@ fn decl(b: &mut DeclsBuilder<'_>, t: &mut Types, which: usize) -> Result<(), Mod
         4 => {
             let int = t.int(mut b)?;
             let (x, y) = (b.name("x")?, b.name("y")?);
-            let pair = record(mut b, "pair", body(8, 4, None, &[field(Some(x), int, 0), field(Some(y), int, 32)], &[]))?;
+            let pair =
+                record(mut b, "pair", body(8, 4, None, &[field(Some(x), int, 0), field(Some(y), int, 32)], &[]))?;
             let p = ptr(mut b, pair)?;
             let void = t.void(mut b)?;
             let ty = func(mut b, void, &[p])?;
@@ -337,13 +358,15 @@ fn build_in(order: &[usize], fresh: bool) -> DeclsBuilder<'static> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 type CanonBroken {
     /// The bytes differ from the canonical build's.
-    Differs( order: StdVec<usize>, fresh: bool )
+    Differs(order: StdVec<usize>, fresh: bool)
 }
 
 impl fmt::Display for CanonBroken {
     fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CanonBroken::Differs { order, fresh } => write!(f, "order {order:?} (fresh types: {fresh}) writes other bytes"),
+            CanonBroken::Differs { order, fresh } => {
+                write!(f, "order {order:?} (fresh types: {fresh}) writes other bytes")
+            }
         }
     }
 }
@@ -363,8 +386,16 @@ impl blaze_sim::Plant<CanonBroken> for CanonPlant {
     fn breaks(move self) -> blaze_sim::Expect<CanonBroken> {
         match self {
             CanonPlant::None => blaze_sim::Expect::new("no invariant", |_: &CanonBroken| false),
-            CanonPlant::FunctionsInBuilderOrder => blaze_sim::Expect::new("CanonBroken::Differs { .. }", |broken: &CanonBroken| matches!(broken, CanonBroken::Differs { .. })),
-            CanonPlant::TypesNotShared => blaze_sim::Expect::new("CanonBroken::Differs { .. }", |broken: &CanonBroken| matches!(broken, CanonBroken::Differs { .. })),
+            CanonPlant::FunctionsInBuilderOrder => {
+                blaze_sim::Expect::new("CanonBroken::Differs { .. }", |broken: &CanonBroken| {
+                    matches!(broken, CanonBroken::Differs { .. })
+                })
+            }
+            CanonPlant::TypesNotShared => {
+                blaze_sim::Expect::new("CanonBroken::Differs { .. }", |broken: &CanonBroken| {
+                    matches!(broken, CanonBroken::Differs { .. })
+                })
+            }
         }
     }
 }
@@ -375,7 +406,8 @@ fn one_order(tape: &Tape, move plant: impl Planted<CanonPlant>) -> Result<(), Br
     let mut order = canonical.clone();
     tape.shuffle(&mut order, "order");
     let fresh = tape.coin("fresh");
-    let bytes = with alloc = heap() { encode(&build_in(&order, fresh), plant) }.map_err(|e| Broken::Harness(format!("{e:?}")))?;
+    let bytes =
+        with alloc = heap() { encode(&build_in(&order, fresh), plant) }.map_err(|e| Broken::Harness(format!("{e:?}")))?;
     if bytes.as_slice() != reference.as_slice() {
         return Err(Broken::Oracle(CanonBroken::Differs { order, fresh }));
     }
@@ -430,7 +462,10 @@ fn the_record_round_trips_through_its_view() {
 fn a_name_that_is_not_an_identifier_is_refused() {
     let mut b = builder();
     assert!(matches!(b.name("not an identifier"), Err(ModelError::BadName { .. })));
-    assert!(matches!(b.header(Root::Package, "/abs.h"), Err(ModelError::BadHeader { error: PlaceError::Absolute, .. })));
+    assert!(matches!(
+        b.header(Root::Package, "/abs.h"),
+        Err(ModelError::BadHeader { error: PlaceError::Absolute, .. })
+    ));
 }
 
 // ------------------------------------------------------------------- the rendering
@@ -486,8 +521,14 @@ fn packed_aligned_and_flexible_records() {
         &rust,
         "#[repr(C, packed(1))]\n#[derive(Clone, Copy)]\npub struct p {\n    pub c: ::core::ffi::c_char,\n    pub i: ::core::ffi::c_int,\n}\nconst _: () = {\n    ::core::assert!(::core::mem::size_of::<p>() == 5);\n    ::core::assert!(::core::mem::align_of::<p>() == 1);\n    ::core::assert!(::core::mem::offset_of!(p, c) == 0);\n    ::core::assert!(::core::mem::offset_of!(p, i) == 1);\n};\n",
     );
-    assert_has(&rust, "#[repr(C, align(16))]\n#[derive(Clone, Copy)]\npub struct a {\n    pub x: ::core::ffi::c_int,\n}\n");
-    assert_has(&rust, "pub struct buf {\n    pub len: ::core::ffi::c_uint,\n    pub data: [::core::ffi::c_char; 0],\n}\n");
+    assert_has(
+        &rust,
+        "#[repr(C, align(16))]\n#[derive(Clone, Copy)]\npub struct a {\n    pub x: ::core::ffi::c_int,\n}\n",
+    );
+    assert_has(
+        &rust,
+        "pub struct buf {\n    pub len: ::core::ffi::c_uint,\n    pub data: [::core::ffi::c_char; 0],\n}\n",
+    );
     assert!(findings.is_empty(), "{findings:?}");
 }
 
@@ -496,14 +537,10 @@ fn packed_record_cannot_contain_an_aligned_type_transitively() {
     let mut b = builder();
     let int = must_ok(Types::new(false).int(&mut b), "build int type");
     let x = must_ok(b.name("x"), "intern x");
-    let inner = must_ok(
-        record(&mut b, "inner", body(16, 16, None, &[field(Some(x), int, 0)], &[])),
-        "build record inner",
-    );
-    let middle = must_ok(
-        record(&mut b, "middle", body(16, 16, None, &[field(Some(x), inner, 0)], &[])),
-        "build record middle",
-    );
+    let inner =
+        must_ok(record(&mut b, "inner", body(16, 16, None, &[field(Some(x), int, 0)], &[])), "build record inner");
+    let middle =
+        must_ok(record(&mut b, "middle", body(16, 16, None, &[field(Some(x), inner, 0)], &[])), "build record middle");
     must_ok(record(&mut b, "outer", body(16, 1, Some(1), &[field(Some(x), middle, 0)], &[])), "build record outer");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub struct outer {\n    __bytes: [::core::primitive::u8; 16],");
@@ -524,7 +561,10 @@ fn bitfield_conversion_keeps_low_bytes_across_storage_widths() {
     wide.bitfield = Some(Bitfield { width: 6, unit: 1 });
     must_ok(record(&mut b, "mixed", body(8, 4, None, &[small, wide], &[(0, 4), (4, 1)])), "build record mixed");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
-    assert_has(&rust, "let [b0, ..] = ((self.__bitfield_0 >> 0) & 0x1f).to_le_bytes(); ::core::ffi::c_uchar::from_le_bytes([b0, ])");
+    assert_has(
+        &rust,
+        "let [b0, ..] = ((self.__bitfield_0 >> 0) & 0x1f).to_le_bytes(); ::core::ffi::c_uchar::from_le_bytes([b0, ])",
+    );
     assert_has(&rust, "let v = ::core::primitive::u32::from(value) & 0x1f;");
     assert_has(&rust, "::core::ffi::c_uint::from(((self.__bitfield_1 >> 0) & 0x3f))");
     assert_has(&rust, "let [b0, ..] = value.to_le_bytes(); ::core::primitive::u8::from_le_bytes([b0, ])");
@@ -536,12 +576,16 @@ fn bitfields_render_as_a_unit_and_accessors() {
     let mut b = builder();
     let mut t = Types::new(false);
     let (int, uint) = (must_ok(t.int(&mut b), "build int type"), must_ok(t.uint(&mut b), "build unsigned int type"));
-    let (a, s, c) = (
-        must_ok(b.name("a"), "intern a"),
-        must_ok(b.name("s"), "intern s"),
-        must_ok(b.name("c"), "intern c"),
-    );
-    let bits = |name, ty, offset_bits, width| Field { name: Some(name), ty, offset_bits, bitfield: Some(Bitfield { width, unit: 0 }), at: 0, len: 0 };
+    let (a, s, c) =
+        (must_ok(b.name("a"), "intern a"), must_ok(b.name("s"), "intern s"), must_ok(b.name("c"), "intern c"));
+    let bits = |name, ty, offset_bits, width| Field {
+        name: Some(name),
+        ty,
+        offset_bits,
+        bitfield: Some(Bitfield { width, unit: 0 }),
+        at: 0,
+        len: 0,
+    };
     let fields = [bits(a, uint, 0, 3), bits(s, int, 3, 5), bits(c, uint, 8, 1)];
     must_ok(record(&mut b, "flags", body(4, 4, None, &fields, &[(0, 4)])), "build record flags");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
@@ -552,7 +596,10 @@ fn bitfields_render_as_a_unit_and_accessors() {
         &rust,
         "    pub fn s(&self) -> ::core::ffi::c_int {\n        (::core::primitive::i32::from_ne_bytes(((self.__bitfield_0 >> 3) << 27).to_ne_bytes()) >> 27)\n    }\n    pub fn set_s(&mut self, value: ::core::ffi::c_int) {\n        let v = ::core::primitive::u32::from_ne_bytes((value).to_ne_bytes()) & 0x1f;\n        self.__bitfield_0 = (self.__bitfield_0 & !(0x1f << 3)) | (v << 3);\n    }\n",
     );
-    assert_has(&rust, "    pub fn a(&self) -> ::core::ffi::c_uint {\n        ((self.__bitfield_0 >> 0) & 0x7)\n    }\n");
+    assert_has(
+        &rust,
+        "    pub fn a(&self) -> ::core::ffi::c_uint {\n        ((self.__bitfield_0 >> 0) & 0x7)\n    }\n",
+    );
     assert!(findings.is_empty(), "{findings:?}");
 }
 
@@ -579,20 +626,14 @@ fn zero_width_barrier_has_no_storage_and_union_reads_are_not_safe() {
     let mut t = Types::new(false);
     let uint = must_ok(t.uint(&mut b), "build unsigned int type");
     let name = must_ok(b.name("word"), "intern word");
-    let barrier = Field {
-        bitfield: Some(Bitfield { width: 0, unit: 0 }),
-        ..field(None, uint, 0)
-    };
+    let barrier = Field { bitfield: Some(Bitfield { width: 0, unit: 0 }), ..field(None, uint, 0) };
     let fields = [barrier, field(Some(name), uint, 0)];
     must_ok(record(&mut b, "aligned", body(4, 4, None, &fields, &[(0, 4)])), "build record aligned");
 
     let tag = must_ok(b.name("overlay"), "intern overlay");
     let o = must_ok(origin(&mut b, 0), "build source origin");
     let id = must_ok(b.declare_record(RecordKind::Union, Some(tag), NsId::GLOBAL, o), "declare record");
-    let bits = Field {
-        bitfield: Some(Bitfield { width: 3, unit: 0 }),
-        ..field(Some(name), uint, 0)
-    };
+    let bits = Field { bitfield: Some(Bitfield { width: 3, unit: 0 }), ..field(Some(name), uint, 0) };
     must_ok(b.define_record(id, body(4, 4, None, &[bits], &[(0, 4)])), "define record");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub struct aligned {\n    pub word: ::core::ffi::c_uint,\n}");
@@ -657,7 +698,10 @@ fn constants_keywords_and_function_pointers() {
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub const MAJOR: ::core::ffi::c_int = 10;\n");
     assert_has(&rust, "pub const NAME: &::core::ffi::CStr = c\"rock\\\"db\\x0a\";\n");
-    assert_has(&rust, "    pub r#type: ::core::ffi::c_int,\n    pub cb: ::core::option::Option<unsafe extern \"C\" fn(::core::ffi::c_int)>,\n");
+    assert_has(
+        &rust,
+        "    pub r#type: ::core::ffi::c_int,\n    pub cb: ::core::option::Option<unsafe extern \"C\" fn(::core::ffi::c_int)>,\n",
+    );
     assert_has(&rust, "::core::mem::offset_of!(s, r#type) == 0");
     // The string with a NUL in it is not a `CStr`: a finding, not an item.
     assert!(!rust.contains("NUL"));
@@ -669,7 +713,8 @@ fn constants_keywords_and_function_pointers() {
 /// options struct, an error out-parameter, constants.
 fn rocksdb(b: &mut DeclsBuilder<'_>) -> Result<(), ModelError> {
     let mut t = Types::new(false);
-    let (void, int, ch, cch, ulong) = (t.void(mut b)?, t.int(mut b)?, t.char(mut b)?, t.const_char(mut b)?, t.ulong(mut b)?);
+    let (void, int, ch, cch, ulong) =
+        (t.void(mut b)?, t.int(mut b)?, t.char(mut b)?, t.const_char(mut b)?, t.ulong(mut b)?);
     let header = b.header(Root::Package, "rocksdb/c.h")?;
     let o = Origin { header, at: 0, len: 1 };
     let pvoid = ptr(mut b, void)?;
@@ -764,7 +809,13 @@ fn selection_drops_with_a_finding_and_keeps_what_is_used() {
     let view_bytes = encoded(&b);
     let view = must_ok(DeclsView::open(view_bytes.as_slice()), "open declaration record");
     let dropped: StdVec<&str> = findings.iter().filter_map(|f| f.name(&view)).collect();
-    for name in ["rocksdb_close", "rocksdb_options_set_logger", "rocksdb_simple_open", "ROCKSDB_MAJOR", "rocksdb_logger_cb"] {
+    for name in [
+        "rocksdb_close",
+        "rocksdb_options_set_logger",
+        "rocksdb_simple_open",
+        "ROCKSDB_MAJOR",
+        "rocksdb_logger_cb",
+    ] {
         assert!(dropped.contains(&name), "{name} has no finding: {dropped:?}");
     }
 }
@@ -780,10 +831,21 @@ fn cpp_parts_are_findings_not_skips() {
     let ns_name = must_ok(b.name("rocks"), "intern rocks");
     let ns = must_ok(b.namespace(ns_name, NsId::GLOBAL), "add namespace");
     let f = must_ok(b.name("open"), "intern open");
-    must_ok(b.function(Function {
-        name: f, ns, symbol: f, ty, param_names: &[None], attrs: FnAttrs::NONE,
-        owner: None, linkage: Linkage::External, body: false, origin: o,
-    }), "declare function");
+    must_ok(
+        b.function(Function {
+            name: f,
+            ns,
+            symbol: f,
+            ty,
+            param_names: &[None],
+            attrs: FnAttrs::NONE,
+            owner: None,
+            linkage: Linkage::External,
+            body: false,
+            origin: o,
+        }),
+        "declare function",
+    );
     // An overload set of two: one name, two linker symbols.
     let (g, g1, g2) = (
         must_ok(b.name("put"), "intern put"),
@@ -791,29 +853,73 @@ fn cpp_parts_are_findings_not_skips() {
         must_ok(b.name("_Z3putl"), "intern _Z3putl"),
     );
     for symbol in [g1, g2] {
-        must_ok(b.function(Function {
-            name: g, ns: NsId::GLOBAL, symbol, ty, param_names: &[None], attrs: FnAttrs::NONE,
-            owner: None, linkage: Linkage::External, body: false, origin: o,
-        }), "declare function");
+        must_ok(
+            b.function(Function {
+                name: g,
+                ns: NsId::GLOBAL,
+                symbol,
+                ty,
+                param_names: &[None],
+                attrs: FnAttrs::NONE,
+                owner: None,
+                linkage: Linkage::External,
+                body: false,
+                origin: o,
+            }),
+            "declare function",
+        );
     }
     // A method of a record that is not trivially relocatable.
     let r = must_ok(b.name("db"), "intern db");
     let rec = must_ok(b.declare_record(RecordKind::Struct, Some(r), NsId::GLOBAL, o), "declare record");
-    must_ok(b.define_record(rec, RecordBody {
-        size: 8, align: 8, pack: None, fields: &[],
-        units: &[], bases: &[], relocation: Relocation::AddressOnly,
-    }), "define record");
+    must_ok(
+        b.define_record(
+            rec,
+            RecordBody {
+                size: 8,
+                align: 8,
+                pack: None,
+                fields: &[],
+                units: &[],
+                bases: &[],
+                relocation: Relocation::AddressOnly,
+            },
+        ),
+        "define record",
+    );
     let m = must_ok(b.name("flush"), "intern flush");
-    must_ok(b.function(Function {
-        name: m, ns: NsId::GLOBAL, symbol: m, ty, param_names: &[None], attrs: FnAttrs::NONE,
-        owner: Some((rec, MethodKind::InstanceMut)), linkage: Linkage::External, body: false, origin: o,
-    }), "declare function");
+    must_ok(
+        b.function(Function {
+            name: m,
+            ns: NsId::GLOBAL,
+            symbol: m,
+            ty,
+            param_names: &[None],
+            attrs: FnAttrs::NONE,
+            owner: Some((rec, MethodKind::InstanceMut)),
+            linkage: Linkage::External,
+            body: false,
+            origin: o,
+        }),
+        "declare function",
+    );
     // A function that may throw.
     let h = must_ok(b.name("may_throw"), "intern may_throw");
-    must_ok(b.function(Function {
-        name: h, ns: NsId::GLOBAL, symbol: h, ty, param_names: &[None], attrs: FnAttrs::MAY_THROW,
-        owner: None, linkage: Linkage::External, body: false, origin: o,
-    }), "declare function");
+    must_ok(
+        b.function(Function {
+            name: h,
+            ns: NsId::GLOBAL,
+            symbol: h,
+            ty,
+            param_names: &[None],
+            attrs: FnAttrs::MAY_THROW,
+            owner: None,
+            linkage: Linkage::External,
+            body: false,
+            origin: o,
+        }),
+        "declare function",
+    );
     // A construct the front end could not hold.
     let x = must_ok(b.name("CHECK"), "intern CHECK");
     must_ok(
@@ -823,7 +929,9 @@ fn cpp_parts_are_findings_not_skips() {
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     let bytes = encoded(&b);
     let view = must_ok(DeclsView::open(bytes.as_slice()), "open declaration record");
-    let cause_of = |name: &str| -> StdVec<Unexpressed> { findings.iter().filter(|f| f.name(&view) == Some(name)).map(|f| f.cause).collect() };
+    let cause_of = |name: &str| -> StdVec<Unexpressed> {
+        findings.iter().filter(|f| f.name(&view) == Some(name)).map(|f| f.cause).collect()
+    };
     assert_eq!(cause_of("open"), [Unexpressed::CppNamespace]);
     assert_eq!(cause_of("put"), [Unexpressed::CppOverloads, Unexpressed::CppOverloads]);
     assert_eq!(cause_of("flush"), [Unexpressed::CppMethod]);
@@ -856,9 +964,15 @@ fn a_layout_repr_c_cannot_make_is_bytes_and_a_finding() {
     // An int at byte 2 with no packing: `repr(C)` cannot place it there.
     must_ok(record(&mut b, "odd", body(8, 4, None, &[field(Some(x), int, 16)], &[])), "build record odd");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
-    assert_has(&rust, "#[repr(C, align(4))]\n#[derive(Clone, Copy)]\npub struct odd {\n    __bytes: [::core::primitive::u8; 8],\n}\n");
+    assert_has(
+        &rust,
+        "#[repr(C, align(4))]\n#[derive(Clone, Copy)]\npub struct odd {\n    __bytes: [::core::primitive::u8; 8],\n}\n",
+    );
     assert_eq!(findings.len(), 1, "{findings:?}");
-    assert_eq!((findings[0].kind, findings[0].cause, findings[0].whole()), (DeclKind::Record, Unexpressed::LayoutNotReproduced, true));
+    assert_eq!(
+        (findings[0].kind, findings[0].cause, findings[0].whole()),
+        (DeclKind::Record, Unexpressed::LayoutNotReproduced, true)
+    );
 }
 
 // ------------------------------------------------------------------- the header's own code
@@ -877,7 +991,8 @@ impl<const N: usize> PartialEq<[(&str, Unexpressed); N]> for Causes {
 fn named_causes(b: &DeclsBuilder<'_>, findings: &[crate::finding::Finding]) -> Causes {
     let bytes = encoded(b);
     let view = must_ok(DeclsView::open(bytes.as_slice()), "open declaration record");
-    let mut out: StdVec<(StdString, Unexpressed)> = findings.iter().map(|f| (f.name(&view).unwrap_or("").into(), f.cause)).collect();
+    let mut out: StdVec<(StdString, Unexpressed)> =
+        findings.iter().map(|f| (f.name(&view).unwrap_or("").into(), f.cause)).collect();
     out.sort_by(|x, y| x.0.cmp(&y.0));
     Causes(out)
 }
@@ -922,7 +1037,10 @@ fn a_header_body_renders_as_its_thunk_in_the_unit() {
     assert!(!rust.contains("#[link(name"), "{rust}");
     assert!(findings.is_empty(), "{findings:?}");
     // No unit, or bodies not asked for: a finding, never a call of a symbol no library has.
-    for (args, unit) in [(r#"mod m; header "api.h";"#, None), (r#"mod m; header "api.h"; inline_bodies off;"#, Some(test_unit()))] {
+    for (args, unit) in [
+        (r#"mod m; header "api.h";"#, None),
+        (r#"mod m; header "api.h"; inline_bodies off;"#, Some(test_unit())),
+    ] {
         let (rust, findings) = rendered_in(&b, args, unit);
         assert!(!rust.contains("Py_REFCNT"), "{args}:\n{rust}");
         assert_eq!(named_causes(&b, &findings), [("Py_REFCNT", Unexpressed::InlineFunction)], "{args}");
@@ -948,20 +1066,26 @@ fn a_header_function_without_a_body_or_with_dots_is_a_finding() {
     assert!(!rust.contains("extern"), "{rust}");
     assert_eq!(
         named_causes(&b, &findings),
-        [("log_it",Unexpressed::InlineFunction), ("no_body",Unexpressed::InlineFunction)]
+        [("log_it", Unexpressed::InlineFunction), ("no_body", Unexpressed::InlineFunction)]
     );
 }
 
 /// numpy's `static inline int PyArray_NDIM(const PyArrayObject *arr)`: declared ahead
 /// (ndarraytypes.h:1344) and defined later (ndarraytypes.h:1594); `const` dropped here.
-fn py_array_ndim(b: &mut DeclsBuilder<'_>, forward_first: bool, move linkage: Linkage, body_twice: bool) -> Result<(), ModelError> {
+fn py_array_ndim(
+    b: &mut DeclsBuilder<'_>,
+    forward_first: bool,
+    move linkage: Linkage,
+    body_twice: bool,
+) -> Result<(), ModelError> {
     let mut t = Types::new(false);
     let int = t.int(mut b)?;
     let nd = b.name("nd")?;
     let arr = record(mut b, "PyArrayObject", body(4, 4, None, &[field(Some(nd), int, 0)], &[]))?;
     let p = ptr(mut b, arr)?;
     let ty = func(mut b, int, &[p])?;
-    let forward = |b: &mut DeclsBuilder<'_>| function_of(mut b, "PyArray_NDIM", ty, &["arr"], 1344, Linkage::Inline, body_twice);
+    let forward =
+        |b: &mut DeclsBuilder<'_>| function_of(mut b, "PyArray_NDIM", ty, &["arr"], 1344, Linkage::Inline, body_twice);
     let define = |b: &mut DeclsBuilder<'_>| function_of(mut b, "PyArray_NDIM", ty, &["arr"], 1594, linkage, true);
     match forward_first {
         true => {
@@ -1026,10 +1150,8 @@ fn tied_declarations_choose_names_by_spelling_and_require_matching_attributes() 
     assert_eq!(view.name(*view.param_names(view.fns.get(0).expect("row 0")).get(0).expect("name 0")), "a");
     for params in [["z", "a"], ["a", "z"]] {
         let b = build(params, FnAttrs::MAY_THROW);
-        let e = must_err(
-            with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()),
-            "reject mismatched function attributes",
-        );
+        let e =
+            must_err(with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()), "reject mismatched function attributes");
         assert!(matches!(e, ModelError::Redeclared { .. }), "{e:?}");
     }
 }
@@ -1101,12 +1223,12 @@ pub unsafe fn PyArray_Type() -> *mut PyTypeObject {
     );
     // The wrapper reports an uninitialized table or absent entry without calling it.
     assert_has(&rust, "if table.is_null() { return ::core::option::Option::None; }");
-    assert_has(&rust, "#[inline]\npub unsafe fn PyArray_GetNDArrayCVersion() -> ::core::option::Option<::core::ffi::c_uint> {\n    let table = unsafe { (PyArray_API()).read() };\n");
-    assert_has(&rust, "unsafe { ::core::mem::transmute(table.add(0).read()) };\n");
     assert_has(
         &rust,
-        "    let f = entry?;\n    ::core::option::Option::Some(unsafe { f() })\n}\n",
+        "#[inline]\npub unsafe fn PyArray_GetNDArrayCVersion() -> ::core::option::Option<::core::ffi::c_uint> {\n    let table = unsafe { (PyArray_API()).read() };\n",
     );
+    assert_has(&rust, "unsafe { ::core::mem::transmute(table.add(0).read()) };\n");
+    assert_has(&rust, "    let f = entry?;\n    ::core::option::Option::Some(unsafe { f() })\n}\n");
     assert!(findings.is_empty(), "{findings:?}");
     // Without a unit the variable has no instance: it and its slots are findings.
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
@@ -1114,9 +1236,9 @@ pub unsafe fn PyArray_Type() -> *mut PyTypeObject {
     assert_eq!(
         named_causes(&b, &findings),
         [
-            ("PyArray_API",Unexpressed::HeaderVariable),
-            ("PyArray_GetNDArrayCVersion",Unexpressed::DependsOnDropped),
-            ("PyArray_Type",Unexpressed::DependsOnDropped),
+            ("PyArray_API", Unexpressed::HeaderVariable),
+            ("PyArray_GetNDArrayCVersion", Unexpressed::DependsOnDropped),
+            ("PyArray_Type", Unexpressed::DependsOnDropped),
         ]
     );
 }
@@ -1128,10 +1250,8 @@ fn a_variables_linkage_and_initializer_are_checked() {
     let int = must_ok(t.int(&mut b), "build int type");
     // `static int n;` with no initializer is a tentative definition C makes zero: the front end
     // says `Zero`; `Absent` on a header-local variable, or an `inline` variable, is refused.
-    let e = must_err(
-        variable(&mut b, "n", int, Linkage::Internal, VarInit::Absent),
-        "reject missing internal initializer",
-    );
+    let e =
+        must_err(variable(&mut b, "n", int, Linkage::Internal, VarInit::Absent), "reject missing internal initializer");
     assert!(matches!(e, ModelError::BadLinkage { .. }), "{e:?}");
     let e = must_err(variable(&mut b, "m", int, Linkage::Inline, VarInit::Zero), "reject inline variable");
     assert!(matches!(e, ModelError::BadLinkage { .. }), "{e:?}");
@@ -1161,7 +1281,10 @@ fn an_address_macro_is_a_function_returning_the_pointer() {
     // Selecting the macro keeps the variable it names, and the type it reaches.
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h"; allow "Py_None";"#);
     assert_has(&rust, "    pub static mut _Py_NoneStruct: PyObject;\n");
-    assert_has(&rust, "/// `Py_None`: the address of `_Py_NoneStruct`.\n#[inline]\npub fn Py_None() -> *mut PyObject {\n    &raw mut _Py_NoneStruct\n}\n");
+    assert_has(
+        &rust,
+        "/// `Py_None`: the address of `_Py_NoneStruct`.\n#[inline]\npub fn Py_None() -> *mut PyObject {\n    &raw mut _Py_NoneStruct\n}\n",
+    );
     assert_has(&rust, "pub struct PyObject {");
     assert!(findings.is_empty(), "{findings:?}");
 }
@@ -1195,15 +1318,18 @@ fn macro_causes_and_a_function_of_the_macros_name() {
     let ty = must_ok(func(&mut b, int, &[pvoid, pvoid]), "build function type");
     must_ok(function(&mut b, "Py_Is", ty, &["x", "y"], 234), "declare function Py_Is");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
-    assert_has(&rust, "    pub unsafe fn Py_Is(x: *mut ::core::ffi::c_void, y: *mut ::core::ffi::c_void) -> ::core::ffi::c_int;\n");
+    assert_has(
+        &rust,
+        "    pub unsafe fn Py_Is(x: *mut ::core::ffi::c_void, y: *mut ::core::ffi::c_void) -> ::core::ffi::c_int;\n",
+    );
     assert_eq!(
         named_causes(&b, &findings),
         [
-            ("PyArray_HasArrayInterfaceType",Unexpressed::MacroPastesOrAssigns),
-            ("PyArray_IsScalar",Unexpressed::MacroPastesOrAssigns),
-            ("PyObject_HEAD",Unexpressed::MacroIsFragment),
-            ("Py_RETURN_NONE",Unexpressed::MacroIsFragment),
-            ("Py_TRASHCAN_BEGIN",Unexpressed::MacroIsFragment),
+            ("PyArray_HasArrayInterfaceType", Unexpressed::MacroPastesOrAssigns),
+            ("PyArray_IsScalar", Unexpressed::MacroPastesOrAssigns),
+            ("PyObject_HEAD", Unexpressed::MacroIsFragment),
+            ("Py_RETURN_NONE", Unexpressed::MacroIsFragment),
+            ("Py_TRASHCAN_BEGIN", Unexpressed::MacroIsFragment),
         ]
     );
 }
@@ -1227,7 +1353,8 @@ fn macro_fn_model(b: &mut DeclsBuilder<'_>) -> Result<(), ModelError> {
 fn a_macro_fn_is_the_units_wrapper() {
     let mut b = builder();
     must_ok(macro_fn_model(&mut b), "build macro function model");
-    let args = r#"mod m; header "api.h"; link "npymath"; macro_fn PyArray_ISCONTIGUOUS(m: *mut PyArrayObject) -> c_int;"#;
+    let args =
+        r#"mod m; header "api.h"; link "npymath"; macro_fn PyArray_ISCONTIGUOUS(m: *mut PyArrayObject) -> c_int;"#;
     let (rust, findings) = rendered_in(&b, args, Some(test_unit()));
     assert_has(
         &rust,
@@ -1236,7 +1363,7 @@ fn a_macro_fn_is_the_units_wrapper() {
     assert!(!rust.contains("#[link(name"), "{rust}");
     assert_has(&rust, "pub struct PyArrayObject {");
     // The macro asked for is rendered, so it is no finding; the fragment still is.
-    assert_eq!(named_causes(&b, &findings), [("Py_RETURN_NONE",Unexpressed::MacroIsFragment)]);
+    assert_eq!(named_causes(&b, &findings), [("Py_RETURN_NONE", Unexpressed::MacroIsFragment)]);
 }
 
 #[test]
@@ -1284,7 +1411,10 @@ fn each_macro_fn_refusal_names_the_ask() {
         fault(r#"mod m; header "api.h"; macro_fn Py_RETURN_NONE();"#, unit),
         MacroFnFault::NotAFunction(Unexpressed::MacroIsFragment)
     );
-    assert_eq!(fault(r#"mod m; header "api.h"; macro_fn Py_Is(x: *mut c_void, y: *mut c_void) -> c_int;"#, unit), MacroFnFault::IsAFunction);
+    assert_eq!(
+        fault(r#"mod m; header "api.h"; macro_fn Py_Is(x: *mut c_void, y: *mut c_void) -> c_int;"#, unit),
+        MacroFnFault::IsAFunction
+    );
     assert_eq!(
         fault(r#"mod m; header "api.h"; macro_fn PyArray_ISCONTIGUOUS(m: *mut Missing) -> c_int;"#, unit),
         MacroFnFault::UnknownType { part: 0 }
@@ -1347,7 +1477,8 @@ fn the_grammar_normalizes() {
     assert_eq!(headers, ["b.h", "a.h"]);
     let include: StdVec<&str> = r.include.iter().map(|h| h.as_str()).collect();
     assert_eq!(include, ["x", "y"]);
-    let defines: StdVec<(&str, Option<(bool, &str)>)> = r.defines.iter().map(|d| (d.name, d.value.map(|v| (v.negative, v.text)))).collect();
+    let defines: StdVec<(&str, Option<(bool, &str)>)> =
+        r.defines.iter().map(|d| (d.name, d.value.map(|v| (v.negative, v.text)))).collect();
     assert_eq!(defines, [("A", None), ("B", Some((false, "2"))), ("C", Some((true, "1")))]);
     let allow: StdVec<(&str, bool)> = r.allow.iter().map(|p| (p.text, p.prefix)).collect();
     assert_eq!(allow, [("a", false), ("z", true)]);
@@ -1357,9 +1488,12 @@ fn the_grammar_normalizes() {
 
 #[test]
 fn macro_pointer_depth_uses_the_last_mutability_bit() {
-    let r = request(r#"mod m; header "a.h"; macro_fn F(x: *const *const *const *const *const *const *const *mut c_int);"#);
+    let r =
+        request(r#"mod m; header "a.h"; macro_fn F(x: *const *const *const *const *const *const *const *mut c_int);"#);
     assert_eq!(r.macro_params.first().map(|p| (p.ty.depth, p.ty.muts)), Some((8, 128)));
-    let e = parse_error(r#"mod m; header "a.h"; macro_fn F(x: *const *const *const *const *const *const *const *mut *mut c_int);"#);
+    let e = parse_error(
+        r#"mod m; header "a.h"; macro_fn F(x: *const *const *const *const *const *const *const *mut *mut c_int);"#,
+    );
     assert_eq!((e.arg, e.fault), (Some(Arg::MacroFn), GrammarFault::Type));
 }
 
@@ -1393,7 +1527,12 @@ fn grammar_errors_name_the_argument_and_range() {
 
 fn key(args: &'static str, toolchain: u8) -> RequestKey {
     let request = request(args);
-    RequestKey::of(KeyInputs { request: &request, target: TARGET, dialect: CDialect::Gnu17, toolchain: ContentId([toolchain; 32]) })
+    RequestKey::of(KeyInputs {
+        request: &request,
+        target: TARGET,
+        dialect: CDialect::Gnu17,
+        toolchain: ContentId([toolchain; 32]),
+    })
 }
 
 #[test]
@@ -1409,7 +1548,8 @@ fn header_arguments_preserve_order_and_validate_each_path() {
 #[test]
 fn headers_and_deployment_change_the_request_before_any_read() {
     let request = request(r#"mod m; header "unistd.h";"#);
-    let inputs = KeyInputs { request: &request, target: TARGET, dialect: CDialect::Gnu17, toolchain: ContentId([1; 32]) };
+    let inputs =
+        KeyInputs { request: &request, target: TARGET, dialect: CDialect::Gnu17, toolchain: ContentId([1; 32]) };
     let base = RequestKey::of(inputs);
     let changed = CTarget { sdk: ContentId([3; 32]), ..TARGET };
     assert_ne!(base, RequestKey::of(KeyInputs { target: changed, ..inputs }));
@@ -1422,14 +1562,26 @@ fn the_request_key_changes_with_what_changes_the_record() {
     let base = key(r#"mod m; header "a.h"; header "b.h"; include "x"; include "y"; define A; define B = 2;"#, 1);
     // Defines are a set: their order changes nothing; nor do the module, the selection, the link.
     assert_eq!(base, key(r#"mod m; header "a.h"; header "b.h"; include "x"; include "y"; define B = 2; define A;"#, 1));
-    assert_eq!(base, key(r#"define A; mod other; header "a.h"; include "x"; header "b.h"; define B = 2; include "y"; allow "z"; link "q";"#, 1));
+    assert_eq!(
+        base,
+        key(
+            r#"define A; mod other; header "a.h"; include "x"; header "b.h"; define B = 2; include "y"; allow "z"; link "q";"#,
+            1
+        )
+    );
     // Headers and include folders are in order: each reorder changes meaning.
     assert_ne!(base, key(r#"mod m; header "b.h"; header "a.h"; include "x"; include "y"; define A; define B = 2;"#, 1));
     assert_ne!(base, key(r#"mod m; header "a.h"; header "b.h"; include "y"; include "x"; define A; define B = 2;"#, 1));
     // A define's value, its sign, the toolchain.
     assert_ne!(base, key(r#"mod m; header "a.h"; header "b.h"; include "x"; include "y"; define A; define B = 3;"#, 1));
-    assert_ne!(base, key(r#"mod m; header "a.h"; header "b.h"; include "x"; include "y"; define A; define B = -2;"#, 1));
-    assert_ne!(base, key(r#"mod m; header "a.h"; header "b.h"; include "x"; include "y"; define A = 1; define B = 2;"#, 1));
+    assert_ne!(
+        base,
+        key(r#"mod m; header "a.h"; header "b.h"; include "x"; include "y"; define A; define B = -2;"#, 1)
+    );
+    assert_ne!(
+        base,
+        key(r#"mod m; header "a.h"; header "b.h"; include "x"; include "y"; define A = 1; define B = 2;"#, 1)
+    );
     assert_ne!(base, key(r#"mod m; header "a.h"; header "b.h"; include "x"; include "y"; define A; define B = 2;"#, 2));
 }
 
@@ -1439,7 +1591,12 @@ fn the_render_key_holds_what_the_record_key_does_not() {
     let r1 = request(r#"mod m; header "a.h";"#);
     let r2 = request(r#"mod n; header "a.h";"#);
     let r3 = request(r#"mod m; header "a.h"; allow "x";"#);
-    let k1 = RequestKey::of(KeyInputs { request: &r1, target: TARGET, dialect: CDialect::Gnu17, toolchain: ContentId([1; 32]) });
+    let k1 = RequestKey::of(KeyInputs {
+        request: &r1,
+        target: TARGET,
+        dialect: CDialect::Gnu17,
+        toolchain: ContentId([1; 32]),
+    });
     let import = ImportKey::of(k1, &reads);
     assert_ne!(RenderKey::of(import, &r1, None), RenderKey::of(import, &r2, None));
     assert_ne!(RenderKey::of(import, &r1, None), RenderKey::of(import, &r3, None));
@@ -1476,20 +1633,39 @@ fn bodies_and_macro_fns_key_the_unit_and_the_rendering_never_the_record() {
     assert_eq!(unit(&request(two), site), unit(&request(owt), site));
     // The symbol is the key's: golden for a fixed key.
     let mut symbol = with alloc = heap() { crate::scoped(String::new()) };
-    with alloc = heap() { test_unit().symbol("PyArray_NDIM", &mut symbol); }
+    with alloc = heap() {
+        test_unit().symbol("PyArray_NDIM", &mut symbol);
+    }
     assert_eq!(symbol.as_str(), "__blaze_c_0102030405060708_PyArray_NDIM");
 }
 
 #[test]
 fn macro_fn_and_inline_bodies_parse_normalized() {
-    let r = request(r#"mod m; header "a.h"; macro_fn B(x: c_int); macro_fn A(p: *mut *const c_char, n: npy_intp) -> c_long;"#);
+    let r = request(
+        r#"mod m; header "a.h"; macro_fn B(x: c_int); macro_fn A(p: *mut *const c_char, n: npy_intp) -> c_long;"#,
+    );
     assert!(r.inline_bodies);
     let names: StdVec<&str> = r.macro_fns.iter().map(|f| f.name).collect();
     assert_eq!(names, ["A", "B"]);
     let a = must_some(r.params_of(&r.macro_fns[0]), "resolve macro parameters");
     assert_eq!(a.len(), 2);
-    assert_eq!((a.get(0).expect("parameter 0").name, a.get(0).expect("parameter 0").ty.name, a.get(0).expect("parameter 0").ty.depth, a.get(0).expect("parameter 0").ty.muts), ("p", "c_char", 2, 0b01));
-    assert_eq!((a.get(1).expect("parameter 1").name, a.get(1).expect("parameter 1").ty.name, a.get(1).expect("parameter 1").ty.depth), ("n", "npy_intp", 0));
+    assert_eq!(
+        (
+            a.get(0).expect("parameter 0").name,
+            a.get(0).expect("parameter 0").ty.name,
+            a.get(0).expect("parameter 0").ty.depth,
+            a.get(0).expect("parameter 0").ty.muts
+        ),
+        ("p", "c_char", 2, 0b01)
+    );
+    assert_eq!(
+        (
+            a.get(1).expect("parameter 1").name,
+            a.get(1).expect("parameter 1").ty.name,
+            a.get(1).expect("parameter 1").ty.depth
+        ),
+        ("n", "npy_intp", 0)
+    );
     assert_eq!(r.macro_fns[0].result.map(|t| t.name), Some("c_long"));
     let b = must_some(r.params_of(&r.macro_fns[1]), "resolve macro parameters");
     assert_eq!((b.len(), b.get(0).expect("parameter 0").name, r.macro_fns[1].result), (1, "x", None));
@@ -1522,8 +1698,12 @@ fn the_read_list_is_sorted_one_a_place_and_holds_misses() {
     must_ok(reads.push(place(Root::Package, "a.h"), Some(b"int a;")), "record header read");
     must_ok(reads.push(place(Root::Package, "a.h"), Some(b"int a;")), "record header read");
     let list = must_ok(reads.seal(), "seal read list");
-    let got: StdVec<(Root, &str, bool)> = list.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
-    assert_eq!(got, [(Root::Package, "a.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
+    let got: StdVec<(Root, &str, bool)> =
+        list.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
+    assert_eq!(
+        got,
+        [(Root::Package, "a.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]
+    );
     // Its record reads back equal, and says which read today's files change.
     let bytes = with alloc = heap() { must_ok(list.encode(), "encode read list") };
     let view = must_ok(ReadsView::open(bytes.as_slice()), "open read list");
@@ -1564,14 +1744,14 @@ fn a_file_that_changes_during_an_import_is_refused() {
 
 // ------------------------------------------------------------------- the import
 
-type MapFiles(
-    files: StdVec<(Root, &'static str, &'static [u8])>,
-    clock: u64,
-)
+type MapFiles(files: StdVec<(Root, &'static str, &'static [u8])>, clock: u64)
 
 impl Files for MapFiles {
     fn read(mut self, move place: Place<'_>) -> Option<&[u8]> {
-        self.files.iter().find(|(root, path, _)| *root == place.root && *path == place.path.as_str()).map(|(_, _, text)| *text)
+        self.files
+            .iter()
+            .find(|(root, path, _)| *root == place.root && *path == place.path.as_str())
+            .map(|(_, _, text)| *text)
     }
 
     fn now(mut self) -> u64 {
@@ -1606,7 +1786,12 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
             };
             import(move opts, &mut MapFiles { files, clock: 0 }, 1000)
         };
-        let files = || StdVec::from([(Root::Package, "rocksdb/c.h", &b"/* rocksdb */"[..]), (Root::Shelf, "stddef.h", &b"/* stddef */"[..])]);
+        let files = || {
+            StdVec::from([
+                (Root::Package, "rocksdb/c.h", &b"/* rocksdb */"[..]),
+                (Root::Shelf, "stddef.h", &b"/* stddef */"[..]),
+            ])
+        };
         let done = must_ok(run(files()), "the import runs");
         let members = must_ok(done.members(), "typed import");
         assert!(members.fns.iter().any(|f| members.name(f.name) == "rocksdb_open"));
@@ -1616,8 +1801,16 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
         assert_has(rendered.rust.as_str(), "pub unsafe fn rocksdb_open(");
         assert!(rendered.findings.is_empty());
         // The read list: the root header, the miss in `vendor`, the shelf's header.
-        let reads: StdVec<(Root, &str, bool)> = done.reads.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
-        assert_eq!(reads, [(Root::Package, "rocksdb/c.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
+        let reads: StdVec<(Root, &str, bool)> =
+            done.reads.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
+        assert_eq!(
+            reads,
+            [
+                (Root::Package, "rocksdb/c.h", true),
+                (Root::Package, "vendor/stddef.h", false),
+                (Root::Shelf, "stddef.h", true)
+            ]
+        );
         // The same files: the same key and record. Another header text, or the miss filled: another key.
         let again = must_ok(run(files()), "run import");
         assert_eq!(again.key, done.key);
@@ -1644,7 +1837,10 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
         };
         let result = import(move opts, &mut MapFiles { files: files(), clock: 0 }, 1000);
         let error = result.as_ref().err();
-        assert!(matches!(error, Some(ImportError::Front { fault: FrontFault::Path(PlaceError::TooLong), .. })), "{error:?}");
+        assert!(
+            matches!(error, Some(ImportError::Front { fault: FrontFault::Path(PlaceError::TooLong), .. })),
+            "{error:?}"
+        );
     }
     counting.assert_empty();
 }
@@ -1670,9 +1866,10 @@ fn variant(which: usize, second: bool) -> crate::RecordBytes<'static> {
             let int = must_ok(t.int(&mut b), "build int type");
             let n = must_ok(b.name("LEVEL"), "intern LEVEL");
             let o = must_ok(origin(&mut b, 0), "build source origin");
-            must_ok(b.constant(n, MacroValue::Int { bits: if second { 2
-            } else {
-                1 }, ty: int }, o), "add macro constant");
+            must_ok(
+                b.constant(n, MacroValue::Int { bits: if second { 2 } else { 1 }, ty: int }, o),
+                "add macro constant",
+            );
         }
         _ => {
             let ty = if second {
@@ -1690,7 +1887,13 @@ fn variant(which: usize, second: bool) -> crate::RecordBytes<'static> {
 
 fn expected(which: usize) -> Difference<'static> {
     match which {
-        0 => Difference { table: Table::Records, row: 0, decl: Some("point"), part: Some(Part { index: 1, name: Some("y") }), column: Column::Offset },
+        0 => Difference {
+            table: Table::Records,
+            row: 0,
+            decl: Some("point"),
+            part: Some(Part { index: 1, name: Some("y") }),
+            column: Column::Offset,
+        },
         1 => Difference { table: Table::Macros, row: 0, decl: Some("LEVEL"), part: None, column: Column::Value },
         _ => Difference { table: Table::Types, row: 0, decl: None, part: None, column: Column::Extra },
     }
@@ -1699,9 +1902,9 @@ fn expected(which: usize) -> Difference<'static> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 type DifferBroken {
     /// The compare did not find the planted difference where it is.
-    Missed( which: usize, found: Option<(Table, Column)> ) |
+    Missed(which: usize, found: Option<(Table, Column)>) |
     /// The compare found a difference between a record and itself.
-    SelfDiffers( which: usize )
+    SelfDiffers(which: usize)
 }
 
 impl fmt::Display for DifferBroken {
@@ -1712,7 +1915,8 @@ impl fmt::Display for DifferBroken {
 
 impl blaze_sim::Plant<DifferBroken> for DifferPlant {
     const NONE: DifferPlant = DifferPlant::None;
-    const ALL: &'static [DifferPlant] = &[DifferPlant::IgnoresFieldOffsets, DifferPlant::IgnoresTypes, DifferPlant::IgnoresMacroValues];
+    const ALL: &'static [DifferPlant] =
+        &[DifferPlant::IgnoresFieldOffsets, DifferPlant::IgnoresTypes, DifferPlant::IgnoresMacroValues];
 
     fn name(move self) -> &'static str {
         match self {
@@ -1726,9 +1930,21 @@ impl blaze_sim::Plant<DifferBroken> for DifferPlant {
     fn breaks(move self) -> blaze_sim::Expect<DifferBroken> {
         match self {
             DifferPlant::None => blaze_sim::Expect::new("no invariant", |_: &DifferBroken| false),
-            DifferPlant::IgnoresFieldOffsets => blaze_sim::Expect::new("DifferBroken::Missed { which: 0, .. }", |broken: &DifferBroken| matches!(broken, DifferBroken::Missed { which: 0, .. })),
-            DifferPlant::IgnoresTypes => blaze_sim::Expect::new("DifferBroken::Missed { which: 2, .. }", |broken: &DifferBroken| matches!(broken, DifferBroken::Missed { which: 2, .. })),
-            DifferPlant::IgnoresMacroValues => blaze_sim::Expect::new("DifferBroken::Missed { which: 1, .. }", |broken: &DifferBroken| matches!(broken, DifferBroken::Missed { which: 1, .. })),
+            DifferPlant::IgnoresFieldOffsets => {
+                blaze_sim::Expect::new("DifferBroken::Missed { which: 0, .. }", |broken: &DifferBroken| {
+                    matches!(broken, DifferBroken::Missed { which: 0, .. })
+                })
+            }
+            DifferPlant::IgnoresTypes => {
+                blaze_sim::Expect::new("DifferBroken::Missed { which: 2, .. }", |broken: &DifferBroken| {
+                    matches!(broken, DifferBroken::Missed { which: 2, .. })
+                })
+            }
+            DifferPlant::IgnoresMacroValues => {
+                blaze_sim::Expect::new("DifferBroken::Missed { which: 1, .. }", |broken: &DifferBroken| {
+                    matches!(broken, DifferBroken::Missed { which: 1, .. })
+                })
+            }
         }
     }
 }
@@ -1782,20 +1998,29 @@ fn noreturn_preserves_indirect_result_abi_and_rejects_inexact_results() {
     let void = must_ok(types.void(&mut b), "build void type");
     let words = must_ok(b.ty(CType::Array { elem: int, len: Some(8), quals: Quals::NONE }), "add type");
     let data = must_ok(b.name("data"), "intern data");
-    let large = must_ok(
-        record(&mut b, "large", body(32, 4, None, &[field(Some(data), words, 0)], &[])),
-        "build record large",
-    );
+    let large =
+        must_ok(record(&mut b, "large", body(32, 4, None, &[field(Some(data), words, 0)], &[])), "build record large");
     let empty = must_ok(record(&mut b, "empty", body(0, 1, None, &[], &[])), "build record empty");
     let origin = must_ok(origin(&mut b, 0), "build source origin");
     let code = must_ok(b.name("code"), "intern code");
     for (label, result) in [("stop", void), ("stop_large", large), ("stop_empty", empty)] {
         let name = must_ok(b.name(label), "intern name");
         let ty = must_ok(func(&mut b, result, &[int]), "build function type");
-        must_ok(b.function(Function {
-            name, ns: NsId::GLOBAL, symbol: name, ty, param_names: &[Some(code)],
-            attrs: FnAttrs::NORETURN, owner: None, linkage: Linkage::External, body: false, origin,
-        }), "declare function");
+        must_ok(
+            b.function(Function {
+                name,
+                ns: NsId::GLOBAL,
+                symbol: name,
+                ty,
+                param_names: &[Some(code)],
+                attrs: FnAttrs::NORETURN,
+                owner: None,
+                linkage: Linkage::External,
+                body: false,
+                origin,
+            }),
+            "declare function",
+        );
     }
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "fn stop(code: ::core::ffi::c_int) -> !;");
@@ -1809,15 +2034,11 @@ fn inexact_array_elements_prevent_outer_by_value_calls() {
     let mut b = builder();
     let int = must_ok(Types::new(false).int(&mut b), "build int type");
     let x = must_ok(b.name("x"), "intern x");
-    let inner = must_ok(
-        record(&mut b, "inner", body(8, 4, None, &[field(Some(x), int, 16)], &[])),
-        "build record inner",
-    );
+    let inner =
+        must_ok(record(&mut b, "inner", body(8, 4, None, &[field(Some(x), int, 16)], &[])), "build record inner");
     let pair = must_ok(b.ty(CType::Array { elem: inner, len: Some(2), quals: Quals::NONE }), "add type");
-    let outer = must_ok(
-        record(&mut b, "outer", body(16, 4, None, &[field(Some(x), pair, 0)], &[])),
-        "build record outer",
-    );
+    let outer =
+        must_ok(record(&mut b, "outer", body(16, 4, None, &[field(Some(x), pair, 0)], &[])), "build record outer");
     let by_value = must_ok(func(&mut b, outer, &[]), "build function type");
     must_ok(function(&mut b, "get_value", by_value, &[], 0), "declare function get_value");
     let pointer = must_ok(ptr(&mut b, outer), "build pointer type");
@@ -1827,7 +2048,10 @@ fn inexact_array_elements_prevent_outer_by_value_calls() {
     assert_has(&rust, "pub x: [inner; 2]");
     assert_has(&rust, "fn get_ptr() -> *mut outer");
     assert!(!rust.contains("fn get_value("));
-    assert_eq!(named_causes(&b, &findings), [("get_value", Unexpressed::ByValueNotExact), ("inner", Unexpressed::LayoutNotReproduced)]);
+    assert_eq!(
+        named_causes(&b, &findings),
+        [("get_value", Unexpressed::ByValueNotExact), ("inner", Unexpressed::LayoutNotReproduced)]
+    );
 }
 
 #[test]
@@ -1909,7 +2133,10 @@ fn checked_views_reject_invalid_abi_and_scalar_rows() {
         let ty = must_ok(b.ty(CType::Int { kind, size, align: size.min(2), signed, quals: Quals::NONE }), "add type");
         must_ok(variable(&mut b, "bad", ty, Linkage::External, VarInit::Absent), "declare variable bad");
         let bytes = encoded(&b);
-        assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Types, .. })));
+        assert!(matches!(
+            DeclsView::open(bytes.as_slice()),
+            Err(crate::ViewError::Invalid { table: Table::Types, .. })
+        ));
     }
 }
 
@@ -1953,7 +2180,10 @@ fn bitfield_width_must_fit_both_storage_and_declared_type() {
     };
     for (tag, field) in [("named_zero", bits(0, 0)), ("outside", bits(2, u64::MAX)), ("crossing", bits(2, 31))] {
         // The field at bit 31 would fit the record but straddles two units.
-        assert!(matches!(record(&mut b, tag, body(8, 4, None, &[field], &[(0, 4), (4, 4)])), Err(ModelError::Bitfield { .. })));
+        assert!(matches!(
+            record(&mut b, tag, body(8, 4, None, &[field], &[(0, 4), (4, 4)])),
+            Err(ModelError::Bitfield { .. })
+        ));
     }
     must_ok(record(&mut b, "wide", body(4, 4, None, &[bits(9, 0)], &[(0, 4)])), "build record wide");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
@@ -2042,11 +2272,14 @@ fn array_limits_use_the_targets_pointer_width_and_call_rules() {
     must_ok(function(&mut b, "get_buf", f, &[], 0), "declare function get_buf");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub data: [::core::ffi::c_int; 0]");
-    assert_eq!(named_causes(&b, &findings), [
-        ("get_buf", Unexpressed::ByValueNotExact),
-        ("huge", Unexpressed::LayoutNotReproduced),
-        ("invalid", Unexpressed::NotAValue),
-    ]);
+    assert_eq!(
+        named_causes(&b, &findings),
+        [
+            ("get_buf", Unexpressed::ByValueNotExact),
+            ("huge", Unexpressed::LayoutNotReproduced),
+            ("invalid", Unexpressed::NotAValue),
+        ]
+    );
 }
 
 #[test]
@@ -2092,20 +2325,18 @@ fn malformed_macro_values_do_not_generate_invalid_reads_or_floats() {
     let int = must_ok(Types::new(false).int(&mut b), "build int type");
     let ty = must_ok(ptr(&mut b, int), "build pointer type");
     let array = must_ok(b.ty(CType::Array { elem: ty, len: Some(1), quals: Quals::NONE }), "add type");
-    let table = must_ok(
-        variable(&mut b, "entries", array, Linkage::External, VarInit::Absent),
-        "declare variable entries",
-    );
+    let table =
+        must_ok(variable(&mut b, "entries", array, Linkage::External, VarInit::Absent), "declare variable entries");
     let o = must_ok(origin(&mut b, 0), "build source origin");
     let slot = must_ok(b.name("past_end"), "intern past_end");
     must_ok(b.constant(slot, MacroValue::Slot { table, index: 1, ty, deref: false }, o), "add macro constant");
     let float = must_ok(b.name("wrong_type"), "intern wrong_type");
     must_ok(b.constant(float, MacroValue::Float { value: 1.0, ty: int }, o), "add macro constant");
     let (_, findings) = rendered(&b, r#"mod m; header "api.h";"#);
-    assert_eq!(named_causes(&b, &findings), [
-        ("past_end", Unexpressed::MacroNotConstant),
-        ("wrong_type", Unexpressed::MacroNotConstant),
-    ]);
+    assert_eq!(
+        named_causes(&b, &findings),
+        [("past_end", Unexpressed::MacroNotConstant), ("wrong_type", Unexpressed::MacroNotConstant),]
+    );
 }
 
 #[test]
@@ -2115,10 +2346,8 @@ fn a_slot_cast_can_be_the_only_reference_to_an_anonymous_record() {
     let void = must_ok(t.void(&mut b), "build void type");
     let entry = must_ok(ptr(&mut b, void), "build pointer type");
     let entries = must_ok(ptr(&mut b, entry), "build pointer type");
-    let table = must_ok(
-        variable(&mut b, "entries", entries, Linkage::External, VarInit::Absent),
-        "declare variable entries",
-    );
+    let table =
+        must_ok(variable(&mut b, "entries", entries, Linkage::External, VarInit::Absent), "declare variable entries");
     let o = must_ok(origin(&mut b, 0), "build source origin");
     let anon = must_ok(b.declare_record(RecordKind::Struct, None, NsId::GLOBAL, o), "declare record");
     let int = must_ok(t.int(&mut b), "build int type");
@@ -2179,14 +2408,26 @@ fn import_rejects_foreign_scalar_before_record_publication() {
         CType::Float { kind: crate::FloatKind::LongDouble, size: 16, align: 16, quals: Quals::NONE },
         CType::Bool { size: 1, align: 2, quals: Quals::NONE },
     ] {
-        let front = ModelFrontEnd::new(&[], |b| {
-            b.ty(ty)?;
-            Ok(())
-        }, heap());
-        let mut machine = must_ok(crate::Import::new(ImportOpts {
-            front, request: &req, target: TARGET, dialect: CDialect::C17,
-            toolchain: ContentId([0; 32]), now: 0, alloc: heap(),
-        }), "start import");
+        let front = ModelFrontEnd::new(
+            &[],
+            |b| {
+                b.ty(ty)?;
+                Ok(())
+            },
+            heap(),
+        );
+        let mut machine = must_ok(
+            crate::Import::new(ImportOpts {
+                front,
+                request: &req,
+                target: TARGET,
+                dialect: CDialect::C17,
+                toolchain: ContentId([0; 32]),
+                now: 0,
+                alloc: heap(),
+            }),
+            "start import",
+        );
         let result = machine.step(1, crate::ImportEvent::Present { text: b"" });
         assert!(matches!(result, Err(ImportError::Model(ModelError::TargetMismatch { ty: Some(TypeId(0)) }))));
         assert_eq!(machine.state(), crate::ImportState::Failed);
@@ -2210,17 +2451,21 @@ fn malformed_macro_parameters_are_refused_before_slicing_or_shifting() {
     req.macro_fns[0].params_start = 0;
     req.macro_params[0].ty.depth = 9;
     let result = with alloc = heap() { render(bytes.as_slice(), &req, Some(test_unit())) };
-    assert!(matches!(result, Err(RenderError::MacroFn { fault: MacroFnFault::InvalidSpelling { part: 0, cause: Unexpressed::NotAValue }, .. })));
+    assert!(matches!(
+        result,
+        Err(RenderError::MacroFn {
+            fault: MacroFnFault::InvalidSpelling { part: 0, cause: Unexpressed::NotAValue },
+            ..
+        })
+    ));
 }
 
 #[test]
 fn empty_searches_yield_and_reading_requires_an_effect() {
-    use crate::{CFrontEnd, FrontEffect, FrontError, FrontInput, FrontState, Import, ImportEvent, ImportState, SearchList};
-    type Empty<'a>(
-        dirs: SearchList<'a>,
-        name: Option<RelPath<'static>>,
-        replies: usize,
-    )
+    use crate::{
+        CFrontEnd, FrontEffect, FrontError, FrontInput, FrontState, Import, ImportEvent, ImportState, SearchList,
+    };
+    type Empty<'a>(dirs: SearchList<'a>, name: Option<RelPath<'static>>, replies: usize)
     impl<'a> CFrontEnd<'a> for Empty<'_> {
         fn step(mut self, _: u64, move input: FrontInput<'_>) -> Result<(), FrontError> {
             match input {
@@ -2235,7 +2480,9 @@ fn empty_searches_yield_and_reading_requires_an_effect() {
             Some(FrontEffect::Read { name: self.name?, search: self.dirs.as_search() })
         }
 
-        fn next_deadline(self) -> Option<u64> { None }
+        fn next_deadline(self) -> Option<u64> {
+            None
+        }
 
         fn state(self) -> FrontState {
             if self.replies == 2 { FrontState::Done } else { FrontState::Reading }
@@ -2248,16 +2495,19 @@ fn empty_searches_yield_and_reading_requires_an_effect() {
     let req = request(r#"mod m; header "a.h";"#);
     let opts = |name| ImportOpts {
         front: Empty { dirs: SearchList::new(heap()), name, replies: 0 },
-        request: &req, target: TARGET, dialect: CDialect::C11,
-        toolchain: ContentId([0; 32]), now: 0, alloc: heap(),
+        request: &req,
+        target: TARGET,
+        dialect: CDialect::C11,
+        toolchain: ContentId([0; 32]),
+        now: 0,
+        alloc: heap(),
     };
-    assert!(matches!(Import::new(opts(None)), Err(ImportError::Front {
-        fault: FrontFault::OutOfState { state: FrontState::Reading }, ..
-    })));
-    let mut machine = must_ok(
-        Import::new(opts(Some(must_ok(RelPath::new("a.h"), "validate relative path")))),
-        "start import",
-    );
+    assert!(matches!(
+        Import::new(opts(None)),
+        Err(ImportError::Front { fault: FrontFault::OutOfState { state: FrontState::Reading }, .. })
+    ));
+    let mut machine =
+        must_ok(Import::new(opts(Some(must_ok(RelPath::new("a.h"), "validate relative path")))), "start import");
     assert_eq!(machine.state(), ImportState::Waiting);
     must_ok(machine.step(1, ImportEvent::Tick), "advance import");
     assert_eq!(machine.state(), ImportState::Waiting);

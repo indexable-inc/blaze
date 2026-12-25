@@ -18,18 +18,17 @@
 
 use blaze_sys::linux_net_abi::{
     AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_ZCRX_AREA_DMABUF, MLX5_BF_ALIGNMENT,
-    MLX5_BF_MAX_INLINE_BYTES, OP_RECVMSG, OP_RECVMSG_MULTISHOT, OP_SEND_ZC, RdmaDeviceCap,
-    RdmaDeviceKind, SOL_UDP, SockaddrXdp, UDP_GRO, UDP_SEGMENT, XDP_COPY, XDP_RING_NEED_WAKEUP,
-    XDP_UMEM_TX_METADATA_LEN, XDP_UMEM_UNALIGNED_CHUNK_FLAG, XDP_ZEROCOPY, XdpDesc, XdpUmemReg,
-    ZcrxAreaReg, ZcrxIfqReg, ZcrxOffsets,
+    MLX5_BF_MAX_INLINE_BYTES, OP_RECVMSG, OP_RECVMSG_MULTISHOT, OP_SEND_ZC, RdmaDeviceCap, RdmaDeviceKind, SOL_UDP,
+    SockaddrXdp, UDP_GRO, UDP_SEGMENT, XDP_COPY, XDP_RING_NEED_WAKEUP, XDP_UMEM_TX_METADATA_LEN,
+    XDP_UMEM_UNALIGNED_CHUNK_FLAG, XDP_ZEROCOPY, XdpDesc, XdpUmemReg, ZcrxAreaReg, ZcrxIfqReg, ZcrxOffsets,
 };
 use blaze_text::{Put, Show, Writes};
 
-use blaze_int::{Cast, idx};
 use crate::{
-    HwError, MrRegion, NicCaps, NicKind, NumaNode, QpNum, RdmaDoorbellBatch, RdmaOp, RdmaReadArgs,
-    RdmaSendArgs, RdmaSqBatch, RdmaWriteArgs, SignaledMode,
+    HwError, MrRegion, NicCaps, NicKind, NumaNode, QpNum, RdmaDoorbellBatch, RdmaOp, RdmaReadArgs, RdmaSendArgs,
+    RdmaSqBatch, RdmaWriteArgs, SignaledMode,
 };
+use blaze_int::{Cast, idx};
 
 // ============================================================================
 // Constants & Typed Errors
@@ -94,9 +93,9 @@ pub const EPHEMERAL_PORT_SPAN: u16 = 16_384;
 
 /// Canonical 40-byte Microsoft NDIS / Intel / Mellanox hardware Toeplitz RSS hash key.
 pub const DEFAULT_TOEPLITZ_RSS_KEY: [u8; 40] = [
-    0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f,
-    0xb0, 0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4, 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30,
-    0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
+    0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0, 0xd0, 0xca, 0x2b,
+    0xcb, 0xae, 0x7b, 0x30, 0xb4, 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30, 0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac,
+    0x01, 0xfa,
 ];
 
 /// Typed errors returned by `blaze_net::fast` planners, ring state machines, and solvers.
@@ -192,31 +191,19 @@ impl Show for FastNetError {
                 out.str("FrameOutOfRange(0x").hex(*addr).byte(b')');
             }
             Self::PacketExceedsChunk { len, max_payload } => {
-                out.str("PacketExceedsChunk(len=")
-                    .int(*len)
-                    .str(", max=")
-                    .int(*max_payload)
-                    .byte(b')');
+                out.str("PacketExceedsChunk(len=").int(*len).str(", max=").int(*max_payload).byte(b')');
             }
             Self::InvalidGsoSegmentSize { segment_size } => {
                 out.str("InvalidGsoSegmentSize(").int(*segment_size).byte(b')');
             }
             Self::GsoTooManySegments { segments, max_segments } => {
-                out.str("GsoTooManySegments(")
-                    .int(*segments)
-                    .str(" > ")
-                    .int(*max_segments)
-                    .byte(b')');
+                out.str("GsoTooManySegments(").int(*segments).str(" > ").int(*max_segments).byte(b')');
             }
             Self::ZeroLengthPayload => {
                 out.str("ZeroLengthPayload");
             }
             Self::InvalidUringSize { sq_entries, cq_entries } => {
-                out.str("InvalidUringSize(sq=")
-                    .int(*sq_entries)
-                    .str(", cq=")
-                    .int(*cq_entries)
-                    .byte(b')');
+                out.str("InvalidUringSize(sq=").int(*sq_entries).str(", cq=").int(*cq_entries).byte(b')');
             }
             Self::InvalidZcrxConfig => {
                 out.str("InvalidZcrxConfig");
@@ -228,11 +215,7 @@ impl Show for FastNetError {
                 out.str("InvalidRssQueueCount(").int(*num_rx_queues).byte(b')');
             }
             Self::InvalidRssTargetQueue { target_rx_queue, num_rx_queues } => {
-                out.str("InvalidRssTargetQueue(")
-                    .int(*target_rx_queue)
-                    .str(" >= ")
-                    .int(*num_rx_queues)
-                    .byte(b')');
+                out.str("InvalidRssTargetQueue(").int(*target_rx_queue).str(" >= ").int(*num_rx_queues).byte(b')');
             }
             Self::RssSolveExhausted => {
                 out.str("RssSolveExhausted");
@@ -258,18 +241,10 @@ impl Show for FastNetError {
                     .byte(b')');
             }
             Self::InvalidWorkerThread { thread_id, worker_threads } => {
-                out.str("InvalidWorkerThread(tid=")
-                    .int(*thread_id)
-                    .str(" >= ")
-                    .int(*worker_threads)
-                    .byte(b')');
+                out.str("InvalidWorkerThread(tid=").int(*thread_id).str(" >= ").int(*worker_threads).byte(b')');
             }
             Self::InflightWqeLimitExceeded { requested, max_inflight } => {
-                out.str("InflightWqeLimitExceeded(req=")
-                    .int(*requested)
-                    .str(" > ")
-                    .int(*max_inflight)
-                    .byte(b')');
+                out.str("InflightWqeLimitExceeded(req=").int(*requested).str(" > ").int(*max_inflight).byte(b')');
             }
         }
     }
@@ -292,13 +267,7 @@ pub enum FastDatapathTier {
     /// Linux `AF_XDP` zero-copy UMEM ring datapath.
     AfXdpZeroCopy,
     /// Linux `io_uring` zero-copy / GSO / GRO / SQPOLL / Linux 6.15+ ZCRX UDP datapath.
-    IoUringZeroCopy {
-        send_zc: bool,
-        udp_gso: bool,
-        udp_gro: bool,
-        sq_poll: bool,
-        zc_rx: bool,
-    },
+    IoUringZeroCopy { send_zc: bool, udp_gso: bool, udp_gro: bool, sq_poll: bool, zc_rx: bool },
     /// Portable POSIX UDP socket floor (macOS, fallback-free non-Linux host, or restricted container).
     PosixUdp,
 }
@@ -586,10 +555,7 @@ impl FastDatapathCap {
     /// non-RDMA host with kernel `AF_XDP` support into [`FastDatapathTier::AfXdpZeroCopy`] while
     /// preserving any higher RDMA tier (`BareMetalMlx5Dv` / `AwsEfaSrd` / `AzureMlx5Sriov`).
     #[inline]
-    pub const fn with_verified_af_xdp_steering(
-        mut self,
-        proof: HwFlowSteeringProof,
-    ) -> Result<Self, FastNetError> {
+    pub const fn with_verified_af_xdp_steering(mut self, proof: HwFlowSteeringProof) -> Result<Self, FastNetError> {
         if !self.af_xdp {
             return Err(FastNetError::AfXdpFlowSteeringUnavailable { ifindex: proof.ifindex() });
         }
@@ -646,17 +612,9 @@ impl FastDatapathCap {
     /// `NicCaps::plan_datapath` and `RdmaSqBatch::try_new` consume live hardware-probe facts.
     #[inline]
     #[must_use]
-    pub const fn to_nic_caps(
-        &self,
-        link_gbps: u16,
-        mtu: u16,
-        queues: u16,
-        numa_node: NumaNode,
-    ) -> NicCaps {
+    pub const fn to_nic_caps(&self, link_gbps: u16, mtu: u16, queues: u16, numa_node: NumaNode) -> NicCaps {
         let kind = match self.tier {
-            FastDatapathTier::BareMetalMlx5Dv | FastDatapathTier::AzureMlx5Sriov => {
-                NicKind::MellanoxConnectX
-            }
+            FastDatapathTier::BareMetalMlx5Dv | FastDatapathTier::AzureMlx5Sriov => NicKind::MellanoxConnectX,
             FastDatapathTier::AwsEfaSrd => NicKind::AwsEna,
             FastDatapathTier::AfXdpZeroCopy => NicKind::IntelE810,
             FastDatapathTier::IoUringZeroCopy { .. } => NicKind::AwsEna,
@@ -664,9 +622,7 @@ impl FastDatapathCap {
         };
         let rdma_verbs = matches!(
             self.tier,
-            FastDatapathTier::BareMetalMlx5Dv
-                | FastDatapathTier::AwsEfaSrd
-                | FastDatapathTier::AzureMlx5Sriov
+            FastDatapathTier::BareMetalMlx5Dv | FastDatapathTier::AwsEfaSrd | FastDatapathTier::AzureMlx5Sriov
         );
         NicCaps {
             kind,
@@ -734,8 +690,8 @@ pub const fn probe_fast_datapath_simulated(inputs: ProbeInputs) -> FastDatapathC
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn probe_fast_datapath_linux() -> FastDatapathCap {
     use blaze_sys::linux::{
-        Family, SetupFlags, SockFlags, SockKind, SockOpt, UringParams, io_uring_setup, probe, rdma,
-        setsockopt, socket, xdp,
+        Family, SetupFlags, SockFlags, SockKind, SockOpt, UringParams, io_uring_setup, probe, rdma, setsockopt, socket,
+        xdp,
     };
 
     let rdma_device = rdma::probe_rdma_device();
@@ -745,29 +701,19 @@ fn probe_fast_datapath_linux() -> FastDatapathCap {
         match probe::KernelFacts::probe() {
             Ok(facts) => {
                 let ring = facts.ring();
-                (
-                    ring.present(),
-                    ring.send_zc(),
-                    ring.recv_zc(),
-                    ring.recvmsg_multishot(),
-                )
+                (ring.present(), ring.send_zc(), ring.recv_zc(), ring.recvmsg_multishot())
             }
             Err(_) => (false, false, false, false),
         };
 
     let io_uring_sq_poll = if io_uring_present {
-        let mut params = UringParams {
-            flags: SetupFlags::SQ_POLL.bits(),
-            sq_thread_idle: 1,
-            ..UringParams::default()
-        };
+        let mut params = UringParams { flags: SetupFlags::SQ_POLL.bits(), sq_thread_idle: 1, ..UringParams::default() };
         io_uring_setup(4, &mut params).is_ok()
     } else {
         false
     };
 
-    let (udp_gso, udp_gro) = match socket(Family::V4, SockKind::Datagram, SockFlags::CLOSE_ON_EXEC)
-    {
+    let (udp_gso, udp_gro) = match socket(Family::V4, SockKind::Datagram, SockFlags::CLOSE_ON_EXEC) {
         Ok(fd) => {
             let gso = setsockopt(fd.fd(), SockOpt::UdpSegment(1200)).is_ok();
             let gro = setsockopt(fd.fd(), SockOpt::UdpGro(true)).is_ok();
@@ -829,30 +775,15 @@ impl UmemSlabSpec {
             return Err(FastNetError::InvalidUmemChunkSize { chunk_size });
         }
         let Some(overhead) = headroom.checked_add(tx_metadata_len) else {
-            return Err(FastNetError::InvalidUmemHeadroom {
-                headroom,
-                tx_metadata_len,
-                chunk_size,
-            });
+            return Err(FastNetError::InvalidUmemHeadroom { headroom, tx_metadata_len, chunk_size });
         };
         if overhead >= chunk_size {
-            return Err(FastNetError::InvalidUmemHeadroom {
-                headroom,
-                tx_metadata_len,
-                chunk_size,
-            });
+            return Err(FastNetError::InvalidUmemHeadroom { headroom, tx_metadata_len, chunk_size });
         }
         if Cast::<u32, u64>::widen(frame_count).checked_mul(Cast::<u32, u64>::widen(chunk_size)).is_none() {
             return Err(FastNetError::UmemSizeOverflow);
         }
-        Ok(Self {
-            base_addr,
-            frame_count,
-            chunk_size,
-            headroom,
-            tx_metadata_len,
-            unaligned_chunks,
-        })
+        Ok(Self { base_addr, frame_count, chunk_size, headroom, tx_metadata_len, unaligned_chunks })
     }
 
     /// Base virtual address of the UMEM slab.
@@ -960,13 +891,7 @@ impl SpscRingCursor {
         if size < 2 || !size.is_power_of_two() {
             return Err(FastNetError::InvalidRingCapacity { cap: idx(size) });
         }
-        Ok(Self {
-            producer: start,
-            consumer: start,
-            size,
-            mask: size - 1,
-            flags: 0,
-        })
+        Ok(Self { producer: start, consumer: start, size, mask: size - 1, flags: 0 })
     }
 
     /// Number of occupied slots currently in the ring (wrap-safe across `u32::MAX`).
@@ -1287,11 +1212,7 @@ impl<const RING_CAP: usize> AfXdpRingState<RING_CAP> {
 
     /// NIC DMA RX transition: takes one free frame from the Fill ring and publishes an [`XdpDesc`]
     /// into the RX ring. Fails with `RingEmpty` if Fill is empty or `RingFull` if RX is full.
-    pub fn nic_rx_deliver(
-        &mut self,
-        payload_len: u32,
-        options: u32,
-    ) -> Result<XdpDesc, FastNetError> {
+    pub fn nic_rx_deliver(&mut self, payload_len: u32, options: u32) -> Result<XdpDesc, FastNetError> {
         let max_payload = self.umem.max_payload_bytes();
         if payload_len == 0 || payload_len > max_payload {
             return Err(FastNetError::PacketExceedsChunk { len: payload_len, max_payload });
@@ -1392,14 +1313,7 @@ impl ZcrxConfig {
             Some(fd) => (IORING_ZCRX_AREA_DMABUF, fd),
             None => (0, 0),
         };
-        ZcrxAreaReg {
-            addr: self.area_addr,
-            len: self.area_len,
-            rq_area_token: 0,
-            flags,
-            dmabuf_fd,
-            resv2: [0; 2],
-        }
+        ZcrxAreaReg { addr: self.area_addr, len: self.area_len, rq_area_token: 0, flags, dmabuf_fd, resv2: [0; 2] }
     }
 
     /// Builds `struct io_uring_zcrx_ifq_reg` ([`ZcrxIfqReg`]) pointing to `area_ptr` and `region_ptr`.
@@ -1471,15 +1385,10 @@ impl IoUringUdpConfig {
             || self.cq_entries < self.sq_entries
             || !self.cq_entries.is_power_of_two()
         {
-            return Err(FastNetError::InvalidUringSize {
-                sq_entries: self.sq_entries,
-                cq_entries: self.cq_entries,
-            });
+            return Err(FastNetError::InvalidUringSize { sq_entries: self.sq_entries, cq_entries: self.cq_entries });
         }
         if self.udp_gso_segment_bytes > MAX_UDP_GSO_SEGMENT_BYTES {
-            return Err(FastNetError::InvalidGsoSegmentSize {
-                segment_size: self.udp_gso_segment_bytes,
-            });
+            return Err(FastNetError::InvalidGsoSegmentSize { segment_size: self.udp_gso_segment_bytes });
         }
         if let Some(ref zc) = self.zc_rx {
             if let Err(e) = zc.validate() {
@@ -1550,10 +1459,7 @@ impl IoUringUdpConfig {
 
     /// Plans a single `UDP_SEGMENT` GSO send batch for `total_payload_bytes`.
     #[inline]
-    pub const fn plan_gso_batch(
-        &self,
-        total_payload_bytes: usize,
-    ) -> Result<UdpGsoBatch, FastNetError> {
+    pub const fn plan_gso_batch(&self, total_payload_bytes: usize) -> Result<UdpGsoBatch, FastNetError> {
         UdpGsoBatch::plan(total_payload_bytes, self.udp_gso_segment_bytes)
     }
 
@@ -1655,20 +1561,15 @@ impl IoUringPathPolicy {
         zc_rx: bool,
         recvmsg_multishot: bool,
     ) -> Self {
-        let setup_flags =
-            SETUP_CQ_SIZE | SETUP_SUBMIT_ALL | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN;
-        let completion_mode = IoUringCompletionMode::DeferTaskrunNapi {
-            napi_busy_poll_us: IOURING_DEFAULT_NAPI_BUSY_POLL_US,
-        };
+        let setup_flags = SETUP_CQ_SIZE | SETUP_SUBMIT_ALL | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN;
+        let completion_mode =
+            IoUringCompletionMode::DeferTaskrunNapi { napi_busy_poll_us: IOURING_DEFAULT_NAPI_BUSY_POLL_US };
 
         if payload_bytes < IOURING_ZC_CROSSOVER_BYTES {
             // < 1 KiB: plain io_uring + multishot recv + DEFER_TASKRUN + NAPI.
             // Avoids SEND_ZC notification CQE & zcrx buffer overhead, beats SQPOLL.
-            let rx_mode = if recvmsg_multishot {
-                IoUringRxMode::MultishotRecvMsg
-            } else {
-                IoUringRxMode::SingleShotRecvMsg
-            };
+            let rx_mode =
+                if recvmsg_multishot { IoUringRxMode::MultishotRecvMsg } else { IoUringRxMode::SingleShotRecvMsg };
             Self {
                 payload_tier: IoUringPayloadTier::SmallCopyDeferNapi,
                 tx_mode: IoUringTxMode::PlainSendMsg,
@@ -1679,8 +1580,7 @@ impl IoUringPathPolicy {
             }
         } else if payload_bytes < IOURING_ZCRX_SINGLESHOT_MIN_BYTES {
             // 1 KiB .. 13 KiB: SEND_ZC + registered buffers + zcrx multishot.
-            let tx_mode =
-                if send_zc { IoUringTxMode::SendZcRegistered } else { IoUringTxMode::PlainSendMsg };
+            let tx_mode = if send_zc { IoUringTxMode::SendZcRegistered } else { IoUringTxMode::PlainSendMsg };
             let rx_mode = if zc_rx {
                 IoUringRxMode::ZcrxMultishot
             } else if recvmsg_multishot {
@@ -1698,8 +1598,7 @@ impl IoUringPathPolicy {
             }
         } else {
             // >= 13 KiB: SEND_ZC + registered buffers + zcrx single-shot (3.5x fewer cycles/byte).
-            let tx_mode =
-                if send_zc { IoUringTxMode::SendZcRegistered } else { IoUringTxMode::PlainSendMsg };
+            let tx_mode = if send_zc { IoUringTxMode::SendZcRegistered } else { IoUringTxMode::PlainSendMsg };
             let rx_mode = if zc_rx {
                 IoUringRxMode::ZcrxSingleShot
             } else if recvmsg_multishot {
@@ -1806,10 +1705,7 @@ pub struct UdpGsoBatch {
 
 impl UdpGsoBatch {
     /// Plans a `UDP_SEGMENT` GSO batch enforcing Linux's 64-segment limit.
-    pub const fn plan(
-        total_payload_bytes: usize,
-        segment_size: u16,
-    ) -> Result<Self, FastNetError> {
+    pub const fn plan(total_payload_bytes: usize, segment_size: u16) -> Result<Self, FastNetError> {
         if total_payload_bytes == 0 {
             return Err(FastNetError::ZeroLengthPayload);
         }
@@ -1821,10 +1717,7 @@ impl UdpGsoBatch {
         let rem = total_payload_bytes % seg;
         let count = if rem == 0 { full } else { full + 1 };
         if count > MAX_UDP_GSO_SEGMENTS {
-            return Err(FastNetError::GsoTooManySegments {
-                segments: count,
-                max_segments: MAX_UDP_GSO_SEGMENTS,
-            });
+            return Err(FastNetError::GsoTooManySegments { segments: count, max_segments: MAX_UDP_GSO_SEGMENTS });
         }
         let last_segment_bytes = if rem == 0 { segment_size } else { Cast::<usize, u16>::truncate(rem) };
         Ok(Self {
@@ -1867,8 +1760,7 @@ impl<'a> Iterator for UdpGroSliceIter<'a> {
         if self.remaining.is_empty() {
             return None;
         }
-        let step = if self.gro_segment_bytes == 0 || self.gro_segment_bytes >= self.remaining.len()
-        {
+        let step = if self.gro_segment_bytes == 0 || self.gro_segment_bytes >= self.remaining.len() {
             self.remaining.len()
         } else {
             self.gro_segment_bytes
@@ -1962,16 +1854,8 @@ impl Mlx5SmartPolicy {
     /// Canonical SMART + BlueFlame policy for [`FastDatapathTier::BareMetalMlx5Dv`]:
     /// lock-free [`DoorbellAffinity::PerThread`], bounded `max_inflight_wqes`, and
     /// `BLUEFLAME_INLINE_MAX_BYTES = 256`.
-    pub const fn for_bare_metal_mlx5(
-        worker_threads: u16,
-        max_inflight_wqes: u16,
-    ) -> Result<Self, FastNetError> {
-        Self::try_new(
-            DoorbellAffinity::PerThread,
-            worker_threads,
-            max_inflight_wqes,
-            BLUEFLAME_INLINE_MAX_BYTES,
-        )
+    pub const fn for_bare_metal_mlx5(worker_threads: u16, max_inflight_wqes: u16) -> Result<Self, FastNetError> {
+        Self::try_new(DoorbellAffinity::PerThread, worker_threads, max_inflight_wqes, BLUEFLAME_INLINE_MAX_BYTES)
     }
 
     /// Validates and constructs an [`Mlx5SmartPolicy`], loudly refusing shared doorbells above
@@ -1997,33 +1881,23 @@ impl Mlx5SmartPolicy {
                 max_shared_threads: SMART_SHARED_DOORBELL_CLIFF_THREADS,
             });
         }
-        Ok(Self {
-            doorbell_affinity,
-            worker_threads,
-            max_inflight_wqes,
-            blueflame_inline_max_bytes,
-        })
+        Ok(Self { doorbell_affinity, worker_threads, max_inflight_wqes, blueflame_inline_max_bytes })
     }
 
     /// Resolves the UAR / BlueFlame MMIO doorbell slot for `thread_id`.
     ///
     /// Under [`DoorbellAffinity::PerThread`], every thread receives a unique 64-byte aligned
     /// lock-free BlueFlame doorbell slot (`uar_doorbell_id == thread_id`).
-    pub const fn doorbell_for_thread(
-        &self,
-        thread_id: u16,
-    ) -> Result<ThreadDoorbellSlot, FastNetError> {
+    pub const fn doorbell_for_thread(&self, thread_id: u16) -> Result<ThreadDoorbellSlot, FastNetError> {
         if thread_id >= self.worker_threads {
-            return Err(FastNetError::InvalidWorkerThread {
-                thread_id,
-                worker_threads: self.worker_threads,
-            });
+            return Err(FastNetError::InvalidWorkerThread { thread_id, worker_threads: self.worker_threads });
         }
         match self.doorbell_affinity {
             DoorbellAffinity::PerThread => Ok(ThreadDoorbellSlot {
                 thread_id,
                 uar_doorbell_id: thread_id,
-                blueflame_reg_offset: Cast::<u16, u32>::widen(thread_id) * Cast::<usize, u32>::truncate(MLX5_BF_ALIGNMENT),
+                blueflame_reg_offset: Cast::<u16, u32>::widen(thread_id)
+                    * Cast::<usize, u32>::truncate(MLX5_BF_ALIGNMENT),
                 lock_free: true,
             }),
             DoorbellAffinity::SharedBounded => Ok(ThreadDoorbellSlot {
@@ -2050,17 +1924,10 @@ impl Mlx5SmartPolicy {
     }
 
     /// Enforces SMART bounded WQE in-flight depth before staging `add_wqes` new WQEs.
-    pub const fn admit_inflight(
-        &self,
-        current_inflight: u16,
-        add_wqes: u16,
-    ) -> Result<u16, FastNetError> {
+    pub const fn admit_inflight(&self, current_inflight: u16, add_wqes: u16) -> Result<u16, FastNetError> {
         let requested = Cast::<u16, u32>::widen(current_inflight) + Cast::<u16, u32>::widen(add_wqes);
         if requested > Cast::<u16, u32>::widen(self.max_inflight_wqes) {
-            return Err(FastNetError::InflightWqeLimitExceeded {
-                requested,
-                max_inflight: self.max_inflight_wqes,
-            });
+            return Err(FastNetError::InflightWqeLimitExceeded { requested, max_inflight: self.max_inflight_wqes });
         }
         Ok(Cast::<u32, u16>::truncate(requested))
     }
@@ -2122,10 +1989,7 @@ impl RdmaNativeEscape {
     ///
     /// Fails loudly with [`FastNetError::RdmaUnavailable`] when the host lacks a supported RDMA
     /// adapter or accessible `uverbs` device (Rule 3: never silently fall back).
-    pub const fn from_fast_cap(
-        cap: &FastDatapathCap,
-        qp_num: QpNum,
-    ) -> Result<Self, FastNetError> {
+    pub const fn from_fast_cap(cap: &FastDatapathCap, qp_num: QpNum) -> Result<Self, FastNetError> {
         if !cap.uverbs_present {
             return Err(FastNetError::RdmaUnavailable { tier: cap.tier });
         }
@@ -2135,14 +1999,12 @@ impl RdmaNativeEscape {
             cap.inline_max_bytes
         };
         let (kind, transport) = match cap.tier {
-            FastDatapathTier::BareMetalMlx5Dv => (
-                RdmaDeviceKind::MellanoxConnectX,
-                RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes: inline },
-            ),
-            FastDatapathTier::AzureMlx5Sriov => (
-                RdmaDeviceKind::AzureMlx5Sriov,
-                RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes: inline },
-            ),
+            FastDatapathTier::BareMetalMlx5Dv => {
+                (RdmaDeviceKind::MellanoxConnectX, RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes: inline })
+            }
+            FastDatapathTier::AzureMlx5Sriov => {
+                (RdmaDeviceKind::AzureMlx5Sriov, RdmaTransportMode::Mlx5BlueFlame { max_inline_bytes: inline })
+            }
             FastDatapathTier::AwsEfaSrd => (
                 RdmaDeviceKind::AwsEfa,
                 RdmaTransportMode::AwsEfaSrd {
@@ -2150,9 +2012,7 @@ impl RdmaNativeEscape {
                     unordered_srd: true,
                 },
             ),
-            FastDatapathTier::AfXdpZeroCopy
-            | FastDatapathTier::IoUringZeroCopy { .. }
-            | FastDatapathTier::PosixUdp => {
+            FastDatapathTier::AfXdpZeroCopy | FastDatapathTier::IoUringZeroCopy { .. } | FastDatapathTier::PosixUdp => {
                 return Err(FastNetError::RdmaUnavailable { tier: cap.tier });
             }
         };
@@ -2163,10 +2023,7 @@ impl RdmaNativeEscape {
     #[inline]
     #[must_use]
     pub const fn with_one_sided_read_mode(mut self) -> Self {
-        if matches!(
-            self.kind,
-            RdmaDeviceKind::MellanoxConnectX | RdmaDeviceKind::AzureMlx5Sriov
-        ) {
+        if matches!(self.kind, RdmaDeviceKind::MellanoxConnectX | RdmaDeviceKind::AzureMlx5Sriov) {
             self.transport = RdmaTransportMode::Mlx5OneSidedRdmaRead;
         }
         self
@@ -2198,42 +2055,23 @@ impl RdmaNativeEscape {
         worker_threads: u16,
         max_inflight_wqes: u16,
     ) -> Result<Mlx5SmartPolicy, FastNetError> {
-        if !matches!(
-            self.kind,
-            RdmaDeviceKind::MellanoxConnectX | RdmaDeviceKind::AzureMlx5Sriov
-        ) {
+        if !matches!(self.kind, RdmaDeviceKind::MellanoxConnectX | RdmaDeviceKind::AzureMlx5Sriov) {
             return Err(FastNetError::RdmaUnavailable { tier: FastDatapathTier::AwsEfaSrd });
         }
         let inline = self.inline_max_bytes();
-        let clamped = if inline > BLUEFLAME_INLINE_MAX_BYTES {
-            BLUEFLAME_INLINE_MAX_BYTES
-        } else {
-            inline
-        };
-        Mlx5SmartPolicy::try_new(
-            DoorbellAffinity::PerThread,
-            worker_threads,
-            max_inflight_wqes,
-            clamped,
-        )
+        let clamped = if inline > BLUEFLAME_INLINE_MAX_BYTES { BLUEFLAME_INLINE_MAX_BYTES } else { inline };
+        Mlx5SmartPolicy::try_new(DoorbellAffinity::PerThread, worker_threads, max_inflight_wqes, clamped)
     }
 
     /// Classifies a send payload into BlueFlame all-MMIO inline (`<= 256` B) vs registered DMA
     /// (`> 256` B) according to this escape hatch's hardware inline threshold.
     #[inline]
-    pub const fn classify_send_transport(
-        &self,
-        payload_bytes: u32,
-    ) -> Result<Mlx5WqeTransport, FastNetError> {
+    pub const fn classify_send_transport(&self, payload_bytes: u32) -> Result<Mlx5WqeTransport, FastNetError> {
         if payload_bytes == 0 {
             return Err(FastNetError::ZeroLengthPayload);
         }
         let max_inline = self.inline_max_bytes();
-        let cap = if max_inline > BLUEFLAME_INLINE_MAX_BYTES {
-            BLUEFLAME_INLINE_MAX_BYTES
-        } else {
-            max_inline
-        };
+        let cap = if max_inline > BLUEFLAME_INLINE_MAX_BYTES { BLUEFLAME_INLINE_MAX_BYTES } else { max_inline };
         if payload_bytes <= Cast::<u16, u32>::widen(cap) {
             Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: Cast::<u32, u16>::truncate(payload_bytes) })
         } else {
@@ -2350,8 +2188,8 @@ pub const fn toeplitz_rss_hash_v4(
     let sp = src_port.to_be_bytes();
     let dp = dst_port.to_be_bytes();
     let tuple: [u8; 12] = [
-        src_ip[0], src_ip[1], src_ip[2], src_ip[3], dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
-        sp[0], sp[1], dp[0], dp[1],
+        src_ip[0], src_ip[1], src_ip[2], src_ip[3], dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], sp[0], sp[1], dp[0],
+        dp[1],
     ];
 
     let mut result: u32 = 0;
@@ -2384,10 +2222,8 @@ pub const fn ecmp_src_port(base_port: u16, stripe_idx: u16, num_stripes: u16) ->
     let stripes = if num_stripes == 0 { 1 } else { num_stripes };
     let lane = stripe_idx % stripes;
     // Coprime stride (257) spreads adjacent stripes widely across switch ECMP XOR/CRC hashes.
-    let offset = base_port
-        .wrapping_sub(EPHEMERAL_PORT_MIN)
-        .wrapping_add(lane.wrapping_mul(257))
-        & (EPHEMERAL_PORT_SPAN - 1);
+    let offset =
+        base_port.wrapping_sub(EPHEMERAL_PORT_MIN).wrapping_add(lane.wrapping_mul(257)) & (EPHEMERAL_PORT_SPAN - 1);
     EPHEMERAL_PORT_MIN + offset
 }
 
@@ -2418,10 +2254,8 @@ pub const fn solve_rss_src_port_for_queue(
     // 1. Precompute base hash (with src_port == 0) AND the 16 GF(2) Toeplitz column vectors for
     //    the 16 bits of src_port (bytes 8 and 9 of the 12-byte 4-tuple).
     let dp = dst_port.to_be_bytes();
-    let tuple: [u8; 12] = [
-        src_ip[0], src_ip[1], src_ip[2], src_ip[3], dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], 0,
-        0, dp[0], dp[1],
-    ];
+    let tuple: [u8; 12] =
+        [src_ip[0], src_ip[1], src_ip[2], src_ip[3], dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], 0, 0, dp[0], dp[1]];
 
     let mut base_hash: u32 = 0;
     let mut port_cols: [u32; 16] = [0; 16];
@@ -2493,15 +2327,7 @@ pub const fn steer_actor_shard_port(
         return Err(FastNetError::InvalidRssQueueCount { num_rx_queues });
     }
     let target_rx_queue = Cast::<u32, u16>::truncate(actor_shard % Cast::<u16, u32>::widen(num_rx_queues));
-    match solve_rss_src_port_for_queue(
-        src_ip,
-        dst_ip,
-        dst_port,
-        target_rx_queue,
-        num_rx_queues,
-        ecmp_stripe,
-        key,
-    ) {
+    match solve_rss_src_port_for_queue(src_ip, dst_ip, dst_port, target_rx_queue, num_rx_queues, ecmp_stripe, key) {
         Ok(port) => Ok((port, target_rx_queue)),
         Err(e) => Err(e),
     }

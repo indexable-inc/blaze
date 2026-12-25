@@ -25,22 +25,12 @@ pub trait Host {
     fn ensure(mut self, effect: Effect<'_>) -> Result<(), Self::Error>;
 }
 
-pub type Backend<H>(
-    pub os: Os,
-    pub host: H,
-)
+pub type Backend<H>(pub os: Os, pub host: H)
 
 #[derive(Debug, PartialEq, Eq)]
-pub type OutputError<E> {
-    TooLong |
-    InvalidAction |
-    Host(E)
-}
+pub type OutputError<E> { TooLong | InvalidAction | Host(E) }
 
-type Text(
-    bytes: [u8; 4096],
-    len: usize,
-)
+type Text(bytes: [u8; 4096], len: usize)
 
 impl core::fmt::Write for Text {
     fn write_str(mut self, s: &str) -> core::fmt::Result {
@@ -53,7 +43,9 @@ impl core::fmt::Write for Text {
 }
 
 impl Text {
-    fn new() -> Self { Self { bytes: [0; 4096], len: 0 } }
+    fn new() -> Self {
+        Self { bytes: [0; 4096], len: 0 }
+    }
 
     fn render<E>(mut self, move args: core::fmt::Arguments<'_>) -> Result<&str, OutputError<E>> {
         self.len = 0;
@@ -78,17 +70,21 @@ impl<H: Host> Backend<H> {
         match item {
             Item::Program { path, bytes } => self.file(path, bytes, true, present),
             Item::File { path, bytes } => self.file(path, bytes, false, present),
-            Item::Link { path, target } => self.emit(Effect::File {
-                path, kind: blaze_tar::Make::Symlink { target }, bytes: &[], present,
-            }),
+            Item::Link { path, target } => {
+                self.emit(Effect::File { path, kind: blaze_tar::Make::Symlink { target }, bytes: &[], present })
+            }
             Item::User { name, uid } => {
-                if self.os == Os::Mac { return Ok(()); }
+                if self.os == Os::Mac {
+                    return Ok(());
+                }
                 let p = path.render(format_args!("etc/sysusers.d/blaze-{name}.conf"))?;
                 let text = body.render(format_args!("u {name} {uid} - / -\n"))?;
                 self.file(p, text.as_bytes(), false, present)
             }
             Item::Setting { domain, key, value } => {
-                if self.os == Os::Mac { return Ok(()); }
+                if self.os == Os::Mac {
+                    return Ok(());
+                }
                 let p = path.render(format_args!("etc/sysctl.d/90-blaze-{domain}.{key}.conf"))?;
                 let text = body.render(format_args!("{domain}.{key} = {value}\n"))?;
                 self.file(p, text.as_bytes(), false, present)
@@ -105,7 +101,8 @@ impl<H: Host> Backend<H> {
                     let p = path.render(format_args!("etc/systemd/system/{name}.service"))?;
                     let text = body.render(format_args!("[Service]\nUser={user}\nExecStart=/{program}\n"))?;
                     self.file(p, text.as_bytes(), false, present)?;
-                    let drop_in = path.render(format_args!("etc/systemd/system/multi-user.target.d/blaze-{name}.conf"))?;
+                    let drop_in =
+                        path.render(format_args!("etc/systemd/system/multi-user.target.d/blaze-{name}.conf"))?;
                     let wants = body.render(format_args!("[Unit]\nWants={name}.service\n"))?;
                     self.file(drop_in, wants.as_bytes(), false, present)
                 }
@@ -121,13 +118,15 @@ impl<'a, H: Host> Apply<'a> for Backend<H> {
         let mut unit = Text::new();
         match action {
             Action::Stop(item) | Action::Start(item) => {
-                let Item::Service { name, .. } = item else { return Err(OutputError::InvalidAction); };
+                let Item::Service { name, .. } = item else {
+                    return Err(OutputError::InvalidAction);
+                };
                 let running = matches!(action, Action::Start(_));
                 match self.os {
                     Os::Mac => self.emit(Effect::Launchd { label: name, running }),
-                    Os::Linux => self.emit(Effect::Systemd {
-                        unit: unit.render(format_args!("{name}.service"))?, running,
-                    }),
+                    Os::Linux => {
+                        self.emit(Effect::Systemd { unit: unit.render(format_args!("{name}.service"))?, running })
+                    }
                 }
             }
             Action::Put(item) | Action::Remove(item) => {
@@ -142,38 +141,34 @@ impl<'a, H: Host> Apply<'a> for Backend<H> {
                             Os::Linux => self.emit(Effect::Sysctl { domain, key, value }),
                         }
                     }
-                    Item::Program { .. } | Item::File { .. } | Item::Link { .. }
-                    | Item::Service { .. } => Ok(()),
+                    Item::Program { .. } | Item::File { .. } | Item::Link { .. } | Item::Service { .. } => Ok(()),
                 }
             }
         }
     }
 }
 
-type Archive<B: core::alloc::Allocator>(
-    writer: blaze_tar::Writer,
-    bytes: blaze_own::Vec<u8, B>,
-)
+type Archive<B: core::alloc::Allocator>(writer: blaze_tar::Writer, bytes: blaze_own::Vec<u8, B>)
 
 impl<B: core::alloc::Allocator + Clone> Host for Archive<B> {
     type Error = Option<blaze_tar::WriteError>;
 
     fn ensure(mut self, effect: Effect<'_>) -> Result<(), Self::Error> {
-        let Effect::File { path, kind, bytes, present: true } = effect else { return Err(None); };
+        let Effect::File { path, kind, bytes, present: true } = effect else {
+            return Err(None);
+        };
         self.writer.entry(path, kind, bytes, &mut self.bytes).map_err(Some)
     }
 }
 
 #[derive(Debug)]
-pub type ImageError<'a> {
-    Invalid(crate::Error<'a>) |
-    Output(OutputError<Option<blaze_tar::WriteError>>)
-}
+pub type ImageError<'a> { Invalid(crate::Error<'a>) | Output(OutputError<Option<blaze_tar::WriteError>>) }
 
 /// Deterministic Linux container rootfs tar. Supply the base userspace and
 /// systemd as program/file inputs, or unpack over a systemd base.
 pub fn image<'a, const N: usize, B: core::alloc::Allocator + Clone>(
-    machine: &Machine<'a, N>, move alloc: B,
+    machine: &Machine<'a, N>,
+    move alloc: B,
 ) -> Result<blaze_own::Vec<u8, B>, ImageError<'a>> {
     machine.validate().map_err(ImageError::Invalid)?;
     let host = Archive { writer: blaze_tar::Writer::new(), bytes: blaze_own::Vec::new_in(move alloc) };
@@ -181,7 +176,6 @@ pub fn image<'a, const N: usize, B: core::alloc::Allocator + Clone>(
     for d in machine.entries() {
         backend.files(d.item, true).map_err(ImageError::Output)?;
     }
-    backend.host.writer.finish(&mut backend.host.bytes)
-        .map_err(|e| ImageError::Output(OutputError::Host(Some(e))))?;
+    backend.host.writer.finish(&mut backend.host.bytes).map_err(|e| ImageError::Output(OutputError::Host(Some(e))))?;
     Ok(move backend.host.bytes)
 }

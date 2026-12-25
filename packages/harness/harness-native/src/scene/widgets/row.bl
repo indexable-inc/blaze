@@ -65,14 +65,14 @@ fn apply_hang(e: EntityView<'_>, props: &PropValues) {
         let g = e.child(&format!("g{i}"));
         ensure_is_a(g, ui_row);
         g.set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Stretch, justify: Justify::Center, wrap: false })
-            .set(Size {
-                w: Sizing::fixed(if depth > i { indent_step } else { 0.0 }),
-                h: Sizing::GROW,
-            });
+            .set(Size { w: Sizing::fixed(if depth > i { indent_step } else { 0.0 }), h: Sizing::GROW });
         let line = g.child("line");
         ensure_is_a(line, ui_node);
-        line.set(Size { w: Sizing::fixed(tree_guide_w), h: Sizing::GROW })
-            .set(if depth > i { tone_guide } else { tone_clear });
+        line.set(Size { w: Sizing::fixed(tree_guide_w), h: Sizing::GROW }).set(if depth > i {
+            tone_guide
+        } else {
+            tone_clear
+        });
     }
 
     let disclose = e.child("disclose");

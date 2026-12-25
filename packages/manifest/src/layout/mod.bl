@@ -379,7 +379,9 @@ pub enum LayoutError<'a> {
 
 impl fmt::Display for LayoutError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let at = |f: &mut fmt::Formatter<'_>, span: &Span| write!(f, "manifest {} bytes {}..{}: ", span.manifest.0, span.start, span.end);
+        let at = |f: &mut fmt::Formatter<'_>, span: &Span| {
+            write!(f, "manifest {} bytes {}..{}: ", span.manifest.0, span.start, span.end)
+        };
         match self {
             LayoutError::Toml { manifest, error } => write!(f, "{}: {error}", manifest.as_str()),
             LayoutError::Expected { at: span, key, kind } => {
@@ -391,7 +393,9 @@ impl fmt::Display for LayoutError<'_> {
                 at(f, span)?;
                 f.write_str("`[package]` has no `name`")
             }
-            LayoutError::NotAPackage { manifest } => write!(f, "{}: a member's manifest has no `[package]`", manifest.as_str()),
+            LayoutError::NotAPackage { manifest } => {
+                write!(f, "{}: a member's manifest has no `[package]`", manifest.as_str())
+            }
             LayoutError::NotARoot { at: span } => {
                 at(f, span)?;
                 f.write_str("`package.workspace` names a manifest with no `[workspace]`")
@@ -424,7 +428,10 @@ impl fmt::Display for LayoutError<'_> {
             }
             LayoutError::NotInherited { at: span, key } => {
                 at(f, span)?;
-                write!(f, "`{key}` is inherited with `workspace = true`, and the root's `[workspace]` does not offer it")
+                write!(
+                    f,
+                    "`{key}` is inherited with `workspace = true`, and the root's `[workspace]` does not offer it"
+                )
             }
             LayoutError::OutsideAnchor { at: span } => {
                 at(f, span)?;
@@ -704,12 +711,20 @@ fn invalid_version<'a>(at: Span, key: &'static str, error: blaze_semver::Error) 
 impl<'l, 'a> LocalPackage<'l, 'a> {
     fn validate(&self, dep: &RawDep<'a>) -> Result<(), LayoutError<'a>> {
         if self.name != dep.package.as_ref().unwrap_or(&dep.key).as_str() {
-            return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package at the dependency path" });
+            return Err(LayoutError::Expected {
+                at: dep.span,
+                key: "package",
+                kind: "the package at the dependency path",
+            });
         }
         if let Some(req) = &dep.requirement {
             let default = blaze_semver::Version::<Alloc<'a>>::new(0, 0, 0);
             if !req.matches(self.version.map_or(&default, |(_, version)| version)) {
-                return Err(LayoutError::Expected { at: dep.span, key: "version", kind: "satisfied by the package at the dependency path" });
+                return Err(LayoutError::Expected {
+                    at: dep.span,
+                    key: "version",
+                    kind: "satisfied by the package at the dependency path",
+                });
             }
         }
         Ok(())
@@ -717,7 +732,11 @@ impl<'l, 'a> LocalPackage<'l, 'a> {
 }
 
 impl<'l, 'a> Found<'l, 'a> {
-    fn local(&self, member: Option<usize>, ws: Option<&'l RawWorkspace<'a>>) -> Result<LocalPackage<'l, 'a>, LayoutError<'a>> {
+    fn local(
+        &self,
+        member: Option<usize>,
+        ws: Option<&'l RawWorkspace<'a>>,
+    ) -> Result<LocalPackage<'l, 'a>, LayoutError<'a>> {
         let version = match &self.package.version {
             RawVersion::Absent => None,
             RawVersion::Written(version) => Some(version),
@@ -968,12 +987,20 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                             return Err(LayoutError::NotAPackage { manifest });
                         };
                         if id != root_id && raw.workspace.is_some() {
-                            return Err(LayoutError::Expected { at: package.span, key: "workspace", kind: "absent in a non-root member" });
+                            return Err(LayoutError::Expected {
+                                at: package.span,
+                                key: "workspace",
+                                kind: "absent in a non-root member",
+                            });
                         }
                         if let Some((rel, at)) = &package.workspace {
                             let declared = join(&dir, rel, alloc).ok_or(LayoutError::OutsideAnchor { at: *at })?;
                             if declared != root_dir {
-                                return Err(LayoutError::Expected { at: *at, key: "package.workspace", kind: "the root of the containing workspace" });
+                                return Err(LayoutError::Expected {
+                                    at: *at,
+                                    key: "package.workspace",
+                                    kind: "the root of the containing workspace",
+                                });
                             }
                         }
                         for dep in package.dependencies.iter().rev() {
@@ -1020,7 +1047,8 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             for (source_key, patch) in root_raw.patches.iter() {
                 if let Some(path) = &patch.path {
                     if let Some(joined) = join(&root_dir, path, alloc) {
-                        let entry = patch_sources.entry(joined.clone_in(alloc))
+                        let entry = patch_sources
+                            .entry(joined.clone_in(alloc))
                             .or_insert_with(|| LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch)));
                         entry.push(&scratch, (source_key, patch));
                         visit.push(&scratch, (joined, true));
@@ -1110,7 +1138,9 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         }
         for pkg in out.iter_mut().chain(path_packages.iter_mut()) {
             if let Some(sources) = patch_sources.get(pkg.dir.as_str()) {
-                let local = locals.get(pkg.dir.as_str()).ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&pkg.dir) })?;
+                let local = locals
+                    .get(pkg.dir.as_str())
+                    .ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&pkg.dir) })?;
                 for &(src, patch) in sources.iter() {
                     // Aliases from one source are adjacent. Validate every declaration before deduplicating.
                     local.validate(patch)?;
@@ -1122,20 +1152,32 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         }
         path_packages.sort_unstable_by(|a, b| a.dir.as_str().cmp(b.dir.as_str()));
         outside_patches.sort_unstable_by(|a, b| {
-            (a.source.as_str(), a.package.as_str(), a.path.as_str())
-                .cmp(&(b.source.as_str(), b.package.as_str(), b.path.as_str()))
+            (a.source.as_str(), a.package.as_str(), a.path.as_str()).cmp(&(
+                b.source.as_str(),
+                b.package.as_str(),
+                b.path.as_str(),
+            ))
         });
         let mut manifests = Vec::with_capacity_in(self.layout.manifests.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for (path, _) in self.layout.manifests.iter() {
             manifests.push(path.clone_in(alloc));
         }
         let root_package = root_raw.package.as_ref();
-        let resolver = match (root_ws.and_then(|ws| ws.resolver.as_ref()), root_package.and_then(|p| p.resolver.as_ref())) {
-            (Some(written), _) | (None, Some(written)) => Some((written.0.clone_in(alloc), written.1)),
-            (None, None) => None,
-        };
+        let resolver =
+            match (root_ws.and_then(|ws| ws.resolver.as_ref()), root_package.and_then(|p| p.resolver.as_ref())) {
+                (Some(written), _) | (None, Some(written)) => Some((written.0.clone_in(alloc), written.1)),
+                (None, None) => None,
+            };
         let root_edition = out.iter().find(|member| member.manifest == root_id).map(|member| member.edition);
-        Ok(Some(Units { manifests, root: root_id, members: out, path_packages, outside_patches, resolver, root_edition }))
+        Ok(Some(Units {
+            manifests,
+            root: root_id,
+            members: out,
+            path_packages,
+            outside_patches,
+            resolver,
+            root_edition,
+        }))
     }
 
     /// The root: its directory, manifest and `[workspace]` (`None` for a start in no
@@ -1192,7 +1234,13 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 
     /// The directories `glob` (relative to `root`) names, pushed onto `out`; `false` while a
     /// listing is still to come.
-    fn expand(&mut self, root: &str, glob: &str, span: Span, out: &mut BrandedVec<'id, Text<'a>>) -> Result<bool, LayoutError<'a>> {
+    fn expand(
+        &mut self,
+        root: &str,
+        glob: &str,
+        span: Span,
+        out: &mut BrandedVec<'id, Text<'a>>,
+    ) -> Result<bool, LayoutError<'a>> {
         let alloc = self.alloc();
         let scratch = self.scratch;
         // Validate the whole path even when an earlier wildcard has no matches.
@@ -1301,7 +1349,9 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         let forbids_scripts = edition.forbids_scripts_and_proc_macros();
         if forbids_scripts {
             let explicit = match &package.build {
-                RawBuild::Path(path, span) => Some((join(&found.dir, path, alloc).unwrap_or_else(|| path.clone_in(alloc)), *span)),
+                RawBuild::Path(path, span) => {
+                    Some((join(&found.dir, path, alloc).unwrap_or_else(|| path.clone_in(alloc)), *span))
+                }
                 RawBuild::Auto(Some(span)) => Some((file(&found.dir, "build.rs", alloc), *span)),
                 RawBuild::Auto(None) | RawBuild::None => None,
             };
@@ -1332,7 +1382,9 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             }),
             RawBuild::Auto(_) => match self.list(&found.dir) {
                 None => return Ok(None),
-                Some(entries) => match entries.is_some_and(|entries| entries.iter().any(|(n, d)| n.as_str() == "build.rs" && !*d)) {
+                Some(entries) => match entries
+                    .is_some_and(|entries| entries.iter().any(|(n, d)| n.as_str() == "build.rs" && !*d))
+                {
                     true => Some(Target {
                         name: String::from_str_in("build-script-build", alloc),
                         root: file(&found.dir, "build.rs", alloc),
@@ -1348,10 +1400,16 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         };
         if forbids_scripts {
             if let Some(build) = build {
-                return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
+                return Err(LayoutError::BlazeEditionBuildScript {
+                    package: package.name.clone_in(alloc),
+                    root: build.root,
+                    at: build.span,
+                });
             }
         }
-        let local = locals.get(found.dir.as_str()).ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&found.dir) })?;
+        let local = locals
+            .get(found.dir.as_str())
+            .ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&found.dir) })?;
         let version = local.version.map(|(text, _)| text.clone_in(alloc));
         // The metadata, as cargo's normalization makes it (meta.bl).
         let mut values: [Text<'a>; 8] = core::array::from_fn(|_| String::new_in(alloc));
@@ -1365,7 +1423,11 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                     Some(value) if (at == meta::README || at == meta::LICENSE_FILE) && !value.is_empty() => {
                         let from_anchor = self.rooted(root_dir, value, *span)?;
                         if within(&found.dir, &from_anchor) {
-                            return Err(LayoutError::Expected { at: *span, key, kind: "a file, not a package directory or its ancestor" });
+                            return Err(LayoutError::Expected {
+                                at: *span,
+                                key,
+                                kind: "a file, not a package directory or its ancestor",
+                            });
                         }
                         meta::relative_to(&from_anchor, &found.dir, alloc)
                     }
@@ -1389,7 +1451,8 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             };
         }
         let meta = PackageMeta::new(values);
-        let mut dependencies = Vec::with_capacity_in(package.dependencies.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
+        let mut dependencies =
+            Vec::with_capacity_in(package.dependencies.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for dep in package.dependencies.iter() {
             if role == MemberRole::PathPackage && dep.kind == DepKind::Dev {
                 continue;
@@ -1446,7 +1509,11 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             for feature in package.features.iter() {
                 for edge in feature.enables.iter() {
                     if !edge.starts_with("dep:") && !edge.contains('/') && available.get(edge.as_str()) != Some(&true) {
-                        return Err(LayoutError::Expected { at: feature.span, key: "features", kind: "a declared or implicit feature" });
+                        return Err(LayoutError::Expected {
+                            at: feature.span,
+                            key: "features",
+                            kind: "a declared or implicit feature",
+                        });
                     }
                 }
             }
@@ -1474,18 +1541,13 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 
     /// Whether any declared or auto-discovered target of `found` uses a `.bl` source file;
     /// `None` while any required directory listing is still pending.
-    fn has_bl_target(
-        &mut self,
-        found: &Found<'l, 'a>,
-        role: MemberRole,
-    ) -> Result<Option<bool>, LayoutError<'a>> {
+    fn has_bl_target(&mut self, found: &Found<'l, 'a>, role: MemberRole) -> Result<Option<bool>, LayoutError<'a>> {
         let alloc = self.alloc();
         let package = found.package;
         let check_extras = role == MemberRole::Workspace && self.layout.test_targets;
         if package.lib.as_ref().and_then(|t| t.path.as_ref()).is_some_and(|p| edition::is_bl_file(p))
             || package.bins.iter().any(|t| t.path.as_ref().is_some_and(|p| edition::is_bl_file(p)))
-            || (check_extras
-                && package.extras.iter().any(|t| t.path.as_ref().is_some_and(|p| edition::is_bl_file(p))))
+            || (check_extras && package.extras.iter().any(|t| t.path.as_ref().is_some_and(|p| edition::is_bl_file(p))))
         {
             return Ok(Some(true));
         }
@@ -1507,11 +1569,11 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         match self.list(&src) {
             None => pending = true,
             Some(Some(entries)) => {
-                if entries
-                    .iter()
-                    .any(|(n, is_dir)| !*is_dir && (n.as_str() == "lib.bl" && infer_lib
-                        || n.as_str() == "main.bl" && infer_bin(package.name.as_str())))
-                {
+                if entries.iter().any(|(n, is_dir)| {
+                    !*is_dir
+                        && (n.as_str() == "lib.bl" && infer_lib
+                            || n.as_str() == "main.bl" && infer_bin(package.name.as_str()))
+                }) {
                     return Ok(Some(true));
                 }
                 if entries.iter().any(|(n, is_dir)| *is_dir && n.as_str() == "bin") {
@@ -1595,14 +1657,19 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         let has = |entries: Option<&[(Text<'a>, bool)]>, name: &str, want_dir: bool| {
             entries.is_some_and(|entries| entries.iter().any(|(n, d)| n.as_str() == name && *d == want_dir))
         };
-        let autobins = package.autobins.unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && !package.bins.is_empty()));
+        let autobins =
+            package.autobins.unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && !package.bins.is_empty()));
         // The binaries found by their files: `src/main.{bl,rs}`, `src/bin/<name>.{bl,rs}`,
         // `src/bin/<name>/main.{bl,rs}`, each (name, root). Multiple candidates for
         // the same target are recorded in `ambiguous` and reported as an explicit error.
         let mut index = TargetIndex::new(self.scratch);
         match (has(src_entries, "main.bl", false), has(src_entries, "main.rs", false)) {
             (true, true) => {
-                index.collision(package.name.clone_in(alloc), file(&src, "main.bl", alloc), file(&src, "main.rs", alloc));
+                index.collision(
+                    package.name.clone_in(alloc),
+                    file(&src, "main.bl", alloc),
+                    file(&src, "main.rs", alloc),
+                );
             }
             (true, false) => {
                 index.record(package.name.clone_in(alloc), file(&src, "main.bl", alloc));
@@ -1635,7 +1702,11 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                             Some(sub_entries) => {
                                 match (has(sub_entries, "main.bl", false), has(sub_entries, "main.rs", false)) {
                                     (true, true) => {
-                                        index.collision(name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc));
+                                        index.collision(
+                                            name.clone_in(alloc),
+                                            file(&sub, "main.bl", alloc),
+                                            file(&sub, "main.rs", alloc),
+                                        );
                                     }
                                     (true, false) => {
                                         index.record(name.clone_in(alloc), file(&sub, "main.bl", alloc));
@@ -1758,12 +1829,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         Ok(Some((lib, bins)))
     }
 
-    fn bin(
-        &self,
-        bin: &RawTarget<'a>,
-        dir: &str,
-        index: &TargetIndex<'a, 'id>,
-    ) -> Result<Target<'a>, LayoutError<'a>> {
+    fn bin(&self, bin: &RawTarget<'a>, dir: &str, index: &TargetIndex<'a, 'id>) -> Result<Target<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         let Some(name) = &bin.name else { return Err(LayoutError::NoTargetFile { at: bin.span }) };
         let root = match &bin.path {
@@ -1798,7 +1864,9 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             return Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" });
         }
         match join(dir, path, self.alloc()) {
-            Some(root) if within(dir, &root) => Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" }),
+            Some(root) if within(dir, &root) => {
+                Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" })
+            }
             Some(root) => Ok(root),
             None => Err(LayoutError::OutsideAnchor { at: span }),
         }
@@ -1825,27 +1893,31 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         };
         if edition.syntax >= edition::Edition::Edition2024 {
             if let Some(at) = dep.underscored_defaults.or(from.underscored_defaults) {
-                return Err(LayoutError::Expected { at, key: "default_features", kind: "spelled `default-features` from edition 2024 on" });
+                return Err(LayoutError::Expected {
+                    at,
+                    key: "default_features",
+                    kind: "spelled `default-features` from edition 2024 on",
+                });
             }
         }
         let package = from.package.as_ref().unwrap_or(&dep.key);
         let source = match (&from.path, &from.git) {
-            (Some(path), _) => {
-                match join(base, path, alloc) {
-                    Some(joined) => match locals.get(joined.as_str()) {
-                        Some(local) => {
-                            local.validate(from)?;
-                            match local.member {
-                                Some(index) => Source::Member(index),
-                                None => Source::Path(joined),
-                            }
+            (Some(path), _) => match join(base, path, alloc) {
+                Some(joined) => match locals.get(joined.as_str()) {
+                    Some(local) => {
+                        local.validate(from)?;
+                        match local.member {
+                            Some(index) => Source::Member(index),
+                            None => Source::Path(joined),
                         }
-                        None => Source::Path(joined),
-                    },
-                    None => Source::Outside(path.clone_in(alloc)),
-                }
+                    }
+                    None => Source::Path(joined),
+                },
+                None => Source::Outside(path.clone_in(alloc)),
+            },
+            (None, Some((url, reference))) => {
+                Source::Git { url: url.clone_in(alloc), reference: reference.clone_in(alloc) }
             }
-            (None, Some((url, reference))) => Source::Git { url: url.clone_in(alloc), reference: reference.clone_in(alloc) },
             (None, None) => Source::Registry {
                 req: from.version.as_ref().map(|s| s.clone_in(alloc)),
                 registry: from.registry.as_ref().map(|s| s.clone_in(alloc)),
@@ -1864,7 +1936,11 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             }
         }
         if dep.workspace && dep.package.as_ref().is_some_and(|name| name != package) {
-            return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package named by the workspace dependency" });
+            return Err(LayoutError::Expected {
+                at: dep.span,
+                key: "package",
+                kind: "the package named by the workspace dependency",
+            });
         }
         let default_features = match dep.workspace {
             true => dep.default_features.or(from.default_features).unwrap_or(true),
@@ -1899,10 +1975,18 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             }
             None => {
                 if artifact_lib.is_some() {
-                    return Err(LayoutError::Expected { at: dep.span, key: "lib", kind: "only valid alongside `artifact = ...`" });
+                    return Err(LayoutError::Expected {
+                        at: dep.span,
+                        key: "lib",
+                        kind: "only valid alongside `artifact = ...`",
+                    });
                 }
                 if artifact_target.is_some() {
-                    return Err(LayoutError::Expected { at: dep.span, key: "target", kind: "only valid alongside `artifact = ...`" });
+                    return Err(LayoutError::Expected {
+                        at: dep.span,
+                        key: "target",
+                        kind: "only valid alongside `artifact = ...`",
+                    });
                 }
                 None
             }

@@ -3,8 +3,8 @@
 
 #![blaze::limit(io)]
 
-use core::cmp::Ordering;
 use crate::PolyError;
+use core::cmp::Ordering;
 
 use blaze_int::idx;
 use blaze_math::{abs, atan2, sqrt};
@@ -45,9 +45,7 @@ pub(crate) fn item<T: Copy>(slice: &[T], index: usize) -> Result<T, PolyError> {
 
 /// Push into a `CompactVec` returning `AllocFailure` on refusal.
 #[inline]
-pub(crate) fn push_cap<T: Copy>(v: &mut CompactVec<T>, move x: T) -> Result<(), AllocFailure>
-using alloc: Alloc<'_>
-{
+pub(crate) fn push_cap<T: Copy>(v: &mut CompactVec<T>, move x: T) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     match v.try_push(x) {
         Ok(()) => Ok(()),
         Err(refused) => Err(refused.why),
@@ -71,9 +69,7 @@ pub(crate) fn plus_zero_p3(move p: [f64; 3]) -> [f64; 3] {
 pub(crate) fn total_cmp_p3(move a: [f64; 3], move b: [f64; 3]) -> Ordering {
     let [ax, ay, az] = plus_zero_p3(a);
     let [bx, by, bz] = plus_zero_p3(b);
-    ax.total_cmp(&bx)
-        .then_with(|| ay.total_cmp(&by))
-        .then_with(|| az.total_cmp(&bz))
+    ax.total_cmp(&bx).then_with(|| ay.total_cmp(&by)).then_with(|| az.total_cmp(&bz))
 }
 
 #[inline]
@@ -106,11 +102,7 @@ pub(crate) fn dot(move a: [f64; 3], move b: [f64; 3]) -> f64 {
 pub(crate) fn cross(move a: [f64; 3], move b: [f64; 3]) -> [f64; 3] {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
-    [
-        ay * bz - az * by,
-        az * bx - ax * bz,
-        ax * by - ay * bx,
-    ]
+    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
 }
 
 #[inline]
@@ -142,11 +134,7 @@ pub(crate) fn dist_sq(move a: [f64; 3], move b: [f64; 3]) -> f64 {
 pub(crate) fn lerp(move a: [f64; 3], move b: [f64; 3], t: f64) -> [f64; 3] {
     let [ax, ay, az] = a;
     let [bx, by, bz] = b;
-    [
-        ax + (bx - ax) * t,
-        ay + (by - ay) * t,
-        az + (bz - az) * t,
-    ]
+    [ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t]
 }
 
 #[inline]
@@ -346,11 +334,7 @@ fn ear_clip_2d(
     }
     // Keep coordinates and IDs together as cuts move the remaining vertices.
     #[derive(Clone, Copy)]
-    type Ear(
-        p: [f64; 2],
-        id: u32,
-        blockers: Option<usize>,
-    )
+    type Ear(p: [f64; 2], id: u32, blockers: Option<usize>)
     with alloc = alloc {
         let mut active: CompactVec<Ear> = CompactVec::try_with_capacity(ring_ids.len())?;
         let result = (|| -> Result<(), PolyError> {
@@ -379,14 +363,17 @@ fn ear_clip_2d(
                         // A bridge repeats its endpoints. They are the same
                         // vertices, whereas distinct collinear points block a cut.
                         let blocks = |v: Ear| {
-                            v.id != left.id && v.id != center.id && v.id != right.id
+                            v.id != left.id
+                                && v.id != center.id
+                                && v.id != right.id
                                 && cross2(a, b, v.p) >= 0.0
                                 && cross2(b, c, v.p) >= 0.0
                                 && cross2(c, a, v.p) >= 0.0
                         };
                         let blockers = match (center.blockers, removed) {
-                            (Some(count), Some(v)) => count.checked_sub(usize::from(blocks(v)))
-                                .ok_or(PolyError::DegenerateFace)?,
+                            (Some(count), Some(v)) => {
+                                count.checked_sub(usize::from(blocks(v))).ok_or(PolyError::DegenerateFace)?
+                            }
                             (None, None) | (None, Some(_)) | (Some(_), None) => {
                                 active.as_slice().iter().filter(|&&v| blocks(v)).count()
                             }
@@ -434,11 +421,7 @@ fn ear_clip_2d(
 }
 
 /// Find the outer endpoint of a mutually visible bridge from a hole's rightmost vertex.
-fn bridge_position(
-    points: &[[f64; 2]],
-    ring: &[usize],
-    hole_vertex: usize,
-) -> Result<usize, PolyError> {
+fn bridge_position(points: &[[f64; 2]], ring: &[usize], hole_vertex: usize) -> Result<usize, PolyError> {
     let m = item(points, hole_vertex)?;
     let [mx, my] = m;
     let mut best_x = f64::INFINITY;

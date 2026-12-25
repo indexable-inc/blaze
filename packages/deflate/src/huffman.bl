@@ -189,7 +189,13 @@ impl<const WIDTH: u32, const SLOTS: usize> Code<WIDTH, SLOTS> {
 
     /// Hands `visit` the slot of the first `WIDTH` bits of each code that is longer, and how many bits more it has.
     #[inline]
-    fn each_long_prefix(&mut self, lens: &[u8], mut next: [u32; 16], bad: Why, mut visit: impl FnMut(&mut u64, u32)) -> Result<(), Why> {
+    fn each_long_prefix(
+        &mut self,
+        lens: &[u8],
+        mut next: [u32; 16],
+        bad: Why,
+        mut visit: impl FnMut(&mut u64, u32),
+    ) -> Result<(), Why> {
         for &len in lens {
             let len = u32::from(len);
             if len > WIDTH {
@@ -238,7 +244,9 @@ impl<const WIDTH: u32, const SLOTS: usize> Code<WIDTH, SLOTS> {
 fn entry(tree: Tree, symbol: usize) -> u64 {
     let upper = symbol.widen_to::<u64>() << 32;
     let value = |base: Option<&u16>, extra: Option<&u8>| match (base, extra) {
-        (Some(&base), Some(&extra)) => VALUE | (u64::from(base) << 32) | (((1u64 << extra) - 1) << 12) | u64::from(extra),
+        (Some(&base), Some(&extra)) => {
+            VALUE | (u64::from(base) << 32) | (((1u64 << extra) - 1) << 12) | u64::from(extra)
+        }
         (None, _) | (_, None) => RESERVED | upper,
     };
     match (tree, symbol) {

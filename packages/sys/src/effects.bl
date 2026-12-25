@@ -159,13 +159,7 @@ pub enum PolicyPlant {
 const fn apply_plant(allowed: DomainMask, plant: PolicyPlant) -> DomainMask {
     match plant {
         PolicyPlant::None => allowed,
-        PolicyPlant::LeakNetIntoPure => {
-            if allowed.is_empty() {
-                allowed.union(DomainMask::NET)
-            } else {
-                allowed
-            }
-        }
+        PolicyPlant::LeakNetIntoPure => if allowed.is_empty() { allowed.union(DomainMask::NET) } else { allowed },
         PolicyPlant::LeakProcIntoFsOnly => {
             if allowed.contains(DomainMask::FS) && !allowed.contains(DomainMask::PROC) {
                 allowed.union(DomainMask::PROC)
@@ -273,10 +267,7 @@ pub const fn synthesize_windows_policy(allowed: DomainMask) -> WindowsConfinemen
 
 /// Synthesizes a Windows confinement policy with an explicit [`PolicyPlant`] for planted-bug
 /// oracle testing.
-pub const fn synthesize_windows_policy_with(
-    allowed: DomainMask,
-    plant: PolicyPlant,
-) -> WindowsConfinementPolicy {
+pub const fn synthesize_windows_policy_with(allowed: DomainMask, plant: PolicyPlant) -> WindowsConfinementPolicy {
     let eff = apply_plant(allowed, plant);
     let allow_child_processes = eff.contains(DomainMask::PROC);
     WindowsConfinementPolicy {
@@ -448,11 +439,7 @@ pub const fn denied_linux_syscalls(allowed: DomainMask, arch: SeccompArch) -> De
 
 /// Returns the inline list of classified Linux syscalls denied under `allowed` on `arch` with an
 /// explicit [`PolicyPlant`] for planted-bug oracle testing.
-pub const fn denied_linux_syscalls_with(
-    allowed: DomainMask,
-    arch: SeccompArch,
-    plant: PolicyPlant,
-) -> DeniedSyscalls {
+pub const fn denied_linux_syscalls_with(allowed: DomainMask, arch: SeccompArch, plant: PolicyPlant) -> DeniedSyscalls {
     let eff = apply_plant(allowed, plant);
     let mut nrs = [0u32; MAX_CLASSIFIED_SYSCALLS];
     let mut len: usize = 0;
@@ -615,11 +602,7 @@ pub const fn compile_seccomp_bpf(allowed: DomainMask, arch: SeccompArch) -> BpfP
 
 /// Compiles a Linux Classic-BPF seccomp filter enforcing `allowed` on `arch` with an explicit
 /// [`PolicyPlant`] for planted-bug oracle testing.
-pub const fn compile_seccomp_bpf_with(
-    allowed: DomainMask,
-    arch: SeccompArch,
-    plant: PolicyPlant,
-) -> BpfProgram {
+pub const fn compile_seccomp_bpf_with(allowed: DomainMask, arch: SeccompArch, plant: PolicyPlant) -> BpfProgram {
     let denied = denied_linux_syscalls_with(allowed, arch, plant);
     let mut insns = [BpfInsn { code: 0, jt: 0, jf: 0, k: 0 }; MAX_BPF_INSNS];
     let mut len: usize = 0;
@@ -665,12 +648,7 @@ pub const fn compile_seccomp_bpf_with(
                 dst = next;
             }
             if let Some((slot, next)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
-                *slot = BpfInsn {
-                    code: BPF_RET_K,
-                    jt: 0,
-                    jf: 0,
-                    k: SECCOMP_RET_ERRNO | SECCOMP_EPERM,
-                };
+                *slot = BpfInsn { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | SECCOMP_EPERM };
                 len = len.wrapping_add(1);
                 dst = next;
             }
@@ -782,15 +760,14 @@ pub const fn eval_seccomp_bpf(prog: &BpfProgram, arch_word: u32, nr: u32) -> Bpf
 #[cfg(test)]
 mod tests {
     use super::{
-        AUDIT_ARCH_AARCH64, BPF_JMP_JEQ_K, BPF_LD_W_ABS, BPF_RET_K, BpfInsn, BpfProgram,
-        BpfVerdict, DomainMask, LINUX_SYSCALL_TABLE, MAX_BPF_INSNS, PolicyPlant,
-        SECCOMP_DATA_NR_OFFSET, SECCOMP_RET_ALLOW, SeccompArch, audit_arch, compile_seccomp_bpf,
-        compile_seccomp_bpf_with, denied_linux_syscalls, denied_linux_syscalls_with, eval_seccomp_bpf,
-        is_linux_syscall_allowed, is_linux_syscall_allowed_with, linux_syscall_nr,
+        AUDIT_ARCH_AARCH64, BPF_JMP_JEQ_K, BPF_LD_W_ABS, BPF_RET_K, BpfInsn, BpfProgram, BpfVerdict, DomainMask,
+        LINUX_SYSCALL_TABLE, MAX_BPF_INSNS, PolicyPlant, SECCOMP_DATA_NR_OFFSET, SECCOMP_RET_ALLOW, SeccompArch,
+        audit_arch, compile_seccomp_bpf, compile_seccomp_bpf_with, denied_linux_syscalls, denied_linux_syscalls_with,
+        eval_seccomp_bpf, is_linux_syscall_allowed, is_linux_syscall_allowed_with, linux_syscall_nr,
         synthesize_seatbelt_sbpl, synthesize_seatbelt_sbpl_with, synthesize_windows_policy_with,
     };
-    use core::fmt;
     use crate::test_support::{ok, some};
+    use core::fmt;
 
     /// Zero-allocation stack buffer for testing `fmt::Write` synthesizers in `#![no_std]`.
     struct StackBuf<const N: usize> {
@@ -906,11 +883,7 @@ mod tests {
                 if denied.contains(nr) == expect_allow {
                     return Err("linux denied_linux_syscalls disagrees with DomainMask");
                 }
-                let expected_verdict = if expect_allow {
-                    BpfVerdict::Allow
-                } else {
-                    BpfVerdict::DenyErrno(1)
-                };
+                let expected_verdict = if expect_allow { BpfVerdict::Allow } else { BpfVerdict::DenyErrno(1) };
                 if eval_seccomp_bpf(&prog, arch_word, nr) != expected_verdict {
                     return Err("compiled bpf verdict disagrees with DomainMask");
                 }
@@ -1010,10 +983,7 @@ mod tests {
     fn planted_bug_controls_are_caught_by_sandbox_oracle() {
         // Honest synthesizer passes for both pure and FS-only policies.
         assert_eq!(check_sandbox_oracle(DomainMask::EMPTY, PolicyPlant::None), Ok(()));
-        assert_eq!(
-            check_sandbox_oracle(DomainMask::FS.union(DomainMask::CLOCK), PolicyPlant::None),
-            Ok(())
-        );
+        assert_eq!(check_sandbox_oracle(DomainMask::FS.union(DomainMask::CLOCK), PolicyPlant::None), Ok(()));
 
         // Planted bug 1: leaking NET into pure EMPTY policy is caught by the oracle.
         assert!(
@@ -1023,12 +993,7 @@ mod tests {
         // Verify seccomp layer specifically catches LeakNetIntoPure on both architectures.
         for arch in [SeccompArch::Aarch64, SeccompArch::X86_64] {
             let socket = some(linux_syscall_nr("socket", arch));
-            assert!(is_linux_syscall_allowed_with(
-                socket,
-                DomainMask::EMPTY,
-                arch,
-                PolicyPlant::LeakNetIntoPure
-            ));
+            assert!(is_linux_syscall_allowed_with(socket, DomainMask::EMPTY, arch, PolicyPlant::LeakNetIntoPure));
         }
 
         // Planted bug 2: leaking PROC into FS-only policy is caught by the oracle.
@@ -1106,11 +1071,8 @@ mod tests {
                 for spec in LINUX_SYSCALL_TABLE {
                     let nr = spec.nr(arch);
                     let verdict = eval_seccomp_bpf(&prog, arch_word, nr);
-                    let expected = if spec.domain.is_subset_of(allowed) {
-                        BpfVerdict::Allow
-                    } else {
-                        BpfVerdict::DenyErrno(1)
-                    };
+                    let expected =
+                        if spec.domain.is_subset_of(allowed) { BpfVerdict::Allow } else { BpfVerdict::DenyErrno(1) };
                     assert_eq!(
                         verdict, expected,
                         "BPF verdict mismatch for {} (nr={nr}, arch={arch:?}, allowed={allowed})",
@@ -1130,8 +1092,7 @@ mod tests {
             // Planted bug 1: LeakNetIntoPure must be caught on `socket`.
             let socket_nr = some(linux_syscall_nr("socket", arch));
             let honest_pure = compile_seccomp_bpf(DomainMask::EMPTY, arch);
-            let leaked_pure =
-                compile_seccomp_bpf_with(DomainMask::EMPTY, arch, PolicyPlant::LeakNetIntoPure);
+            let leaked_pure = compile_seccomp_bpf_with(DomainMask::EMPTY, arch, PolicyPlant::LeakNetIntoPure);
             assert_eq!(eval_seccomp_bpf(&honest_pure, arch_word, socket_nr), BpfVerdict::DenyErrno(1));
             assert_eq!(eval_seccomp_bpf(&leaked_pure, arch_word, socket_nr), BpfVerdict::Allow);
 
@@ -1139,8 +1100,7 @@ mod tests {
             let fs_only = DomainMask::FS.union(DomainMask::CLOCK);
             let execve_nr = some(linux_syscall_nr("execve", arch));
             let honest_fs = compile_seccomp_bpf(fs_only, arch);
-            let leaked_fs =
-                compile_seccomp_bpf_with(fs_only, arch, PolicyPlant::LeakProcIntoFsOnly);
+            let leaked_fs = compile_seccomp_bpf_with(fs_only, arch, PolicyPlant::LeakProcIntoFsOnly);
             assert_eq!(eval_seccomp_bpf(&honest_fs, arch_word, execve_nr), BpfVerdict::DenyErrno(1));
             assert_eq!(eval_seccomp_bpf(&leaked_fs, arch_word, execve_nr), BpfVerdict::Allow);
         }

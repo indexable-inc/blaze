@@ -21,10 +21,10 @@ mod specialized_equal;
 mod why_maybe;
 mod why_no;
 
-use blaze_own::Int as _;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use blaze_own::Int as _;
 
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
@@ -35,14 +35,20 @@ use crate::facts::Portable;
 use crate::fold::Scratch;
 use crate::fulfill::{Fulfill, Rescan, State, Strategy, Wake};
 use crate::prefilter::{self, Columns, Fingerprint, WIDTH};
-use crate::term::{children, Children, List, Mutbl, Ty, TyKind, TypingMode};
+use crate::term::{Children, List, Mutbl, Ty, TyKind, TypingMode, children};
 use crate::testing::run::{Report, run_all};
 use crate::testing::stagger::staggered;
 use crate::tys::Tys;
 use plant::Plant;
 
 fn print(r: &Report) {
-    std::println!("solve cases: {} cases, {} goals, {} passed, {} failed", r.cases, r.goals, r.passed, r.failures.len());
+    std::println!(
+        "solve cases: {} cases, {} goals, {} passed, {} failed",
+        r.cases,
+        r.goals,
+        r.passed,
+        r.failures.len()
+    );
     for f in &r.failures {
         std::println!("FAIL {f}");
     }
@@ -139,7 +145,9 @@ fn prefilter_case(t: &Tape) -> Result<(), Broke> {
     let auto = got(&|o| prefilter::filter(&g, c, o));
     for (name, have) in [("scalar", &scalar), ("simd16", &v16), ("simd32", &v32), ("filter", &auto)] {
         if *have != want {
-            return Err(Broke::Oracle(format!("the prefilter ({name}) keeps {have:?}, the truth is {want:?} (offset {off})")));
+            return Err(Broke::Oracle(format!(
+                "the prefilter ({name}) keeps {have:?}, the truth is {want:?} (offset {off})"
+            )));
         }
     }
     Ok(())
@@ -258,7 +266,8 @@ fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
             nodes.push(kind);
         }
         let roots_len = 1 + t.index(4, "portable roots");
-        let roots: Vec<Ty> = (0..roots_len).map(|_| Ty(t.below(crate::len64(len), "portable root").truncate_to::<u32>())).collect();
+        let roots: Vec<Ty> =
+            (0..roots_len).map(|_| Ty(t.below(crate::len64(len), "portable root").truncate_to::<u32>())).collect();
         let p = Portable { nodes: &nodes, lists: &lists };
         let which = |k: TyKind| {
             if let TyKind::Param(x) | TyKind::ConstParam(x) = k { Some(x) } else { None }
@@ -271,7 +280,9 @@ fn params_reached_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
         let (scratch_alloc, _, work) = scratch.params_buffers();
         let new = with alloc = scratch_alloc { crate::builtin::params_reached(p, &roots, which, &mut actual, work) };
         if format!("{old:?}") != format!("{new:?}") || old.is_ok() && expected != actual {
-            return Err(Broke::Oracle(format!("portable reachability differs: old {old:?} {expected:?}, new {new:?} {actual:?}")));
+            return Err(Broke::Oracle(format!(
+                "portable reachability differs: old {old:?} {expected:?}, new {new:?} {actual:?}"
+            )));
         }
 
         let bad = [Ty(len.truncate_to::<u32>())];
@@ -397,9 +408,13 @@ fn control_object_projection_ignores_binding() {
 
 #[test]
 fn control_coinductive_cycle_as_inductive() {
-    blaze_sim::control(Config::cases(2), Plant::None, Plant::CoinductiveAsInductive, "a cycle case answers wrong", |t, p| {
-        plant::with(p, || cycle_cases(t))
-    });
+    blaze_sim::control(
+        Config::cases(2),
+        Plant::None,
+        Plant::CoinductiveAsInductive,
+        "a cycle case answers wrong",
+        |t, p| plant::with(p, || cycle_cases(t)),
+    );
 }
 
 #[test]
@@ -492,37 +507,22 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
     // Portable tables:
     // Bytes: Adt(ADT_BYTES, [])
     // &'static str: [ReStatic, Str, Ref(0, 1, Not)]
-    static NODES_BYTES_STATIC: [TyKind; 4] = [
-        TyKind::Adt(ADT_BYTES, List::EMPTY),
-        TyKind::ReStatic,
-        TyKind::Str,
-        TyKind::Ref(Ty(1), Ty(2), Mutbl::Not),
-    ];
+    static NODES_BYTES_STATIC: [TyKind; 4] =
+        [TyKind::Adt(ADT_BYTES, List::EMPTY), TyKind::ReStatic, TyKind::Str, TyKind::Ref(Ty(1), Ty(2), Mutbl::Not)];
     static LISTS_BYTES_STATIC: [Ty; 2] = [Ty(0), Ty(3)];
 
     // Owned: Adt(ADT_OWNED, [])
     // &'a str (erased): [ReErased, Str, Ref(0, 1, Not)]
-    static NODES_OWNED_ANY: [TyKind; 4] = [
-        TyKind::Adt(ADT_OWNED, List::EMPTY),
-        TyKind::ReErased,
-        TyKind::Str,
-        TyKind::Ref(Ty(1), Ty(2), Mutbl::Not),
-    ];
+    static NODES_OWNED_ANY: [TyKind; 4] =
+        [TyKind::Adt(ADT_OWNED, List::EMPTY), TyKind::ReErased, TyKind::Str, TyKind::Ref(Ty(1), Ty(2), Mutbl::Not)];
     static LISTS_OWNED_ANY: [Ty; 2] = [Ty(0), Ty(3)];
 
     // impl<T: for<'s> From<&'s str>> Pick for T
-    static NODES_PICK: [TyKind; 4] = [
-        TyKind::Param(0),
-        TyKind::ReBound(0, 0),
-        TyKind::Str,
-        TyKind::Ref(Ty(1), Ty(2), Mutbl::Not),
-    ];
+    static NODES_PICK: [TyKind; 4] =
+        [TyKind::Param(0), TyKind::ReBound(0, 0), TyKind::Str, TyKind::Ref(Ty(1), Ty(2), Mutbl::Not)];
     static LISTS_PICK: [Ty; 3] = [Ty(0), Ty(0), Ty(3)];
-    static WHERES_PICK: [Pred; 1] = [Pred::Trait {
-        trait_: TR_FROM,
-        args: List { start: 1, len: 2 },
-        polarity: Polarity::Positive,
-    }];
+    static WHERES_PICK: [Pred; 1] =
+        [Pred::Trait { trait_: TR_FROM, args: List { start: 1, len: 2 }, polarity: Polarity::Positive }];
     static WHERE_BOUNDS_PICK: [u32; 1] = [1];
 
     static IMPLS_FROM_BYTES: [Def; 1] = [IMPL_FROM_BYTES_STATIC];
@@ -601,14 +601,30 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
             }
         }
 
-        fn adt(&self, _: Seal, _: Def) -> Fetch<AdtDef<'_>> { Err(Missing) }
-        fn fn_sig(&self, _: Seal, _: Def) -> Fetch<FnSigDef<'_>> { Err(Missing) }
-        fn assoc(&self, _: Seal, _: Def) -> Fetch<AssocDef> { Err(Missing) }
-        fn opaque(&self, _: Seal, _: Def) -> Fetch<OpaqueDef<'_>> { Err(Missing) }
-        fn lang(&self, _: Seal, _: Lang) -> Fetch<Option<Def>> { Ok(None) }
-        fn is_local(&self, _: Seal, _: Def) -> Fetch<bool> { Ok(true) }
-        fn const_holds(&self, _: Seal, _: Def, _: &[Ty]) -> Fetch<ConstHolds> { Err(Missing) }
-        fn specializes(&self, _: Seal, _: Def, _: Def) -> Fetch<bool> { Ok(false) }
+        fn adt(&self, _: Seal, _: Def) -> Fetch<AdtDef<'_>> {
+            Err(Missing)
+        }
+        fn fn_sig(&self, _: Seal, _: Def) -> Fetch<FnSigDef<'_>> {
+            Err(Missing)
+        }
+        fn assoc(&self, _: Seal, _: Def) -> Fetch<AssocDef> {
+            Err(Missing)
+        }
+        fn opaque(&self, _: Seal, _: Def) -> Fetch<OpaqueDef<'_>> {
+            Err(Missing)
+        }
+        fn lang(&self, _: Seal, _: Lang) -> Fetch<Option<Def>> {
+            Ok(None)
+        }
+        fn is_local(&self, _: Seal, _: Def) -> Fetch<bool> {
+            Ok(true)
+        }
+        fn const_holds(&self, _: Seal, _: Def, _: &[Ty]) -> Fetch<ConstHolds> {
+            Err(Missing)
+        }
+        fn specializes(&self, _: Seal, _: Def, _: Def) -> Fetch<bool> {
+            Ok(false)
+        }
     }
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -620,22 +636,16 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
     // Bytes only has `impl From<&'static str>`: MUST NOT satisfy `Pick` (`for<'s> From<&'s str>`).
     let bytes = tys.mk(TyKind::Adt(ADT_BYTES, List::EMPTY))?;
     let bytes_args = tys.mk_list(&[bytes])?;
-    let bytes_goal = Goal {
-        env,
-        pred: Pred::Trait { trait_: TR_PICK, args: bytes_args, polarity: Polarity::Positive },
-        bound: 0,
-    };
+    let bytes_goal =
+        Goal { env, pred: Pred::Trait { trait_: TR_PICK, args: bytes_args, polarity: Polarity::Positive }, bound: 0 };
     let ans_bytes = solver.evaluate(&mut tys, &MiniWorld, TypingMode::Analysis, bytes_goal, &mut reads)?;
     assert_eq!(ans_bytes, Answer::No, "Bytes with only From<&'static str> must not satisfy for<'s> From<&'s str>");
 
     // Owned has `impl<'a> From<&'a str>`: MUST satisfy `Pick` (`for<'s> From<&'s str>`).
     let owned = tys.mk(TyKind::Adt(ADT_OWNED, List::EMPTY))?;
     let owned_args = tys.mk_list(&[owned])?;
-    let owned_goal = Goal {
-        env,
-        pred: Pred::Trait { trait_: TR_PICK, args: owned_args, polarity: Polarity::Positive },
-        bound: 0,
-    };
+    let owned_goal =
+        Goal { env, pred: Pred::Trait { trait_: TR_PICK, args: owned_args, polarity: Polarity::Positive }, bound: 0 };
     let ans_owned = solver.evaluate(&mut tys, &MiniWorld, TypingMode::Analysis, owned_goal, &mut reads)?;
     assert_eq!(ans_owned, Answer::Yes, "Owned with impl<'a> From<&'a str> must satisfy for<'s> From<&'s str>");
     Ok(())
@@ -662,7 +672,13 @@ mod predicate_regressions {
         }
     }
 
-    fn check(tys: &mut TestTys, facts: &World, assumptions: &[Clause], goal: Clause, expected: Answer) -> Result<(), crate::Stop> {
+    fn check(
+        tys: &mut TestTys,
+        facts: &World,
+        assumptions: &[Clause],
+        goal: Clause,
+        expected: Answer,
+    ) -> Result<(), crate::Stop> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);
         let mut reads = blaze_own::Vec::new_in(alloc);
@@ -722,7 +738,10 @@ mod predicate_regressions {
             let regions = tys.mk_list(&[first, second])?;
             let ty = tys.mk(TyKind::Adt(def_of("adt", "Pair"), regions))?;
             let args = tys.mk_list(&[ty])?;
-            Ok(Clause { pred: Pred::Trait { trait_: def_of("trait", "Tr"), args, polarity: Polarity::Positive }, bound })
+            Ok(Clause {
+                pred: Pred::Trait { trait_: def_of("trait", "Tr"), args, polarity: Polarity::Positive },
+                bound,
+            })
         };
         let repeated = pair(a, a, 1)?;
         let separate = pair(a, b, 2)?;
@@ -796,7 +815,9 @@ mod predicate_regressions {
 
     #[test]
     fn host_effect_checks_trait_impl_and_assumption_constness() -> Result<(), crate::Stop> {
-        let facts = world("trait Sized\nconst trait Tr\nimpl Tr for u8\nconst impl Tr for bool\ntrait Plain\nconst impl Plain for bool");
+        let facts = world(
+            "trait Sized\nconst trait Tr\nimpl Tr for u8\nconst impl Tr for bool\ntrait Plain\nconst impl Plain for bool",
+        );
         let mut tys = TestTys::new();
         let byte = tys.mk(TyKind::Uint(UintTy::U8))?;
         let boolean = tys.mk(TyKind::Bool)?;

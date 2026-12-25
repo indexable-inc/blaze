@@ -7,7 +7,9 @@
 /// the line before it is unambiguous). `reveal` (an Option-press) shows a file in the Finder instead of opening it.
 pub fn open(target: &str, reveal: bool) {
     let (path, line) = match target.split_once(':') {
-        Some((n, rest)) if rest.starts_with('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (rest, n.parse::<u32>().ok()),
+        Some((n, rest)) if rest.starts_with('/') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            (rest, n.parse::<u32>().ok())
+        }
         Some(_) | None => (target, None),
     };
     let cmd = if path.starts_with("https://") || path.starts_with("http://") {
@@ -116,7 +118,10 @@ mod tests {
         assert_eq!(at_line("dev.zed.Zed", "/x/a b.rs", 60), open("zed://file/x/a%20b.rs:60"));
         assert_eq!(at_line("com.todesktop.230313mzl4w4u92", "/x/t.ts", 7), open("cursor://file/x/t.ts:7"));
         assert_eq!(at_line("com.sublimetext.4", "/x/t.ts", 7), open("subl://open?url=file%3A///x/t.ts&line=7"));
-        assert_eq!(at_line("com.apple.dt.Xcode", "/x/t.swift", 3), Some(Launch::Xed(vec!["--line".into(), "3".into(), "/x/t.swift".into()])));
+        assert_eq!(
+            at_line("com.apple.dt.Xcode", "/x/t.swift", 3),
+            Some(Launch::Xed(vec!["--line".into(), "3".into(), "/x/t.swift".into()]))
+        );
         assert_eq!(at_line("com.apple.TextEdit", "/x/t.txt", 3), None);
     }
 }

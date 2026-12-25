@@ -60,10 +60,7 @@ impl<A: Allocator + Clone> Value<A> {
 
     /// Copy keys and move values into a map. Repeated keys keep their first
     /// position and take their last value.
-    pub fn object_from<K: AsRef<str>, I: IntoIterator<Item = (K, Value<A>)>>(
-        entries: I,
-        alloc: A,
-    ) -> Self {
+    pub fn object_from<K: AsRef<str>, I: IntoIterator<Item = (K, Value<A>)>>(entries: I, alloc: A) -> Self {
         let iter = entries.into_iter();
         let mut map = Map::with_capacity_in(iter.size_hint().0, alloc.clone());
         for (name, value) in iter {
@@ -74,10 +71,7 @@ impl<A: Allocator + Clone> Value<A> {
     }
 
     /// Build a map from named values with the same ordering as [`Self::object_from`].
-    pub fn object_from_fields<'a, I: IntoIterator<Item = Field<'a, A>>>(
-        fields: I,
-        alloc: A,
-    ) -> Self {
+    pub fn object_from_fields<'a, I: IntoIterator<Item = Field<'a, A>>>(fields: I, alloc: A) -> Self {
         Self::object_from(fields.into_iter().map(|field| (field.name, field.value)), alloc)
     }
 
@@ -148,11 +142,7 @@ impl<A: Allocator + Clone> RecordBuilder<A> {
     }
 
     /// Encode and insert a field through a mutable borrow.
-    pub fn push_field<T: Tell + ?Sized>(
-        &mut self,
-        name: impl AsRef<str>,
-        value: &T,
-    ) -> &mut Self {
+    pub fn push_field<T: Tell + ?Sized>(&mut self, name: impl AsRef<str>, value: &T) -> &mut Self {
         let value = Value::from_in(value, self.map.allocator().clone());
         self.push_entry(name, value)
     }
@@ -165,11 +155,7 @@ impl<A: Allocator + Clone> RecordBuilder<A> {
     }
 
     /// Insert a present field through a mutable borrow, skipping `None`.
-    pub fn push_opt_field<T: Tell>(
-        &mut self,
-        name: impl AsRef<str>,
-        value: &Option<T>,
-    ) -> &mut Self {
+    pub fn push_opt_field<T: Tell>(&mut self, name: impl AsRef<str>, value: &Option<T>) -> &mut Self {
         if let Some(value) = value {
             self.push_field(name, value);
         }

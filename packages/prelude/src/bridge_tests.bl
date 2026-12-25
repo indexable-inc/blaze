@@ -20,11 +20,9 @@ use blaze_toml as toml;
 fn std_heap_and_scratch_frame_across_packages() {
     // 1. `json`: strict RFC 8259 parse + canonical sorted-key emit
     let raw_json = br#"{"z": [1, 2, 3], "a": {"ok": true, "name": "blaze"}}"#;
-    let parsed = json::read_in(raw_json, json::Limits::SHIPPED, STD_HEAP)
-        .expect("json::read_in");
+    let parsed = json::read_in(raw_json, json::Limits::SHIPPED, STD_HEAP).expect("json::read_in");
     let canonical = into_std_string(
-        json::to_string_in(&parsed, json::WriteOptions::COMPACT, STD_HEAP)
-            .expect("json::to_string_in"),
+        json::to_string_in(&parsed, json::WriteOptions::COMPACT, STD_HEAP).expect("json::to_string_in"),
     );
     assert_eq!(canonical, r#"{"a":{"name":"blaze","ok":true},"z":[1,2,3]}"#);
 
@@ -38,8 +36,7 @@ fn std_heap_and_scratch_frame_across_packages() {
     assert_eq!(pkg_name, "demo");
 
     // 3. `glob`: include/exclude GlobSet matching
-    let set = glob::GlobSet::new(&["src/**/*.rs", "!src/generated/**"], STD_HEAP)
-        .expect("glob::GlobSet");
+    let set = glob::GlobSet::new(&["src/**/*.rs", "!src/generated/**"], STD_HEAP).expect("glob::GlobSet");
     assert!(set.is_match("src/bridge.rs"));
     assert!(set.is_match("src/net/http.rs"));
     assert!(!set.is_match("src/generated/out.rs"));
@@ -47,12 +44,10 @@ fn std_heap_and_scratch_frame_across_packages() {
     // 4. `compress`: gzip round-trip
     let payload = b"blaze zero-duplication std-bridge payload repeated repeated repeated!";
     let mut gz = OwnVec::new_in(STD_HEAP);
-    compress::gzip(payload, compress::Level::Default, STD_HEAP, &mut gz)
-        .expect("compress::gzip");
+    compress::gzip(payload, compress::Level::Default, STD_HEAP, &mut gz).expect("compress::gzip");
     let mut inflated = OwnVec::new_in(STD_HEAP);
     let inflate_limits = compress::Limits { most_out: 4096, most_ratio: 100, most_header: 1024 };
-    compress::gunzip(&gz, inflate_limits, STD_HEAP, &mut inflated)
-        .expect("compress::gunzip");
+    compress::gunzip(&gz, inflate_limits, STD_HEAP, &mut inflated).expect("compress::gunzip");
     assert_eq!(inflated.as_slice(), payload);
 
     // 5. `base64`: canonical RFC 4648 encode + decode
@@ -77,16 +72,12 @@ fn std_heap_and_scratch_frame_across_packages() {
         blaze_own::String::from_str_in("crate", alloc),
         Value::Text(blaze_own::String::from_str_in("blaze-std", alloc)),
     );
-    row.insert(
-        blaze_own::String::from_str_in("count", alloc),
-        Value::Int(Int::from_u64(7)),
-    );
+    row.insert(blaze_own::String::from_str_in("count", alloc), Value::Int(Int::from_u64(7)));
     let mut rows = OwnVec::new_in(alloc);
     rows.push(Value::Map(row));
     let doc = Value::List(rows);
     let rendered = into_std_string(tab::write_pretty(&doc, alloc).expect("tab::write"));
-    let reparsed =
-        tab::read(rendered.as_bytes(), tab::Limits::SHIPPED, alloc).expect("tab::read");
+    let reparsed = tab::read(rendered.as_bytes(), tab::Limits::SHIPPED, alloc).expect("tab::read");
     assert_eq!(reparsed, doc);
 
     // 8. `iter::zip_exact`: single upfront length check, zero silent truncation

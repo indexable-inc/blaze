@@ -106,24 +106,7 @@ impl Uuid {
     #[must_use]
     pub const fn v4_from_bytes(bytes: [u8; 16]) -> Self {
         let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = bytes;
-        Self([
-            b0,
-            b1,
-            b2,
-            b3,
-            b4,
-            b5,
-            (b6 & 0x0f) | 0x40,
-            b7,
-            (b8 & 0x3f) | 0x80,
-            b9,
-            b10,
-            b11,
-            b12,
-            b13,
-            b14,
-            b15,
-        ])
+        Self([b0, b1, b2, b3, b4, b5, (b6 & 0x0f) | 0x40, b7, (b8 & 0x3f) | 0x80, b9, b10, b11, b12, b13, b14, b15])
     }
 
     /// Generate an RFC 9562 UUIDv4 using the caller’s random bytes.
@@ -146,24 +129,7 @@ impl Uuid {
         let [_, _, t0, t1, t2, t3, t4, t5] = unix_ms.to_be_bytes();
         let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] = rand;
         let ver_bits = if plant_bad_version { 0x40 } else { 0x70 };
-        Self([
-            t0,
-            t1,
-            t2,
-            t3,
-            t4,
-            t5,
-            (r0 & 0x0f) | ver_bits,
-            r1,
-            (r2 & 0x3f) | 0x80,
-            r3,
-            r4,
-            r5,
-            r6,
-            r7,
-            r8,
-            r9,
-        ])
+        Self([t0, t1, t2, t3, t4, t5, (r0 & 0x0f) | ver_bits, r1, (r2 & 0x3f) | 0x80, r3, r4, r5, r6, r7, r8, r9])
     }
 
     /// Generate an RFC 9562 UUIDv7 from `unix_ms` and the caller’s random bytes.
@@ -189,24 +155,7 @@ impl Uuid {
             b.copy_from_slice(prefix);
         }
         let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = b;
-        Self([
-            b0,
-            b1,
-            b2,
-            b3,
-            b4,
-            b5,
-            (b6 & 0x0f) | 0x80,
-            b7,
-            (b8 & 0x3f) | 0x80,
-            b9,
-            b10,
-            b11,
-            b12,
-            b13,
-            b14,
-            b15,
-        ])
+        Self([b0, b1, b2, b3, b4, b5, (b6 & 0x0f) | 0x80, b7, (b8 & 0x3f) | 0x80, b9, b10, b11, b12, b13, b14, b15])
     }
 
     /// Return the 4-bit version field (`4`, `7`, `8`, ...).
@@ -342,8 +291,7 @@ fn parse_hyphenated_with_base(bytes: &[u8], base: usize) -> Result<Uuid, UuidErr
         let hi_b = bytes.get(pos).copied().unwrap_or(0);
         let lo_b = bytes.get(pos + 1).copied().unwrap_or(0);
         let hi = nibble(hi_b).ok_or(UuidError::InvalidHexByte { offset: base + pos, byte: hi_b })?;
-        let lo =
-            nibble(lo_b).ok_or(UuidError::InvalidHexByte { offset: base + pos + 1, byte: lo_b })?;
+        let lo = nibble(lo_b).ok_or(UuidError::InvalidHexByte { offset: base + pos + 1, byte: lo_b })?;
         *slot = (hi << 4) | lo;
     }
     Ok(Uuid(out))
@@ -358,8 +306,7 @@ fn parse_simple_with_base(bytes: &[u8], base: usize) -> Result<Uuid, UuidError> 
         let [hi_b, lo_b] = *pair else { continue };
         let pos = i * 2;
         let hi = nibble(hi_b).ok_or(UuidError::InvalidHexByte { offset: base + pos, byte: hi_b })?;
-        let lo =
-            nibble(lo_b).ok_or(UuidError::InvalidHexByte { offset: base + pos + 1, byte: lo_b })?;
+        let lo = nibble(lo_b).ok_or(UuidError::InvalidHexByte { offset: base + pos + 1, byte: lo_b })?;
         *slot = (hi << 4) | lo;
     }
     Ok(Uuid(out))
@@ -368,11 +315,7 @@ fn parse_simple_with_base(bytes: &[u8], base: usize) -> Result<Uuid, UuidError> 
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let buf = self.to_hyphenated_bytes();
-        if let Ok(s) = core::str::from_utf8(&buf) {
-            f.write_str(s)
-        } else {
-            Ok(())
-        }
+        if let Ok(s) = core::str::from_utf8(&buf) { f.write_str(s) } else { Ok(()) }
     }
 }
 
@@ -424,10 +367,7 @@ mod tests {
         assert_eq!(Uuid::parse(s.as_str()), Ok(u7_a));
         assert_eq!(Uuid::parse_hyphenated(s.as_str()), Ok(u7_a));
         assert_eq!(Uuid::parse(format_in!(h.alloc(), "{{{}}}", s.as_str()).as_str()), Ok(u7_a));
-        assert_eq!(
-            Uuid::parse(format_in!(h.alloc(), "urn:uuid:{}", s.as_str()).as_str()),
-            Ok(u7_a)
-        );
+        assert_eq!(Uuid::parse(format_in!(h.alloc(), "urn:uuid:{}", s.as_str()).as_str()), Ok(u7_a));
         let simple = u7_a.to_simple_bytes();
         assert_eq!(Uuid::parse(core::str::from_utf8(&simple).expect("ascii")), Ok(u7_a));
         assert_eq!(

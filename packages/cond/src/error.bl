@@ -141,12 +141,17 @@ pub enum ImportError {
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ImportError::Length { len } => write!(f, "a portable condition of {len} bytes is not a header and whole rows"),
+            ImportError::Length { len } => {
+                write!(f, "a portable condition of {len} bytes is not a header and whole rows")
+            }
             ImportError::Bounds { row, refers } => {
                 write!(f, "row {row} of a portable condition refers to row {refers}, not before it")
             }
             ImportError::UnknownVariable { row, key } => {
-                write!(f, "row {row} of a portable condition tests variable key {key:016x}, which this space does not hold")
+                write!(
+                    f,
+                    "row {row} of a portable condition tests variable key {key:016x}, which this space does not hold"
+                )
             }
             ImportError::Order { row } => {
                 write!(f, "row {row} of a portable condition has a child at or before its own variable")

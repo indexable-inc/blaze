@@ -53,7 +53,8 @@ unsafe impl blaze_hash::shared::ShardLock for TestLock {
 }
 
 /// The plants, named so the model's controls read as their bug.
-const _: [MemoPlant; 4] = [MemoPlant::None, MemoPlant::OverwriteOnPublish, MemoPlant::LockAcrossCompute, MemoPlant::RelaxedPublish];
+const _: [MemoPlant; 4] =
+    [MemoPlant::None, MemoPlant::OverwriteOnPublish, MemoPlant::LockAcrossCompute, MemoPlant::RelaxedPublish];
 
 #[cfg(not(blaze_check))]
 mod plain {
@@ -112,7 +113,10 @@ mod plain {
         for key in 0..2 {
             memo.get_or_compute(key, |key: &u32| u64::from(*key)).expect("within the bound");
         }
-        assert_eq!(memo.get_or_compute(9, |key: &u32| u64::from(*key)), Err(MemoError::Full { memo: "test.memo", most: 2 }));
+        assert_eq!(
+            memo.get_or_compute(9, |key: &u32| u64::from(*key)),
+            Err(MemoError::Full { memo: "test.memo", most: 2 })
+        );
         // A kept key is still answered at the bound.
         assert_eq!(memo.get_or_compute(1, |_: &u32| -> u64 { panic!("recomputed") }), Ok(&1));
     }
@@ -133,7 +137,9 @@ mod plain {
             .get_or_try_compute_planted(
                 7,
                 |key| {
-                    let racer = core.get_or_try_compute_planted(*key, |_| Ok::<u64, ()>(70), NoPlant).expect("the racer publishes");
+                    let racer = core
+                        .get_or_try_compute_planted(*key, |_| Ok::<u64, ()>(70), NoPlant)
+                        .expect("the racer publishes");
                     assert_eq!(*racer, 70);
                     Ok::<u64, ()>(70)
                 },
@@ -191,7 +197,8 @@ mod plain {
                                     .get_or_try_compute_planted(
                                         key,
                                         |key| {
-                                            computes[usize::try_from(*key).expect("a small key")].fetch_add(1, Ordering::Relaxed);
+                                            computes[usize::try_from(*key).expect("a small key")]
+                                                .fetch_add(1, Ordering::Relaxed);
                                             Ok::<Counted, ()>(Counted(*key, Arc::clone(drops)))
                                         },
                                         NoPlant,
@@ -216,7 +223,11 @@ mod plain {
             }
             // After every asker: a re-ask computes nothing.
             for key in 0..KEYS {
-                let again = core.get_or_try_compute_planted(key, |_| -> Result<Counted, ()> { panic!("recomputed {key}") }, NoPlant);
+                let again = core.get_or_try_compute_planted(
+                    key,
+                    |_| -> Result<Counted, ()> { panic!("recomputed {key}") },
+                    NoPlant,
+                );
                 assert!(again.is_ok());
             }
             assert_eq!(core.len(), usize::try_from(KEYS).expect("few keys"));
@@ -315,7 +326,12 @@ mod model {
     type ModelCore = Core<u32, u32, SharedAlloc<'static>, TestLock, 1>;
 
     fn model_core() -> ModelCore {
-        Core::new(MemoOpts { name: "model.memo", alloc: blaze_own::testing::heap().shared(), most: 16, agree: Agree::By(PartialEq::eq) })
+        Core::new(MemoOpts {
+            name: "model.memo",
+            alloc: blaze_own::testing::heap().shared(),
+            most: 16,
+            agree: Agree::By(PartialEq::eq),
+        })
     }
 
     /// One asker of `key`: the entry's address, its value checked, the compute counted.
@@ -351,7 +367,11 @@ mod model {
         }
         let before = [computes[0].load(Ordering::SeqCst), computes[1].load(Ordering::SeqCst)];
         assert_eq!(ask(&core, &computes, 0, plant), mine[0], "a re-ask got another entry");
-        assert_eq!([computes[0].load(Ordering::SeqCst), computes[1].load(Ordering::SeqCst)], before, "a re-ask computed");
+        assert_eq!(
+            [computes[0].load(Ordering::SeqCst), computes[1].load(Ordering::SeqCst)],
+            before,
+            "a re-ask computed"
+        );
     }
 
     /// A compute of key 0 that asks key 1 of the same (one) shard.
@@ -378,16 +398,26 @@ mod model {
     /// The control: a publish that overwrites the winner gives two readers two entries.
     #[test]
     fn model_memo_catches_a_publish_that_overwrites() {
-        let searched = Builder::new().search(Strategy::Dpor, || askers(MemoPlant::OverwriteOnPublish)).expect("the search runs");
-        assert!(searched.found.is_some(), "the model did not find two entries for one key in {} executions", searched.executions);
+        let searched =
+            Builder::new().search(Strategy::Dpor, || askers(MemoPlant::OverwriteOnPublish)).expect("the search runs");
+        assert!(
+            searched.found.is_some(),
+            "the model did not find two entries for one key in {} executions",
+            searched.executions
+        );
     }
 
     /// The control: a slot stored Relaxed lets a reader read an entry its write is not ordered
     /// before.
     #[test]
     fn model_memo_catches_a_value_read_before_its_publish() {
-        let searched = Builder::new().search(Strategy::Dpor, || askers(MemoPlant::RelaxedPublish)).expect("the search runs");
-        assert!(searched.found.is_some(), "the model did not find the unordered read in {} executions", searched.executions);
+        let searched =
+            Builder::new().search(Strategy::Dpor, || askers(MemoPlant::RelaxedPublish)).expect("the search runs");
+        assert!(
+            searched.found.is_some(),
+            "the model did not find the unordered read in {} executions",
+            searched.executions
+        );
     }
 
     /// No lock is held across a compute: a nested ask of the same shard ends.
@@ -400,7 +430,12 @@ mod model {
     /// The control: a compute under the writer lock deadlocks on the nested ask.
     #[test]
     fn model_memo_catches_a_lock_held_across_a_compute() {
-        let searched = Builder::new().search(Strategy::Dpor, || nested(MemoPlant::LockAcrossCompute)).expect("the search runs");
-        assert!(searched.found.is_some(), "the model did not find the self-deadlock in {} executions", searched.executions);
+        let searched =
+            Builder::new().search(Strategy::Dpor, || nested(MemoPlant::LockAcrossCompute)).expect("the search runs");
+        assert!(
+            searched.found.is_some(),
+            "the model did not find the self-deadlock in {} executions",
+            searched.executions
+        );
     }
 }

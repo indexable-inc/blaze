@@ -1,258 +1,300 @@
 //! A stance stores a point on the deck. A change in heading, heel,
 //! clothing scale or body sway must not drag that foot across the planks.
-use crate::{body::Rig, pose::{Pose,cycle,ease,contact::{lift,sign}}, watch::Sailor};
+use crate::{
+    body::Rig,
+    pose::{
+        Pose,
+        contact::{lift, sign},
+        cycle, ease,
+    },
+    watch::Sailor,
+};
 use core::f64::consts::TAU;
-use math::{sin,cos,Vec2,Vec3};
+use math::{Vec2, Vec3, cos, sin};
 
 mod treads;
 
 // Preserve both ends of a swing in ship space. The support foot is a
 // constraint even as the moving root changes speed, tilt and heading.
-#[derive(Clone,Copy,Default)]
-type Gait(step:f64, speed:f64, walking:bool, previous:Vec3,
-    planted:[Option<Vec3>;2], lift_off:[Vec3;2], goal:[Vec3;2])
+#[derive(Clone, Copy, Default)]
+type Gait(
+    step: f64,
+    speed: f64,
+    walking: bool,
+    previous: Vec3,
+    planted: [Option<Vec3>; 2],
+    lift_off: [Vec3; 2],
+    goal: [Vec3; 2],
+)
 
 // The support foot moves back at the same speed as the body travels
 // forward. End the return swing at that same velocity for a soft landing.
-fn step(phase:f64, stride:f64, contact:f64) -> (f64,f64) {
+fn step(phase: f64, stride: f64, contact: f64) -> (f64, f64) {
     let k = cycle(phase);
-    let u = ((k-contact)/(1.0-contact)).max(0.0);
-    (stride*(contact*0.5-k+ease(u)),lift(u))
+    let u = ((k - contact) / (1.0 - contact)).max(0.0);
+    (stride * (contact * 0.5 - k + ease(u)), lift(u))
 }
 
 // Twice the step length. Fit to slow, preferred and fast walking in
 // Kavanagh, "Lower trunk motion and speed-dependence during walking",
 // table 1. A short shuffle and a running stride bound the extrapolation.
-fn stride(speed:f64) -> f64 {
-    (0.62+0.60*speed).min(0.32+0.95*speed).min(1.94)
+fn stride(speed: f64) -> f64 {
+    (0.62 + 0.60 * speed).min(0.32 + 0.95 * speed).min(1.94)
 }
 
-const TREAD_ROOM:f64 = 0.27;
+const TREAD_ROOM: f64 = 0.27;
 // Half a stance at its narrowest, including clearance for the boot shaft.
-const BOOT_ROOM:f64 = 0.075;
+const BOOT_ROOM: f64 = 0.075;
 // A planted leg may roll a little beyond the normal landing width.
-const OUTER:f64 = 0.245;
+const OUTER: f64 = 0.245;
 
 // A shoulder can lean over the stringer. The boots need a common
 // centre inside it, otherwise both heels clamp to the same edge.
-fn stance(rig:Rig, lane:Option<f64>) -> Vec3 {
-    let Some(y) = lane else { return rig.origin; };
-    if crate::walk::tread(rig.origin.x,y).is_none() { return rig.origin; }
-    let room = (TREAD_ROOM-0.12*rig.size).max(0.0);
-    Vec3::new(rig.origin.x,y+(rig.origin.y-y).clamp(-room,room),rig.origin.z)
+fn stance(rig: Rig, lane: Option<f64>) -> Vec3 {
+    let Some(y) = lane else {
+        return rig.origin;
+    };
+    if crate::walk::tread(rig.origin.x, y).is_none() {
+        return rig.origin;
+    }
+    let room = (TREAD_ROOM - 0.12 * rig.size).max(0.0);
+    Vec3::new(rig.origin.x, y + (rig.origin.y - y).clamp(-room, room), rig.origin.z)
 }
 
 // The pelvis turns with the body, even when the route has already
 // reversed. Leave a boot radius on either side and retain knee flexion.
 // Project horizontally so the caller can sample the actual tread again.
-fn bound(at:Vec3, rig:Rig, q:Sailor, side:f64) -> Vec3 {
-    let lane = q.path.next().filter(|leg|leg.mode==1).map(|_|crate::deck::node(q.path.n)[1]);
-    fit(at,rig,q,side,stance(rig,lane))
+fn bound(at: Vec3, rig: Rig, q: Sailor, side: f64) -> Vec3 {
+    let lane = q.path.next().filter(|leg| leg.mode == 1).map(|_| crate::deck::node(q.path.n)[1]);
+    fit(at, rig, q, side, stance(rig, lane))
 }
 
-fn fit(at:Vec3, rig:Rig, q:Sailor, side:f64, center:Vec3) -> Vec3 {
-    let (s,c) = math::sin_cos(q.path.facing);
-    let d = at-center;
-    let x = c*d.x+s*d.y;
-    let y = side*(c*d.y-s*d.x);
-    let inner = if center==rig.origin { BOOT_ROOM } else { 0.11 };
-    let width = y.clamp(inner*rig.size,0.235*rig.size);
-    let reach = 0.445*q.body.proportions.legs.min(1.0)*rig.size;
-    let along = math::sqrt((reach*reach-width*width).max(0.0));
-    let dx = x.clamp(-along,along)-x;
-    let dy = side*(width-y);
-    if dx*dx+dy*dy<1e-16 { return at; }
-    Vec3::new(at.x+c*dx-s*dy,at.y+s*dx+c*dy,at.z)
+fn fit(at: Vec3, rig: Rig, q: Sailor, side: f64, center: Vec3) -> Vec3 {
+    let (s, c) = math::sin_cos(q.path.facing);
+    let d = at - center;
+    let x = c * d.x + s * d.y;
+    let y = side * (c * d.y - s * d.x);
+    let inner = if center == rig.origin { BOOT_ROOM } else { 0.11 };
+    let width = y.clamp(inner * rig.size, 0.235 * rig.size);
+    let reach = 0.445 * q.body.proportions.legs.min(1.0) * rig.size;
+    let along = math::sqrt((reach * reach - width * width).max(0.0));
+    let dx = x.clamp(-along, along) - x;
+    let dy = side * (width - y);
+    if dx * dx + dy * dy < 1e-16 {
+        return at;
+    }
+    Vec3::new(at.x + c * dx - s * dy, at.y + s * dx + c * dy, at.z)
 }
 
 // Turning can put the previous anchor outside this leg's reach. Both the
 // recovery and the remaining swing spend the same travel budget in ship
 // space. Intersect the segment between two legal poses with that sphere.
-fn limited_swing(from:Vec3, recovery:Vec3, goal:Vec3, limit:f64) -> Vec3 {
-    if (goal-from).length()<=limit { return goal; }
-    let start = recovery-from;
-    let d = goal-recovery;
-    let room = limit*limit-start.dot(start);
+fn limited_swing(from: Vec3, recovery: Vec3, goal: Vec3, limit: f64) -> Vec3 {
+    if (goal - from).length() <= limit {
+        return goal;
+    }
+    let start = recovery - from;
+    let d = goal - recovery;
+    let room = limit * limit - start.dot(start);
     let length = d.dot(d);
-    if room<=0.0 || length<1e-14 { return recovery; }
+    if room <= 0.0 || length < 1e-14 {
+        return recovery;
+    }
     let along = d.dot(start);
-    let u = (math::sqrt(along*along+room*length)-along)/length;
-    recovery+d*u.min(1.0)
+    let u = (math::sqrt(along * along + room * length) - along) / length;
+    recovery + d * u.min(1.0)
 }
 
 // Only the nearby planking can support a boot. The higher deck above
 // an open stair is a different surface even at the same x and y.
-fn planking(at:Vec3,size:f64) -> Option<f64> {
-    crate::planks::height(at.x,at.y).filter(|z|(*z-at.z).abs()<=0.20*size)
+fn planking(at: Vec3, size: f64) -> Option<f64> {
+    crate::planks::height(at.x, at.y).filter(|z| (*z - at.z).abs() <= 0.20 * size)
 }
 
 // When the route turns under a swinging leg, lift over the planking
 // before travelling sideways. Roll down as the boot slows to a stop.
-fn lift_over_deck(from:Vec3, at:Vec3, size:f64, dt:f64) -> Vec3 {
-    let Some(z) = planking(at,size) else { return at; };
-    let stride = Vec2::new(at.x-from.x,at.y-from.y).length();
-    let speed = stride/dt;
-    let clearance = (0.035*speed).min(0.085*size);
-    Vec3::new(at.x,at.y,at.z.max(z+clearance))
+fn lift_over_deck(from: Vec3, at: Vec3, size: f64, dt: f64) -> Vec3 {
+    let Some(z) = planking(at, size) else {
+        return at;
+    };
+    let stride = Vec2::new(at.x - from.x, at.y - from.y).length();
+    let speed = stride / dt;
+    let clearance = (0.035 * speed).min(0.085 * size);
+    Vec3::new(at.x, at.y, at.z.max(z + clearance))
 }
 
 test a_rerouted_swing_clears_the_planks_and_lands_at_rest {
     let x = -3.5;
     let y = 1.4;
-    let deck = Vec3::new(x,y,crate::planks::height(x,y).unwrap());
-    let from = deck+Vec3::new(0.0,0.15,0.0);
-    let free = lift_over_deck(from,deck,1.0,1.0/30.0);
-    assert!(free.z>deck.z+0.05);
-    assert_eq!(lift_over_deck(free,deck,1.0,1.0/30.0),deck);
+    let deck = Vec3::new(x, y, crate::planks::height(x, y).unwrap());
+    let from = deck + Vec3::new(0.0, 0.15, 0.0);
+    let free = lift_over_deck(from, deck, 1.0, 1.0 / 30.0);
+    assert!(free.z > deck.z + 0.05);
+    assert_eq!(lift_over_deck(free, deck, 1.0, 1.0 / 30.0), deck);
 }
 
 test a_turn_and_a_swing_share_the_same_sole_speed_limit {
-    let last = Vec3::new(0.0,-0.12,0.0);
-    let start = Vec3::new(0.0,0.08,0.0);
-    let aim = Vec3::new(0.36,0.08,0.10);
-    let next = limited_swing(last,start,aim,0.24);
-    assert!(next.y>=start.y && next.x>start.x);
-    assert!(((next-last).length()-0.24).abs()<1e-7);
+    let last = Vec3::new(0.0, -0.12, 0.0);
+    let start = Vec3::new(0.0, 0.08, 0.0);
+    let aim = Vec3::new(0.36, 0.08, 0.10);
+    let next = limited_swing(last, start, aim, 0.24);
+    assert!(next.y >= start.y && next.x > start.x);
+    assert!(((next - last).length() - 0.24).abs() < 1e-7);
 }
 
-fn landing(at:Vec3, lane:Option<f64>) -> Vec3 {
+fn landing(at: Vec3, lane: Option<f64>) -> Vec3 {
     // Guide each new landing between the stringers. The support foot
     // on the deck must stay still when the body enters the stair lane.
     let y = lane.unwrap_or(at.y);
-    let step = crate::walk::tread(at.x,y);
-    let across = if step.is_some() { y+(at.y-y).clamp(-TREAD_ROOM,TREAD_ROOM) } else { at.y };
-    let height = step.or_else(||crate::planks::height(at.x,at.y));
+    let step = crate::walk::tread(at.x, y);
+    let across = if step.is_some() { y + (at.y - y).clamp(-TREAD_ROOM, TREAD_ROOM) } else { at.y };
+    let height = step.or_else(|| crate::planks::height(at.x, at.y));
     // At a gap between surfaces the path still supplies a support level.
-    let z = height.filter(|z|(*z-at.z).abs()<0.7).unwrap_or(at.z-0.08);
-    Vec3::new(at.x,across,z)
+    let z = height.filter(|z| (*z - at.z).abs() < 0.7).unwrap_or(at.z - 0.08);
+    Vec3::new(at.x, across, z)
 }
 
 // The six coils follow the barrels in the hull mesh. Each turn has
 // fourteen sides and four strips forming a diamond cross section.
-const COILS:usize = crate::obstacles::CASKS+5*crate::obstacles::CASK;
-const TURN:usize = 14*6*4;
+const COILS: usize = crate::obstacles::CASKS + 5 * crate::obstacles::CASK;
+const TURN: usize = 14 * 6 * 4;
 
 // Project the heel-to-toe capsule onto each turn. A boot can bridge
 // turns, while an ankle beside a coil stays on the actual planking.
-fn over_coils(at:Vec3, rig:Rig, clearance:f64) -> Vec3 {
+fn over_coils(at: Vec3, rig: Rig, clearance: f64) -> Vec3 {
     use crate::gunnery::point;
     for i in 0..6 {
-        let start = COILS+i*3*TURN;
+        let start = COILS + i * 3 * TURN;
         let rim = point(start);
-        if (at.y-rim.y).abs()>0.65 || (at.x-rim.x).abs()>1.0 || (at.z-rim.z).abs()>0.6 { continue; }
-        let centre = (rim+point(start+7*6))*0.5;
+        if (at.y - rim.y).abs() > 0.65 || (at.x - rim.x).abs() > 1.0 || (at.z - rim.z).abs() > 0.6 {
+            continue;
+        }
+        let centre = (rim + point(start + 7 * 6)) * 0.5;
         let sole = figure::SHOE[1];
-        let (a,b) = treads::ends(rig,sole);
-        let heel = Vec2::new(at.x+a.x-centre.x,at.y+a.y-centre.y);
-        let toe = Vec2::new(at.x+b.x-centre.x,at.y+b.y-centre.y);
-        let span = toe-heel;
-        let u = (-heel.dot(span)/span.dot(span).max(f64::EPSILON)).clamp(0.0,1.0);
-        let width = rig.size*sole.r.max(sole.s);
-        let near = (heel+span*u).length()-width;
-        let far = heel.length().max(toe.length())+width;
-        if near>rim.x-centre.x { continue; }
+        let (a, b) = treads::ends(rig, sole);
+        let heel = Vec2::new(at.x + a.x - centre.x, at.y + a.y - centre.y);
+        let toe = Vec2::new(at.x + b.x - centre.x, at.y + b.y - centre.y);
+        let span = toe - heel;
+        let u = (-heel.dot(span) / span.dot(span).max(f64::EPSILON)).clamp(0.0, 1.0);
+        let width = rig.size * sole.r.max(sole.s);
+        let near = (heel + span * u).length() - width;
+        let far = heel.length().max(toe.length()) + width;
+        if near > rim.x - centre.x {
+            continue;
+        }
         let mut z = at.z;
         for turn in 0..3 {
-            let edge = start+turn*TURN;
-            let crown = point(edge+2);
-            let radius = crown.x-centre.x;
+            let edge = start + turn * TURN;
+            let crown = point(edge + 2);
+            let radius = crown.x - centre.x;
             // The inner edge of a facet lies at radius*cos(pi/14).
-            let drop = (near-radius).max(radius*0.974927912-far).max(0.0);
-            if drop<=crown.z-point(edge).z {
-                z = z.max(crown.z-drop+clearance);
+            let drop = (near - radius).max(radius * 0.974927912 - far).max(0.0);
+            if drop <= crown.z - point(edge).z {
+                z = z.max(crown.z - drop + clearance);
             }
         }
-        return Vec3::new(at.x,at.y,z);
+        return Vec3::new(at.x, at.y, z);
     }
     at
 }
 
-fn swing(start:Vec3, end:Vec3, u:f64, height:f64, stair:bool) -> Vec3 {
+fn swing(start: Vec3, end: Vec3, u: f64, height: f64, stair: bool) -> Vec3 {
     // A cycloid leaves the deck almost vertically and rolls back down
     // before taking weight. Stairs have a separate riser clearance arc.
-    let along = if stair { ease(u) } else { u-sin(TAU*u)/TAU };
-    let mut foot = start+(end-start)*along;
+    let along = if stair { ease(u) } else { u - sin(TAU * u) / TAU };
+    let mut foot = start + (end - start) * along;
     // Raise a boot before crossing the riser. Descending, keep it clear
     // of the nosing until the heel is over the lower tread.
     if stair {
-        let k = if end.z>start.z { (2.5*u).min(1.0) } else { (2.5*u-1.5).max(0.0) };
-        foot.z = start.z+(end.z-start.z)*ease(k);
+        let k = if end.z > start.z { (2.5 * u).min(1.0) } else { (2.5 * u - 1.5).max(0.0) };
+        foot.z = start.z + (end.z - start.z) * ease(k);
     }
-    foot.z += height*lift(u);
+    foot.z += height * lift(u);
     foot
 }
 
 // One tread per step. When both soles are loaded the support foot
 // fixes the reachable tread, including a descent from the upper sill.
-fn adjacent(at:Vec3, support:Option<Vec3>, lane:Option<f64>) -> Vec3 {
-    let Some(y) = lane else { return at; };
-    let Some(other) = support else { return at; };
+fn adjacent(at: Vec3, support: Option<Vec3>, lane: Option<f64>) -> Vec3 {
+    let Some(y) = lane else {
+        return at;
+    };
+    let Some(other) = support else {
+        return at;
+    };
     let stairs = crate::walk::stairs(other.x);
     let pitch = stairs.pitch;
-    if (at.z-other.z).abs()<=pitch.z.abs()+0.04 { return at; }
+    if (at.z - other.z).abs() <= pitch.z.abs() + 0.04 {
+        return at;
+    }
     let dx = pitch.x.abs();
-    let x = other.x+(at.x-other.x).clamp(-dx,dx);
-    let next = landing(Vec3::new(x,at.y,other.z),Some(y));
-    if (next.z-other.z).abs()<=pitch.z.abs()+0.04 && next.z!=other.z { return next; }
+    let x = other.x + (at.x - other.x).clamp(-dx, dx);
+    let next = landing(Vec3::new(x, at.y, other.z), Some(y));
+    if (next.z - other.z).abs() <= pitch.z.abs() + 0.04 && next.z != other.z {
+        return next;
+    }
     // The sill covers the centre of the highest plank. Aim at the
     // exposed nose rather than keeping both boots on the sill.
-    let row = math::floor((other.z-stairs.first.z)/pitch.z+0.5);
-    let i = (row+(at.z-other.z).signum()).clamp(0.0,(crate::walk::STEPS-1) as f64);
-    let nose = stairs.first.x+i*pitch.x-pitch.x.signum()*stairs.half.x.abs()*0.5;
-    let tread = landing(Vec3::new(nose,at.y,other.z),Some(y));
-    if (tread.z-other.z).abs()<=pitch.z.abs()+0.04 { tread }
-    else { Vec3::new(other.x,at.y,other.z) }
+    let row = math::floor((other.z - stairs.first.z) / pitch.z + 0.5);
+    let i = (row + (at.z - other.z).signum()).clamp(0.0, (crate::walk::STEPS - 1) as f64);
+    let nose = stairs.first.x + i * pitch.x - pitch.x.signum() * stairs.half.x.abs() * 0.5;
+    let tread = landing(Vec3::new(nose, at.y, other.z), Some(y));
+    if (tread.z - other.z).abs() <= pitch.z.abs() + 0.04 { tread } else { Vec3::new(other.x, at.y, other.z) }
 }
 
 // A runner can aim several treads up the flight while both feet are
 // still on deck. Approach the nearest reachable tread, just as when
 // already on the stairs. The boot keeps its own lateral approach line.
-fn approach(at:Vec3, origin:Vec3) -> Vec3 {
-    let target = landing(at,None);
-    if crate::walk::tread(target.x,target.y)==Some(target.z) {
-        adjacent(target,Some(origin),Some(target.y))
-    } else { target }
+fn approach(at: Vec3, origin: Vec3) -> Vec3 {
+    let target = landing(at, None);
+    if crate::walk::tread(target.x, target.y) == Some(target.z) {
+        adjacent(target, Some(origin), Some(target.y))
+    } else {
+        target
+    }
 }
 
 test a_running_approach_cannot_aim_two_treads_above_deck {
-    for x in [-7.0,7.0] {
+    for x in [-7.0, 7.0] {
         let stairs = crate::walk::stairs(x);
-        let mut deck = stairs.first-stairs.pitch*1.5;
-        deck.z = crate::planks::height(deck.x,deck.y).unwrap();
-        let mut aim = stairs.first+stairs.pitch*2.0;
+        let mut deck = stairs.first - stairs.pitch * 1.5;
+        deck.z = crate::planks::height(deck.x, deck.y).unwrap();
+        let mut aim = stairs.first + stairs.pitch * 2.0;
         aim.z = deck.z;
-        let target = approach(aim,deck);
-        assert!(target.z>=deck.z && target.z-deck.z<=stairs.pitch.z+0.04);
-        assert!((target.x-deck.x).abs()<(aim.x-deck.x).abs());
+        let target = approach(aim, deck);
+        assert!(target.z >= deck.z && target.z - deck.z <= stairs.pitch.z + 0.04);
+        assert!((target.x - deck.x).abs() < (aim.x - deck.x).abs());
     }
 }
 
 // If a passing shoulder delayed the last footfall, the pelvis can
 // already be a tread ahead. On ascent the trailing leg would stretch
 // straight, on descent the ankle would fold up against the hip.
-fn catch_up(at:Vec3, other:Option<Vec3>, center:Vec3, lane:Option<f64>, direction:f64) -> Option<Vec3> {
+fn catch_up(at: Vec3, other: Option<Vec3>, center: Vec3, lane: Option<f64>, direction: f64) -> Option<Vec3> {
     let y = lane?;
     let up = direction.signum();
     let rise = crate::walk::stairs(center.x).pitch.z.abs();
-    if (center.z-at.z)*up<=rise+0.04 || other.is_some_and(|p|(p.z-at.z)*up<=0.0) { return None; }
-    let below = landing(Vec3::new(center.x,at.y,center.z),Some(y));
-    let next = adjacent(below,other,lane);
-    if (next.z-at.z)*up>0.04 { Some(next) } else { None }
+    if (center.z - at.z) * up <= rise + 0.04 || other.is_some_and(|p| (p.z - at.z) * up <= 0.0) {
+        return None;
+    }
+    let below = landing(Vec3::new(center.x, at.y, center.z), Some(y));
+    let next = adjacent(below, other, lane);
+    if (next.z - at.z) * up > 0.04 { Some(next) } else { None }
 }
 
 test trailing_boot_leaves_the_sill_before_the_ankle_reaches_the_hip {
-    for x in [-7.0,7.0] {
+    for x in [-7.0, 7.0] {
         let stairs = crate::walk::stairs(x);
-        let lower = stairs.first+stairs.pitch*5.0;
-        let top = adjacent(lower,Some(stairs.sill),Some(lower.y));
-        let next = catch_up(stairs.sill,Some(top),lower,Some(lower.y),-1.0).unwrap();
-        assert!(next.z<top.z && top.z<stairs.sill.z);
-        assert!((top.z-next.z).abs()<=stairs.pitch.z.abs()+1e-6);
-        assert!(catch_up(top,Some(stairs.sill),lower,Some(lower.y),-1.0).is_none());
-        let second = stairs.first+stairs.pitch;
-        let high = second+stairs.pitch*0.5;
-        let up = catch_up(stairs.first,Some(second),high,Some(high.y),1.0).unwrap();
-        assert!(up.z>=second.z && up.z<=second.z+stairs.pitch.z+1e-6);
+        let lower = stairs.first + stairs.pitch * 5.0;
+        let top = adjacent(lower, Some(stairs.sill), Some(lower.y));
+        let next = catch_up(stairs.sill, Some(top), lower, Some(lower.y), -1.0).unwrap();
+        assert!(next.z < top.z && top.z < stairs.sill.z);
+        assert!((top.z - next.z).abs() <= stairs.pitch.z.abs() + 1e-6);
+        assert!(catch_up(top, Some(stairs.sill), lower, Some(lower.y), -1.0).is_none());
+        let second = stairs.first + stairs.pitch;
+        let high = second + stairs.pitch * 0.5;
+        let up = catch_up(stairs.first, Some(second), high, Some(high.y), 1.0).unwrap();
+        assert!(up.z >= second.z && up.z <= second.z + stairs.pitch.z + 1e-6);
     }
 }
 
@@ -262,34 +304,48 @@ impl Gait {
     // swing closes across the other boot and when it spreads away.
     // Share the correction in proportion to each heel's excess motion,
     // so neither has to move farther than its original travel budget.
-    fn separate(mut self, feet:[Vec3;2], left:Vec3, size:f64,
-        supports:[Option<Vec3>;2], soles:[[f32;3];2]) -> [Vec3;2] {
-        let width = (feet[0]-feet[1]).dot(left);
-        let adjust = width.clamp(2.0*BOOT_ROOM*size,2.0*OUTER*size)-width;
+    fn separate(
+        mut self,
+        feet: [Vec3; 2],
+        left: Vec3,
+        size: f64,
+        supports: [Option<Vec3>; 2],
+        soles: [[f32; 3]; 2],
+    ) -> [Vec3; 2] {
+        let width = (feet[0] - feet[1]).dot(left);
+        let adjust = width.clamp(2.0 * BOOT_ROOM * size, 2.0 * OUTER * size) - width;
         let missing = adjust.abs();
         // The previous sole positions are stored as f32. A rounding
         // difference at the limit must not cancel a landing.
-        if missing<=f32::EPSILON as f64*size { return feet; }
-        let axis = left*adjust.signum();
-        let mut excess = [0.0;2];
-        for i in 0..2 {
-            if supports[i].is_some() && supports[i]==self.planted[i] { continue; }
-            let from = Vec3::from_array(soles[i].map(|v|v as f64));
-            excess[i] = ((from-feet[i]).dot(axis)*sign(i)).max(0.0);
+        if missing <= f32::EPSILON as f64 * size {
+            return feet;
         }
-        let total = excess[0]+excess[1];
-        if total<=0.0 { return feet; }
+        let axis = left * adjust.signum();
+        let mut excess = [0.0; 2];
+        for i in 0..2 {
+            if supports[i].is_some() && supports[i] == self.planted[i] {
+                continue;
+            }
+            let from = Vec3::from_array(soles[i].map(|v| v as f64));
+            excess[i] = ((from - feet[i]).dot(axis) * sign(i)).max(0.0);
+        }
+        let total = excess[0] + excess[1];
+        if total <= 0.0 {
+            return feet;
+        }
         let mut result = feet;
         for i in 0..2 {
-            if excess[i]<=0.0 { continue; }
-            let held = excess[i]*(missing/total).min(1.0);
-            result[i] += axis*(sign(i)*held);
+            if excess[i] <= 0.0 {
+                continue;
+            }
+            let held = excess[i] * (missing / total).min(1.0);
+            result[i] += axis * (sign(i) * held);
             if let Some(goal) = self.planted[i].take() {
                 // Delay touchdown until there is room. Use only travel
                 // saved by the shorter swing to keep the sole in the air.
-                let from = Vec3::from_array(soles[i].map(|v|v as f64));
-                let raised = result[i]+Vec3::new(0.0,0.0,0.085*size);
-                result[i] = limited_swing(from,result[i],raised,(feet[i]-from).length());
+                let from = Vec3::from_array(soles[i].map(|v| v as f64));
+                let raised = result[i] + Vec3::new(0.0, 0.0, 0.085 * size);
+                result[i] = limited_swing(from, result[i], raised, (feet[i] - from).length());
                 self.goal[i] = goal;
                 self.lift_off[i] = result[i];
             }
@@ -297,248 +353,278 @@ impl Gait {
         result
     }
 
-    fn walk(mut self, mut pose: Pose, q: Sailor, rig: Rig, stair: bool, dt:f64) {
+    fn walk(mut self, mut pose: Pose, q: Sailor, rig: Rig, stair: bool, dt: f64) {
         // The crowd may divert or stop this sailor after route planning.
         // Measure the final displacement, including those lateral steps.
-        let delta = rig.origin-self.previous;
+        let delta = rig.origin - self.previous;
         let distance = if self.walking { delta.length() } else { 0.0 };
         if !self.walking {
             self.speed = q.path.speed;
-        } else if dt>0.0 {
-            let measured = (distance/dt).min(3.6);
-            self.speed += (measured-self.speed)*physics::response(14.0,dt);
+        } else if dt > 0.0 {
+            let measured = (distance / dt).min(3.6);
+            self.speed += (measured - self.speed) * physics::response(14.0, dt);
         }
-        let run = if stair { 0.0 } else { (self.speed-1.8).clamp(0.0,1.0) };
-        let length = if stair { 2.0*crate::walk::step_pitch(rig.origin.x) }
-            else { stride(self.speed).min(1.50*rig.size*q.body.proportions.legs) };
+        let run = if stair { 0.0 } else { (self.speed - 1.8).clamp(0.0, 1.0) };
+        let length = if stair {
+            2.0 * crate::walk::step_pitch(rig.origin.x)
+        } else {
+            stride(self.speed).min(1.50 * rig.size * q.body.proportions.legs)
+        };
         // Walking has double support. Running needs time in flight so
         // the trailing boot can recover before the pelvis outruns it.
-        let contact = if stair { 0.60 } else { 0.52-0.14*run };
+        let contact = if stair { 0.60 } else { 0.52 - 0.14 * run };
         let previous = self.step;
         if !self.walking {
-            self.step = cycle(q.path.stride/length);
-            self.planted = [None;2];
-        } else if dt>0.0 {
+            self.step = cycle(q.path.stride / length);
+            self.planted = [None; 2];
+        } else if dt > 0.0 {
             // A crowd correction can cross a lane in one frame. Even then
             // allow time to swing the other leg before lifting this one.
             // Shuffling across the width of the stair does not climb it.
-            let along = if stair { math::sqrt(delta.x*delta.x+delta.z*delta.z) } else { distance };
-            let mut advance = (along/length).min(3.0*dt);
+            let along = if stair { math::sqrt(delta.x * delta.x + delta.z * delta.z) } else { distance };
+            let mut advance = (along / length).min(3.0 * dt);
             // In a queue finish the current swing, then wait in double support.
-            if along<0.12*dt && self.planted.contains(&None) {
-                let remaining = 0.5-cycle(self.step*2.0)*0.5;
-                advance = advance.max((1.4*dt).min(remaining));
+            if along < 0.12 * dt && self.planted.contains(&None) {
+                let remaining = 0.5 - cycle(self.step * 2.0) * 0.5;
+                advance = advance.max((1.4 * dt).min(remaining));
             }
-            self.step = cycle(self.step+advance);
+            self.step = cycle(self.step + advance);
         }
 
-        let (s,c) = math::sin_cos(q.path.facing);
-        let forward = Vec3::new(c,s,0.0);
-        let left = Vec3::new(-s,c,0.0);
+        let (s, c) = math::sin_cos(q.path.facing);
+        let forward = Vec3::new(c, s, 0.0);
+        let left = Vec3::new(-s, c, 0.0);
         let path = if stair {
             let destination = q.path.next().map(|leg| Vec3::from_array(leg.point())).unwrap_or(rig.origin);
-            (destination-Vec3::from_array(q.path.at)).normalized().unwrap_or(forward)
-        } else if distance>0.001 {
-            Vec3::new(delta.x,delta.y,0.0).normalized().unwrap_or(forward)
-        } else { forward };
+            (destination - Vec3::from_array(q.path.at)).normalized().unwrap_or(forward)
+        } else if distance > 0.001 {
+            Vec3::new(delta.x, delta.y, 0.0).normalized().unwrap_or(forward)
+        } else {
+            forward
+        };
         let lane = if stair { Some(crate::deck::node(q.path.n)[1]) } else { None };
-        let center = stance(rig,lane);
-        let plan = |at:Vec3| {
-            let support = if stair { landing(at,lane) } else { approach(at,rig.origin) };
-            over_coils(support,rig,0.0)
+        let center = stance(rig, lane);
+        let plan = |at: Vec3| {
+            let support = if stair { landing(at, lane) } else { approach(at, rig.origin) };
+            over_coils(support, rig, 0.0)
         };
         // A lateral crowd correction is not a new cruising velocity.
         // Aim along the stride and reserve the rest for a short side step.
         // Small differences between pelvis yaw and the travel direction
         // are ordinary walking. Retain that component of the stride.
         let across = path.dot(left);
-        let lateral = across-across.clamp(-0.28,0.28);
-        let travel = path-left*lateral;
-        let moving = (self.speed/1.2).min(1.0);
-        let lead = length*contact*0.5;
+        let lateral = across - across.clamp(-0.28, 0.28);
+        let travel = path - left * lateral;
+        let moving = (self.speed / 1.2).min(1.0);
+        let lead = length * contact * 0.5;
         // A planted boot has a little more room to roll than a landing
         // target. Do not take another step just because the pelvis yawed.
-        let secure = |p:Vec3,side:f64| {
-            let d = p-center;
-            let y = side*d.dot(left);
+        let secure = |p: Vec3, side: f64| {
+            let d = p - center;
+            let y = side * d.dot(left);
             let x = d.dot(forward);
-            let reach = 0.45*rig.size*q.body.proportions.legs.min(1.0);
-            let inner = if center!=rig.origin { 0.09 } else if x.abs()>0.22*rig.size { 0.03 } else { 0.065 };
-            y>=inner*rig.size && y<=OUTER*rig.size && x*x+y*y<=reach*reach
+            let reach = 0.45 * rig.size * q.body.proportions.legs.min(1.0);
+            let inner = if center != rig.origin {
+                0.09
+            } else if x.abs() > 0.22 * rig.size {
+                0.03
+            } else {
+                0.065
+            };
+            y >= inner * rig.size && y <= OUTER * rig.size && x * x + y * y <= reach * reach
         };
         // On a pivot the root may be stationary. Start a recovery swing
         // when the supporting ankle runs out of room, even at zero speed.
         // The opposite ankle takes the load before we lift this one.
-        if self.walking && dt>0.0 && !stair && contact>0.5 {
+        if self.walking && dt > 0.0 && !stair && contact > 0.5 {
             for i in 0..2 {
-                let Some(p) = self.planted[i] else { continue; };
+                let Some(p) = self.planted[i] else {
+                    continue;
+                };
                 let side = sign(i);
-                let forecast = p-delta;
-                if secure(forecast,side) { continue; }
-                let other = 1-i;
+                let forecast = p - delta;
+                if secure(forecast, side) {
+                    continue;
+                }
+                let other = 1 - i;
                 if let Some(support) = self.planted[other] {
-                    if secure(support,-side) {
-                        self.step = cycle(contact+0.5*i as f64+dt);
+                    if secure(support, -side) {
+                        self.step = cycle(contact + 0.5 * i as f64 + dt);
                         break;
                     }
                 }
             }
         }
-        let bob = cos(self.step*TAU*2.0);
-        pose.frame.hip = 0.84-0.035*run-(0.023+0.012*run)*bob;
-        pose.frame.lean = 0.085+0.155*run+0.14*path.z.abs()-(0.018+0.017*run)*bob;
-        pose.frame.yaw = -0.075*sin(self.step*TAU);
+        let bob = cos(self.step * TAU * 2.0);
+        pose.frame.hip = 0.84 - 0.035 * run - (0.023 + 0.012 * run) * bob;
+        pose.frame.lean = 0.085 + 0.155 * run + 0.14 * path.z.abs() - (0.018 + 0.017 * run) * bob;
+        pose.frame.yaw = -0.075 * sin(self.step * TAU);
         let supports = self.planted;
-        let mut feet = [Vec3::ZERO;2];
+        let mut feet = [Vec3::ZERO; 2];
         for i in 0..2 {
             let side = sign(i);
-            let k = cycle(self.step+i as f64*0.5);
-            let width = left*(side*0.135*rig.size);
-            let offset = width+pose.footing.landing(side,left);
-            let aim = |ahead:f64| {
-                let by = side*(side*lateral*ahead).clamp(-0.05*rig.size,0.10*rig.size);
-                center+offset+(travel*ahead+left*by)*moving
+            let k = cycle(self.step + i as f64 * 0.5);
+            let width = left * (side * 0.135 * rig.size);
+            let offset = width + pose.footing.landing(side, left);
+            let aim = |ahead: f64| {
+                let by = side * (side * lateral * ahead).clamp(-0.05 * rig.size, 0.10 * rig.size);
+                center + offset + (travel * ahead + left * by) * moving
             };
             let supporting = supports[i].is_some();
             // A late heel can already be at tread height while still
             // settling sideways. Its partner must not skip over it.
-            let other = supports[1-i].or_else(|| {
-                if !self.walking || !stair { return None; }
-                let sole = Vec3::from_array(pose.soles[1-i].map(|x|x as f64));
-                let tread = landing(sole,lane);
-                if (tread.z-sole.z).abs()<0.04 { Some(tread) } else { None }
+            let other = supports[1 - i].or_else(|| {
+                if !self.walking || !stair {
+                    return None;
+                }
+                let sole = Vec3::from_array(pose.soles[1 - i].map(|x| x as f64));
+                let tread = landing(sole, lane);
+                if (tread.z - sole.z).abs() < 0.04 { Some(tread) } else { None }
             });
             let at = if k < contact {
                 // Kovar et al., Footskate Cleanup for Motion Capture Editing.
                 // One fixed constraint throughout stance, including heel strike.
-                let point = if self.walking { self.planted[i].unwrap_or(self.goal[i]) }
-                    else { plan(aim(lead-k*length)) };
-                let point = if supporting { point } else { treads::purchase(adjacent(point,other,lane),rig) };
+                let point =
+                    if self.walking { self.planted[i].unwrap_or(self.goal[i]) } else { plan(aim(lead - k * length)) };
+                let point = if supporting { point } else { treads::purchase(adjacent(point, other, lane), rig) };
                 self.planted[i] = Some(point);
                 point
             } else {
-                let u = (k-contact)/(1.0-contact);
-                let target = aim(lead+length*(1.0-k));
+                let u = (k - contact) / (1.0 - contact);
+                let target = aim(lead + length * (1.0 - k));
                 if let Some(point) = self.planted[i].take() {
                     self.lift_off[i] = point;
                     self.goal[i] = plan(target);
                 } else if !self.walking {
-                    self.lift_off[i] = plan(aim(lead-k*length));
+                    self.lift_off[i] = plan(aim(lead - k * length));
                     self.goal[i] = plan(target);
-                } else if cycle(previous+i as f64*0.5)<contact {
+                } else if cycle(previous + i as f64 * 0.5) < contact {
                     // The last landing was interrupted. The old lift-off
                     // is now a full stride behind the moving boot.
-                    self.lift_off[i] = Vec3::from_array(pose.soles[i].map(|x|x as f64));
+                    self.lift_off[i] = Vec3::from_array(pose.soles[i].map(|x| x as f64));
                     self.goal[i] = plan(target);
-                } else if dt>0.0 && u<0.80 {
+                } else if dt > 0.0 && u < 0.80 {
                     // Balance corrections change the next landing site, never
                     // the support boot (Hof et al., 2010). Commit before contact.
-                    let k = physics::response(12.0,dt);
-                    let aim = self.goal[i]+(target-self.goal[i])*k;
-                    self.goal[i] = plan(Vec3::new(aim.x,aim.y,target.z));
+                    let k = physics::response(12.0, dt);
+                    let aim = self.goal[i] + (target - self.goal[i]) * k;
+                    self.goal[i] = plan(Vec3::new(aim.x, aim.y, target.z));
                 }
-                let end = treads::purchase(adjacent(self.goal[i],other,lane),rig);
-                let foot = swing(self.lift_off[i],end,u,0.095+0.11*run,stair);
-                over_coils(foot,rig,0.045*lift(u))
+                let end = treads::purchase(adjacent(self.goal[i], other, lane), rig);
+                let foot = swing(self.lift_off[i], end, u, 0.095 + 0.11 * run, stair);
+                over_coils(foot, rig, 0.045 * lift(u))
             };
             // A late shove can invalidate even a committed landing.
             // Do not leave an unreachable anchor in the following step.
             // A boot still on the landing belongs to the deck until it
             // lifts. The leading foot may already be on the stringer.
             let planted = supporting && self.planted[i].is_some();
-            let on_deck = |p:Vec3| lane.is_some_and(|y|crate::walk::tread(p.x,y).is_none());
+            let on_deck = |p: Vec3| lane.is_some_and(|y| crate::walk::tread(p.x, y).is_none());
             // While both boot targets are on the approach, the first
             // transfer must not straddle two different stance centres.
             let deck = on_deck(at) && (planted || other.is_some_and(on_deck));
             let base = if deck { rig.origin } else { center };
-            let limited = fit(at,rig,q,side,base);
-            let keep = planted && (secure(at,side) || stair && base==rig.origin && (at-limited).length()<0.055);
-            let mut foot = if limited==at || keep { at } else {
+            let limited = fit(at, rig, q, side, base);
+            let keep = planted && (secure(at, side) || stair && base == rig.origin && (at - limited).length() < 0.055);
+            let mut foot = if limited == at || keep {
+                at
+            } else {
                 // The prediction may choose a nearer tread. Once the
                 // legs have been separated, sample under the fitted
                 // footprint without redirecting it across the midline.
-                let below = Vec3::new(limited.x,limited.y,rig.origin.z);
-                let support = treads::purchase(adjacent(over_coils(landing(below,lane),rig,0.0),other,lane),rig);
+                let below = Vec3::new(limited.x, limited.y, rig.origin.z);
+                let support = treads::purchase(adjacent(over_coils(landing(below, lane), rig, 0.0), other, lane), rig);
                 if self.planted[i].is_some() {
                     if planted {
                         self.planted[i] = None;
                         self.lift_off[i] = support;
-                        self.goal[i] = plan(aim(lead*0.5));
-                        support+Vec3::new(0.0,0.0,0.085*rig.size)
+                        self.goal[i] = plan(aim(lead * 0.5));
+                        support + Vec3::new(0.0, 0.0, 0.085 * rig.size)
                     } else {
                         self.planted[i] = Some(support);
                         support
                     }
                 } else {
-                    Vec3::new(support.x,support.y,support.z.max(at.z))
+                    Vec3::new(support.x, support.y, support.z.max(at.z))
                 }
             };
-            if stair && path.z!=0.0 && let Some(next) = catch_up(foot,other,center,lane,path.z) {
+            if stair
+                && path.z != 0.0
+                && let Some(next) = catch_up(foot, other, center, lane, path.z)
+            {
                 self.planted[i] = None;
-                let next = treads::purchase(next,rig);
+                let next = treads::purchase(next, rig);
                 self.lift_off[i] = next;
                 self.goal[i] = next;
-                foot = fit(next,rig,q,side,center);
+                foot = fit(next, rig, q, side, center);
             }
             // Both a rerouted swing and a late landing start at the last
             // rendered sole. Stay in swing until the actual support is
             // reached. Otherwise a change of tread snaps the boot down.
-            if self.walking && dt>0.0 && (!planted || self.planted[i].is_none()) {
-                let from = Vec3::from_array(pose.soles[i].map(|x|x as f64));
+            if self.walking && dt > 0.0 && (!planted || self.planted[i].is_none()) {
+                let from = Vec3::from_array(pose.soles[i].map(|x| x as f64));
                 // Let the heel roll down only after a late swing has
                 // closed the horizontal gap. A missed landing should
                 // continue through air, never scrape along the deck.
-                let d = foot-from;
-                let runout = math::sqrt(d.x*d.x+d.y*d.y);
-                if self.planted[i].is_some() && runout>0.055*rig.size && from.z<=foot.z+0.04*rig.size {
+                let d = foot - from;
+                let runout = math::sqrt(d.x * d.x + d.y * d.y);
+                if self.planted[i].is_some() && runout > 0.055 * rig.size && from.z <= foot.z + 0.04 * rig.size {
                     self.goal[i] = foot;
                     self.planted[i] = None;
-                    foot.z += (0.5*runout).min(0.075*rig.size);
+                    foot.z += (0.5 * runout).min(0.075 * rig.size);
                 }
                 let speed = if stair { 5.0 } else { 6.8 };
-                let limit = speed*dt;
+                let limit = speed * dt;
                 if !stair && self.planted[i].is_none() {
-                    foot = lift_over_deck(from,foot,rig.size,dt);
+                    foot = lift_over_deck(from, foot, rig.size, dt);
                 }
-                if (foot-from).length()>limit {
-                    if self.planted[i].is_some() { self.goal[i] = foot; }
-                    self.planted[i] = None;
-                    let mut recovery = fit(from,rig,q,side,base);
-                    if foot.z>from.z {
-                        let forced = recovery-from;
-                        let rise = math::sqrt((limit*limit-forced.dot(forced)).max(0.0));
-                        recovery.z += (foot.z-from.z).min(0.085*rig.size).min(rise);
+                if (foot - from).length() > limit {
+                    if self.planted[i].is_some() {
+                        self.goal[i] = foot;
                     }
-                    foot = limited_swing(from,recovery,foot,limit);
+                    self.planted[i] = None;
+                    let mut recovery = fit(from, rig, q, side, base);
+                    if foot.z > from.z {
+                        let forced = recovery - from;
+                        let rise = math::sqrt((limit * limit - forced.dot(forced)).max(0.0));
+                        recovery.z += (foot.z - from.z).min(0.085 * rig.size).min(rise);
+                    }
+                    foot = limited_swing(from, recovery, foot, limit);
                 }
             }
             feet[i] = foot;
-            let a = cos(k*TAU+0.46);
-            let swing = 0.20+0.10*run;
-            let high = 0.865+0.205*run;
-            pose.frame.hands[i] = Vec3::new(0.10-a*swing,side*(0.23+0.035*a),high-0.055*a);
+            let a = cos(k * TAU + 0.46);
+            let swing = 0.20 + 0.10 * run;
+            let high = 0.865 + 0.205 * run;
+            pose.frame.hands[i] = Vec3::new(0.10 - a * swing, side * (0.23 + 0.035 * a), high - 0.055 * a);
         }
-        if stair && self.walking { feet = self.separate(feet,left,rig.size,supports,pose.soles); }
+        if stair && self.walking {
+            feet = self.separate(feet, left, rig.size, supports, pose.soles);
+        }
         // The speed cap and separation can leave a boot partway through
         // its intended arc. Check the actual step before accepting contact.
         for i in 0..2 {
             let p = feet[i];
-            if supports[i].is_some() && supports[i]==self.planted[i] {
+            if supports[i].is_some() && supports[i] == self.planted[i] {
                 // A turn beside the flight can swing the toe over the
                 // first board even when the ankle has not moved. Unload
                 // that sole before correcting it, never slide the anchor.
-                if stair || treads::contact(p,rig)==p { continue; }
+                if stair || treads::contact(p, rig) == p {
+                    continue;
+                }
             }
-            let from = Vec3::from_array(pose.soles[i].map(|v|v as f64));
-            let limit = if stair { 5.0*dt } else { 6.8*dt };
-            feet[i] = if self.walking && dt>0.0 { treads::passing(from,p,rig,limit) }
-                else { treads::contact(p,rig) };
-            if p!=feet[i] && let Some(goal) = self.planted[i].take() {
-                self.goal[i] = treads::contact(goal,rig);
+            let from = Vec3::from_array(pose.soles[i].map(|v| v as f64));
+            let limit = if stair { 5.0 * dt } else { 6.8 * dt };
+            feet[i] =
+                if self.walking && dt > 0.0 { treads::passing(from, p, rig, limit) } else { treads::contact(p, rig) };
+            if p != feet[i]
+                && let Some(goal) = self.planted[i].take()
+            {
+                self.goal[i] = treads::contact(goal, rig);
                 self.lift_off[i] = feet[i];
             }
         }
-        pose.frame.feet = feet.map(|foot|rig.local_offset(foot-rig.origin));
+        pose.frame.feet = feet.map(|foot| rig.local_offset(foot - rig.origin));
         self.walking = true;
         self.previous = rig.origin;
     }
@@ -546,14 +632,14 @@ impl Gait {
 
 #[cfg(test)]
 mod tests {
-    use crate::{body::Rig,pose::Pose,watch::Sailor};
+    use crate::{body::Rig, pose::Pose, watch::Sailor};
     use math::Vec3;
 
     fn walking() -> Sailor {
         let mut q = Sailor::default();
         q.slot = crate::watch::FREE;
         q.path.left = 1;
-        q.path.at = [-3.5,1.4,2.18];
+        q.path.at = [-3.5, 1.4, 2.18];
         q.path.speed = 1.32;
         q
     }
@@ -561,96 +647,101 @@ mod tests {
     test turning_a_loaded_toe_into_a_tread_starts_a_vertical_recovery {
         let mut q = walking();
         let step = crate::walk::stairs(1.0).first;
-        let x = step.x-0.25;
-        let at = Vec3::new(x,step.y,crate::planks::height(x,step.y).unwrap());
-        q.path.at = [at.x,at.y-0.13,at.z];
+        let x = step.x - 0.25;
+        let at = Vec3::new(x, step.y, crate::planks::height(x, step.y).unwrap());
+        q.path.at = [at.x, at.y - 0.13, at.z];
         q.path.speed = 0.0;
         q.path.facing = 0.0;
-        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let rig = Rig::new(q, Vec3::new(0.0, 0.0, 1.0), 1.0);
         let mut gait = crate::pose::gait::Gait::default();
         gait.walking = true;
         gait.previous = rig.origin;
         gait.planted[0] = Some(at);
         let mut pose = Pose::default();
-        pose.soles[0] = at.to_array().map(|v|v as f32);
-        gait.walk(mut pose,q,rig,false,1.0/30.0);
-        let p = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
-        assert!((p.z-step.z).abs()<1e-7);
-        assert!((p.x-at.x).abs()<1e-7 && (p.y-at.y).abs()<1e-7);
+        pose.soles[0] = at.to_array().map(|v| v as f32);
+        gait.walk(mut pose, q, rig, false, 1.0 / 30.0);
+        let p = rig.origin + rig.direction(pose.frame.feet[0]) * rig.size;
+        assert!((p.z - step.z).abs() < 1e-7);
+        assert!((p.x - at.x).abs() < 1e-7 && (p.y - at.y).abs() < 1e-7);
         assert!(gait.planted[0].is_none());
     }
 
     test a_missed_landing_starts_the_next_swing_at_the_rendered_sole {
         let q = walking();
-        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let rig = Rig::new(q, Vec3::new(0.0, 0.0, 1.0), 1.0);
         let mut pose = Pose::default();
-        let heel = rig.origin+Vec3::new(-0.20,0.13,0.05);
-        pose.soles[0] = heel.to_array().map(|v|v as f32);
+        let heel = rig.origin + Vec3::new(-0.20, 0.13, 0.05);
+        pose.soles[0] = heel.to_array().map(|v| v as f32);
         let mut gait = crate::pose::gait::Gait::default();
         gait.walking = true;
         gait.step = 0.51;
         gait.speed = q.path.speed;
-        gait.previous = rig.origin-Vec3::new(q.path.speed/30.0,0.0,0.0);
-        gait.lift_off[0] = heel-Vec3::new(1.0,0.0,0.0);
-        gait.walk(mut pose,q,rig,false,1.0/30.0);
-        assert!((gait.lift_off[0]-heel).length()<1e-6);
-        assert!(gait.goal[0].x>heel.x);
+        gait.previous = rig.origin - Vec3::new(q.path.speed / 30.0, 0.0, 0.0);
+        gait.lift_off[0] = heel - Vec3::new(1.0, 0.0, 0.0);
+        gait.walk(mut pose, q, rig, false, 1.0 / 30.0);
+        assert!((gait.lift_off[0] - heel).length() < 1e-6);
+        assert!(gait.goal[0].x > heel.x);
     }
 
     test a_turn_across_the_first_tread_keeps_the_inside_foot_on_its_side {
         let mut q = walking();
         let first = crate::walk::stairs(7.0).first;
-        q.path.at = [first.x-0.09,-first.y+0.80,2.18];
+        q.path.at = [first.x - 0.09, -first.y + 0.80, 2.18];
         q.path.facing = 1.83;
-        let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+        let rig = Rig::new(q, Vec3::new(0.0, 0.0, 1.0), 1.0);
         let mut gait = crate::pose::gait::Gait::default();
         gait.walking = true;
         gait.previous = rig.origin;
         gait.step = 0.5;
         // The right boot was aiming down the flight before the turn.
-        gait.goal[1] = rig.origin-Vec3::new(0.0,0.43,0.0);
+        gait.goal[1] = rig.origin - Vec3::new(0.0, 0.43, 0.0);
         let mut pose = Pose::default();
-        gait.walk(mut pose,q,rig,false,0.0);
-        assert!(pose.frame.feet[1].y< -0.06,"{:?}",pose.frame.feet[1]);
+        gait.walk(mut pose, q, rig, false, 0.0);
+        assert!(pose.frame.feet[1].y < -0.06, "{:?}", pose.frame.feet[1]);
     }
 
     #[test]
     fn a_side_step_and_a_turn_in_place_recover_to_double_support() {
-        for hz in [24,60] {
-            let dt = 1.0/hz as f64;
+        for hz in [24, 60] {
+            let dt = 1.0 / hz as f64;
             let mut q = walking();
             let mut pose = Pose::default();
-            for tick in 0..3*hz {
-                let t = tick as f64*dt;
-                q.path.at[1] = 1.4+3.8*t.min(0.24);
-                q.path.speed = if t<0.24 { 3.8 } else { 0.0 };
+            for tick in 0..3 * hz {
+                let t = tick as f64 * dt;
+                q.path.at[1] = 1.4 + 3.8 * t.min(0.24);
+                q.path.speed = if t < 0.24 { 3.8 } else { 0.0 };
                 q.path.target = core::f64::consts::PI;
-                q.path.facing = q.path.target*((t-0.4)*1.6).clamp(0.0,1.0);
-                let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
-                pose.advance(q,2,0.0,dt,rig);
-                let [left,right] = pose.frame.feet;
-                assert!(left.y-right.y>0.115,"crossed at {tick}: {left:?} {right:?}");
-                for p in [left,right] {
-                    assert!(p.x.abs()<=0.51 && p.y.abs()<=0.28,"split at {tick}: {p:?}");
+                q.path.facing = q.path.target * ((t - 0.4) * 1.6).clamp(0.0, 1.0);
+                let rig = Rig::new(q, Vec3::new(0.0, 0.0, 1.0), 1.0);
+                pose.advance(q, 2, 0.0, dt, rig);
+                let [left, right] = pose.frame.feet;
+                assert!(left.y - right.y > 0.115, "crossed at {tick}: {left:?} {right:?}");
+                for p in [left, right] {
+                    assert!(p.x.abs() <= 0.51 && p.y.abs() <= 0.28, "split at {tick}: {p:?}");
                 }
-                if t>2.0 { assert!(pose.gait.planted.iter().all(|p|p.is_some())); }
+                if t > 2.0 {
+                    assert!(pose.gait.planted.iter().all(|p| p.is_some()));
+                }
             }
         }
     }
 
     #[test]
     fn a_sole_bridges_the_top_turn_and_lifts_clear_in_swing() {
-        use crate::{gunnery::point,pose::gait::{COILS,TURN,landing,over_coils}};
-        let rig = Rig::new(walking(),Vec3::new(0.0,0.0,1.0),1.0);
+        use crate::{
+            gunnery::point,
+            pose::gait::{COILS, TURN, landing, over_coils},
+        };
+        let rig = Rig::new(walking(), Vec3::new(0.0, 0.0, 1.0), 1.0);
         for i in 0..6 {
-            let start = COILS+i*3*TURN;
-            let top = point(start+2*TURN+2);
-            let ankle = landing(top-Vec3::new(0.10*rig.size,0.0,0.0),None);
-            assert!(ankle.z<top.z);
-            assert_eq!(over_coils(ankle,rig,0.0).z,top.z);
-            assert!(over_coils(ankle,rig,0.045).z>top.z+0.04);
-            let clear = landing(point(start)+Vec3::new(0.22,0.0,0.0),None);
-            assert_eq!(over_coils(clear,rig,0.0),clear);
+            let start = COILS + i * 3 * TURN;
+            let top = point(start + 2 * TURN + 2);
+            let ankle = landing(top - Vec3::new(0.10 * rig.size, 0.0, 0.0), None);
+            assert!(ankle.z < top.z);
+            assert_eq!(over_coils(ankle, rig, 0.0).z, top.z);
+            assert!(over_coils(ankle, rig, 0.045).z > top.z + 0.04);
+            let clear = landing(point(start) + Vec3::new(0.22, 0.0, 0.0), None);
+            assert_eq!(over_coils(clear, rig, 0.0), clear);
         }
     }
 
@@ -658,16 +749,18 @@ mod tests {
     fn a_blocked_walker_finishes_the_last_step_then_stands() {
         let mut q = walking();
         let mut pose = Pose::default();
-        let mut saved = [Vec3::ZERO;2];
+        let mut saved = [Vec3::ZERO; 2];
         for frame in 0..120 {
-            q.path.stride += 1.32/60.0;
-            let rig = Rig::new(q,Vec3::new(0.0,0.12,1.0),1.0);
-            pose.advance(q,2,0.0,1.0/60.0,rig);
-            if frame>60 {
+            q.path.stride += 1.32 / 60.0;
+            let rig = Rig::new(q, Vec3::new(0.0, 0.12, 1.0), 1.0);
+            pose.advance(q, 2, 0.0, 1.0 / 60.0, rig);
+            if frame > 60 {
                 for i in 0..2 {
-                    let foot = rig.origin+rig.direction(pose.frame.feet[i])*rig.size;
+                    let foot = rig.origin + rig.direction(pose.frame.feet[i]) * rig.size;
                     assert!(pose.gait.planted[i].is_some());
-                    if frame>61 { assert!((foot-saved[i]).length()<1e-7); }
+                    if frame > 61 {
+                        assert!((foot - saved[i]).length() < 1e-7);
+                    }
                     saved[i] = foot;
                 }
             }
@@ -676,30 +769,35 @@ mod tests {
 
     #[test]
     fn actual_displacement_sets_step_length_and_keeps_the_support_foot_still() {
-        for hz in [30,60,120] {
+        for hz in [30, 60, 120] {
             let mut q = walking();
             let mut pose = Pose::default();
-            let mut last = [None;2];
+            let mut last = [None; 2];
             let mut plants = 0;
             let mut peak: f64 = 0.0;
-            let dt = 1.0/hz as f64;
-            for tick in 0..3*hz {
-                let t = tick as f64*dt;
-                q.path.at[0] = -3.5 + 1.32*t;
-                q.path.facing = 0.25*math::sin(4.0*t);
-                let rig = Rig::new(q,Vec3::new(0.0,0.17*math::cos(t),1.0),1.0);
-                pose.advance(q,2,0.0,dt,rig);
+            let dt = 1.0 / hz as f64;
+            for tick in 0..3 * hz {
+                let t = tick as f64 * dt;
+                q.path.at[0] = -3.5 + 1.32 * t;
+                q.path.facing = 0.25 * math::sin(4.0 * t);
+                let rig = Rig::new(q, Vec3::new(0.0, 0.17 * math::cos(t), 1.0), 1.0);
+                pose.advance(q, 2, 0.0, dt, rig);
                 for i in 0..2 {
-                    let foot = rig.origin + rig.direction(pose.frame.feet[i])*rig.size;
+                    let foot = rig.origin + rig.direction(pose.frame.feet[i]) * rig.size;
                     if pose.gait.planted[i].is_some() {
-                        if let Some(p) = last[i] { peak = peak.max((foot-p).length()); }
-                        else { plants += 1; }
+                        if let Some(p) = last[i] {
+                            peak = peak.max((foot - p).length());
+                        } else {
+                            plants += 1;
+                        }
                         last[i] = Some(foot);
-                    } else { last[i] = None; }
+                    } else {
+                        last[i] = None;
+                    }
                 }
             }
-            assert!(peak < 1e-7,"{hz} Hz drift {peak} m");
-            assert!((5..=7).contains(&plants),"{plants} contacts across 3.96 m");
+            assert!(peak < 1e-7, "{hz} Hz drift {peak} m");
+            assert!((5..=7).contains(&plants), "{plants} contacts across 3.96 m");
         }
     }
 
@@ -708,30 +806,30 @@ mod tests {
         for start in 245..253 {
             let mut q = walking();
             q.path.n = start;
-            let end = if start%2==1 { start+1 } else { start-1 };
+            let end = if start % 2 == 1 { start + 1 } else { start - 1 };
             let here = Vec3::from_array(crate::deck::node(start));
-            let travel = Vec3::from_array(crate::deck::node(end))-here;
-            q.path.target = math::atan2(travel.y,travel.x);
+            let travel = Vec3::from_array(crate::deck::node(end)) - here;
+            q.path.target = math::atan2(travel.y, travel.x);
             q.path.facing = q.path.target;
             q.path.speed = 1.0;
-            let inboard = if here.y>0.0 { -1.0 } else { 1.0 };
-            q.offset[1] = 0.42*inboard;
+            let inboard = if here.y > 0.0 { -1.0 } else { 1.0 };
+            q.offset[1] = 0.42 * inboard;
             q.path.stride = 0.50;
             q.path.at = here.to_array();
-            q.path.legs[0] = crate::deck::Leg { n:end, mode:0, spot:None };
+            q.path.legs[0] = crate::deck::Leg { n: end, mode: 0, spot: None };
             let mut pose = Pose::default();
-            let up = Vec3::new(0.0,0.0,1.0);
-            let rig = Rig::new(q,up,1.0);
-            pose.advance(q,2,0.0,1.0/60.0,rig);
-            let anchor = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let rig = Rig::new(q, up, 1.0);
+            pose.advance(q, 2, 0.0, 1.0 / 60.0, rig);
+            let anchor = rig.origin + rig.direction(pose.frame.feet[0]) * rig.size;
             q.path.legs[0].mode = 1;
-            q.offset[1] = 0.32*inboard;
+            q.offset[1] = 0.32 * inboard;
             for tick in 1..=4 {
-                q.path.at = (here+travel*(tick as f64/(60.0*travel.length()))).to_array();
-                let rig = Rig::new(q,up,1.0);
-                pose.advance(q,2,0.0,1.0/60.0,rig);
-                let foot = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
-                assert!((foot-anchor).length()<1e-7,"{start} step {tick} at {foot:?} expected {anchor:?}");
+                q.path.at = (here + travel * (tick as f64 / (60.0 * travel.length()))).to_array();
+                let rig = Rig::new(q, up, 1.0);
+                pose.advance(q, 2, 0.0, 1.0 / 60.0, rig);
+                let foot = rig.origin + rig.direction(pose.frame.feet[0]) * rig.size;
+                assert!((foot - anchor).length() < 1e-7, "{start} step {tick} at {foot:?} expected {anchor:?}");
             }
         }
     }
@@ -739,54 +837,54 @@ mod tests {
     #[test]
     fn two_different_stance_centres_share_one_reachable_width() {
         let mut gait = crate::pose::gait::Gait::default();
-        let left = Vec3::new(0.0,1.0,0.0);
-        let fixed = left*0.23;
-        let start = left*(-0.24);
-        let goal = left*(-0.31);
-        let before = [Some(fixed),None];
-        gait.planted = [Some(fixed),Some(goal)];
-        let saved = [fixed,start].map(|v|v.to_array().map(|x|x as f32));
-        let [a,b] = gait.separate([fixed,goal],left,1.0,before,saved);
-        assert_eq!(a,fixed);
-        assert_eq!(gait.planted,before);
-        assert!((a-b).dot(left)<=2.0*crate::pose::gait::OUTER+1e-7);
-        assert!((b-start).length()<=(goal-start).length()+1e-7);
+        let left = Vec3::new(0.0, 1.0, 0.0);
+        let fixed = left * 0.23;
+        let start = left * (-0.24);
+        let goal = left * (-0.31);
+        let before = [Some(fixed), None];
+        gait.planted = [Some(fixed), Some(goal)];
+        let saved = [fixed, start].map(|v| v.to_array().map(|x| x as f32));
+        let [a, b] = gait.separate([fixed, goal], left, 1.0, before, saved);
+        assert_eq!(a, fixed);
+        assert_eq!(gait.planted, before);
+        assert!((a - b).dot(left) <= 2.0 * crate::pose::gait::OUTER + 1e-7);
+        assert!((b - start).length() <= (goal - start).length() + 1e-7);
     }
 
     #[test]
     fn a_swing_onto_the_sill_cannot_close_through_the_other_boot() {
-        for start in [246,248] {
+        for start in [246, 248] {
             let mut q = walking();
             q.path.n = start;
-            q.path.legs[0] = crate::deck::Leg { n:start-1,mode:1,spot:None };
-            let [x,y,z] = crate::deck::node(start);
+            q.path.legs[0] = crate::deck::Leg { n: start - 1, mode: 1, spot: None };
+            let [x, y, z] = crate::deck::node(start);
             let inward = -y.signum();
-            q.path.at = [x+0.015,y,z];
+            q.path.at = [x + 0.015, y, z];
             q.path.facing = 0.0;
-            q.offset[1] = inward*0.32;
-            let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
-            let moving = if inward<0.0 { 1 } else { 0 };
-            let fixed = 1-moving;
-            let anchor = rig.origin+Vec3::new(-0.08,-inward*0.08,0.0);
-            let from = rig.origin+Vec3::new(-0.04,inward*0.14,0.05);
-            let goal = Vec3::new(x+0.025,y+inward*crate::pose::gait::TREAD_ROOM,z);
-            for hz in [24,60] {
+            q.offset[1] = inward * 0.32;
+            let rig = Rig::new(q, Vec3::new(0.0, 0.0, 1.0), 1.0);
+            let moving = if inward < 0.0 { 1 } else { 0 };
+            let fixed = 1 - moving;
+            let anchor = rig.origin + Vec3::new(-0.08, -inward * 0.08, 0.0);
+            let from = rig.origin + Vec3::new(-0.04, inward * 0.14, 0.05);
+            let goal = Vec3::new(x + 0.025, y + inward * crate::pose::gait::TREAD_ROOM, z);
+            for hz in [24, 60] {
                 let mut pose = Pose::default();
-                pose.soles[fixed] = anchor.to_array().map(|v|v as f32);
-                pose.soles[moving] = from.to_array().map(|v|v as f32);
+                pose.soles[fixed] = anchor.to_array().map(|v| v as f32);
+                pose.soles[moving] = from.to_array().map(|v| v as f32);
                 let mut gait = crate::pose::gait::Gait::default();
                 gait.walking = true;
                 gait.previous = rig.origin;
-                gait.step = moving as f64*0.5;
+                gait.step = moving as f64 * 0.5;
                 gait.planted[fixed] = Some(anchor);
                 gait.goal[moving] = goal;
-                let dt = 1.0/hz as f64;
-                gait.walk(mut pose,q,rig,true,dt);
-                let soles = pose.frame.feet.map(|p| rig.origin+rig.direction(p)*rig.size);
-                assert!((soles[fixed]-anchor).length()<1e-7);
-                assert_eq!(gait.planted[fixed],Some(anchor));
-                assert!(soles[0].y-soles[1].y>=0.15*rig.size-1e-7,"{start} {hz} {soles:?}");
-                assert!((soles[moving]-from).length()<=5.0*dt+1e-6);
+                let dt = 1.0 / hz as f64;
+                gait.walk(mut pose, q, rig, true, dt);
+                let soles = pose.frame.feet.map(|p| rig.origin + rig.direction(p) * rig.size);
+                assert!((soles[fixed] - anchor).length() < 1e-7);
+                assert_eq!(gait.planted[fixed], Some(anchor));
+                assert!(soles[0].y - soles[1].y >= 0.15 * rig.size - 1e-7, "{start} {hz} {soles:?}");
+                assert!((soles[moving] - from).length() <= 5.0 * dt + 1e-6);
                 assert!(gait.planted[moving].is_none());
             }
         }
@@ -797,25 +895,25 @@ mod tests {
         for start in 245..253 {
             let mut q = walking();
             q.path.n = start;
-            let end = if start%2==1 { start+1 } else { start-1 };
-            q.path.legs[0] = crate::deck::Leg { n:end,mode:1,spot:None };
-            let [x,y,_] = crate::deck::node(start);
+            let end = if start % 2 == 1 { start + 1 } else { start - 1 };
+            q.path.legs[0] = crate::deck::Leg { n: end, mode: 1, spot: None };
+            let [x, y, _] = crate::deck::node(start);
             let stair = crate::walk::stairs(x);
-            let p = stair.first+stair.pitch*3.0;
-            q.path.at = [p.x,y,p.z];
-            q.path.facing = if crate::deck::node(end)[0]>x { 0.0 } else { core::f64::consts::PI };
+            let p = stair.first + stair.pitch * 3.0;
+            q.path.at = [p.x, y, p.z];
+            q.path.facing = if crate::deck::node(end)[0] > x { 0.0 } else { core::f64::consts::PI };
             q.path.target = q.path.facing;
             q.path.speed = 0.0;
-            for shift in [-0.32,0.32] {
+            for shift in [-0.32, 0.32] {
                 q.offset[1] = shift;
                 let mut pose = Pose::default();
-                let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
-                pose.advance(q,2,0.0,1.0/30.0,rig);
-                let [a,b] = pose.frame.feet;
-                assert!(a.y-b.y>0.18);
-                for foot in [a,b] {
-                    let at = rig.origin+rig.direction(foot)*rig.size;
-                    assert!((at.y-y).abs()<=crate::pose::gait::TREAD_ROOM+1e-7);
+                let rig = Rig::new(q, Vec3::new(0.0, 0.0, 1.0), 1.0);
+                pose.advance(q, 2, 0.0, 1.0 / 30.0, rig);
+                let [a, b] = pose.frame.feet;
+                assert!(a.y - b.y > 0.18);
+                for foot in [a, b] {
+                    let at = rig.origin + rig.direction(foot) * rig.size;
+                    assert!((at.y - y).abs() <= crate::pose::gait::TREAD_ROOM + 1e-7);
                 }
             }
         }
@@ -823,14 +921,14 @@ mod tests {
 
     #[test]
     fn a_late_change_of_target_cannot_skip_a_tread() {
-        for x in [-7.0,7.0] {
+        for x in [-7.0, 7.0] {
             let s = crate::walk::stairs(x);
-            let a = s.first+s.pitch*3.0;
-            for direction in [-1.0,1.0] {
-                let b = a+s.pitch*(direction*2.0);
-                let next = crate::pose::gait::adjacent(b,Some(a),Some(a.y));
-                assert!((next.z-a.z).abs()<=s.pitch.z.abs()+1e-7);
-                assert_eq!(crate::walk::tread(next.x,next.y),Some(next.z));
+            let a = s.first + s.pitch * 3.0;
+            for direction in [-1.0, 1.0] {
+                let b = a + s.pitch * (direction * 2.0);
+                let next = crate::pose::gait::adjacent(b, Some(a), Some(a.y));
+                assert!((next.z - a.z).abs() <= s.pitch.z.abs() + 1e-7);
+                assert_eq!(crate::walk::tread(next.x, next.y), Some(next.z));
             }
         }
     }
@@ -840,29 +938,31 @@ mod tests {
         for start in 245..253 {
             let mut q = walking();
             q.path.n = start;
-            let end = if start%2==1 { start+1 } else { start-1 };
-            q.path.legs[0] = crate::deck::Leg { n:end, mode:1, spot:None };
+            let end = if start % 2 == 1 { start + 1 } else { start - 1 };
+            q.path.legs[0] = crate::deck::Leg { n: end, mode: 1, spot: None };
             let bottom = Vec3::from_array(crate::deck::node(start));
-            let travel = Vec3::from_array(crate::deck::node(end))-bottom;
-            q.path.target = math::atan2(travel.y,travel.x);
+            let travel = Vec3::from_array(crate::deck::node(end)) - bottom;
+            q.path.target = math::atan2(travel.y, travel.x);
             q.path.facing = q.path.target;
             q.path.speed = 1.0;
             let mut pose = Pose::default();
             let mut count = 0;
-            for tick in 0..(travel.length()*60.0) as usize {
-                q.path.at = (bottom + travel*(tick as f64/(60.0*travel.length()))).to_array();
-                let rig = Rig::new(q,Vec3::new(0.05,0.0,1.0),1.0);
-                pose.advance(q,2,0.0,1.0/60.0,rig);
+            for tick in 0..(travel.length() * 60.0) as usize {
+                q.path.at = (bottom + travel * (tick as f64 / (60.0 * travel.length()))).to_array();
+                let rig = Rig::new(q, Vec3::new(0.05, 0.0, 1.0), 1.0);
+                pose.advance(q, 2, 0.0, 1.0 / 60.0, rig);
                 for i in 0..2 {
-                    if pose.gait.planted[i].is_none() { continue; }
-                    let at = rig.origin + rig.direction(pose.frame.feet[i])*rig.size;
-                    if let Some(z) = crate::walk::tread(at.x,at.y) {
-                        assert!((at.z-z).abs()<1e-7,"{start} step {tick} at {at:?} expected {z}");
+                    if pose.gait.planted[i].is_none() {
+                        continue;
+                    }
+                    let at = rig.origin + rig.direction(pose.frame.feet[i]) * rig.size;
+                    if let Some(z) = crate::walk::tread(at.x, at.y) {
+                        assert!((at.z - z).abs() < 1e-7, "{start} step {tick} at {at:?} expected {z}");
                         count += 1;
                     }
                 }
             }
-            assert!(count>100);
+            assert!(count > 100);
         }
     }
 }

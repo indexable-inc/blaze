@@ -53,9 +53,10 @@ use core::{
 };
 
 use crate::{
-    LenIdx, Soa, Vec, cap,
+    LenIdx, Soa, Vec,
     bit_col::{bit_count_ones_in, bit_eq, tail_mask},
     blaze_int::Cast,
+    cap,
     soa::{ColumnAt, Columns, col_start_in, starts_in},
 };
 
@@ -77,11 +78,7 @@ pub struct LenMismatch {
 
 impl fmt::Display for LenMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "branded column length mismatch: expected {} elements, got {}",
-            self.expected, self.actual
-        )
+        write!(f, "branded column length mismatch: expected {} elements, got {}", self.expected, self.actual)
     }
 }
 
@@ -231,10 +228,7 @@ impl Eq for BrandedRange<'_> {}
 
 impl fmt::Debug for BrandedRange<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BrandedRange")
-            .field("cur", &self.cur)
-            .field("end", &self.end)
-            .finish()
+        f.debug_struct("BrandedRange").field("cur", &self.cur).field("end", &self.end).finish()
     }
 }
 
@@ -378,11 +372,7 @@ impl<'id> BrandedLen<'id> {
     /// Validates a raw `u32` index once, returning `Some(BrandedIdx<'id>)` iff `raw < self.len()`.
     #[inline(always)]
     pub const fn check(&self, raw: u32) -> Option<BrandedIdx<'id>> {
-        if Cast::<u32, usize>::widen(raw) < self.0 {
-            Some(BrandedIdx(raw, PhantomData))
-        } else {
-            None
-        }
+        if Cast::<u32, usize>::widen(raw) < self.0 { Some(BrandedIdx(raw, PhantomData)) } else { None }
     }
 
     /// Validates a raw `usize` index once, returning `Some(BrandedIdx<'id>)` iff `raw < self.len()`.
@@ -405,11 +395,7 @@ impl<'id> BrandedLen<'id> {
     /// Last valid index (`len - 1`), or `None` if `self.is_empty()`.
     #[inline(always)]
     pub const fn last(&self) -> Option<BrandedIdx<'id>> {
-        if self.0 == 0 {
-            None
-        } else {
-            self.check_usize(self.0 - 1)
-        }
+        if self.0 == 0 { None } else { self.check_usize(self.0 - 1) }
     }
 
     /// Verifies `slice.len() == self.len()` **once** and returns a bounds-check-free
@@ -426,10 +412,7 @@ impl<'id> BrandedLen<'id> {
     /// Verifies `slice.len() == self.len()` **once** and returns a bounds-check-free mutable
     /// [`BrandedColMut<'a, 'id, T>`].
     #[inline]
-    pub fn bind_slice_mut<'a, T>(
-        &self,
-        slice: &'a mut [T],
-    ) -> Result<BrandedColMut<'a, 'id, T>, LenMismatch> {
+    pub fn bind_slice_mut<'a, T>(&self, slice: &'a mut [T]) -> Result<BrandedColMut<'a, 'id, T>, LenMismatch> {
         if slice.len() == self.0 {
             Ok(BrandedColMut(slice, PhantomData))
         } else {
@@ -442,10 +425,7 @@ impl<'id> BrandedLen<'id> {
     ///
     /// Works identically with [`cap::Soa`] and [`Soa`].
     #[inline]
-    pub fn bind_soa<'a, S: SoaView>(
-        &self,
-        soa: &'a S,
-    ) -> Result<BrandedSoa<'a, 'id, S::Columns>, LenMismatch> {
+    pub fn bind_soa<'a, S: SoaView>(&self, soa: &'a S) -> Result<BrandedSoa<'a, 'id, S::Columns>, LenMismatch> {
         let (base, len, cap) = soa.soa_raw_parts();
         if len == self.0 {
             Ok(BrandedSoa { base, len, cap, _borrow: PhantomData, _brand: PhantomData })
@@ -475,10 +455,7 @@ impl<'id> BrandedLen<'id> {
     /// Verifies `col.len() == self.len()` **once** and returns a bounds-check-free
     /// [`BrandedBitCol<'a, 'id>`].
     #[inline]
-    pub fn bind_bit_col<'a, B: BitColView>(
-        &self,
-        col: &'a B,
-    ) -> Result<BrandedBitCol<'a, 'id>, LenMismatch> {
+    pub fn bind_bit_col<'a, B: BitColView>(&self, col: &'a B) -> Result<BrandedBitCol<'a, 'id>, LenMismatch> {
         let len = col.bit_col_len();
         let words = col.bit_col_words();
         let needed = crate::raw::groups_for(self.0, 64);
@@ -667,11 +644,7 @@ impl<'a, 'id, T> BrandedColMut<'a, 'id, T> {
     /// Bounds-check-free simultaneous mutable borrow of two distinct elements `a` and `b`,
     /// returning `None` if `a == b`.
     #[inline]
-    pub fn get_disjoint_mut(
-        &mut self,
-        a: BrandedIdx<'id>,
-        b: BrandedIdx<'id>,
-    ) -> Option<(&mut T, &mut T)> {
+    pub fn get_disjoint_mut(&mut self, a: BrandedIdx<'id>, b: BrandedIdx<'id>) -> Option<(&mut T, &mut T)> {
         if a == b {
             return None;
         }
@@ -926,10 +899,7 @@ impl<'a, 'id, C: Columns> BrandedSoa<'a, 'id, C> {
         // SAFETY: `self.base` is borrowed immutably for `'a` from a valid SoA slab with `self.len`
         // initialized rows and capacity `self.cap`; column `I` starts aligned at `col_start_in`.
         let s = unsafe {
-            slice::from_raw_parts(
-                col_start_in::<C>(self.base, self.cap, I).cast::<<C as ColumnAt<I>>::T>(),
-                self.len,
-            )
+            slice::from_raw_parts(col_start_in::<C>(self.base, self.cap, I).cast::<<C as ColumnAt<I>>::T>(), self.len)
         };
         BrandedCol(s, PhantomData)
     }
@@ -976,13 +946,7 @@ impl<'a, 'id, C: Columns> BrandedSoaMut<'a, 'id, C> {
     /// Reborrows this mutable SoA as an immutable [`BrandedSoa`] with the exact same `'id`.
     #[inline(always)]
     pub const fn as_ref_soa(&self) -> BrandedSoa<'_, 'id, C> {
-        BrandedSoa {
-            base: self.base,
-            len: self.len,
-            cap: self.cap,
-            _borrow: PhantomData,
-            _brand: PhantomData,
-        }
+        BrandedSoa { base: self.base, len: self.len, cap: self.cap, _borrow: PhantomData, _brand: PhantomData }
     }
 
     /// Projects column `I` as a bounds-check-free [`BrandedCol<'_, 'id, T>`].
@@ -1066,10 +1030,7 @@ impl Clone for BrandedOnesIter<'_, '_> {
 
 impl fmt::Debug for BrandedOnesIter<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BrandedOnesIter")
-            .field("next_word", &self.next_word)
-            .field("len", &self.len)
-            .finish()
+        f.debug_struct("BrandedOnesIter").field("next_word", &self.next_word).field("len", &self.len).finish()
     }
 }
 
@@ -1090,11 +1051,7 @@ impl<'id> Iterator for BrandedOnesIter<'_, 'id> {
         let tz = Cast::<u32, usize>::widen(self.current.trailing_zeros());
         self.current &= self.current - 1;
         let idx = ((self.next_word - 1) << 6) | tz;
-        if idx < self.len {
-            Some(BrandedIdx(Cast::<usize, u32>::narrow_or_stop(idx), PhantomData))
-        } else {
-            None
-        }
+        if idx < self.len { Some(BrandedIdx(Cast::<usize, u32>::narrow_or_stop(idx), PhantomData)) } else { None }
     }
 
     #[inline]
@@ -1137,10 +1094,7 @@ impl Eq for BrandedBitCol<'_, '_> {}
 
 impl fmt::Debug for BrandedBitCol<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BrandedBitCol")
-            .field("len", &self.len)
-            .field("ones", &self.count_ones())
-            .finish()
+        f.debug_struct("BrandedBitCol").field("len", &self.len).field("ones", &self.count_ones()).finish()
     }
 }
 
@@ -1190,13 +1144,7 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
     /// Iterates over the [`BrandedIdx<'id>`] positions of all set (`true`) bits in ascending order.
     #[inline]
     pub const fn iter_ones(&self) -> BrandedOnesIter<'a, 'id> {
-        BrandedOnesIter {
-            words: self.words,
-            next_word: 0,
-            current: 0,
-            len: self.len,
-            _brand: PhantomData,
-        }
+        BrandedOnesIter { words: self.words, next_word: 0, current: 0, len: self.len, _brand: PhantomData }
     }
 }
 
@@ -1221,10 +1169,7 @@ impl Eq for BrandedBitColMut<'_, '_> {}
 
 impl fmt::Debug for BrandedBitColMut<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BrandedBitColMut")
-            .field("len", &self.len)
-            .field("ones", &self.count_ones())
-            .finish()
+        f.debug_struct("BrandedBitColMut").field("len", &self.len).field("ones", &self.count_ones()).finish()
     }
 }
 
@@ -1296,23 +1241,14 @@ impl<'a, 'id> BrandedBitColMut<'a, 'id> {
     /// Iterates over the [`BrandedIdx<'id>`] positions of all set (`true`) bits in ascending order.
     #[inline]
     pub const fn iter_ones(&self) -> BrandedOnesIter<'_, 'id> {
-        BrandedOnesIter {
-            words: self.words,
-            next_word: 0,
-            current: 0,
-            len: self.len,
-            _brand: PhantomData,
-        }
+        BrandedOnesIter { words: self.words, next_word: 0, current: 0, len: self.len, _brand: PhantomData }
     }
 }
 
 /// Enters a generative length-branded scope for `len`, returning `Err(LenOverflow)` if
 /// `len > MAX_BRANDED_LEN`.
 #[inline]
-pub fn try_with_shared_len<R>(
-    len: usize,
-    f: impl for<'id> FnOnce(BrandedLen<'id>) -> R,
-) -> Result<R, LenOverflow> {
+pub fn try_with_shared_len<R>(len: usize, f: impl for<'id> FnOnce(BrandedLen<'id>) -> R) -> Result<R, LenOverflow> {
     if len > MAX_BRANDED_LEN {
         return Err(LenOverflow { len, max: MAX_BRANDED_LEN });
     }
@@ -1360,8 +1296,7 @@ pub fn with_soa_branded_mut<S: SoaViewMut, R>(
 ) -> R {
     let (base, len_val, cap) = soa.soa_raw_parts_mut();
     with_shared_len(len_val, |len| {
-        let branded =
-            BrandedSoaMut { base, len: len_val, cap, _borrow: PhantomData, _brand: PhantomData };
+        let branded = BrandedSoaMut { base, len: len_val, cap, _borrow: PhantomData, _brand: PhantomData };
         f(len, branded)
     })
 }
@@ -1473,14 +1408,8 @@ mod tests {
             };
             assert_eq!(col_a.len(), 4);
 
-            assert_eq!(
-                len.bind_slice(&b),
-                Err(LenMismatch { expected: 4, actual: 3 })
-            );
-            assert_eq!(
-                len.bind_slice_mut(&mut c),
-                Err(LenMismatch { expected: 4, actual: 5 })
-            );
+            assert_eq!(len.bind_slice(&b), Err(LenMismatch { expected: 4, actual: 3 }));
+            assert_eq!(len.bind_slice_mut(&mut c), Err(LenMismatch { expected: 4, actual: 5 }));
         });
 
         let mismatch = with_shared_len((&a).col_len(), |len| -> Result<_, LenMismatch> {
@@ -1737,13 +1666,9 @@ mod tests {
         let arena = crate::Arena::of_frame(&erased);
         let mut short_bits = with alloc = arena.alloc() { cap::BitCol::from_elem(true, 3) };
         let vals = [1u32, 2, 3, 4];
-        let mismatch_ro = with_shared_len(vals.len(), |len| {
-            (&short_bits).bind_to(len).map(|bits| bits.len())
-        });
+        let mismatch_ro = with_shared_len(vals.len(), |len| (&short_bits).bind_to(len).map(|bits| bits.len()));
         assert_eq!(mismatch_ro, Err(LenMismatch { expected: 4, actual: 3 }));
-        let mismatch_rw = with_shared_len(vals.len(), |len| {
-            (&mut short_bits).bind_to(len).map(|bits| bits.len())
-        });
+        let mismatch_rw = with_shared_len(vals.len(), |len| (&mut short_bits).bind_to(len).map(|bits| bits.len()));
         assert_eq!(mismatch_rw, Err(LenMismatch { expected: 4, actual: 3 }));
         crate::DropWith::drop_with(short_bits, arena);
     }

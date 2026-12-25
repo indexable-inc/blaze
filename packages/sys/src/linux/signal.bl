@@ -50,8 +50,8 @@
 //! sigaction`, `SA_RESTORER`), include/uapi/asm-generic/signal-defs.h, include/uapi/linux/
 //! signal.h (`SS_DISABLE`), include/uapi/asm-generic/signal.h (`stack_t`), kernel/signal.c.
 
-use core::mem::{align_of, size_of};
 use core::ffi::{c_int, c_uint, c_void};
+use core::mem::{align_of, size_of};
 
 use super::{nr, raw, wait::SigSet};
 use crate::Errno;
@@ -188,7 +188,13 @@ pub fn get_action(signal: u32) -> Result<SigAction, Errno> {
     // SAFETY: no new action (null); `old` is a live kernel `sigaction` the kernel writes and
     // keeps no pointer to; the set's size is the kernel's own.
     raw::check(unsafe {
-        raw::syscall4(nr::RT_SIGACTION, raw::unsigned(signal), 0, core::ptr::addr_of_mut!(old).expose_provenance(), size_of::<SigSet>())
+        raw::syscall4(
+            nr::RT_SIGACTION,
+            raw::unsigned(signal),
+            0,
+            core::ptr::addr_of_mut!(old).expose_provenance(),
+            size_of::<SigSet>(),
+        )
     })?;
     Ok(old)
 }
@@ -251,7 +257,11 @@ pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
     // SAFETY: `stack` and `before` are live `stack_t`s, read and written and not kept; the
     // memory `stack` names is the caller's.
     raw::check(unsafe {
-        raw::syscall2(nr::SIGALTSTACK, core::ptr::from_ref(stack).expose_provenance(), core::ptr::addr_of_mut!(before).expose_provenance())
+        raw::syscall2(
+            nr::SIGALTSTACK,
+            core::ptr::from_ref(stack).expose_provenance(),
+            core::ptr::addr_of_mut!(before).expose_provenance(),
+        )
     })?;
     Ok(before)
 }

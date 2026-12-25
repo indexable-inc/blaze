@@ -19,9 +19,9 @@ use blaze_math::Vec3;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_text::Writes;
 
-use crate::{BytePut, MAX_ELEMENTS, Scratch};
 use crate::detail::{GarmentMesh, PanelKind};
 use crate::fabric::Fabric;
+use crate::{BytePut, MAX_ELEMENTS, Scratch};
 use crate::{narrow_f32, push};
 
 /// Errors returned by [`read_glb_skeleton_mesh`] or [`write_skinned_glb`].
@@ -186,7 +186,9 @@ fn field<A: core::alloc::Allocator>(v: &Value<A>, key: &str) -> Result<usize, Gl
 }
 
 fn transform<A: core::alloc::Allocator, const N: usize>(
-    node: &Value<A>, key: &str, mut values: [f64; N],
+    node: &Value<A>,
+    key: &str,
+    mut values: [f64; N],
 ) -> Result<[f64; N], GltfIoError> {
     if let Some(value) = node.get(key) {
         let arr = value.as_list().ok_or(GltfIoError::UnsupportedAccessor)?;
@@ -250,7 +252,8 @@ fn check_forest(parents: &[u32], scratch: Alloc<'_>) -> Result<(), GltfIoError> 
 
 fn check_joint(joint: &JointDef<'_>) -> Result<(), GltfIoError> {
     let norm2 = joint.rotation.iter().fold(0.0, |s, &x| s + x * x);
-    if !norm2.is_finite() || (norm2 - 1.0).abs() > 1e-3
+    if !norm2.is_finite()
+        || (norm2 - 1.0).abs() > 1e-3
         || joint.translation.iter().chain(joint.scale.iter()).any(|&v| !narrow_f32(v).is_finite())
         || joint.inverse_bind.iter().any(|v| !v.is_finite())
     {
@@ -271,13 +274,12 @@ fn accessor_size(count: usize, stride: usize, element_bytes: usize) -> Result<us
     if stride < element_bytes || count == 0 {
         return Err(GltfIoError::UnsupportedAccessor);
     }
-    (count - 1).checked_mul(stride).and_then(|offset| offset.checked_add(element_bytes))
-        .ok_or(GltfIoError::OutOfBounds)
+    (count - 1).checked_mul(stride).and_then(|offset| offset.checked_add(element_bytes)).ok_or(GltfIoError::OutOfBounds)
 }
 
 #[cfg(test)]
 mod accessor_tests {
-    use super::{accessor_size, GltfIoError};
+    use super::{GltfIoError, accessor_size};
 
     #[test]
     fn strided_extent_ends_after_the_last_element() {
@@ -316,8 +318,8 @@ fn resolve_accessor<'a, A: core::alloc::Allocator>(
         _ => return Err(GltfIoError::UnsupportedAccessor),
     };
     let comp_bytes = match component_type {
-        5121 => 1, // UNSIGNED_BYTE
-        5123 => 2, // UNSIGNED_SHORT
+        5121 => 1,        // UNSIGNED_BYTE
+        5123 => 2,        // UNSIGNED_SHORT
         5125 | 5126 => 4, // UNSIGNED_INT / FLOAT
         _ => return Err(GltfIoError::UnsupportedAccessor),
     };
@@ -344,16 +346,16 @@ fn resolve_accessor<'a, A: core::alloc::Allocator>(
         return Err(GltfIoError::UnsupportedAccessor);
     }
 
-    let buffer = root.get("buffers").and_then(Value::as_list).and_then(|b| b.first())
-        .ok_or(GltfIoError::UnsupportedAccessor)?;
+    let buffer =
+        root.get("buffers").and_then(Value::as_list).and_then(|b| b.first()).ok_or(GltfIoError::UnsupportedAccessor)?;
     // Only a URI-less buffer zero refers to this GLB's embedded BIN chunk.
     if buffer.get("uri").is_some() {
         return Err(GltfIoError::UnsupportedAccessor);
     }
     let declared = field(buffer, "byteLength")?;
     let bin = bin.get(..declared).ok_or(GltfIoError::OutOfBounds)?;
-    let data = bin.get(bv_off..).and_then(|b| b.get(..bv_len)).and_then(|b| b.get(acc_off..))
-        .ok_or(GltfIoError::OutOfBounds)?;
+    let data =
+        bin.get(bv_off..).and_then(|b| b.get(..bv_len)).and_then(|b| b.get(acc_off..)).ok_or(GltfIoError::OutOfBounds)?;
     let element_bytes = components * comp_bytes;
     let last_end = accessor_size(count, stride, element_bytes)?;
     if last_end > data.len() {
@@ -362,12 +364,12 @@ fn resolve_accessor<'a, A: core::alloc::Allocator>(
     Ok(AccessorSlice { data, count, stride, component_type, components })
 }
 
-fn parse_glb<'b, 's>(
-    glb_bytes: &'b [u8],
-    scratch: Alloc<'s>,
-) -> Result<(Value<Alloc<'s>>, &'b [u8]), GltfIoError> {
-    if glb_bytes.len() < 12 || !glb_bytes.starts_with(b"glTF") || read_u32_le(glb_bytes, 4)? != 2
-        || blaze_int::idx(read_u32_le(glb_bytes, 8)?) != glb_bytes.len() {
+fn parse_glb<'b, 's>(glb_bytes: &'b [u8], scratch: Alloc<'s>) -> Result<(Value<Alloc<'s>>, &'b [u8]), GltfIoError> {
+    if glb_bytes.len() < 12
+        || !glb_bytes.starts_with(b"glTF")
+        || read_u32_le(glb_bytes, 4)? != 2
+        || blaze_int::idx(read_u32_le(glb_bytes, 8)?) != glb_bytes.len()
+    {
         return Err(GltfIoError::BadHeader);
     }
     let mut off = 12usize;
@@ -383,10 +385,14 @@ fn parse_glb<'b, 's>(
             return Err(GltfIoError::BadHeader);
         }
         if typ == b"JSON" {
-            if json_chunk.is_some() { return Err(GltfIoError::BadHeader); }
+            if json_chunk.is_some() {
+                return Err(GltfIoError::BadHeader);
+            }
             json_chunk = Some(chunk);
         } else if typ == b"BIN\0" {
-            if bin_chunk.is_some() { return Err(GltfIoError::BadHeader); }
+            if bin_chunk.is_some() {
+                return Err(GltfIoError::BadHeader);
+            }
             bin_chunk = Some(chunk);
         }
         off += len;
@@ -394,8 +400,7 @@ fn parse_glb<'b, 's>(
     let json_bytes = json_chunk.ok_or(GltfIoError::MissingJsonChunk)?;
     let bin = bin_chunk.ok_or(GltfIoError::MissingBinChunk)?;
     // The container and the embedded glTF document carry independent versions.
-    let root = blaze_json::read_in(json_bytes, blaze_json::Limits::SHIPPED, scratch)
-        .map_err(GltfIoError::Json)?;
+    let root = blaze_json::read_in(json_bytes, blaze_json::Limits::SHIPPED, scratch).map_err(GltfIoError::Json)?;
     let version = root.get("asset").and_then(|asset| asset.get("version")).and_then(Value::as_str);
     if version != Some("2.0") {
         return Err(GltfIoError::BadHeader);
@@ -505,8 +510,11 @@ pub fn read_glb_skeleton_mesh<'a>(
                 if let (Some(j_idx), Some(w_idx)) = (joints_attribute, weights_attribute) {
                     let j_acc = resolve_accessor(&root, bin, j_idx)?;
                     let w_acc = resolve_accessor(&root, bin, w_idx)?;
-                    if j_acc.components != 4 || w_acc.components != 4
-                        || j_acc.count != pos_acc.count || w_acc.count != pos_acc.count {
+                    if j_acc.components != 4
+                        || w_acc.components != 4
+                        || j_acc.count != pos_acc.count
+                        || w_acc.count != pos_acc.count
+                    {
                         return Err(GltfIoError::UnsupportedAccessor);
                     }
                     for i in 0..pos_acc.count {
@@ -626,8 +634,10 @@ pub fn read_glb_skeleton_mesh<'a>(
         }
         check_forest(node_parent.as_slice(), scratch)?;
         // Parse inverseBindMatrices if present.
-        let ibm_acc = skin0.get("inverseBindMatrices")
-            .map(index).transpose()?
+        let ibm_acc = skin0
+            .get("inverseBindMatrices")
+            .map(index)
+            .transpose()?
             .map(|idx| resolve_accessor(&root, bin, idx))
             .transpose()?;
         if let Some(acc) = &ibm_acc {
@@ -651,9 +661,7 @@ pub fn read_glb_skeleton_mesh<'a>(
             let translation = transform(node, "translation", [0.0; 3])?;
             let rotation = transform(node, "rotation", [0.0, 0.0, 0.0, 1.0])?;
             let scale = transform(node, "scale", [1.0; 3])?;
-            let mut inverse_bind = [
-                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-            ];
+            let mut inverse_bind = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
             if let Some(ref acc) = ibm_acc {
                 let o = ji * acc.stride;
                 for (k, value) in inverse_bind.iter_mut().enumerate() {
@@ -673,17 +681,22 @@ pub fn read_glb_skeleton_mesh<'a>(
         }
     }
 
-    if !joints_0.as_slice().is_empty() && (joints_0.len() != positions.len()
-        || joints_0.as_slice().iter().flatten().any(|joint| usize::from(*joint) >= joints.len())) {
+    if !joints_0.as_slice().is_empty()
+        && (joints_0.len() != positions.len()
+            || joints_0.as_slice().iter().flatten().any(|joint| usize::from(*joint) >= joints.len()))
+    {
         return Err(GltfIoError::OutOfBounds);
     }
-    Ok(LoadedGlb(crate::owned(GlbColumns {
-        positions: positions.into_vec(),
-        triangles: triangles.into_vec(),
-        joints_0: joints_0.into_vec(),
-        weights_0: weights_0.into_vec(),
-        joints: joints.into_vec(),
-    }, alloc)))
+    Ok(LoadedGlb(crate::owned(
+        GlbColumns {
+            positions: positions.into_vec(),
+            triangles: triangles.into_vec(),
+            joints_0: joints_0.into_vec(),
+            weights_0: weights_0.into_vec(),
+            joints: joints.into_vec(),
+        },
+        alloc,
+    )))
 }
 
 /// Read the embedded named panel table (`meshes[0].extras.blaze_panels`) and packed per-triangle
@@ -697,10 +710,9 @@ pub fn read_glb_panel_metadata(
 ) -> Result<LoadedPanelMap, GltfIoError> {
     let (root, bin) = parse_glb(glb_bytes, scratch)?;
 
-    let mut table = LinearGuard::new(
-        LoadedPanelMap { panels: cap::Vec::new(), tri_panel: cap::Vec::new() },
-        |table| table.drop_with(alloc),
-    );
+    let mut table = LinearGuard::new(LoadedPanelMap { panels: cap::Vec::new(), tri_panel: cap::Vec::new() }, |table| {
+        table.drop_with(alloc)
+    });
 
     let meshes = root.get("meshes").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: 0 })?;
     let mesh0 = meshes.first().ok_or(GltfIoError::MissingMesh { index: 0 })?;
@@ -733,10 +745,10 @@ pub fn read_glb_panel_metadata(
                 None => None,
             };
             let panels = &mut table.panels;
-            let name = LinearGuard::new(
-                with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? },
-                move |name| name.drop_with(alloc),
-            );
+            let name =
+                LinearGuard::new(with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? }, move |name| {
+                    name.drop_with(alloc)
+                });
             let host_panel = match host_str {
                 Some(host) => Some(with alloc = alloc { cap::Vec::try_from_slice(host.as_bytes())? }),
                 None => None,
@@ -809,7 +821,9 @@ impl BytePut<'_> {
     }
     fn components(&mut self, values: &[f64]) {
         for (i, &value) in values.iter().enumerate() {
-            if i != 0 { self.s(","); }
+            if i != 0 {
+                self.s(",");
+            }
             self.f(value);
         }
     }
@@ -842,8 +856,12 @@ fn push_components<const N: usize>(
     }
     if let Some((min, max)) = bounds {
         for ((lo, hi), v) in min.iter_mut().zip(max.iter_mut()).zip(stored.map(f64::from)) {
-            if v < *lo { *lo = v; }
-            if v > *hi { *hi = v; }
+            if v < *lo {
+                *lo = v;
+            }
+            if v > *hi {
+                *hi = v;
+            }
         }
     }
     for v in stored {
@@ -909,14 +927,25 @@ fn emit_skinned_glb(
     let has_rest_pos = geometry.rest_pos_m.len() == n_verts && n_verts > 0;
     let has_panels = !geometry.panels.is_empty() && geometry.tri_panel.len() == geometry.triangles.len();
 
-    if n_verts == 0 || n_verts > MAX_ELEMENTS || geometry.triangles.is_empty() || geometry.triangles.len() > MAX_ELEMENTS
-        || fabrics.len() > 65536 || geometry.panels.len() > 65536 || morph_targets.len() > 65536
+    if n_verts == 0
+        || n_verts > MAX_ELEMENTS
+        || geometry.triangles.is_empty()
+        || geometry.triangles.len() > MAX_ELEMENTS
+        || fabrics.len() > 65536
+        || geometry.panels.len() > 65536
+        || morph_targets.len() > 65536
         || n_verts.checked_mul(morph_targets.len()).ok_or(GltfIoError::OutOfBounds)? > MAX_ELEMENTS
-        || geometry.normals.len() != n_verts || geometry.uvs.len() != n_verts
-        || (!geometry.colors.is_empty() && !has_color) || (!geometry.rest_pos_m.is_empty() && !has_rest_pos)
+        || geometry.normals.len() != n_verts
+        || geometry.uvs.len() != n_verts
+        || (!geometry.colors.is_empty() && !has_color)
+        || (!geometry.rest_pos_m.is_empty() && !has_rest_pos)
         || geometry.tri_fabric.len() != geometry.triangles.len()
         || (!has_panels && (!geometry.panels.is_empty() || !geometry.tri_panel.is_empty()))
-        || geometry.panels.iter().enumerate().any(|(i, p)| usize::from(p.id) != i || usize::from(p.fabric_idx) >= fabrics.len())
+        || geometry
+            .panels
+            .iter()
+            .enumerate()
+            .any(|(i, p)| usize::from(p.id) != i || usize::from(p.fabric_idx) >= fabrics.len())
         || geometry.tri_panel.iter().any(|&p| usize::from(p) >= geometry.panels.len())
         || geometry.triangles.iter().flatten().any(|&v| blaze_int::idx(v) >= n_verts)
         || (!has_skin && (!joints.is_empty() || !skin_joints.is_empty() || !skin_weights.is_empty()))
@@ -974,7 +1003,18 @@ fn emit_skinned_glb(
     let pos_bv = bvs.len();
     push(&mut bvs, BvMeta { offset: pos_off, length: pos_len, target: Some(34962) })?;
     let pos_acc = accs.len();
-    push(&mut accs, AccMeta { bv: pos_bv, component_type: 5126, count: n_verts, typ: "VEC3", normalized: false, min: Some(pmin), max: Some(pmax) })?;
+    push(
+        &mut accs,
+        AccMeta {
+            bv: pos_bv,
+            component_type: 5126,
+            count: n_verts,
+            typ: "VEC3",
+            normalized: false,
+            min: Some(pmin),
+            max: Some(pmax),
+        },
+    )?;
 
     // 1: NORMAL (f32 VEC3)
     let nrm_off = bin.len();
@@ -987,7 +1027,18 @@ fn emit_skinned_glb(
     let nrm_bv = bvs.len();
     push(&mut bvs, BvMeta { offset: nrm_off, length: nrm_len, target: Some(34962) })?;
     let nrm_acc = accs.len();
-    push(&mut accs, AccMeta { bv: nrm_bv, component_type: 5126, count: n_verts, typ: "VEC3", normalized: false, min: None, max: None })?;
+    push(
+        &mut accs,
+        AccMeta {
+            bv: nrm_bv,
+            component_type: 5126,
+            count: n_verts,
+            typ: "VEC3",
+            normalized: false,
+            min: None,
+            max: None,
+        },
+    )?;
 
     // 2: TEXCOORD_0 (f32 VEC2)
     let uv_off = bin.len();
@@ -999,7 +1050,18 @@ fn emit_skinned_glb(
     let uv_bv = bvs.len();
     push(&mut bvs, BvMeta { offset: uv_off, length: uv_len, target: Some(34962) })?;
     let uv_acc = accs.len();
-    push(&mut accs, AccMeta { bv: uv_bv, component_type: 5126, count: n_verts, typ: "VEC2", normalized: false, min: None, max: None })?;
+    push(
+        &mut accs,
+        AccMeta {
+            bv: uv_bv,
+            component_type: 5126,
+            count: n_verts,
+            typ: "VEC2",
+            normalized: false,
+            min: None,
+            max: None,
+        },
+    )?;
 
     // Optional _REST_POS_M (f32 VEC2: physical metric grain-aligned (weft_m, warp_m) independent of TEXCOORD_0!)
     let mut rest_pos_acc = None;
@@ -1013,7 +1075,18 @@ fn emit_skinned_glb(
         let rp_bv = bvs.len();
         push(&mut bvs, BvMeta { offset: rp_off, length: rp_len, target: Some(34962) })?;
         rest_pos_acc = Some(accs.len());
-        push(&mut accs, AccMeta { bv: rp_bv, component_type: 5126, count: n_verts, typ: "VEC2", normalized: false, min: None, max: None })?;
+        push(
+            &mut accs,
+            AccMeta {
+                bv: rp_bv,
+                component_type: 5126,
+                count: n_verts,
+                typ: "VEC2",
+                normalized: false,
+                min: None,
+                max: None,
+            },
+        )?;
     }
 
     // Optional COLOR_0 (UNSIGNED_BYTE VEC4 normalized: [wear, micro_ao, topstitch, mobility])
@@ -1028,7 +1101,18 @@ fn emit_skinned_glb(
         let c_bv = bvs.len();
         push(&mut bvs, BvMeta { offset: c_off, length: c_len, target: Some(34962) })?;
         color_acc = Some(accs.len());
-        push(&mut accs, AccMeta { bv: c_bv, component_type: 5121, count: n_verts, typ: "VEC4", normalized: true, min: None, max: None })?;
+        push(
+            &mut accs,
+            AccMeta {
+                bv: c_bv,
+                component_type: 5121,
+                count: n_verts,
+                typ: "VEC4",
+                normalized: true,
+                min: None,
+                max: None,
+            },
+        )?;
     }
 
     // Optional Morph Target POSITION delta accessors (f32 VEC3 with exact min/max per glTF 2.0!)
@@ -1048,7 +1132,18 @@ fn emit_skinned_glb(
         let m_bv = bvs.len();
         push(&mut bvs, BvMeta { offset: m_off, length: m_len, target: Some(34962) })?;
         let m_acc = accs.len();
-        push(&mut accs, AccMeta { bv: m_bv, component_type: 5126, count: n_verts, typ: "VEC3", normalized: false, min: Some(mmin), max: Some(mmax) })?;
+        push(
+            &mut accs,
+            AccMeta {
+                bv: m_bv,
+                component_type: 5126,
+                count: n_verts,
+                typ: "VEC3",
+                normalized: false,
+                min: Some(mmin),
+                max: Some(mmax),
+            },
+        )?;
         push(&mut morph_accs, (mt.name, m_acc))?;
     }
 
@@ -1072,7 +1167,18 @@ fn emit_skinned_glb(
         let j_bv = bvs.len();
         push(&mut bvs, BvMeta { offset: j_off, length: j_len, target: Some(34962) })?;
         joints_acc = Some(accs.len());
-        push(&mut accs, AccMeta { bv: j_bv, component_type: 5123, count: n_verts, typ: "VEC4", normalized: false, min: None, max: None })?;
+        push(
+            &mut accs,
+            AccMeta {
+                bv: j_bv,
+                component_type: 5123,
+                count: n_verts,
+                typ: "VEC4",
+                normalized: false,
+                min: None,
+                max: None,
+            },
+        )?;
 
         let w_off = bin.len();
         for &wv in skin_weights.iter() {
@@ -1085,7 +1191,18 @@ fn emit_skinned_glb(
         let w_bv = bvs.len();
         push(&mut bvs, BvMeta { offset: w_off, length: w_len, target: Some(34962) })?;
         weights_acc = Some(accs.len());
-        push(&mut accs, AccMeta { bv: w_bv, component_type: 5126, count: n_verts, typ: "VEC4", normalized: false, min: None, max: None })?;
+        push(
+            &mut accs,
+            AccMeta {
+                bv: w_bv,
+                component_type: 5126,
+                count: n_verts,
+                typ: "VEC4",
+                normalized: false,
+                min: None,
+                max: None,
+            },
+        )?;
 
         let ibm_off = bin.len();
         for j in joints.iter() {
@@ -1098,7 +1215,18 @@ fn emit_skinned_glb(
         let ibm_bv = bvs.len();
         push(&mut bvs, BvMeta { offset: ibm_off, length: ibm_len, target: None })?;
         ibm_acc = Some(accs.len());
-        push(&mut accs, AccMeta { bv: ibm_bv, component_type: 5126, count: joints.len(), typ: "MAT4", normalized: false, min: None, max: None })?;
+        push(
+            &mut accs,
+            AccMeta {
+                bv: ibm_bv,
+                component_type: 5126,
+                count: joints.len(),
+                typ: "MAT4",
+                normalized: false,
+                min: None,
+                max: None,
+            },
+        )?;
     }
 
     // Group triangles deterministically by fabric material index -> one primitive per active fabric.
@@ -1200,7 +1328,9 @@ fn emit_skinned_glb(
     // Names may alias the same long string. Charge each occurrence before escaping
     // (up to six bytes per input byte) so metadata cannot amplify without bound.
     let mut name_bytes = MAX_ELEMENTS;
-    for len in joints.iter().map(|j| j.name().len())
+    for len in joints
+        .iter()
+        .map(|j| j.name().len())
         .chain(active_fabrics.as_slice().iter().map(|fab| fab.name.len()))
         .chain(morph_targets.iter().map(|mt| mt.name.len()))
         .chain(geometry.panels.iter().map(|p| p.name.len()))
@@ -1239,7 +1369,9 @@ fn emit_skinned_glb(
                 j.s(",\"children\":[");
                 let mut cursor = Some(first);
                 while let Some(ci) = cursor {
-                    if ci != first { j.s(","); }
+                    if ci != first {
+                        j.s(",");
+                    }
                     j.u(ci + 1);
                     cursor = *sibling.as_slice().get(ci).ok_or(GltfIoError::OutOfBounds)?;
                 }
@@ -1261,7 +1393,9 @@ fn emit_skinned_glb(
         j.u(ibm_acc.ok_or(GltfIoError::UnsupportedAccessor)?);
         j.s(",\"joints\":[");
         for ji in 0..joints.len() {
-            if ji > 0 { j.s(","); }
+            if ji > 0 {
+                j.s(",");
+            }
             j.u(ji + 1);
         }
         j.s("]}]");
@@ -1270,16 +1404,21 @@ fn emit_skinned_glb(
     // Materials
     j.s(",\"materials\":[");
     for (mi, &fab) in active_fabrics.as_slice().iter().enumerate() {
-        if mi > 0 { j.s(","); }
+        if mi > 0 {
+            j.s(",");
+        }
         if !fab.base_colour.iter().chain([&fab.roughness, &fab.metallic]).all(|v| (0.0..=1.0).contains(v)) {
             return Err(GltfIoError::UnsupportedAccessor);
         }
         j.s("{\"name\":");
         j.q(fab.name);
         j.s(",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[");
-        j.components(&fab.base_colour); j.s(",1]");
-        j.s(",\"metallicFactor\":"); j.f(fab.metallic);
-        j.s(",\"roughnessFactor\":"); j.f(fab.roughness);
+        j.components(&fab.base_colour);
+        j.s(",1]");
+        j.s(",\"metallicFactor\":");
+        j.f(fab.metallic);
+        j.s(",\"roughnessFactor\":");
+        j.f(fab.roughness);
         j.s("}}");
     }
     j.s("]");
@@ -1289,7 +1428,9 @@ fn emit_skinned_glb(
     if !morph_accs.as_slice().is_empty() {
         j.s(",\"weights\":[");
         for k in 0..morph_accs.len() {
-            if k > 0 { j.s(","); }
+            if k > 0 {
+                j.s(",");
+            }
             j.s("0");
         }
         j.s("]");
@@ -1300,7 +1441,9 @@ fn emit_skinned_glb(
         if !morph_accs.as_slice().is_empty() {
             j.s("\"targetNames\":[");
             for (k, &(nm, _)) in morph_accs.as_slice().iter().enumerate() {
-                if k > 0 { j.s(","); }
+                if k > 0 {
+                    j.s(",");
+                }
                 j.q(nm);
             }
             j.s("]");
@@ -1312,7 +1455,9 @@ fn emit_skinned_glb(
             }
             j.s("\"blaze_panels\":{\"panels\":[");
             for (idx, pm) in geometry.panels.iter().enumerate() {
-                if idx > 0 { j.s(","); }
+                if idx > 0 {
+                    j.s(",");
+                }
                 j.s("{\"id\":");
                 j.u(pm.id);
                 j.s(",\"name\":");
@@ -1340,7 +1485,9 @@ fn emit_skinned_glb(
     }
     j.s(",\"primitives\":[");
     for (pi, p) in prims.as_slice().iter().enumerate() {
-        if pi > 0 { j.s(","); }
+        if pi > 0 {
+            j.s(",");
+        }
         j.s("{\"attributes\":{\"POSITION\":");
         j.u(pos_acc);
         j.s(",\"NORMAL\":");
@@ -1368,7 +1515,9 @@ fn emit_skinned_glb(
         if !morph_accs.as_slice().is_empty() {
             j.s(",\"targets\":[");
             for (k, &(_, ma)) in morph_accs.as_slice().iter().enumerate() {
-                if k > 0 { j.s(","); }
+                if k > 0 {
+                    j.s(",");
+                }
                 j.s("{\"POSITION\":");
                 j.u(ma);
                 j.s("}");
@@ -1382,17 +1531,27 @@ fn emit_skinned_glb(
     // Accessors
     j.s(",\"accessors\":[");
     for (ai, a) in accs.as_slice().iter().enumerate() {
-        if ai > 0 { j.s(","); }
-        j.s("{\"bufferView\":"); j.u(a.bv);
-        j.s(",\"componentType\":"); j.u(a.component_type);
+        if ai > 0 {
+            j.s(",");
+        }
+        j.s("{\"bufferView\":");
+        j.u(a.bv);
+        j.s(",\"componentType\":");
+        j.u(a.component_type);
         if a.normalized {
             j.s(",\"normalized\":true");
         }
-        j.s(",\"count\":"); j.u(a.count);
-        j.s(",\"type\":"); j.q(a.typ);
+        j.s(",\"count\":");
+        j.u(a.count);
+        j.s(",\"type\":");
+        j.q(a.typ);
         if let (Some(mn), Some(mx)) = (a.min, a.max) {
-            j.s(",\"min\":["); j.components(&mn); j.s("]");
-            j.s(",\"max\":["); j.components(&mx); j.s("]");
+            j.s(",\"min\":[");
+            j.components(&mn);
+            j.s("]");
+            j.s(",\"max\":[");
+            j.components(&mx);
+            j.s("]");
         }
         j.s("}");
     }
@@ -1401,15 +1560,22 @@ fn emit_skinned_glb(
     // BufferViews & Buffers
     j.s(",\"bufferViews\":[");
     for (bi, bv) in bvs.as_slice().iter().enumerate() {
-        if bi > 0 { j.s(","); }
-        j.s("{\"buffer\":0,\"byteOffset\":"); j.u(bv.offset);
-        j.s(",\"byteLength\":"); j.u(bv.length);
+        if bi > 0 {
+            j.s(",");
+        }
+        j.s("{\"buffer\":0,\"byteOffset\":");
+        j.u(bv.offset);
+        j.s(",\"byteLength\":");
+        j.u(bv.length);
         if let Some(t) = bv.target {
-            j.s(",\"target\":"); j.u(t);
+            j.s(",\"target\":");
+            j.u(t);
         }
         j.s("}");
     }
-    j.s("],\"buffers\":[{\"byteLength\":"); j.u(bin.len()); j.s("}]}");
+    j.s("],\"buffers\":[{\"byteLength\":");
+    j.u(bin.len());
+    j.s("}]}");
 
     if let Some(err) = j.failed {
         return Err(GltfIoError::Alloc(err));
@@ -1417,8 +1583,7 @@ fn emit_skinned_glb(
     pad4(&mut j.buf, b' ')?;
     pad4(&mut bin, 0)?;
 
-    let total_len = j.buf.len().checked_add(bin.len()).and_then(|n| n.checked_add(28))
-        .ok_or(GltfIoError::OutOfBounds)?;
+    let total_len = j.buf.len().checked_add(bin.len()).and_then(|n| n.checked_add(28)).ok_or(GltfIoError::OutOfBounds)?;
     let total_len = u32::try_from(total_len)?;
     emit(b"glTF")?;
     emit(&2u32.to_le_bytes())?;

@@ -6,8 +6,8 @@ use core::fmt;
 
 use blaze_own::{AllocFailure, String, Vec};
 
-use blaze_terminal::ansi::{Color, Style};
 use crate::{Block, Document, Inline, TryStringWriter};
+use blaze_terminal::ansi::{Color, Style};
 use blaze_terminal::table::{BoxStyle, TableOpts, render_table_into};
 
 /// Failure during ANSI rendering (either downstream `fmt::Write` error or temp-buffer OOM).
@@ -30,11 +30,7 @@ impl From<AllocFailure> for AnsiRenderError {
     }
 }
 
-fn render_inlines_ansi<W: fmt::Write>(
-    inlines: &[Inline<'_>],
-    base_style: Style,
-    out: &mut W,
-) -> fmt::Result {
+fn render_inlines_ansi<W: fmt::Write>(inlines: &[Inline<'_>], base_style: Style, out: &mut W) -> fmt::Result {
     for &inline in inlines {
         match inline {
             Inline::Text(s) => write!(out, "{}", base_style.paint(s))?,
@@ -89,10 +85,7 @@ impl<A: Allocator> Document<'_, A> {
         }
     }
 
-    pub(super) fn render_ansi_into_fallible<W: fmt::Write>(
-        &self,
-        out: &mut W,
-    ) -> Result<(), AnsiRenderError> {
+    pub(super) fn render_ansi_into_fallible<W: fmt::Write>(&self, out: &mut W) -> Result<(), AnsiRenderError> {
         let heading_style = Style::new().bold().fg(Color::Cyan);
         let dim_style = Style::new().dim();
         let quote_bar = Style::new().dim().fg(Color::BrightBlack);
@@ -111,19 +104,11 @@ impl<A: Allocator> Document<'_, A> {
                         write!(out, "{}", heading_style.paint('#'))?;
                     }
                     out.write_char(' ')?;
-                    render_inlines_ansi(
-                        self.inlines_for(inlines.start..inlines.end),
-                        heading_style,
-                        out,
-                    )?;
+                    render_inlines_ansi(self.inlines_for(inlines.start..inlines.end), heading_style, out)?;
                     out.write_char('\n')?;
                 }
                 Block::Paragraph { inlines } => {
-                    render_inlines_ansi(
-                        self.inlines_for(inlines.start..inlines.end),
-                        Style::PLAIN,
-                        out,
-                    )?;
+                    render_inlines_ansi(self.inlines_for(inlines.start..inlines.end), Style::PLAIN, out)?;
                     out.write_char('\n')?;
                 }
                 Block::CodeBlock { lang, code } => {
@@ -150,11 +135,7 @@ impl<A: Allocator> Document<'_, A> {
                         } else {
                             write!(out, "  {} ", bullet_style.paint('•'))?;
                         }
-                        render_inlines_ansi(
-                            self.inlines_for(item.start..item.end),
-                            Style::PLAIN,
-                            out,
-                        )?;
+                        render_inlines_ansi(self.inlines_for(item.start..item.end), Style::PLAIN, out)?;
                         out.write_char('\n')?;
                     }
                 }
@@ -163,34 +144,21 @@ impl<A: Allocator> Document<'_, A> {
                 }
                 Block::Table { headers, aligns, rows } => {
                     let alloc = self.blocks.allocator();
-                    let mut rendered_headers: Vec<String<&A>, &A> =
-                        Vec::try_with_capacity_in(headers.len(), alloc)?;
+                    let mut rendered_headers: Vec<String<&A>, &A> = Vec::try_with_capacity_in(headers.len(), alloc)?;
                     for h_range in headers.as_slice() {
-                        let cell = render_cell_in(
-                            self.inlines_for(h_range.start..h_range.end),
-                            header_cell_style,
-                            alloc,
-                        )?;
+                        let cell =
+                            render_cell_in(self.inlines_for(h_range.start..h_range.end), header_cell_style, alloc)?;
                         rendered_headers.try_push(cell).map_err(|r| AnsiRenderError::Alloc(r.why))?;
                     }
-                    let mut rendered_rows: Vec<Vec<String<&A>, &A>, &A> =
-                        Vec::try_with_capacity_in(rows.len(), alloc)?;
+                    let mut rendered_rows: Vec<Vec<String<&A>, &A>, &A> = Vec::try_with_capacity_in(rows.len(), alloc)?;
                     for row in rows.as_slice() {
-                        let mut rendered_row: Vec<String<&A>, &A> =
-                            Vec::try_with_capacity_in(row.len(), alloc)?;
+                        let mut rendered_row: Vec<String<&A>, &A> = Vec::try_with_capacity_in(row.len(), alloc)?;
                         for c_range in row.as_slice() {
-                            let cell = render_cell_in(
-                                self.inlines_for(c_range.start..c_range.end),
-                                Style::PLAIN,
-                                alloc,
-                            )?;
-                            rendered_row
-                                .try_push(cell)
-                                .map_err(|r| AnsiRenderError::Alloc(r.why))?;
+                            let cell =
+                                render_cell_in(self.inlines_for(c_range.start..c_range.end), Style::PLAIN, alloc)?;
+                            rendered_row.try_push(cell).map_err(|r| AnsiRenderError::Alloc(r.why))?;
                         }
-                        rendered_rows
-                            .try_push(rendered_row)
-                            .map_err(|r| AnsiRenderError::Alloc(r.why))?;
+                        rendered_rows.try_push(rendered_row).map_err(|r| AnsiRenderError::Alloc(r.why))?;
                     }
                     render_table_into(
                         rendered_headers.as_slice(),

@@ -199,9 +199,8 @@ impl ListingBuilder {
             return Err(ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES });
         }
         let too_long = || ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES };
-        let end = self.name_bytes.len().checked_add(text.len())
-            .filter(|&end| end <= MOST_NAME_BYTES)
-            .ok_or_else(too_long)?;
+        let end =
+            self.name_bytes.len().checked_add(text.len()).filter(|&end| end <= MOST_NAME_BYTES).ok_or_else(too_long)?;
         let end = u32::try_from(end).map_err(|_| too_long())?;
         let refused = |bytes| ListingError::OutOfMemory { dir: dir.share(), bytes };
         self.stamps.try_reserve(1).map_err(|_| refused(size_of::<Stamp>()))?;
@@ -226,12 +225,11 @@ impl ListingBuilder {
             let mut order: Vec<u32, Global> = Vec::new_in(Global);
             order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<u32>()))?;
             // `n` is at most MOST_ENTRIES, so each index fits.
-            let count = u32::try_from(n)
-                .map_err(|_| ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES })?;
+            let count =
+                u32::try_from(n).map_err(|_| ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES })?;
             order.extend(0..count);
             order.sort_unstable_by(|&a, &b| {
-                slice_text(&name_bytes, &name_ends, a.to_usize())
-                    .cmp(slice_text(&name_bytes, &name_ends, b.to_usize()))
+                slice_text(&name_bytes, &name_ends, a.to_usize()).cmp(slice_text(&name_bytes, &name_ends, b.to_usize()))
             });
             let mut sorted_bytes: Vec<u8, Global> = Vec::new_in(Global);
             sorted_bytes.try_reserve_exact(name_bytes.len()).map_err(|_| refused(name_bytes.len()))?;
@@ -243,14 +241,11 @@ impl ListingBuilder {
                 let idx = at.to_usize();
                 let text = slice_text(&name_bytes, &name_ends, idx);
                 sorted_bytes.extend_from_slice(text.as_bytes());
-                let end = u32::try_from(sorted_bytes.len()).map_err(|_| {
-                    ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES }
-                })?;
+                let end = u32::try_from(sorted_bytes.len())
+                    .map_err(|_| ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES })?;
                 sorted_ends.push(end);
-                let stamp = stamps.get(idx).ok_or_else(|| ListingError::NotAName {
-                    dir: dir.share(),
-                    name: text.to_owned(),
-                })?;
+                let stamp =
+                    stamps.get(idx).ok_or_else(|| ListingError::NotAName { dir: dir.share(), name: text.to_owned() })?;
                 in_order.push(*stamp);
             }
             if let Some(i) = first_unordered(&sorted_bytes, &sorted_ends) {
@@ -398,11 +393,8 @@ impl Listing {
         if kept.iter().all(|it| *it) {
             return;
         }
-        let bytes: usize = (0..self.name_ends.len())
-            .zip(&kept)
-            .filter(|it| *it.1)
-            .map(|(i, _)| self.name_at(i).len())
-            .sum();
+        let bytes: usize =
+            (0..self.name_ends.len()).zip(&kept).filter(|it| *it.1).map(|(i, _)| self.name_at(i).len()).sum();
         let count = kept.iter().filter(|it| **it).count();
         let mut next_bytes = Vec::with_capacity_in(bytes, Global);
         let mut next_ends = Vec::with_capacity_in(count, Global);
@@ -500,9 +492,8 @@ mod tests {
             for _ in 0..count {
                 let len = 1 + tape.index(4, "length");
                 // Letters of both cases, punctuation that sorts between them, a two-byte letter.
-                let name: String = (0..len)
-                    .map(|_| ['a', 'B', '-', '.', '_', '0', 'é'][tape.index(7, "letter")])
-                    .collect();
+                let name: String =
+                    (0..len).map(|_| ['a', 'B', '-', '.', '_', '0', 'é'][tape.index(7, "letter")]).collect();
                 if !names.contains(&name) && name != "." && name != ".." {
                     names.push(name);
                 }
@@ -514,8 +505,7 @@ mod tests {
             }
             ok(builder.push(b"..", file(0)));
             let listing = ok(builder.finish());
-            let mut sorted: Vec<(&str, u64)> =
-                (0u64..).zip(&names).map(|(at, it)| (it.as_str(), at)).collect();
+            let mut sorted: Vec<(&str, u64)> = (0u64..).zip(&names).map(|(at, it)| (it.as_str(), at)).collect();
             sorted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             let got: Vec<(&str, u64)> = listing.iter().map(|(leaf, stamp)| (leaf.as_str(), stamp.size)).collect();
             assert_eq!(got, sorted);
@@ -567,10 +557,7 @@ mod tests {
         for _ in 0..MOST_NAME_BYTES / 256 {
             ok(long.push(&[b'a'; 256], file(0)));
         }
-        assert_eq!(
-            long.push(b"x", file(0)),
-            Err(ListingError::TooManyNameBytes { dir: dir(), most: MOST_NAME_BYTES })
-        );
+        assert_eq!(long.push(b"x", file(0)), Err(ListingError::TooManyNameBytes { dir: dir(), most: MOST_NAME_BYTES }));
     }
 
     /// `retain` keeps the order and the columns together.

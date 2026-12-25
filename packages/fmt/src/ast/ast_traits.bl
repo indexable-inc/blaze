@@ -2,9 +2,8 @@
 //! Apache-2.0), for the nodes rustfmt asks the attributes of.
 
 use crate::ast::{
-    Arm, AssocItem, AttrItem, AttrVec, Attribute, Block, Crate, Expr, ExprField, FieldDef,
-    ForeignItem, GenericParam, Item, Param, Pat, PatField, Path, Stmt, StmtKind, Ty, Variant,
-    Visibility, WherePredicate,
+    Arm, AssocItem, AttrItem, AttrVec, Attribute, Block, Crate, Expr, ExprField, FieldDef, ForeignItem, GenericParam,
+    Item, Param, Pat, PatField, Path, Stmt, StmtKind, Ty, Variant, Visibility, WherePredicate,
 };
 
 pub trait HasAttrs {

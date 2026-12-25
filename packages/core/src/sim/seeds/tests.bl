@@ -18,8 +18,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::{
-    Broke, Capped, Counts, Duration, Effect, Ended, Failed, Fault, Fnv1a64, Given, GivenError,
-    LINE_MOST, Name, Plan, Replay, Run, Seeds, Sim, Trace, World, fmt, one, run,
+    Broke, Capped, Counts, Duration, Effect, Ended, Failed, Fault, Fnv1a64, Given, GivenError, LINE_MOST, Name, Plan,
+    Replay, Run, Seeds, Sim, Trace, World, fmt, one, run,
 };
 use crate::{Done, Driver, FileName, Tag, sim::Faults, wait::Deadline};
 
@@ -213,8 +213,8 @@ fn caught(plant: Plant, seeds: Seeds) -> (Failed, Run) {
 /// started again.
 #[test]
 fn the_ledger_passes_every_default_seed() {
-    let passed = run(Seeds::DEFAULT, Given::NOTHING, NAME, boot(Plant::None))
-        .unwrap_or_else(|failed| panic!("{failed}"));
+    let passed =
+        run(Seeds::DEFAULT, Given::NOTHING, NAME, boot(Plant::None)).unwrap_or_else(|failed| panic!("{failed}"));
     assert_eq!(passed.seeds, 256);
     assert!(passed.counts.failures > 100, "{passed:?}");
     assert!(passed.counts.cuts > 100, "{passed:?}");
@@ -366,10 +366,7 @@ impl World for Fixed {
 fn a_run_that_tests_nothing_and_one_that_never_ends_well_fail_by_name() {
     let fixed = |ended: Ended| move |seed| Fixed(Sim::new(seed, Faults::default()), ended.clone()); // clone: a test's fixed end
     let idle = run(Seeds::DEFAULT, Given::NOTHING, NAME, fixed(Ended::Well)).unwrap_err();
-    assert_eq!(
-        idle,
-        Failed::Idle { package: "blaze-core".to_owned(), test: NAME.test.to_owned(), seeds: 256 }
-    );
+    assert_eq!(idle, Failed::Idle { package: "blaze-core".to_owned(), test: NAME.test.to_owned(), seeds: 256 });
     assert!(idle.to_string().contains("asked the simulation for nothing in any of its 256 seeds"), "{idle}");
 
     let gave_up = run(Seeds::DEFAULT, Given::NOTHING, NAME, fixed(Ended::GaveUp("no room".to_owned()))).unwrap_err();

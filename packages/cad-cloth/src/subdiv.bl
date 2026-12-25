@@ -147,9 +147,12 @@ pub fn subdivide_cloth_loop<'a>(
         let uv = at(&geometry.uvs, i)?;
         let rp = geometry.rest_pos_m.get(i).copied().unwrap_or(uv);
         out.append_vertex(
-            at(&geometry.positions, idx(r))?, at(&geometry.normals, idx(r))?,
+            at(&geometry.positions, idx(r))?,
+            at(&geometry.normals, idx(r))?,
             (uv, rp),
-            geometry.colors.get(i).copied().unwrap_or([0, 255, 0, 128]), at(&geometry.rigid_anchor, i)?, r,
+            geometry.colors.get(i).copied().unwrap_or([0, 255, 0, 128]),
+            at(&geometry.rigid_anchor, i)?,
+            r,
         )?;
     }
 
@@ -224,7 +227,8 @@ pub fn subdivide_cloth_loop<'a>(
             if out.get().positions.len() >= crate::MAX_ELEMENTS {
                 return Err(ClothError::Invalid("Loop midpoint vertex count"));
             }
-            let mid_vert = crate::checked_int::<u32, _>(out.get().positions.len(), ClothError::Invalid("Loop midpoint index"))?;
+            let mid_vert =
+                crate::checked_int::<u32, _>(out.get().positions.len(), ClothError::Invalid("Loop midpoint index"))?;
             if canon_mid_vert == u32::MAX {
                 canon_mid_vert = mid_vert;
             }
@@ -247,7 +251,8 @@ pub fn subdivide_cloth_loop<'a>(
             let n = at(smooth_deg.as_slice(), r)?;
             if n >= 3 {
                 let beta = if n == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * f64::from(n)) };
-                *at_mut(&mut out.columns_mut().positions, r)? = p * (1.0 - f64::from(n) * beta) + at(smooth_sum.as_slice(), r)? * beta;
+                *at_mut(&mut out.columns_mut().positions, r)? =
+                    p * (1.0 - f64::from(n) * beta) + at(smooth_sum.as_slice(), r)? * beta;
             }
         } else if cdeg == 2 {
             *at_mut(&mut out.columns_mut().positions, r)? = p * 0.75 + at(crease_sum.as_slice(), r)? * 0.125;

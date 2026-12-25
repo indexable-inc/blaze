@@ -15,11 +15,11 @@ use core::time::Duration;
 use blaze_core::wait::Deadline;
 use blaze_own::Alloc;
 
-use blaze_sandbox_plan::{Capture, Event, Fault, HermeticSpec, Stream, Usage};
 use super::{Port, StartView};
 use blaze_clock::Clock;
 use blaze_process::{Exit, Input, OutPipe, Output, ParentDeath, Read, Run, RunSpec, Spawner, Started, Streams, Waited};
 use blaze_runtime::cx::Cx;
+use blaze_sandbox_plan::{Capture, Event, Fault, HermeticSpec, Stream, Usage};
 
 /// How long one pipe is read before the other is looked at.
 const SLICE: Duration = Duration::from_millis(2);
@@ -57,7 +57,12 @@ pub(super) fn streams_of(spec: &HermeticSpec<'_, super::VerifiedExec>) -> Stream
 
 /// The run spec every backend starts with: its own group (one kill reaches what it starts) and
 /// the strongest end at this process's death.
-pub(super) fn run_spec<'r>(program: &'r str, args: &'r [&'r str], start: &'r StartView<'r>, streams: Streams) -> RunSpec<'r> {
+pub(super) fn run_spec<'r>(
+    program: &'r str,
+    args: &'r [&'r str],
+    start: &'r StartView<'r>,
+    streams: Streams,
+) -> RunSpec<'r> {
     #[cfg(target_os = "linux")]
     let arg0 = start.spec.arg0();
     #[cfg(not(target_os = "linux"))]
@@ -97,12 +102,31 @@ enum Pending {
 }
 
 impl<'s, 'a, C: Confiner> NativePort<'s, 'a, C> {
-    pub(super) fn new(spawner: &'s Spawner, clock: &'s Clock, cx: &'s Cx, alloc: Alloc<'a>, confiner: C) -> NativePort<'s, 'a, C> {
-        NativePort { spawner, clock, cx, alloc, confiner, run: None, ended: None, stdout: None, stderr: None, buf: [0; 4096], pending: None }
+    pub(super) fn new(
+        spawner: &'s Spawner,
+        clock: &'s Clock,
+        cx: &'s Cx,
+        alloc: Alloc<'a>,
+        confiner: C,
+    ) -> NativePort<'s, 'a, C> {
+        NativePort {
+            spawner,
+            clock,
+            cx,
+            alloc,
+            confiner,
+            run: None,
+            ended: None,
+            stdout: None,
+            stderr: None,
+            buf: [0; 4096],
+            pending: None,
+        }
     }
 
     fn pid(&self) -> Result<i32, Fault> {
-        let child = self.run.as_ref().ok_or(Fault::Machine { state: blaze_sandbox_plan::State::Running, event: "no child" })?;
+        let child =
+            self.run.as_ref().ok_or(Fault::Machine { state: blaze_sandbox_plan::State::Running, event: "no child" })?;
         match i32::try_from(child.id().0) {
             Ok(pid) if pid > 0 => Ok(pid),
             Ok(_) | Err(_) => Err(Fault::Host { call: "invalid child process group", code: 22 }),

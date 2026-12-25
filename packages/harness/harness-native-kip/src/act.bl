@@ -179,14 +179,22 @@ mod tests {
         assert_eq!(moods("wave").as_slice(), [Mood::Wave]);
         assert_eq!(moods("Hello").as_slice(), [Mood::Wave], "any case, and the words an agent reaches for");
         assert_eq!(moods("wave then idle").as_slice(), [Mood::Wave, Mood::Idle]);
-        assert_eq!(moods("thinking, celebrate").as_slice(), [Mood::Thinking, Mood::Happy, Mood::Happy], "celebrate is two hops");
+        assert_eq!(
+            moods("thinking, celebrate").as_slice(),
+            [Mood::Thinking, Mood::Happy, Mood::Happy],
+            "celebrate is two hops"
+        );
         assert_eq!(moods("oops \u{2192} sleepy").as_slice(), [Mood::Confused, Mood::Sleeping]);
         assert_eq!(moods("sorry.").as_slice(), [Mood::Confused], "punctuation round a word");
         assert_eq!(moods("dance wave").as_slice(), [Mood::Wave], "a word it does not know is passed over");
         assert_eq!(moods("dance").as_slice(), [Mood::Wave], "with none it knows, it waves");
         assert_eq!(moods("").as_slice(), [Mood::Wave]);
         assert_eq!(moods("happy happy happy happy happy happy happy happy happy").len(), MAX_STEPS);
-        assert_eq!(moods("supercalifragilistic wave").as_slice(), [Mood::Wave], "a word longer than any known is passed over");
+        assert_eq!(
+            moods("supercalifragilistic wave").as_slice(),
+            [Mood::Wave],
+            "a word longer than any known is passed over"
+        );
         let said = blaze_text::text_in(blaze_own::testing::heap().alloc(), |out| out.show(&spoken("oops")));
         assert!(said == "Kip, puzzled");
     }

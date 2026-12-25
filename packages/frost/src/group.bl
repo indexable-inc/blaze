@@ -20,20 +20,12 @@ use blaze_int::Cast;
 use crate::{ELEMENT_LEN, FrostError, MAX_PARTICIPANTS, ParticipantId, SCALAR_LEN};
 
 /// Group order `L = 2^252 + 27742317777372353535851937790883648493` in little-endian 64-bit limbs.
-pub const GROUP_ORDER_L: [u64; 4] = [
-    0x5812_631a_5cf5_d3ed,
-    0x14de_f9de_a2f7_9cd6,
-    0x0000_0000_0000_0000,
-    0x1000_0000_0000_0000,
-];
+pub const GROUP_ORDER_L: [u64; 4] =
+    [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000];
 
 /// `L - 2`, used for constant-time Fermat scalar inversion `a^(L - 2) mod L`.
-const L_MINUS_2: [u64; 4] = [
-    0x5812_631a_5cf5_d3eb,
-    0x14de_f9de_a2f7_9cd6,
-    0x0000_0000_0000_0000,
-    0x1000_0000_0000_0000,
-];
+const L_MINUS_2: [u64; 4] =
+    [0x5812_631a_5cf5_d3eb, 0x14de_f9de_a2f7_9cd6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000];
 
 /// `floor(2^512 / L)`, Barrett reduction constant computed at compile time.
 const BARRETT_MU: [u64; 5] = compute_barrett_mu();
@@ -107,12 +99,7 @@ const fn ct_select_limbs(a: &[u64; 4], b: &[u64; 4], choice: u64) -> [u64; 4] {
     let mask = 0u64.wrapping_sub(bit);
     let [a0, a1, a2, a3] = *a;
     let [b0, b1, b2, b3] = *b;
-    [
-        (a0 & !mask) | (b0 & mask),
-        (a1 & !mask) | (b1 & mask),
-        (a2 & !mask) | (b2 & mask),
-        (a3 & !mask) | (b3 & mask),
-    ]
+    [(a0 & !mask) | (b0 & mask), (a1 & !mask) | (b1 & mask), (a2 & !mask) | (b2 & mask), (a3 & !mask) | (b3 & mask)]
 }
 
 /// Branchless 256-bit addition returning `(sum, carry)`.
@@ -172,12 +159,7 @@ const fn compute_barrett_mu() -> [u64; 5] {
         bit -= 1;
         let incoming = if bit == 512 { 1u64 } else { 0u64 };
         let [r0, r1, r2, r3] = rem;
-        rem = [
-            (r0 << 1) | incoming,
-            (r1 << 1) | (r0 >> 63),
-            (r2 << 1) | (r1 >> 63),
-            (r3 << 1) | (r2 >> 63),
-        ];
+        rem = [(r0 << 1) | incoming, (r1 << 1) | (r0 >> 63), (r2 << 1) | (r1 >> 63), (r3 << 1) | (r2 >> 63)];
         let (diff, borrow) = sub_raw(&rem, &GROUP_ORDER_L);
         if borrow == 0 {
             rem = diff;
@@ -195,10 +177,7 @@ const fn compute_barrett_mu() -> [u64; 5] {
 }
 
 /// Low `C` limbs of `a * b` in 64-bit little-endian limbs.
-const fn mul_low<const A: usize, const B: usize, const C: usize>(
-    a: &[u64; A],
-    b: &[u64; B],
-) -> [u64; C] {
+const fn mul_low<const A: usize, const B: usize, const C: usize>(a: &[u64; A], b: &[u64; B]) -> [u64; C] {
     let mut out = [0u64; C];
     let mut left: &[u64] = a;
     let mut row: &mut [u64] = &mut out;
@@ -254,8 +233,8 @@ const fn store_limbs(move [a, b, c, d]: [u64; 4]) -> [u8; 32] {
     let [c0, c1, c2, c3, c4, c5, c6, c7] = c.to_le_bytes();
     let [d0, d1, d2, d3, d4, d5, d6, d7] = d.to_le_bytes();
     [
-        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
-        c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3, d4, d5, d6, d7,
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, c0, c1, c2, c3, c4, c5, c6, c7, d0, d1, d2, d3,
+        d4, d5, d6, d7,
     ]
 }
 
@@ -294,11 +273,7 @@ impl Scalar {
     /// Decodes a canonical 32-byte little-endian scalar strictly below `L` (RFC 9591 Section 6.1).
     pub const fn from_canonical_bytes(bytes: &[u8; SCALAR_LEN]) -> Result<Scalar, FrostError> {
         let limbs = load_limbs::<4>(bytes);
-        if ct_lt(&limbs, &GROUP_ORDER_L) {
-            Ok(Scalar(limbs))
-        } else {
-            Err(FrostError::InvalidScalarEncoding)
-        }
+        if ct_lt(&limbs, &GROUP_ORDER_L) { Ok(Scalar(limbs)) } else { Err(FrostError::InvalidScalarEncoding) }
     }
 
     /// Encodes this scalar as 32 little-endian bytes (`SerializeScalar`, RFC 9591 Section 6.1).
@@ -492,12 +467,7 @@ impl Fe {
         l4 += l3 >> 51;
         l3 &= FE_MASK;
         l4 &= FE_MASK;
-        store_limbs([
-            l0 | (l1 << 51),
-            (l1 >> 13) | (l2 << 38),
-            (l2 >> 26) | (l3 << 25),
-            (l3 >> 39) | (l4 << 12),
-        ])
+        store_limbs([l0 | (l1 << 51), (l1 >> 13) | (l2 << 38), (l2 >> 26) | (l3 << 25), (l3 >> 39) | (l4 << 12)])
     }
 
     const fn ct_select(a: &Fe, b: &Fe, choice: u64) -> Fe {
@@ -525,8 +495,7 @@ impl Fe {
         const P16: u64 = 16 * ((1 << 51) - 1);
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = other.0;
-        Fe([a0 + P16_0 - b0, a1 + P16 - b1, a2 + P16 - b2, a3 + P16 - b3, a4 + P16 - b4])
-            .carried()
+        Fe([a0 + P16_0 - b0, a1 + P16 - b1, a2 + P16 - b2, a3 + P16 - b3, a4 + P16 - b4]).carried()
     }
 
     const fn neg(self) -> Fe {
@@ -558,11 +527,7 @@ impl Fe {
                 + fe_mul_limb(a1, b2)
                 + fe_mul_limb(a0, b3)
                 + fe_mul_limb(a4, b4_19),
-            fe_mul_limb(a4, b0)
-                + fe_mul_limb(a3, b1)
-                + fe_mul_limb(a2, b2)
-                + fe_mul_limb(a1, b3)
-                + fe_mul_limb(a0, b4),
+            fe_mul_limb(a4, b0) + fe_mul_limb(a3, b1) + fe_mul_limb(a2, b2) + fe_mul_limb(a1, b3) + fe_mul_limb(a0, b4),
         ])
     }
 
@@ -630,8 +595,8 @@ impl Fe {
 
 /// Curve constant `d = -121665 / 121666 mod p` (RFC 8032 Section 5.1).
 const D: Fe = Fe::from_bytes(&[
-    0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75, 0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70, 0x00,
-    0x98, 0xe8, 0x79, 0x77, 0x79, 0x40, 0xc7, 0x8c, 0x73, 0xfe, 0x6f, 0x2b, 0xee, 0x6c, 0x03, 0x52,
+    0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75, 0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70, 0x00, 0x98, 0xe8, 0x79,
+    0x77, 0x79, 0x40, 0xc7, 0x8c, 0x73, 0xfe, 0x6f, 0x2b, 0xee, 0x6c, 0x03, 0x52,
 ]);
 
 /// `2d mod p` for extended Edwards point addition.
@@ -639,8 +604,8 @@ const D2: Fe = D.add(&D);
 
 /// `sqrt(-1) = 2^((p - 1) / 4) mod p`.
 const SQRT_M1: Fe = Fe::from_bytes(&[
-    0xb0, 0xa0, 0x0e, 0x4a, 0x27, 0x1b, 0xee, 0xc4, 0x78, 0xe4, 0x2f, 0xad, 0x06, 0x18, 0x43, 0x2f,
-    0xa7, 0xd7, 0xfb, 0x3d, 0x99, 0x00, 0x4d, 0x2b, 0x0b, 0xdf, 0xc1, 0x4f, 0x80, 0x24, 0x83, 0x2b,
+    0xb0, 0xa0, 0x0e, 0x4a, 0x27, 0x1b, 0xee, 0xc4, 0x78, 0xe4, 0x2f, 0xad, 0x06, 0x18, 0x43, 0x2f, 0xa7, 0xd7, 0xfb,
+    0x3d, 0x99, 0x00, 0x4d, 0x2b, 0x0b, 0xdf, 0xc1, 0x4f, 0x80, 0x24, 0x83, 0x2b,
 ]);
 
 // ============================================================================
@@ -648,27 +613,13 @@ const SQRT_M1: Fe = Fe::from_bytes(&[
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]
-type Projective(
-    x: Fe,
-    y: Fe,
-    z: Fe,
-)
+type Projective(x: Fe, y: Fe, z: Fe)
 
 #[derive(Clone, Copy, Debug)]
-type Completed(
-    x: Fe,
-    y: Fe,
-    z: Fe,
-    t: Fe,
-)
+type Completed(x: Fe, y: Fe, z: Fe, t: Fe)
 
 #[derive(Clone, Copy, Debug)]
-type Cached(
-    y_plus_x: Fe,
-    y_minus_x: Fe,
-    z: Fe,
-    t2d: Fe,
-)
+type Cached(y_plus_x: Fe, y_minus_x: Fe, z: Fe, t2d: Fe)
 
 impl Projective {
     const fn double(self) -> Completed {
@@ -679,23 +630,13 @@ impl Projective {
         let x_plus_y_sq = self.x.add(&self.y).square();
         let yy_plus_xx = yy.add(&xx);
         let yy_minus_xx = yy.sub(&xx);
-        Completed {
-            x: x_plus_y_sq.sub(&yy_plus_xx),
-            y: yy_plus_xx,
-            z: yy_minus_xx,
-            t: zz2.sub(&yy_minus_xx),
-        }
+        Completed { x: x_plus_y_sq.sub(&yy_plus_xx), y: yy_plus_xx, z: yy_minus_xx, t: zz2.sub(&yy_minus_xx) }
     }
 }
 
 impl Completed {
     const fn to_point(move self) -> Point {
-        Point {
-            x: self.x.mul(&self.t),
-            y: self.y.mul(&self.z),
-            z: self.z.mul(&self.t),
-            t: self.x.mul(&self.y),
-        }
+        Point { x: self.x.mul(&self.t), y: self.y.mul(&self.z), z: self.z.mul(&self.t), t: self.x.mul(&self.y) }
     }
 
     const fn to_projective(move self) -> Projective {
@@ -740,8 +681,8 @@ impl Cached {
 
 /// Canonical encoding of the Edwards25519 basepoint `B` (`y = 4/5`, `x` even).
 pub const BASEPOINT_BYTES: [u8; ELEMENT_LEN] = [
-    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
 ];
 
 const BASEPOINT_POINT: Point = GroupElement::BASEPOINT.to_point();
@@ -752,12 +693,7 @@ const BASE_RADIX16: [Cached; 16] = BASEPOINT_POINT.radix16_table();
 
 /// Internal extended Edwards25519 point (may represent [`Point::IDENTITY`] during summation).
 #[derive(Clone, Copy, Debug)]
-pub type Point(
-    x: Fe,
-    y: Fe,
-    z: Fe,
-    t: Fe,
-)
+pub type Point(x: Fe, y: Fe, z: Fe, t: Fe)
 
 impl Point {
     /// Neutral element `(0, 1)` in extended coordinates.
@@ -840,12 +776,7 @@ impl Point {
     }
 
     const fn to_cached(self) -> Cached {
-        Cached {
-            y_plus_x: self.y.add(&self.x),
-            y_minus_x: self.y.sub(&self.x),
-            z: self.z,
-            t2d: self.t.mul(&D2),
-        }
+        Cached { y_plus_x: self.y.add(&self.x), y_minus_x: self.y.sub(&self.x), z: self.z, t2d: self.t.mul(&D2) }
     }
 
     const fn to_projective(move self) -> Projective {
@@ -1087,10 +1018,7 @@ pub fn lagrange_coefficient(
         return Err(FrostError::UnknownParticipant(participant));
     }
     if participants.len() > MAX_PARTICIPANTS {
-        return Err(FrostError::TooManyParticipants {
-            max: MAX_PARTICIPANTS,
-            actual: participants.len(),
-        });
+        return Err(FrostError::TooManyParticipants { max: MAX_PARTICIPANTS, actual: participants.len() });
     }
     // Check uniqueness and membership.
     let mut found = false;

@@ -62,11 +62,7 @@ impl<T> AppendVec<T> {
     }
 
     fn bytes(max: usize, tag: Tag) -> Result<usize, MemError> {
-        max.checked_mul(Self::SIZE).ok_or(MemError::TooLarge {
-            tag,
-            what: "a column's length",
-            wanted: max,
-        })
+        max.checked_mul(Self::SIZE).ok_or(MemError::TooLarge { tag, what: "a column's length", wanted: max })
     }
 
     fn over(region: Region, max: usize) -> Result<AppendVec<T>, MemError> {
@@ -194,12 +190,10 @@ impl<T> Writer<'_, T> {
         // writer's store.
         let start = column.len.0.load(Ordering::Relaxed);
         let len = crate::index(start);
-        let end = len.checked_add(count).filter(|&end| end <= column.max).ok_or_else(|| {
-            MemError::Exhausted {
-                tag: column.tag(),
-                reserved: column.max * AppendVec::<T>::SIZE,
-                wanted: len.saturating_add(count).saturating_mul(AppendVec::<T>::SIZE),
-            }
+        let end = len.checked_add(count).filter(|&end| end <= column.max).ok_or_else(|| MemError::Exhausted {
+            tag: column.tag(),
+            reserved: column.max * AppendVec::<T>::SIZE,
+            wanted: len.saturating_add(count).saturating_mul(AppendVec::<T>::SIZE),
         })?;
         let published = u32::try_from(end).map_err(|_overflow| MemError::TooLarge {
             tag: column.tag(),
@@ -279,11 +273,7 @@ impl<T> Writer<'_, T> {
 
     /// Appends `make(0)`, `make(1)`, ... `make(count - 1)` with one publish; the first one's
     /// index. If `make` unwinds, the unpublished prefix is dropped.
-    pub fn try_extend_with(
-        &mut self,
-        count: usize,
-        mut make: impl FnMut(usize) -> T,
-    ) -> Result<u32, MemError> {
+    pub fn try_extend_with(&mut self, count: usize, mut make: impl FnMut(usize) -> T) -> Result<u32, MemError> {
         let (len, end) = self.room(count)?;
         let first = self.slot(len);
         let mut initialized = crate::sync::DropGuard::new(0usize, |n| {

@@ -29,14 +29,20 @@ impl App {
         for (i, edit) in edits.into_iter().enumerate() {
             let edit = match edit {
                 Kept::Unread { why, .. } => {
-                    eprintln!("harness-native: world journal: edit {i} is not one this app reads (kept as it is): {why}");
+                    eprintln!(
+                        "harness-native: world journal: edit {i} is not one this app reads (kept as it is): {why}"
+                    );
                     continue;
                 }
-                Kept::Edit(Call::Set { path, component, value, .. }) => Call::Set { path, component, value, save: false },
+                Kept::Edit(Call::Set { path, component, value, .. }) => {
+                    Call::Set { path, component, value, save: false }
+                }
                 Kept::Edit(Call::Token { name, value, .. }) => Call::Token { name, value, save: false },
                 Kept::Edit(Call::Script { code, .. }) => Call::Script { code, save: false },
                 Kept::Edit(Call::Emotion { session, .. }) => {
-                    eprintln!("harness-native: world journal: emotion for s{session} is live state and cannot be replayed");
+                    eprintln!(
+                        "harness-native: world journal: emotion for s{session} is live state and cannot be replayed"
+                    );
                     continue;
                 }
                 Kept::Edit(other) => other,
@@ -82,7 +88,13 @@ impl App {
 ///
 /// # Errors
 /// What refused it and why, naming the entity, component, token or script.
-pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_own::Alloc<'static>, a: H) -> Result<Value, String> {
+pub(super) fn call(
+    world: &World,
+    scripts: &mut u32,
+    call: Call,
+    alloc: blaze_own::Alloc<'static>,
+    a: H,
+) -> Result<Value, String> {
     let parse = |what: &str, s: blaze_own::cap::String| {
         let s = blaze_own::LinearGuard::new(s, |text| blaze_own::DropWith::drop_with(text, alloc));
         blaze_json::read_in(s.as_str().as_bytes(), FLECS_JSON, a)
@@ -93,23 +105,36 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_ow
     };
     // A value as the JSON flecs reads.
     let text = |v: &Value| {
-        blaze_json::to_string_in(v, blaze_json::WriteOptions::COMPACT, alloc).map_err(|e| format!("a value flecs cannot take: {e}"))
+        blaze_json::to_string_in(v, blaze_json::WriteOptions::COMPACT, alloc)
+            .map_err(|e| format!("a value flecs cannot take: {e}"))
     };
     let w = world.world_ref();
     let no_var = |name: &str| format!("the scene has no variable `{name}` (src/scene/tokens.rs)");
     match call {
-        Call::Emotion { device, session, emotion, reason } => Ok(super::emotion::apply(w, &device, session, emotion, &reason)?.value(a)),
-        Call::Query { expr } => parse(&expr, w.query_json_in(&expr, alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?),
-        Call::Get { path } => parse(&path, w.entity_json_in(&path, alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?),
+        Call::Emotion { device, session, emotion, reason } => {
+            Ok(super::emotion::apply(w, &device, session, emotion, &reason)?.value(a))
+        }
+        Call::Query { expr } => {
+            parse(&expr, w.query_json_in(&expr, alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?)
+        }
+        Call::Get { path } => {
+            parse(&path, w.entity_json_in(&path, alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?)
+        }
         Call::Set { path, component, value, save } => {
             let json = text(&value)?;
-            let now = parse(&path, w.set_json_in(&path, &component, json.as_str(), alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?)?;
+            let now = parse(
+                &path,
+                w.set_json_in(&path, &component, json.as_str(), alloc)
+                    .map_err(|e| format!("{}", blaze_text::Shown(&e)))?,
+            )?;
             if save {
                 world_api::keep(Call::Set { path, component, value: now.clone(), save: true }, a)?;
             }
             Ok(now)
         }
-        Call::Token { name, value: None, .. } => parse(&name, allocated(w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?),
+        Call::Token { name, value: None, .. } => {
+            parse(&name, allocated(w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?)
+        }
         Call::Token { name, value: Some(value), save } => {
             let mut whole = parse(&name, allocated(w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?)?;
             world_api::merge(&mut whole, value, a);
@@ -136,8 +161,15 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_ow
             Err("legacy .flecs script execution was removed; use typed Set, Token, Get, Query, or Schema world calls over blaze-ecs".to_owned())
         }
         Call::Schema { component: None } => parse("the schema", allocated(w.schema_json_in(alloc))?),
-        Call::Schema { component: Some(c) } => parse(&c, allocated(w.type_info_json_in(&c, alloc).ok_or_else(|| format!("the world has no component `{c}` with a type"))?)?),
-        Call::Saved => world_api::journal_value(&world_api::journal(a)?, a).map_err(|e| format!("building the journal: {e}")),
+        Call::Schema { component: Some(c) } => parse(
+            &c,
+            allocated(
+                w.type_info_json_in(&c, alloc).ok_or_else(|| format!("the world has no component `{c}` with a type"))?,
+            )?,
+        ),
+        Call::Saved => {
+            world_api::journal_value(&world_api::journal(a)?, a).map_err(|e| format!("building the journal: {e}"))
+        }
         Call::Forget { index } => Ok(blaze_data::value!(in a; {"left": world_api::forget(index, a)?})),
     }
 }
@@ -169,14 +201,23 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let mut ask = |c: Call| call(&world, &mut n, c, heap.alloc(), heap.shared());
         let was = ask(Call::Token { name: "tone_accent".into(), value: None, save: false })?;
-        let now = ask(Call::Token { name: "tone_accent".into(), value: Some(json(r#"{"dark": {"r": 1.0, "g": 0.25, "b": 0.5}}"#)?), save: false })?;
+        let now = ask(Call::Token {
+            name: "tone_accent".into(),
+            value: Some(json(r#"{"dark": {"r": 1.0, "g": 0.25, "b": 0.5}}"#)?),
+            save: false,
+        })?;
         assert_eq!((num(&now, &["dark", "r"]), num(&now, &["dark", "g"])), (Some(1.0), Some(0.25)));
         assert_eq!(at(&now, &["light"]), at(&was, &["light"]), "the members not named changed");
         // The theme's role made from the token follows it.
         let role = ask(Call::Get { path: "hn.Theme.accent".into() })?;
         assert_eq!(num(&role, &["components", "Fill", "dark", "g"]), Some(0.25), "{role:?}");
         // A component set on an entity, then found by a query.
-        let set = ask(Call::Set { path: "hn.Theme.card".into(), component: "Fill".into(), value: json(r#"{"dark": {"r": 0.5}}"#)?, save: false })?;
+        let set = ask(Call::Set {
+            path: "hn.Theme.card".into(),
+            component: "Fill".into(),
+            value: json(r#"{"dark": {"r": 0.5}}"#)?,
+            save: false,
+        })?;
         assert_eq!(num(&set, &["dark", "r"]), Some(0.5));
         let rows = ask(Call::Query { expr: "Fill, (ChildOf, hn.Theme), Prefab".into() })?;
         assert!(

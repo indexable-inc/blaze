@@ -22,15 +22,15 @@ use core::{
 
 use blaze_core::{Completion, Done, Effect, IoError, wait::Deadline};
 
-use blaze_wire::{self as wire, HostTable, Refusal};
 use crate::{
-    io::ArgList,
     cx::{Cx, Placed},
-    rt::{MAIN_BUDGET, Outcome, Status},
+    io::ArgList,
+    io::Stream,
     io::{Escape, Io, Limits, Offers},
     mem::TASK_FRAME,
-    io::Stream,
+    rt::{MAIN_BUDGET, Outcome, Status},
 };
+use blaze_wire::{self as wire, HostTable, Refusal};
 
 /// The fewest bytes an exchange may have: room for a line of output and an argument's
 /// bytes in one piece. A host that hands less is refused at the start.
@@ -59,10 +59,20 @@ impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.refusal {
             Refusal::NoSuchCode(code) => {
-                write!(f, "runtime hosted: the host's `{}` answered code {code}, which wire {} does not have", self.entry, wire::VERSION)
+                write!(
+                    f,
+                    "runtime hosted: the host's `{}` answered code {code}, which wire {} does not have",
+                    self.entry,
+                    wire::VERSION
+                )
             }
-            Refusal::Unknown | Refusal::OutOfRange | Refusal::Refused | Refusal::Failed
-            | Refusal::End | Refusal::BadBytes | Refusal::TooSmall => {
+            Refusal::Unknown
+            | Refusal::OutOfRange
+            | Refusal::Refused
+            | Refusal::Failed
+            | Refusal::End
+            | Refusal::BadBytes
+            | Refusal::TooSmall => {
                 write!(f, "runtime hosted: the host's `{}` refused: {}", self.entry, self.refusal.says())
             }
         }
@@ -231,11 +241,7 @@ impl Run {
     /// no simulated workers; no seed (the wire carries none).
     pub(crate) fn workers(&self) -> &crate::workers::Workers {
         self.later().workers.get_or_init(|| {
-            let setup = crate::workers::WorkersSetup {
-                limits: crate::workers::Limits::BARE,
-                seed: None,
-                models: 0,
-            };
+            let setup = crate::workers::WorkersSetup { limits: crate::workers::Limits::BARE, seed: None, models: 0 };
             match crate::workers::Workers::bare(setup) {
                 Ok(workers) => workers,
                 Err(error) => panic!("runtime::guest: the hosted run's workers: {error}"),
@@ -250,7 +256,9 @@ impl Run {
     /// When the run's were made already (a task used its cell first).
     pub(crate) fn set_workers(&self, workers: crate::workers::Workers) {
         if self.later().workers.set(workers).is_err() {
-            panic!("runtime::guest: Io::on_workers after the hosted run's workers were used: hand them before the first on_worker");
+            panic!(
+                "runtime::guest: Io::on_workers after the hosted run's workers were used: hand them before the first on_worker"
+            );
         }
     }
 
@@ -641,7 +649,13 @@ pub mod codec {
     }
 
     /// A file effect: `[kind, name.., bytes?]`.
-    fn named<A: core::alloc::Allocator>(out: &mut blaze_own::Vec<u8, A>, kind: u64, names: &[&FileName], bytes: Option<&[u8]>, tag: Tag) -> Option<(Tag, u64)> {
+    fn named<A: core::alloc::Allocator>(
+        out: &mut blaze_own::Vec<u8, A>,
+        kind: u64,
+        names: &[&FileName],
+        bytes: Option<&[u8]>,
+        tag: Tag,
+    ) -> Option<(Tag, u64)> {
         blaze_cbor::array(out, 1 + names.len().widen_to::<u64>() + u64::from(bytes.is_some()));
         blaze_cbor::uint(out, kind);
         for name in names {
@@ -684,7 +698,10 @@ pub mod codec {
             _ => 2,
         };
         if len != 1 + fields {
-            return Err(blaze_cbor::Error { at: 0, why: "an escaped effect with the wrong number of fields for its kind" });
+            return Err(blaze_cbor::Error {
+                at: 0,
+                why: "an escaped effect with the wrong number of fields for its kind",
+            });
         }
         let effect = match kind {
             TIMER => Effect::Timer { after: Duration::from_nanos(reader.uint()?), tag },
@@ -693,8 +710,16 @@ pub mod codec {
                 Effect::Random { len: len.truncate_to::<usize>(), tag }
             }
             READ_ALL => Effect::ReadAll { file: name(&mut reader)?, tag },
-            WRITE => Effect::Write { file: name(&mut reader)?, bytes: Vec::from(reader.bytes(FILE_MOST, "a file's bytes")?), tag },
-            APPEND => Effect::Append { file: name(&mut reader)?, bytes: Vec::from(reader.bytes(FILE_MOST, "a file's bytes")?), tag },
+            WRITE => Effect::Write {
+                file: name(&mut reader)?,
+                bytes: Vec::from(reader.bytes(FILE_MOST, "a file's bytes")?),
+                tag,
+            },
+            APPEND => Effect::Append {
+                file: name(&mut reader)?,
+                bytes: Vec::from(reader.bytes(FILE_MOST, "a file's bytes")?),
+                tag,
+            },
             REMOVE => Effect::Remove { file: name(&mut reader)?, tag },
             RENAME => Effect::Rename { from: name(&mut reader)?, to: name(&mut reader)?, tag },
             MAKE_DIR => Effect::MakeDir { dir: name(&mut reader)?, tag },
@@ -836,15 +861,23 @@ fn checked(table: *const HostTable, heap: crate::mem::Heap) -> Result<Run, Start
     }
     // SAFETY: as above, now known to be this version's whole table.
     let table = unsafe { *table };
-    if table.exchange.is_null() || table.exchange_len < EXCHANGE_LEAST || table.exchange_len > isize::MAX.unsigned_abs() {
+    if table.exchange.is_null() || table.exchange_len < EXCHANGE_LEAST || table.exchange_len > isize::MAX.unsigned_abs()
+    {
         return Err(StartError::Exchange { len: table.exchange_len });
     }
-    Ok(Run { table, limits: Limits::USUAL, heap, later: UnsafeCell::new(MaybeUninit::uninit()), made: Cell::new(false) })
+    Ok(Run {
+        table,
+        limits: Limits::USUAL,
+        heap,
+        later: UnsafeCell::new(MaybeUninit::uninit()),
+        made: Cell::new(false),
+    })
 }
 
 /// Whether `main`'s budget is unbounded: decided when runtime is compiled, so the start makes
 /// no call to ask.
-const MAIN_UNBOUNDED: bool = MAIN_BUDGET.as_secs() == Duration::MAX.as_secs() && MAIN_BUDGET.subsec_nanos() == Duration::MAX.subsec_nanos();
+const MAIN_UNBOUNDED: bool =
+    MAIN_BUDGET.as_secs() == Duration::MAX.as_secs() && MAIN_BUDGET.subsec_nanos() == Duration::MAX.subsec_nanos();
 
 /// What `blaze_hosted_start` runs: the run over `table`, entered on this thread for the call
 /// ([`Run`]), then `run` under the root context; its status. A start that cannot be made

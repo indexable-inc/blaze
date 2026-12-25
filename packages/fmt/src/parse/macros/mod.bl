@@ -3,7 +3,7 @@
 use crate::ast;
 use crate::ast::token::{Delimiter, NonterminalKind, NtExprKind::Expr, NtPatKind::PatParam, TokenKind};
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{Exp, AllowConstBlockItems, ForceCollect, Parser};
+use crate::parse::stream::{AllowConstBlockItems, Exp, ForceCollect, Parser};
 use crate::span::{BytePos, Pos, symbol};
 
 use crate::macros::MacroArg;
@@ -20,18 +20,16 @@ enum CfgMacro {
 }
 
 fn cfg_parse_failure(name: &str, payload: Box<dyn core::any::Any + Send>) -> String {
-    let reason = payload.downcast_ref::<String>().map(String::as_str)
+    let reason = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
         .or_else(|| payload.downcast_ref::<&str>().copied())
         .unwrap_or("non-string panic payload");
     format!("failed to parse {name}: {reason}")
 }
 
 /// Collect module declarations in one cfg_if! or cfg_select! branch.
-fn parse_cfg_block(
-    parser: &mut Parser<'_>,
-    items: &mut Vec<ast::Item>,
-    kind: CfgMacro,
-) -> Result<(), &'static str> {
+fn parse_cfg_block(parser: &mut Parser<'_>, items: &mut Vec<ast::Item>, kind: CfgMacro) -> Result<(), &'static str> {
     if !parser.eat(Exp::Tok(TokenKind::OpenBrace)) {
         return Err("Expected an opening brace");
     }
@@ -50,12 +48,8 @@ fn parse_cfg_block(
             Err(err) => {
                 err.cancel();
                 return Err(match kind {
-                    CfgMacro::If => {
-                        "Expected item inside cfg_if block, but failed to parse it as an item"
-                    }
-                    CfgMacro::Select => {
-                        "Expected item inside cfg_select block, but failed to parse it as an item"
-                    }
+                    CfgMacro::If => "Expected item inside cfg_if block, but failed to parse it as an item",
+                    CfgMacro::Select => "Expected item inside cfg_select block, but failed to parse it as an item",
                 });
             }
         }
@@ -100,9 +94,8 @@ fn parse_macro_arg(parser: &mut Parser<'_>) -> Option<MacroArg> {
     if let Some(pat) = attempt(parser, pat, |p| p.parse_pat_no_top_alt(None, None)) {
         return Some(MacroArg::Pat(Box::new(pat)));
     }
-    attempt(parser, NonterminalKind::Item, |p| {
-        p.parse_item(ForceCollect::No, AllowConstBlockItems::Yes)
-    })?.map(MacroArg::Item)
+    attempt(parser, NonterminalKind::Item, |p| p.parse_item(ForceCollect::No, AllowConstBlockItems::Yes))?
+        .map(MacroArg::Item)
 }
 
 pub(crate) struct ParsedMacroArgs {
@@ -112,17 +105,12 @@ pub(crate) struct ParsedMacroArgs {
 }
 
 fn check_keyword<'a, 'b: 'a>(parser: &'a mut Parser<'b>) -> Option<MacroArg> {
-    if parser.token.is_reserved_ident()
-        && parser.look_ahead(1, |t| *t == TokenKind::Eof || *t == TokenKind::Comma)
-    {
+    if parser.token.is_reserved_ident() && parser.look_ahead(1, |t| *t == TokenKind::Eof || *t == TokenKind::Comma) {
         let (ident, ast::token::IdentKind::Normal) = parser.token.ident()? else {
             return None;
         };
         parser.bump();
-        Some(MacroArg::Keyword(
-            symbol::Ident::with_dummy_span(ident.name),
-            parser.prev_token.span,
-        ))
+        Some(MacroArg::Keyword(symbol::Ident::with_dummy_span(ident.name), parser.prev_token.span))
     } else {
         None
     }
@@ -182,20 +170,12 @@ pub(crate) fn parse_macro_args(
         }
         check_macro_trivia(context, tokens, vec_with_semi)?;
     }
-    Some(ParsedMacroArgs {
-        vec_with_semi,
-        trailing_comma,
-        args,
-    })
+    Some(ParsedMacroArgs { vec_with_semi, trailing_comma, args })
 }
 
 /// These rewrites rebuild the invocation without copying its surrounding
 /// trivia. The token stream excludes comments, including at either edge.
-fn check_macro_trivia(
-    context: &RewriteContext<'_>,
-    tokens: &TokenStream,
-    check_body: bool,
-) -> Option<()> {
+fn check_macro_trivia(context: &RewriteContext<'_>, tokens: &TokenStream, check_body: bool) -> Option<()> {
     fn before_gap(text: &str) -> Option<&str> {
         let before = text.trim_end();
         // A line comment can end in a fake opener or bang.
@@ -224,10 +204,7 @@ fn check_macro_trivia(
     Some(())
 }
 
-pub(crate) fn parse_expr(
-    context: &RewriteContext<'_>,
-    tokens: &TokenStream,
-) -> Option<Box<ast::Expr>> {
+pub(crate) fn parse_expr(context: &RewriteContext<'_>, tokens: &TokenStream) -> Option<Box<ast::Expr>> {
     check_macro_trivia(context, tokens, true)?;
     let mut parser = Parser::new(context.psess, tokens);
     let expr = parser.parse_expr().map_err(|e| e.cancel()).ok()?;

@@ -2,8 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-mod project;
 mod packages;
+mod project;
 pub use packages::hint;
 mod upgrade;
 #[cfg(test)]
@@ -13,8 +13,16 @@ mod tests;
 
 #[derive(Default)]
 type Lessons(
-    project: project::Project, age: usize, sign: u32, n: u32, finish: u32, missing: bool,
-    velocity: u32, time: u32, units: u32, effects: Effects,
+    project: project::Project,
+    age: usize,
+    sign: u32,
+    n: u32,
+    finish: u32,
+    missing: bool,
+    velocity: u32,
+    time: u32,
+    units: u32,
+    effects: Effects,
 )
 
 const WOOD: u32 = 3;
@@ -33,8 +41,11 @@ impl Effects {
     }
 
     fn toggle(mut self, gone: bool) {
-        if gone { self.strike(WOOD, 0.4, 0.8); }
-        else { self.strike(KEY, 0.4, 1.2); }
+        if gone {
+            self.strike(WOOD, 0.4, 0.8);
+        } else {
+            self.strike(KEY, 0.4, 1.2);
+        }
     }
 }
 
@@ -46,7 +57,9 @@ pub fn next_effect(mut lessons: Lessons) -> Option<(u32, f64, f64, f64, f64)> {
         return Some((kind, level, size, 0.0, 0.0));
     }
     let i = effects.next;
-    if i >= effects.removed { return None; }
+    if i >= effects.removed {
+        return None;
+    }
     effects.next += 3;
     let (side, delay) = upgrade::fall(i);
     Some((TICK, 0.3, 0.8 + (i % 5) as f64 * 0.15, side / 40.0, 0.5 + delay as f64 * 0.001))
@@ -54,12 +67,19 @@ pub fn next_effect(mut lessons: Lessons) -> Option<(u32, f64, f64, f64, f64)> {
 
 fn say(out: &mut impl core::fmt::Write, id: &str, ok: bool, text: core::fmt::Arguments) -> core::fmt::Result {
     let color = if ok { "yes" } else { "no" };
-    write!(out, "<template data-target=\"#{id} .says\" data-attr=\"class\">says {color}</template><template data-target=\"#{id} .says\">{text}</template>")
+    write!(
+        out,
+        "<template data-target=\"#{id} .says\" data-attr=\"class\">says {color}</template><template data-target=\"#{id} .says\">{text}</template>"
+    )
 }
 
 fn toggle(out: &mut impl core::fmt::Write, selector: &str, gone: bool) -> core::fmt::Result {
     let class = if gone { "gone" } else { "" };
-    write!(out, r#"<template data-target="{selector}" data-attr="class">{class}</template><template data-target="{selector}" data-attr="aria-pressed">{}</template>"#, !gone)
+    write!(
+        out,
+        r#"<template data-target="{selector}" data-attr="class">{class}</template><template data-target="{selector}" data-attr="aria-pressed">{}</template>"#,
+        !gone
+    )
 }
 
 const CLAUSES: [&str; 4] = [
@@ -92,7 +112,9 @@ impl Lessons {
                 if id == 117 {
                     self.sign = v % 4;
                     self.effects.strike(KEY, 0.4, 1.2);
-                } else { self.n = v.min(5) ^ 1; }
+                } else {
+                    self.n = v.min(5) ^ 1;
+                }
                 let n = (self.n ^ 1) as usize;
                 // A postcondition constrains returned values. Underflow and
                 // division by zero return none, so check defined results first.
@@ -107,20 +129,34 @@ impl Lessons {
                     if let Some(y) = result {
                         defined = true;
                         if y <= x {
-                            return say(mut *out, "promise", false, format_args!("error: postcondition fails for next({x})"));
+                            return say(
+                                mut *out,
+                                "promise",
+                                false,
+                                format_args!("error: postcondition fails for next({x})"),
+                            );
                         }
                     }
                 }
                 if defined {
                     say(mut *out, "promise", true, format_args!("For every allowed x, the result is larger than x."))
                 } else {
-                    say(mut *out, "promise", false, format_args!("No result to check. Every input causes division by zero."))
+                    say(
+                        mut *out,
+                        "promise",
+                        false,
+                        format_args!("No result to check. Every input causes division by zero."),
+                    )
                 }
             }
             119..=121 => {
                 let i = id - 119;
                 self.finish ^= 1 << i;
-                let selector = match i { 0 => "#finish s:nth-of-type(1)", 1 => "#finish s:nth-of-type(2)", _ => "#finish s:nth-of-type(3)" };
+                let selector = match i {
+                    0 => "#finish s:nth-of-type(1)",
+                    1 => "#finish s:nth-of-type(2)",
+                    _ => "#finish s:nth-of-type(3)",
+                };
                 let gone = self.finish & (1 << i) != 0;
                 self.effects.toggle(gone);
                 toggle(mut *out, selector, gone)?;
@@ -134,9 +170,18 @@ impl Lessons {
             122..=125 => {
                 for i in 122..=125 {
                     let class = if i == id { "on" } else { "" };
-                    write!(out, "<template data-target=\"#signature pre > span:nth-of-type({})\" data-attr=\"class\">{class}</template>", i - 120)?;
+                    write!(
+                        out,
+                        "<template data-target=\"#signature pre > span:nth-of-type({})\" data-attr=\"class\">{class}</template>",
+                        i - 120
+                    )?;
                 }
-                say(mut *out, "signature", true, format_args!("{}", CLAUSES.get((id - 122) as usize).ok_or(core::fmt::Error)?))
+                say(
+                    mut *out,
+                    "signature",
+                    true,
+                    format_args!("{}", CLAUSES.get((id - 122) as usize).ok_or(core::fmt::Error)?),
+                )
             }
             126 => {
                 self.missing = !self.missing;
@@ -151,8 +196,12 @@ impl Lessons {
                 say(mut *out, "errors", true, format_args!("{text}"))
             }
             127..=129 => {
-                if id == 127 { self.velocity = v.clamp(1, 40); }
-                if id == 128 { self.time = v.clamp(1, 60); }
+                if id == 127 {
+                    self.velocity = v.clamp(1, 40);
+                }
+                if id == 128 {
+                    self.time = v.clamp(1, 60);
+                }
                 if id == 129 {
                     self.units = v % 3;
                     self.effects.strike(KEY, 0.4, 1.2);
@@ -164,14 +213,32 @@ impl Lessons {
                     1 => {
                         let a = (speed * 100 + time / 2) / time;
                         if a % 100 == 0 {
-                            say(mut *out, "units", false, format_args!("{} m/s² measures acceleration. Multiply to get a length.", a / 100))
+                            say(
+                                mut *out,
+                                "units",
+                                false,
+                                format_args!("{} m/s² measures acceleration. Multiply to get a length.", a / 100),
+                            )
                         } else {
                             let fraction = if a % 10 == 0 { a % 100 / 10 } else { a % 100 };
                             let pad = if a % 100 < 10 { "0" } else { "" };
-                            say(mut *out, "units", false, format_args!("{}.{pad}{fraction} m/s² measures acceleration. Multiply to get a length.", a / 100))
+                            say(
+                                mut *out,
+                                "units",
+                                false,
+                                format_args!(
+                                    "{}.{pad}{fraction} m/s² measures acceleration. Multiply to get a length.",
+                                    a / 100
+                                ),
+                            )
                         }
                     }
-                    _ => say(mut *out, "units", false, format_args!("You can’t add seconds to a speed. Multiply to get a length.")),
+                    _ => say(
+                        mut *out,
+                        "units",
+                        false,
+                        format_args!("You can’t add seconds to a speed. Multiply to get a length."),
+                    ),
                 }
             }
             130 => {
@@ -180,11 +247,13 @@ impl Lessons {
                 for p in 2..v.clamp(3, 60) {
                     if (2..p).all(|d| p % d != 0) {
                         count += 1;
-                        if p != 2 { out.write_str(", ")?; }
+                        if p != 2 {
+                            out.write_str(", ")?;
+                        }
                         write!(out, "{p}")?;
                     }
                 }
-                write!(out,"]</template><template data-target=\"#early .count\">{count}</template>")
+                write!(out, "]</template><template data-target=\"#early .count\">{count}</template>")
             }
             _ => Ok(()),
         }

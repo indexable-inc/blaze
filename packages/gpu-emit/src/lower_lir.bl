@@ -17,11 +17,11 @@ use blaze_lir::verify::{VerifyError, verify_in};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
-use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
 use crate::gpu::{
-    AirGpuModule, AirGpuTy, BinaryOp, FusedSink, FusedStage, MonoidOp, NodeId, NodeKind,
-    NumericPolicy, RegionId, ScalarTy, UnaryOp, ValId,
+    AirGpuModule, AirGpuTy, BinaryOp, FusedSink, FusedStage, MonoidOp, NodeId, NodeKind, NumericPolicy, RegionId,
+    ScalarTy, UnaryOp, ValId,
 };
+use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
 
 /// Maximum parameters, returns, or carried values on one lowered LIR function/block.
 const MAX_PORTS: usize = 64;
@@ -58,9 +58,7 @@ impl LowerLirError {
         match *self {
             Self::ProofMismatch => "GPU AIR proof does not match module contents",
             Self::InvalidFuncIndex { .. } => "GPU AIR->LIR: invalid function index",
-            Self::UnfusedStreamNode { .. } => {
-                "GPU AIR->LIR: unfused stream node must be fused before LIR lowering"
-            }
+            Self::UnfusedStreamNode { .. } => "GPU AIR->LIR: unfused stream node must be fused before LIR lowering",
             Self::LimitExceeded { what } => what,
             Self::MissingValue { .. } => "GPU AIR->LIR: missing LIR value",
             Self::UnsupportedType { .. } => "GPU AIR->LIR: unsupported value type",
@@ -117,10 +115,7 @@ enum RegionFinish {
         inputs: crate::gpu::RangeU32,
         node_outputs: crate::gpu::RangeU32,
     },
-    IfElse {
-        merge_bb: Block,
-        node_outputs: crate::gpu::RangeU32,
-    },
+    IfElse { merge_bb: Block, node_outputs: crate::gpu::RangeU32 },
     SwitchArm {
         arms: crate::gpu::RangeU32,
         next_arm: usize,
@@ -131,10 +126,7 @@ enum RegionFinish {
         inputs: crate::gpu::RangeU32,
         node_outputs: crate::gpu::RangeU32,
     },
-    SwitchDefault {
-        merge_bb: Block,
-        node_outputs: crate::gpu::RangeU32,
-    },
+    SwitchDefault { merge_bb: Block, node_outputs: crate::gpu::RangeU32 },
     ForBody {
         hdr_bb: Block,
         exit_bb: Block,
@@ -181,10 +173,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
         return Err(LowerLirError::ProofMismatch);
     }
     let Some(&func) = module.funcs.as_slice().get(func_idx) else {
-        return Err(LowerLirError::InvalidFuncIndex {
-            index: func_idx,
-            count: module.func_count(),
-        });
+        return Err(LowerLirError::InvalidFuncIndex { index: func_idx, count: module.func_count() });
     };
 
     let root = func.root_region;
@@ -217,12 +206,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
     }
 
     let mut b = Builder::<B, Full>::new_in(64, lir_alloc);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        lir_prefix(&sig_params, sp_len)?,
-        lir_prefix(&sig_rets, sr_len)?,
-    );
+    let sig = b.sig(Conv::C, Variadic::No, lir_prefix(&sig_params, sp_len)?, lir_prefix(&sig_rets, sr_len)?);
     b.set_signature(sig);
 
     let entry = b.create_block(BlockKind::Normal);
@@ -247,20 +231,21 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
         if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
 
-            let &kind = module.node_kinds().get(nid.index()).ok_or(
-                LowerLirError::UnsupportedFeature { what: "missing AIR node" },
-            )?;
-            let policy =
-                module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
+            let &kind = module
+                .node_kinds()
+                .get(nid.index())
+                .ok_or(LowerLirError::UnsupportedFeature { what: "missing AIR node" })?;
+            let policy = module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
             let outputs = module.node_outputs(nid);
             for &value in outputs {
                 if let Some(ty) = module.val_ty(value) {
                     air_gpu_to_lir_ty(ty)?;
                 }
             }
-            let &out_range = module.node_output_ranges().get(nid.index()).ok_or(
-                LowerLirError::UnsupportedFeature { what: "missing AIR output range" },
-            )?;
+            let &out_range = module
+                .node_output_ranges()
+                .get(nid.index())
+                .ok_or(LowerLirError::UnsupportedFeature { what: "missing AIR output range" })?;
 
             match kind {
                 NodeKind::If { cond, inputs, then_region, else_region } => {
@@ -277,19 +262,17 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
-                    stack.push(
-                        LowerFrame {
-                            region: then_region,
-                            next_node: 0,
-                            finish: RegionFinish::IfThen {
-                                else_region,
-                                else_bb,
-                                merge_bb,
-                                inputs,
-                                node_outputs: out_range,
-                            },
+                    stack.push(LowerFrame {
+                        region: then_region,
+                        next_node: 0,
+                        finish: RegionFinish::IfThen {
+                            else_region,
+                            else_bb,
+                            merge_bb,
+                            inputs,
+                            node_outputs: out_range,
                         },
-                    );
+                    });
                 }
 
                 NodeKind::Switch { scrutinee, inputs, arms, default_region } => {
@@ -301,9 +284,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let mut arm_blocks = [Block(0); MAX_SWITCH_ARMS];
                     let mut cases: [(u128, (Block, &[Value])); MAX_SWITCH_ARMS] =
                         [(0, (Block(0), &[])); MAX_SWITCH_ARMS];
-                    for ((arm, ab), cs) in
-                        arm_slice.iter().zip(arm_blocks.iter_mut()).zip(cases.iter_mut())
-                    {
+                    for ((arm, ab), cs) in arm_slice.iter().zip(arm_blocks.iter_mut()).zip(cases.iter_mut()) {
                         let bb = b.create_block(BlockKind::Normal);
                         *ab = bb;
                         *cs = (u128::from(arm.value), (bb, &[]));
@@ -316,45 +297,32 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
                     if let Some(first_arm) = arm_slice.first() {
-                        let first_block = arm_blocks.first().ok_or(
-                            LowerLirError::LimitExceeded { what: "switch arms" },
-                        )?;
+                        let first_block =
+                            arm_blocks.first().ok_or(LowerLirError::LimitExceeded { what: "switch arms" })?;
                         b.begin(*first_block);
-                        bind_region_inputs(
-                            module,
-                            first_arm.region,
-                            inputs,
-                            val_map.as_mut_slice(),
-                        )?;
-                        stack.push(
-                            LowerFrame {
-                                region: first_arm.region,
-                                next_node: 0,
-                                finish: RegionFinish::SwitchArm {
-                                    arms,
-                                    next_arm: 1,
-                                    arm_blocks,
-                                    default_region,
-                                    default_bb,
-                                    merge_bb,
-                                    inputs,
-                                    node_outputs: out_range,
-                                },
+                        bind_region_inputs(module, first_arm.region, inputs, val_map.as_mut_slice())?;
+                        stack.push(LowerFrame {
+                            region: first_arm.region,
+                            next_node: 0,
+                            finish: RegionFinish::SwitchArm {
+                                arms,
+                                next_arm: 1,
+                                arm_blocks,
+                                default_region,
+                                default_bb,
+                                merge_bb,
+                                inputs,
+                                node_outputs: out_range,
                             },
-                        );
+                        });
                     } else {
                         b.begin(default_bb);
                         bind_region_inputs(module, default_region, inputs, val_map.as_mut_slice())?;
-                        stack.push(
-                            LowerFrame {
-                                region: default_region,
-                                next_node: 0,
-                                finish: RegionFinish::SwitchDefault {
-                                    merge_bb,
-                                    node_outputs: out_range,
-                                },
-                            },
-                        );
+                        stack.push(LowerFrame {
+                            region: default_region,
+                            next_node: 0,
+                            finish: RegionFinish::SwitchDefault { merge_bb, node_outputs: out_range },
+                        });
                     }
                 }
 
@@ -362,8 +330,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let start_v = lookup_val(val_map.as_slice(), start)?;
                     let end_v = lookup_val(val_map.as_slice(), end)?;
                     let step_v = lookup_val(val_map.as_slice(), step)?;
-                    let iv_scalar =
-                        module.val_ty(start).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
+                    let iv_scalar = module.val_ty(start).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
                     let iv_ty = scalar_to_lir_ty(iv_scalar)?;
 
                     let inits = module.val_slice(init_vals);
@@ -373,15 +340,10 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let mut carried_tys = [Ty::I32; MAX_PORTS];
                     let mut carried_count = 0usize;
                     for &iv in inits {
-                        if let Some(lty) =
-                            module.val_ty(iv).map(air_gpu_to_lir_ty).transpose()?.flatten()
-                        {
-                            let (Some(ja), Some(ct)) =
-                                (jump_args.get_mut(arg_len), carried_tys.get_mut(carried_count))
+                        if let Some(lty) = module.val_ty(iv).map(air_gpu_to_lir_ty).transpose()?.flatten() {
+                            let (Some(ja), Some(ct)) = (jump_args.get_mut(arg_len), carried_tys.get_mut(carried_count))
                             else {
-                                return Err(LowerLirError::LimitExceeded {
-                                    what: "For carried values",
-                                });
+                                return Err(LowerLirError::LimitExceeded { what: "For carried values" });
                             };
                             *ja = lookup_val(val_map.as_slice(), iv)?;
                             arg_len += 1;
@@ -398,13 +360,10 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     b.begin(hdr_bb);
                     let iv_lir = b.param(iv_ty);
                     let mut carried_hdr = [Value(0); MAX_PORTS];
-                    for (dst, &lty) in
-                        carried_hdr.iter_mut().zip(carried_tys.iter()).take(carried_count)
-                    {
+                    for (dst, &lty) in carried_hdr.iter_mut().zip(carried_tys.iter()).take(carried_count) {
                         *dst = b.param(lty);
                     }
-                    let cmp_cond =
-                        if iv_scalar.is_signed_int() { IntCond::Slt } else { IntCond::Ult };
+                    let cmp_cond = if iv_scalar.is_signed_int() { IntCond::Slt } else { IntCond::Ult };
                     let loop_cond = b.icmp(cmp_cond, iv_lir, end_v);
                     b.br(Flags::NONE, loop_cond, (body_bb, &[]), (exit_bb, &[]));
 
@@ -414,13 +373,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         set_val(val_map.as_mut_slice(), iv_param, iv_lir)?;
                         let mut ci = 0usize;
                         for &p in rest_params {
-                            if module
-                                .val_ty(p)
-                                .map(air_gpu_to_lir_ty)
-                                .transpose()?
-                                .flatten()
-                                .is_some()
-                            {
+                            if module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some() {
                                 if let Some(&hv) = carried_hdr.get(ci) {
                                     set_val(val_map.as_mut_slice(), p, hv)?;
                                     ci += 1;
@@ -432,21 +385,19 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
-                    stack.push(
-                        LowerFrame {
-                            region: body_region,
-                            next_node: 0,
-                            finish: RegionFinish::ForBody {
-                                hdr_bb,
-                                exit_bb,
-                                iv_lir,
-                                step_lir: step_v,
-                                carried_hdr,
-                                carried_count,
-                                node_outputs: out_range,
-                            },
+                    stack.push(LowerFrame {
+                        region: body_region,
+                        next_node: 0,
+                        finish: RegionFinish::ForBody {
+                            hdr_bb,
+                            exit_bb,
+                            iv_lir,
+                            step_lir: step_v,
+                            carried_hdr,
+                            carried_count,
+                            node_outputs: out_range,
                         },
-                    );
+                    });
                 }
 
                 NodeKind::While { init_vals, cond_region, body_region } => {
@@ -455,16 +406,11 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let mut carried_tys = [Ty::I32; MAX_PORTS];
                     let mut carried_count = 0usize;
                     for &iv in inits {
-                        if let Some(lty) =
-                            module.val_ty(iv).map(air_gpu_to_lir_ty).transpose()?.flatten()
-                        {
-                            let (Some(ja), Some(ct)) = (
-                                jump_args.get_mut(carried_count),
-                                carried_tys.get_mut(carried_count),
-                            ) else {
-                                return Err(LowerLirError::LimitExceeded {
-                                    what: "While carried values",
-                                });
+                        if let Some(lty) = module.val_ty(iv).map(air_gpu_to_lir_ty).transpose()?.flatten() {
+                            let (Some(ja), Some(ct)) =
+                                (jump_args.get_mut(carried_count), carried_tys.get_mut(carried_count))
+                            else {
+                                return Err(LowerLirError::LimitExceeded { what: "While carried values" });
                             };
                             *ja = lookup_val(val_map.as_slice(), iv)?;
                             *ct = lty;
@@ -479,16 +425,13 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
 
                     b.begin(cond_bb);
                     let mut carried_hdr = [Value(0); MAX_PORTS];
-                    for (dst, &lty) in
-                        carried_hdr.iter_mut().zip(carried_tys.iter()).take(carried_count)
-                    {
+                    for (dst, &lty) in carried_hdr.iter_mut().zip(carried_tys.iter()).take(carried_count) {
                         *dst = b.param(lty);
                     }
                     let cp = module.region_params(cond_region);
                     let mut ci = 0usize;
                     for &p in cp {
-                        if module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
-                        {
+                        if module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some() {
                             if let Some(&hv) = carried_hdr.get(ci) {
                                 set_val(val_map.as_mut_slice(), p, hv)?;
                                 ci += 1;
@@ -499,21 +442,19 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
-                    stack.push(
-                        LowerFrame {
-                            region: cond_region,
-                            next_node: 0,
-                            finish: RegionFinish::WhileCond {
-                                body_region,
-                                cond_bb,
-                                body_bb,
-                                exit_bb,
-                                carried_hdr,
-                                carried_count,
-                                node_outputs: out_range,
-                            },
+                    stack.push(LowerFrame {
+                        region: cond_region,
+                        next_node: 0,
+                        finish: RegionFinish::WhileCond {
+                            body_region,
+                            cond_bb,
+                            body_bb,
+                            exit_bb,
+                            carried_hdr,
+                            carried_count,
+                            node_outputs: out_range,
                         },
-                    );
+                    });
                 }
 
                 NodeKind::Tile { cute_tile: Some(_), .. } => {
@@ -525,18 +466,10 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
-                    stack.push(
-                        LowerFrame {
-                            region: body_region,
-                            next_node: 0,
-                            finish: RegionFinish::TileBody,
-                        },
-                    );
+                    stack.push(LowerFrame { region: body_region, next_node: 0, finish: RegionFinish::TileBody });
                 }
 
-                NodeKind::FusedPipeline {
-                    source_buf, rhs_buf, len, elem, stages, sink, ..
-                } => {
+                NodeKind::FusedPipeline { source_buf, rhs_buf, len, elem, stages, sink, .. } => {
                     lower_fused_pipeline(
                         module,
                         &mut b,
@@ -582,14 +515,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                 | NodeKind::Barrier { .. }
                 | NodeKind::MatMulTile { .. }
                 | NodeKind::AttentionTile { .. } => {
-                    lower_simple_node(
-                        module,
-                        &mut b,
-                        val_map.as_mut_slice(),
-                        kind,
-                        policy,
-                        outputs,
-                    )?;
+                    lower_simple_node(module, &mut b, val_map.as_mut_slice(), kind, policy, outputs)?;
                 }
             }
         } else {
@@ -602,12 +528,9 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let mut rets = [Value(0); MAX_PORTS];
                     let mut rc = 0usize;
                     for &rv in results {
-                        if module.val_ty(rv).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
-                        {
+                        if module.val_ty(rv).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some() {
                             let Some(slot) = rets.get_mut(rc) else {
-                                return Err(LowerLirError::LimitExceeded {
-                                    what: "function returns",
-                                });
+                                return Err(LowerLirError::LimitExceeded { what: "function returns" });
                             };
                             *slot = lookup_val(val_map.as_slice(), rv)?;
                             rc += 1;
@@ -618,41 +541,27 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
 
                 RegionFinish::IfThen { else_region, else_bb, merge_bb, inputs, node_outputs } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
-                    let ec = collect_non_state_vals(
-                        module,
-                        results,
-                        val_map.as_slice(),
-                        &mut edge_vals,
-                    )?;
+                    let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
                     b.jump((merge_bb, lir_prefix(&edge_vals, ec)?));
 
                     b.begin(else_bb);
                     bind_region_inputs(module, else_region, inputs, val_map.as_mut_slice())?;
-                    stack.push(
-                        LowerFrame {
-                            region: else_region,
-                            next_node: 0,
-                            finish: RegionFinish::IfElse { merge_bb, node_outputs },
-                        },
-                    );
+                    stack.push(LowerFrame {
+                        region: else_region,
+                        next_node: 0,
+                        finish: RegionFinish::IfElse { merge_bb, node_outputs },
+                    });
                 }
 
                 RegionFinish::IfElse { merge_bb, node_outputs }
                 | RegionFinish::SwitchDefault { merge_bb, node_outputs } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
-                    let ec = collect_non_state_vals(
-                        module,
-                        results,
-                        val_map.as_slice(),
-                        &mut edge_vals,
-                    )?;
+                    let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
                     b.jump((merge_bb, lir_prefix(&edge_vals, ec)?));
 
                     b.begin(merge_bb);
                     for &ov in module.val_slice(node_outputs) {
-                        if let Some(lty) =
-                            module.val_ty(ov).map(air_gpu_to_lir_ty).transpose()?.flatten()
-                        {
+                        if let Some(lty) = module.val_ty(ov).map(air_gpu_to_lir_ty).transpose()?.flatten() {
                             let pv = b.param(lty);
                             set_val(val_map.as_mut_slice(), ov, pv)?;
                         }
@@ -670,46 +579,35 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     node_outputs,
                 } => {
                     let mut edge_vals = [Value(0); MAX_PORTS];
-                    let ec = collect_non_state_vals(
-                        module,
-                        results,
-                        val_map.as_slice(),
-                        &mut edge_vals,
-                    )?;
+                    let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut edge_vals)?;
                     b.jump((merge_bb, lir_prefix(&edge_vals, ec)?));
 
                     let arm_slice = module.switch_arm_slice(arms);
-                    if let (Some(&arm), Some(&arm_bb)) =
-                        (arm_slice.get(next_arm), arm_blocks.get(next_arm))
-                    {
+                    if let (Some(&arm), Some(&arm_bb)) = (arm_slice.get(next_arm), arm_blocks.get(next_arm)) {
                         b.begin(arm_bb);
                         bind_region_inputs(module, arm.region, inputs, val_map.as_mut_slice())?;
-                        stack.push(
-                            LowerFrame {
-                                region: arm.region,
-                                next_node: 0,
-                                finish: RegionFinish::SwitchArm {
-                                    arms,
-                                    next_arm: next_arm + 1,
-                                    arm_blocks,
-                                    default_region,
-                                    default_bb,
-                                    merge_bb,
-                                    inputs,
-                                    node_outputs,
-                                },
+                        stack.push(LowerFrame {
+                            region: arm.region,
+                            next_node: 0,
+                            finish: RegionFinish::SwitchArm {
+                                arms,
+                                next_arm: next_arm + 1,
+                                arm_blocks,
+                                default_region,
+                                default_bb,
+                                merge_bb,
+                                inputs,
+                                node_outputs,
                             },
-                        );
+                        });
                     } else {
                         b.begin(default_bb);
                         bind_region_inputs(module, default_region, inputs, val_map.as_mut_slice())?;
-                        stack.push(
-                            LowerFrame {
-                                region: default_region,
-                                next_node: 0,
-                                finish: RegionFinish::SwitchDefault { merge_bb, node_outputs },
-                            },
-                        );
+                        stack.push(LowerFrame {
+                            region: default_region,
+                            next_node: 0,
+                            finish: RegionFinish::SwitchDefault { merge_bb, node_outputs },
+                        });
                     }
                 }
 
@@ -728,9 +626,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         module,
                         results,
                         val_map.as_slice(),
-                        back_args.get_mut(1..).ok_or(LowerLirError::LimitExceeded {
-                            what: "For carried values",
-                        })?,
+                        back_args.get_mut(1..).ok_or(LowerLirError::LimitExceeded { what: "For carried values" })?,
                     )?;
                     b.jump((hdr_bb, lir_prefix(&back_args, 1 + ec)?));
 
@@ -757,9 +653,9 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     carried_count,
                     node_outputs,
                 } => {
-                    let cond = results.first().ok_or(LowerLirError::UnsupportedFeature {
-                        what: "while condition has no result",
-                    })?;
+                    let cond = results
+                        .first()
+                        .ok_or(LowerLirError::UnsupportedFeature { what: "while condition has no result" })?;
                     let cond_v = lookup_val(val_map.as_slice(), *cond)?;
                     b.br(Flags::NONE, cond_v, (body_bb, &[]), (exit_bb, &[]));
 
@@ -776,35 +672,16 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             }
                         }
                     }
-                    stack.push(
-                        LowerFrame {
-                            region: body_region,
-                            next_node: 0,
-                            finish: RegionFinish::WhileBody {
-                                cond_bb,
-                                exit_bb,
-                                carried_hdr,
-                                carried_count,
-                                node_outputs,
-                            },
-                        },
-                    );
+                    stack.push(LowerFrame {
+                        region: body_region,
+                        next_node: 0,
+                        finish: RegionFinish::WhileBody { cond_bb, exit_bb, carried_hdr, carried_count, node_outputs },
+                    });
                 }
 
-                RegionFinish::WhileBody {
-                    cond_bb,
-                    exit_bb,
-                    carried_hdr,
-                    carried_count,
-                    node_outputs,
-                } => {
+                RegionFinish::WhileBody { cond_bb, exit_bb, carried_hdr, carried_count, node_outputs } => {
                     let mut back_args = [Value(0); MAX_PORTS];
-                    let ec = collect_non_state_vals(
-                        module,
-                        results,
-                        val_map.as_slice(),
-                        &mut back_args,
-                    )?;
+                    let ec = collect_non_state_vals(module, results, val_map.as_slice(), &mut back_args)?;
                     b.jump((cond_bb, lir_prefix(&back_args, ec)?));
 
                     b.begin(exit_bb);
@@ -911,12 +788,8 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
     let (init_acc, acc_ty) = match sink {
         FusedSink::Reduce { init, .. } | FusedSink::Scan { init, .. } => {
             let iv = lookup_val(val_map, init)?;
-            let ty = module
-                .val_ty(init)
-                .map(air_gpu_to_lir_ty)
-                .transpose()?
-                .flatten()
-                .unwrap_or(scalar_to_lir_ty(elem)?);
+            let ty =
+                module.val_ty(init).map(air_gpu_to_lir_ty).transpose()?.flatten().unwrap_or(scalar_to_lir_ty(elem)?);
             (iv, ty)
         }
         FusedSink::Store { .. } => (b.iconst(Ty::I32, 0), Ty::I32),
@@ -938,13 +811,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
     b.begin(body_bb);
     let byte_off = b.binary(Op::Mul, Flags::NONE, idx, c_stride);
     let elem_ptr = b.ptr_add(Flags::NONE, src_ptr, byte_off);
-    let mut cur_val = b.load(
-        scalar_to_lir_ty(elem)?,
-        Flags::NONE,
-        elem_ptr,
-        0,
-        MemAttrs::aligned(elem.align_log2()),
-    );
+    let mut cur_val = b.load(scalar_to_lir_ty(elem)?, Flags::NONE, elem_ptr, 0, MemAttrs::aligned(elem.align_log2()));
     let mut cur_scalar = elem;
 
     let rhs_val = if let Some(rp) = rhs_ptr {
@@ -966,13 +833,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
         let r_stride = b.iconst(Ty::I64, u128::from(rp_elem.byte_width()));
         let r_off = b.binary(Op::Mul, Flags::NONE, idx, r_stride);
         let r_ptr = b.ptr_add(Flags::NONE, rp, r_off);
-        Some(b.load(
-            scalar_to_lir_ty(rp_elem)?,
-            Flags::NONE,
-            r_ptr,
-            0,
-            MemAttrs::aligned(rp_elem.align_log2()),
-        ))
+        Some(b.load(scalar_to_lir_ty(rp_elem)?, Flags::NONE, r_ptr, 0, MemAttrs::aligned(rp_elem.align_log2())))
     } else {
         None
     };
@@ -1020,9 +881,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
     }
 
     let next_acc = match sink {
-        FusedSink::Reduce { op, .. } => {
-            emit_monoid_combine(b, op, cur_scalar, policy, acc, cur_val)
-        }
+        FusedSink::Reduce { op, .. } => emit_monoid_combine(b, op, cur_scalar, policy, acc, cur_val),
         FusedSink::Scan { op, out_buf, inclusive, .. } => {
             let combined = emit_monoid_combine(b, op, cur_scalar, policy, acc, cur_val);
             let out_ptr = lookup_val(val_map, out_buf)?;
@@ -1065,17 +924,17 @@ fn lower_pure_inline_region<A: Allocator + Copy>(
     region: RegionId,
 ) -> Result<ValId, LowerLirError> {
     for &nid in module.region_nodes(region) {
-        let &kind = module.node_kinds().get(nid.index()).ok_or(
-            LowerLirError::UnsupportedFeature { what: "missing AIR node" },
-        )?;
-        let policy =
-            module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
+        let &kind =
+            module.node_kinds().get(nid.index()).ok_or(LowerLirError::UnsupportedFeature { what: "missing AIR node" })?;
+        let policy = module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
         let outs = module.node_outputs(nid);
         lower_simple_node(module, b, val_map, kind, policy, outs)?;
     }
-    module.region_results(region).first().copied().ok_or(LowerLirError::UnsupportedFeature {
-        what: "fused stage has no result",
-    })
+    module
+        .region_results(region)
+        .first()
+        .copied()
+        .ok_or(LowerLirError::UnsupportedFeature { what: "fused stage has no result" })
 }
 
 #[inline]
@@ -1153,21 +1012,15 @@ fn lower_simple_node<A: Allocator + Copy>(
     }
     let ff = float_flags(policy);
     let out_v = match kind {
-        NodeKind::ConstI32(v) => {
-            Some(b.iconst(Ty::I32, u128::from(u32::from_ne_bytes(v.to_ne_bytes()))))
-        }
+        NodeKind::ConstI32(v) => Some(b.iconst(Ty::I32, u128::from(u32::from_ne_bytes(v.to_ne_bytes())))),
         NodeKind::ConstU32(v) => Some(b.iconst(Ty::I32, u128::from(v))),
-        NodeKind::ConstI64(v) => {
-            Some(b.iconst(Ty::I64, u128::from(u64::from_ne_bytes(v.to_ne_bytes()))))
-        }
+        NodeKind::ConstI64(v) => Some(b.iconst(Ty::I64, u128::from(u64::from_ne_bytes(v.to_ne_bytes())))),
         NodeKind::ConstF32(bits) => Some(b.fconst(Ty::F32, u128::from(bits))),
         NodeKind::ConstBool(v) => Some(b.iconst(Ty::I1, u128::from(u8::from(v)))),
         NodeKind::GpuThreadId { .. } | NodeKind::GpuBuiltin { .. } => Some(b.iconst(Ty::I32, 0)),
         NodeKind::Barrier { .. } => None,
         NodeKind::MatMulTile { .. } | NodeKind::AttentionTile { .. } => {
-            return Err(LowerLirError::UnsupportedFeature {
-                what: "GPU AIR->LIR: tensor tile lowering is unsupported",
-            });
+            return Err(LowerLirError::UnsupportedFeature { what: "GPU AIR->LIR: tensor tile lowering is unsupported" });
         }
 
         NodeKind::Unary { op, arg } => {
@@ -1175,11 +1028,7 @@ fn lower_simple_node<A: Allocator + Copy>(
             let src_s = module.val_ty(arg).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::F32);
             let res = match op {
                 UnaryOp::Neg => {
-                    if src_s.is_float() {
-                        b.unary(Op::Fneg, ff, av)
-                    } else {
-                        b.unary(Op::Neg, Flags::NONE, av)
-                    }
+                    if src_s.is_float() { b.unary(Op::Fneg, ff, av) } else { b.unary(Op::Neg, Flags::NONE, av) }
                 }
                 UnaryOp::Not => b.unary(Op::Not, Flags::NONE, av),
                 UnaryOp::Abs => {
@@ -1209,9 +1058,9 @@ fn lower_simple_node<A: Allocator + Copy>(
                     let one = match src_s {
                         ScalarTy::F64 => b.fconst(Ty::F64, u128::from(1.0_f64.to_bits())),
                         ScalarTy::F32 => b.fconst(Ty::F32, u128::from(1.0_f32.to_bits())),
-                        ScalarTy::Bool | ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32
-                        | ScalarTy::I64 | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32
-                        | ScalarTy::U64 | ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 => {
+                        ScalarTy::Bool | ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 | ScalarTy::I64
+                        | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::U64 | ScalarTy::Fp8
+                        | ScalarTy::F16 | ScalarTy::Bf16 => {
                             return Err(LowerLirError::UnsupportedType { ty: AirGpuTy::Scalar(src_s) });
                         }
                     };
@@ -1247,11 +1096,7 @@ fn lower_simple_node<A: Allocator + Copy>(
                     BinaryOp::Le => b.fcmp(FloatCond::Ole, lv, rv),
                     BinaryOp::Gt => b.fcmp(FloatCond::Ogt, lv, rv),
                     BinaryOp::Ge => b.fcmp(FloatCond::Oge, lv, rv),
-                    BinaryOp::And
-                    | BinaryOp::Or
-                    | BinaryOp::Xor
-                    | BinaryOp::Shl
-                    | BinaryOp::Shr => {
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::Xor | BinaryOp::Shl | BinaryOp::Shr => {
                         return Err(LowerLirError::UnsupportedFeature {
                             what: "GPU AIR->LIR: bitwise operations require integer operands",
                         });
@@ -1268,18 +1113,10 @@ fn lower_simple_node<A: Allocator + Copy>(
                             what: "GPU AIR->LIR: pow and atan2 require floating-point operands",
                         });
                     }
-                    BinaryOp::Div => {
-                        b.binary(if signed { Op::Sdiv } else { Op::Udiv }, Flags::NONE, lv, rv)
-                    }
-                    BinaryOp::Rem => {
-                        b.binary(if signed { Op::Srem } else { Op::Urem }, Flags::NONE, lv, rv)
-                    }
-                    BinaryOp::Min => {
-                        b.binary(if signed { Op::Smin } else { Op::Umin }, Flags::NONE, lv, rv)
-                    }
-                    BinaryOp::Max => {
-                        b.binary(if signed { Op::Smax } else { Op::Umax }, Flags::NONE, lv, rv)
-                    }
+                    BinaryOp::Div => b.binary(if signed { Op::Sdiv } else { Op::Udiv }, Flags::NONE, lv, rv),
+                    BinaryOp::Rem => b.binary(if signed { Op::Srem } else { Op::Urem }, Flags::NONE, lv, rv),
+                    BinaryOp::Min => b.binary(if signed { Op::Smin } else { Op::Umin }, Flags::NONE, lv, rv),
+                    BinaryOp::Max => b.binary(if signed { Op::Smax } else { Op::Umax }, Flags::NONE, lv, rv),
                     BinaryOp::And => b.binary(Op::And, Flags::NONE, lv, rv),
                     BinaryOp::Or => b.binary(Op::Or, Flags::NONE, lv, rv),
                     BinaryOp::Xor => b.binary(Op::Xor, Flags::NONE, lv, rv),
@@ -1297,18 +1134,10 @@ fn lower_simple_node<A: Allocator + Copy>(
                     }
                     BinaryOp::Eq => b.icmp(IntCond::Eq, lv, rv),
                     BinaryOp::Ne => b.icmp(IntCond::Ne, lv, rv),
-                    BinaryOp::Lt => {
-                        b.icmp(if signed { IntCond::Slt } else { IntCond::Ult }, lv, rv)
-                    }
-                    BinaryOp::Le => {
-                        b.icmp(if signed { IntCond::Sle } else { IntCond::Ule }, lv, rv)
-                    }
-                    BinaryOp::Gt => {
-                        b.icmp(if signed { IntCond::Sgt } else { IntCond::Ugt }, lv, rv)
-                    }
-                    BinaryOp::Ge => {
-                        b.icmp(if signed { IntCond::Sge } else { IntCond::Uge }, lv, rv)
-                    }
+                    BinaryOp::Lt => b.icmp(if signed { IntCond::Slt } else { IntCond::Ult }, lv, rv),
+                    BinaryOp::Le => b.icmp(if signed { IntCond::Sle } else { IntCond::Ule }, lv, rv),
+                    BinaryOp::Gt => b.icmp(if signed { IntCond::Sgt } else { IntCond::Ugt }, lv, rv),
+                    BinaryOp::Ge => b.icmp(if signed { IntCond::Sge } else { IntCond::Uge }, lv, rv),
                 }
             };
             Some(res)
@@ -1348,13 +1177,7 @@ fn lower_simple_node<A: Allocator + Copy>(
             let stride = b.iconst(Ty::I64, u128::from(elem.byte_width()));
             let off = b.binary(Op::Mul, Flags::NONE, idx64, stride);
             let addr = b.ptr_add(Flags::NONE, ptr, off);
-            Some(b.load(
-                scalar_to_lir_ty(elem)?,
-                Flags::NONE,
-                addr,
-                0,
-                MemAttrs::aligned(elem.align_log2()),
-            ))
+            Some(b.load(scalar_to_lir_ty(elem)?, Flags::NONE, addr, 0, MemAttrs::aligned(elem.align_log2())))
         }
 
         NodeKind::Store { buf, idx, val, .. } => {
@@ -1423,19 +1246,11 @@ fn lower_simple_node<A: Allocator + Copy>(
     Ok(())
 }
 
-fn widen_idx_to_i64<A: Allocator + Copy>(
-    b: &mut Builder<A, Full>,
-    src: ScalarTy,
-    v: Value,
-) -> Value {
+fn widen_idx_to_i64<A: Allocator + Copy>(b: &mut Builder<A, Full>, src: ScalarTy, v: Value) -> Value {
     match src {
         ScalarTy::I64 | ScalarTy::U64 => v,
-        ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 => {
-            b.convert(Op::Sext, Flags::NONE, Ty::I64, v)
-        }
-        ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::Bool => {
-            b.convert(Op::Zext, Flags::NONE, Ty::I64, v)
-        }
+        ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 => b.convert(Op::Sext, Flags::NONE, Ty::I64, v),
+        ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 | ScalarTy::Bool => b.convert(Op::Zext, Flags::NONE, Ty::I64, v),
         ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::F32 | ScalarTy::F64 => {
             b.convert(Op::FptoUi, Flags::NONE, Ty::I64, v)
         }

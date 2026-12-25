@@ -35,11 +35,7 @@ pub struct YamlLimits {
 
 impl YamlLimits {
     /// Generous default bounds (16 MiB, depth 64, 1,000,000 nodes).
-    pub const USUAL: Self = Self {
-        most_bytes: 16 << 20,
-        most_depth: 64,
-        most_nodes: 1_000_000,
-    };
+    pub const USUAL: Self = Self { most_bytes: 16 << 20, most_depth: 64, most_nodes: 1_000_000 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -79,11 +75,7 @@ pub enum YamlWhy {
 
 impl fmt::Display for YamlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "yaml: line {}, col {} (byte {}): ",
-            self.line, self.col, self.offset
-        )?;
+        write!(f, "yaml: line {}, col {} (byte {}): ", self.line, self.col, self.offset)?;
         match self.why {
             YamlWhy::InputTooLarge { bytes, limit } => {
                 write!(f, "input size {bytes} bytes exceeds limit {limit}")
@@ -97,9 +89,7 @@ impl fmt::Display for YamlError {
             YamlWhy::DuplicateKey => f.write_str("duplicate mapping key"),
             YamlWhy::UnclosedQuote => f.write_str("unterminated quoted string"),
             YamlWhy::InvalidEscape => f.write_str("invalid escape sequence in double-quoted string"),
-            YamlWhy::InvalidUnicodeEscape => {
-                f.write_str("invalid unicode scalar escape in double-quoted string")
-            }
+            YamlWhy::InvalidUnicodeEscape => f.write_str("invalid unicode scalar escape in double-quoted string"),
             YamlWhy::UnclosedFlow => f.write_str("unterminated flow sequence or mapping"),
             YamlWhy::UnexpectedToken => f.write_str("unexpected token"),
             YamlWhy::InvalidIndentation => f.write_str("invalid indentation"),
@@ -145,11 +135,7 @@ impl From<fmt::Error> for YamlWriteError {
 }
 
 /// Parse YAML 1.2 Core Schema text into a [`Value`] allocated in `alloc`.
-pub fn read_in<A: Allocator + Copy>(
-    input: &str,
-    limits: YamlLimits,
-    alloc: A,
-) -> Result<Value<A>, YamlError> {
+pub fn read_in<A: Allocator + Copy>(input: &str, limits: YamlLimits, alloc: A) -> Result<Value<A>, YamlError> {
     if input.len() > limits.most_bytes {
         return Err(YamlError {
             line: 1,
@@ -164,13 +150,7 @@ pub fn read_in<A: Allocator + Copy>(
     let scratch = erased.handle();
     let mut stack = LinearGuard::new(cap::Vec::<Frame<A>>::new(), move |v| v.drop_with(scratch));
     let mut parser = Parser {
-        cur: Cursor {
-            input,
-            bytes: input.as_bytes(),
-            pos: start_pos,
-            line: 1,
-            col: 1,
-        },
+        cur: Cursor { input, bytes: input.as_bytes(), pos: start_pos, line: 1, col: 1 },
         limits,
         alloc,
         nodes: 0,
@@ -191,10 +171,7 @@ pub fn write_into<A: Allocator + Copy, W: fmt::Write>(
 }
 
 /// Serialize `value` into a new YAML 1.2 Core Schema [`String`] in `alloc`.
-pub fn to_string_in<A: Allocator + Copy>(
-    value: &Value<A>,
-    alloc: A,
-) -> Result<String<A>, YamlWriteError> {
+pub fn to_string_in<A: Allocator + Copy>(value: &Value<A>, alloc: A) -> Result<String<A>, YamlWriteError> {
     to_string_in_planted(value, alloc, false)
 }
 
@@ -307,12 +284,7 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     fn err(&self, why: YamlWhy) -> YamlError {
-        YamlError {
-            line: self.line,
-            col: self.col,
-            offset: self.pos,
-            why,
-        }
+        YamlError { line: self.line, col: self.col, offset: self.pos, why }
     }
 
     #[inline]
@@ -322,8 +294,7 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     fn at_seq_entry(&self) -> bool {
-        self.peek() == Some(b'-')
-            && matches!(self.peek_at(1), None | Some(b' ' | b'\t' | b'\r' | b'\n'))
+        self.peek() == Some(b'-') && matches!(self.peek_at(1), None | Some(b' ' | b'\t' | b'\r' | b'\n'))
     }
 
     #[inline]
@@ -350,25 +321,10 @@ fn at_marker_bytes(bytes: &[u8], pos: usize, marker: [u8; 3]) -> bool {
 // ================================================================================================
 
 enum Frame<A: Allocator> {
-    BlockSeq {
-        indent: usize,
-        items: Vec<Value<A>, A>,
-        pending_item: bool,
-    },
-    BlockMap {
-        indent: usize,
-        map: Map<A>,
-        pending_key: Option<String<A>>,
-    },
-    FlowSeq {
-        items: Vec<Value<A>, A>,
-        expect_value: bool,
-    },
-    FlowMap {
-        map: Map<A>,
-        pending_key: Option<String<A>>,
-        expect_entry: bool,
-    },
+    BlockSeq { indent: usize, items: Vec<Value<A>, A>, pending_item: bool },
+    BlockMap { indent: usize, map: Map<A>, pending_key: Option<String<A>> },
+    FlowSeq { items: Vec<Value<A>, A>, expect_value: bool },
+    FlowMap { map: Map<A>, pending_key: Option<String<A>>, expect_entry: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -454,9 +410,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                         let frame_indent = *indent;
                         let has_pending = pending_key.is_some();
                         if has_pending {
-                            if line_indent > frame_indent
-                                || (line_indent == frame_indent && is_seq_dash)
-                            {
+                            if line_indent > frame_indent || (line_indent == frame_indent && is_seq_dash) {
                                 break;
                             }
                             self.count_node()?;
@@ -581,8 +535,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             return Err(self.cur.err(YamlWhy::TooDeep { limit: self.limits.most_depth }));
         }
         self.count_node()?;
-        self.stack.try_push(frame)
-            .map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
+        self.stack.try_push(frame).map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
         Ok(())
     }
 
@@ -595,30 +548,24 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                 self.root = Some(val);
             }
             Some(Frame::BlockSeq { items, pending_item, .. }) => {
-                items
-                    .try_push(val)
-                    .map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
+                items.try_push(val).map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
                 *pending_item = false;
             }
             Some(Frame::BlockMap { map, pending_key, .. }) => {
                 let Some(key) = pending_key.take() else {
                     return Err(self.cur.err(YamlWhy::UnexpectedToken));
                 };
-                map.insert_new(key, val)
-                    .map_err(|_| self.cur.err(YamlWhy::DuplicateKey))?;
+                map.insert_new(key, val).map_err(|_| self.cur.err(YamlWhy::DuplicateKey))?;
             }
             Some(Frame::FlowSeq { items, expect_value }) => {
-                items
-                    .try_push(val)
-                    .map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
+                items.try_push(val).map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
                 *expect_value = false;
             }
             Some(Frame::FlowMap { map, pending_key, expect_entry }) => {
                 let Some(key) = pending_key.take() else {
                     return Err(self.cur.err(YamlWhy::UnexpectedToken));
                 };
-                map.insert_new(key, val)
-                    .map_err(|_| self.cur.err(YamlWhy::DuplicateKey))?;
+                map.insert_new(key, val).map_err(|_| self.cur.err(YamlWhy::DuplicateKey))?;
                 *expect_entry = false;
             }
         }
@@ -633,31 +580,22 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             Frame::BlockSeq { mut items, pending_item, .. } => {
                 if pending_item {
                     self.count_node()?;
-                    items
-                        .try_push(Value::Null)
-                        .map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
+                    items.try_push(Value::Null).map_err(|r| self.cur.err(YamlWhy::Alloc(r.why)))?;
                 }
                 self.deliver_value(Value::List(items))
             }
             Frame::BlockMap { mut map, pending_key, .. } => {
                 if let Some(key) = pending_key {
                     self.count_node()?;
-                    map.insert_new(key, Value::Null)
-                        .map_err(|_| self.cur.err(YamlWhy::DuplicateKey))?;
+                    map.insert_new(key, Value::Null).map_err(|_| self.cur.err(YamlWhy::DuplicateKey))?;
                 }
                 self.deliver_value(Value::Map(map))
             }
-            Frame::FlowSeq { .. } | Frame::FlowMap { .. } => {
-                Err(self.cur.err(YamlWhy::UnclosedFlow))
-            }
+            Frame::FlowSeq { .. } | Frame::FlowMap { .. } => Err(self.cur.err(YamlWhy::UnclosedFlow)),
         }
     }
 
-    fn set_block_map_pending_key(
-        &mut self,
-        key: String<A>,
-        key_pos: Cursor<'a>,
-    ) -> Result<(), YamlError> {
+    fn set_block_map_pending_key(&mut self, key: String<A>, key_pos: Cursor<'a>) -> Result<(), YamlError> {
         match self.stack.last_mut() {
             Some(Frame::BlockMap { map, pending_key, .. }) => {
                 if map.contains_key(key.as_str()) {
@@ -766,18 +704,11 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
         match self.cur.peek() {
             Some(b'[') => {
                 self.cur.bump_byte();
-                self.push_frame(Frame::FlowSeq {
-                    items: Vec::new_in(self.alloc),
-                    expect_value: true,
-                })
+                self.push_frame(Frame::FlowSeq { items: Vec::new_in(self.alloc), expect_value: true })
             }
             Some(b'{') => {
                 self.cur.bump_byte();
-                self.push_frame(Frame::FlowMap {
-                    map: Map::new_in(self.alloc),
-                    pending_key: None,
-                    expect_entry: true,
-                })
+                self.push_frame(Frame::FlowMap { map: Map::new_in(self.alloc), pending_key: None, expect_entry: true })
             }
             Some(b'|') => {
                 let text = self.parse_block_scalar(BlockStyle::Literal)?;
@@ -813,8 +744,8 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                 if let Some(colon_pos) = self.scan_plain_mapping_colon() {
                     let raw = self.cur.slice(self.cur.pos, colon_pos);
                     let trimmed = raw.trim_end_matches([' ', '\t']);
-                    let key = String::try_from_str_in(trimmed, self.alloc)
-                        .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                    let key =
+                        String::try_from_str_in(trimmed, self.alloc).map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                     self.advance_to(colon_pos + 1);
                     self.push_frame(Frame::BlockMap {
                         indent: start_indent,
@@ -838,18 +769,11 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             None | Some(b'\n' | b'\r' | b'#') => self.finish_inline_tail(),
             Some(b'[') => {
                 self.cur.bump_byte();
-                self.push_frame(Frame::FlowSeq {
-                    items: Vec::new_in(self.alloc),
-                    expect_value: true,
-                })
+                self.push_frame(Frame::FlowSeq { items: Vec::new_in(self.alloc), expect_value: true })
             }
             Some(b'{') => {
                 self.cur.bump_byte();
-                self.push_frame(Frame::FlowMap {
-                    map: Map::new_in(self.alloc),
-                    pending_key: None,
-                    expect_entry: true,
-                })
+                self.push_frame(Frame::FlowMap { map: Map::new_in(self.alloc), pending_key: None, expect_entry: true })
             }
             Some(b'|') => {
                 let text = self.parse_block_scalar(BlockStyle::Literal)?;
@@ -909,8 +833,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                 };
                 let raw = self.cur.slice(self.cur.pos, colon_pos);
                 let trimmed = raw.trim_end_matches([' ', '\t']);
-                let key = String::try_from_str_in(trimmed, self.alloc)
-                    .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                let key = String::try_from_str_in(trimmed, self.alloc).map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                 self.advance_to(colon_pos + 1);
                 Ok(key)
             }
@@ -920,9 +843,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
     fn consume_mapping_colon_after_quoted(&mut self) -> bool {
         let saved = self.cur;
         self.cur.skip_hspace();
-        if self.cur.peek() == Some(b':')
-            && matches!(self.cur.peek_at(1), None | Some(b' ' | b'\t' | b'\r' | b'\n'))
-        {
+        if self.cur.peek() == Some(b':') && matches!(self.cur.peek_at(1), None | Some(b' ' | b'\t' | b'\r' | b'\n')) {
             self.cur.bump_byte();
             true
         } else {
@@ -942,8 +863,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             if b == b'#' && prev_ws {
                 return None;
             }
-            if b == b':' && matches!(bytes.get(p + 1), None | Some(&b' ' | &b'\t' | &b'\r' | &b'\n'))
-            {
+            if b == b':' && matches!(bytes.get(p + 1), None | Some(&b' ' | &b'\t' | &b'\r' | &b'\n')) {
                 return Some(p);
             }
             prev_ws = b == b' ' || b == b'\t';
@@ -1013,13 +933,10 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             Map { has_pending: bool, expect_entry: bool },
         }
         let kind = match self.stack.last() {
-            Some(Frame::FlowSeq { expect_value, .. }) => {
-                FlowKind::Seq { expect_value: *expect_value }
+            Some(Frame::FlowSeq { expect_value, .. }) => FlowKind::Seq { expect_value: *expect_value },
+            Some(Frame::FlowMap { pending_key, expect_entry, .. }) => {
+                FlowKind::Map { has_pending: pending_key.is_some(), expect_entry: *expect_entry }
             }
-            Some(Frame::FlowMap { pending_key, expect_entry, .. }) => FlowKind::Map {
-                has_pending: pending_key.is_some(),
-                expect_entry: *expect_entry,
-            },
             None | Some(Frame::BlockSeq { .. } | Frame::BlockMap { .. }) => {
                 return Err(self.cur.err(YamlWhy::UnexpectedToken));
             }
@@ -1040,8 +957,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                 if !expect_value {
                     if self.cur.peek() == Some(b',') {
                         self.cur.bump_byte();
-                        if let Some(Frame::FlowSeq { expect_value: ev, .. }) = self.stack.last_mut()
-                        {
+                        if let Some(Frame::FlowSeq { expect_value: ev, .. }) = self.stack.last_mut() {
                             *ev = true;
                         }
                         return Ok(());
@@ -1071,8 +987,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                 if !expect_entry {
                     if self.cur.peek() == Some(b',') {
                         self.cur.bump_byte();
-                        if let Some(Frame::FlowMap { expect_entry: ee, .. }) = self.stack.last_mut()
-                        {
+                        if let Some(Frame::FlowMap { expect_entry: ee, .. }) = self.stack.last_mut() {
                             *ee = true;
                         }
                         return Ok(());
@@ -1102,18 +1017,11 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
         match self.cur.peek() {
             Some(b'[') => {
                 self.cur.bump_byte();
-                self.push_frame(Frame::FlowSeq {
-                    items: Vec::new_in(self.alloc),
-                    expect_value: true,
-                })
+                self.push_frame(Frame::FlowSeq { items: Vec::new_in(self.alloc), expect_value: true })
             }
             Some(b'{') => {
                 self.cur.bump_byte();
-                self.push_frame(Frame::FlowMap {
-                    map: Map::new_in(self.alloc),
-                    pending_key: None,
-                    expect_entry: true,
-                })
+                self.push_frame(Frame::FlowMap { map: Map::new_in(self.alloc), pending_key: None, expect_entry: true })
             }
             Some(b'"') => {
                 let s = self.parse_double_quoted()?;
@@ -1142,8 +1050,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                     end = self.cur.pos;
                 }
                 let raw = self.cur.slice(start, end).trim_end_matches([' ', '\t']);
-                let val = resolve_core_scalar(raw, self.alloc)
-                    .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                let val = resolve_core_scalar(raw, self.alloc).map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                 self.count_node()?;
                 self.deliver_value(val)
             }
@@ -1154,9 +1061,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
         match self.cur.peek() {
             Some(b'"') => self.parse_double_quoted(),
             Some(b'\'') => self.parse_single_quoted(),
-            Some(b',' | b'[' | b']' | b'{' | b'}') | None => {
-                Err(self.cur.err(YamlWhy::UnexpectedToken))
-            }
+            Some(b',' | b'[' | b']' | b'{' | b'}') | None => Err(self.cur.err(YamlWhy::UnexpectedToken)),
             Some(_) => {
                 let start = self.cur.pos;
                 let mut end = start;
@@ -1181,8 +1086,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                     end = self.cur.pos;
                 }
                 let raw = self.cur.slice(start, end).trim_end_matches([' ', '\t']);
-                String::try_from_str_in(raw, self.alloc)
-                    .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))
+                String::try_from_str_in(raw, self.alloc).map_err(|e| self.cur.err(YamlWhy::Alloc(e)))
             }
         }
     }
@@ -1201,8 +1105,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                 self.cur.bump_byte();
                 if self.cur.peek() == Some(b'\'') {
                     self.cur.bump_byte();
-                    out.try_push('\'')
-                        .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                    out.try_push('\'').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                     continue;
                 }
                 return Ok(out);
@@ -1262,8 +1165,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                     b'U' => self.parse_hex_escape(8, esc_pos)?,
                     _ => return Err(esc_pos.err(YamlWhy::InvalidEscape)),
                 };
-                out.try_push(ch)
-                    .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                out.try_push(ch).map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                 continue;
             }
             if b == b'\n' || b == b'\r' {
@@ -1304,12 +1206,10 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             self.cur.skip_hspace();
         }
         if breaks == 1 {
-            out.try_push(' ')
-                .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+            out.try_push(' ').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
         } else {
             for _ in 1..breaks {
-                out.try_push('\n')
-                    .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                out.try_push('\n').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
             }
         }
         Ok(())
@@ -1324,8 +1224,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
         for _ in 0..len {
             self.cur.bump_byte();
         }
-        out.try_push(ch)
-            .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))
+        out.try_push(ch).map_err(|e| self.cur.err(YamlWhy::Alloc(e)))
     }
 
     // --------------------------------------------------------------------------------------------
@@ -1438,8 +1337,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                     }
                     if parent_indent.is_none()
                         && sp == 0
-                        && (at_marker_bytes(bytes, line_start, *b"...")
-                            || at_marker_bytes(bytes, line_start, *b"---"))
+                        && (at_marker_bytes(bytes, line_start, *b"...") || at_marker_bytes(bytes, line_start, *b"---"))
                     {
                         break;
                     }
@@ -1454,8 +1352,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                     let text_end = self.cur.pos;
                     self.cur.bump_newline();
                     let text = self.cur.slice(text_start, text_end);
-                    let is_more_indented =
-                        matches!(text.as_bytes().first(), Some(&b' ' | &b'\t'));
+                    let is_more_indented = matches!(text.as_bytes().first(), Some(&b' ' | &b'\t'));
                     self.append_block_line(
                         &mut out,
                         style,
@@ -1473,18 +1370,15 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
             Chomp::Strip => {}
             Chomp::Clip => {
                 if has_content {
-                    out.try_push('\n')
-                        .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                    out.try_push('\n').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                 }
             }
             Chomp::Keep => {
                 if has_content {
-                    out.try_push('\n')
-                        .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                    out.try_push('\n').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                 }
                 for _ in 0..pending_empties {
-                    out.try_push('\n')
-                        .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                    out.try_push('\n').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                 }
             }
         }
@@ -1492,11 +1386,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
         Ok(out)
     }
 
-    fn detect_block_scalar_indent(
-        &self,
-        parent_indent: Option<usize>,
-        min_indent: usize,
-    ) -> Result<usize, YamlError> {
+    fn detect_block_scalar_indent(&self, parent_indent: Option<usize>, min_indent: usize) -> Result<usize, YamlError> {
         let bytes = self.cur.bytes;
         let mut p = self.cur.pos;
         let mut max_empty_spaces = 0usize;
@@ -1526,8 +1416,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
                     }
                     if parent_indent.is_none()
                         && sp == 0
-                        && (at_marker_bytes(bytes, line_start, *b"...")
-                            || at_marker_bytes(bytes, line_start, *b"---"))
+                        && (at_marker_bytes(bytes, line_start, *b"...") || at_marker_bytes(bytes, line_start, *b"---"))
                     {
                         return Ok(min_indent);
                     }
@@ -1553,37 +1442,31 @@ impl<'a, A: Allocator + Copy> Parser<'a, '_, A> {
     ) -> Result<(), YamlError> {
         if !*has_content {
             for _ in 0..*pending_empties {
-                out.try_push('\n')
-                    .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                out.try_push('\n').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
             }
         } else {
             match style {
                 BlockStyle::Literal => {
                     for _ in 0..(*pending_empties + 1) {
-                        out.try_push('\n')
-                            .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                        out.try_push('\n').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                     }
                 }
                 BlockStyle::Folded => {
                     if *prev_more_indented || is_more_indented {
                         for _ in 0..(*pending_empties + 1) {
-                            out.try_push('\n')
-                                .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                            out.try_push('\n').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                         }
                     } else if *pending_empties == 0 {
-                        out.try_push(' ')
-                            .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                        out.try_push(' ').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                     } else {
                         for _ in 0..*pending_empties {
-                            out.try_push('\n')
-                                .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+                            out.try_push('\n').map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
                         }
                     }
                 }
             }
         }
-        out.try_push_str(text)
-            .map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
+        out.try_push_str(text).map_err(|e| self.cur.err(YamlWhy::Alloc(e)))?;
         *has_content = true;
         *pending_empties = 0;
         *prev_more_indented = is_more_indented;
@@ -1655,18 +1538,12 @@ fn resolve_core_scalar<A: Allocator>(s: &str, alloc: A) -> Result<Value<A>, Allo
 }
 
 fn is_yaml_decimal_int(s: &str) -> bool {
-    let digits = s
-        .strip_prefix('-')
-        .or_else(|| s.strip_prefix('+'))
-        .unwrap_or(s);
+    let digits = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_yaml_float(s: &str) -> bool {
-    let rest = s
-        .strip_prefix('-')
-        .or_else(|| s.strip_prefix('+'))
-        .unwrap_or(s);
+    let rest = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
     let bytes = rest.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -1741,10 +1618,8 @@ fn plain_resolves_non_text(s: &str) -> bool {
             | ".NAN"
     ) || is_yaml_decimal_int(s)
         || is_yaml_float(s)
-        || s.strip_prefix("0x")
-            .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        || s.strip_prefix("0o")
-            .is_some_and(|o| !o.is_empty() && o.bytes().all(|b| matches!(b, b'0'..=b'7')))
+        || s.strip_prefix("0x").is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        || s.strip_prefix("0o").is_some_and(|o| !o.is_empty() && o.bytes().all(|b| matches!(b, b'0'..=b'7')))
 }
 
 // ================================================================================================
@@ -1752,16 +1627,8 @@ fn plain_resolves_non_text(s: &str) -> bool {
 // ================================================================================================
 
 enum WriteTask<'v, A: Allocator> {
-    ListItems {
-        items: &'v [Value<A>],
-        idx: usize,
-        indent: usize,
-    },
-    MapEntries {
-        map: &'v Map<A>,
-        idx: usize,
-        indent: usize,
-    },
+    ListItems { items: &'v [Value<A>], idx: usize, indent: usize },
+    MapEntries { map: &'v Map<A>, idx: usize, indent: usize },
 }
 
 fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
@@ -1774,17 +1641,11 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
     match value {
         Value::List(items) if !items.is_empty() => {
             stack
-                .try_push(WriteTask::ListItems {
-                    items: items.as_slice(),
-                    idx: 0,
-                    indent: 0,
-                })
+                .try_push(WriteTask::ListItems { items: items.as_slice(), idx: 0, indent: 0 })
                 .map_err(|r| YamlWriteError::Alloc(r.why))?;
         }
         Value::Map(map) if !map.is_empty() => {
-            stack
-                .try_push(WriteTask::MapEntries { map, idx: 0, indent: 0 })
-                .map_err(|r| YamlWriteError::Alloc(r.why))?;
+            stack.try_push(WriteTask::MapEntries { map, idx: 0, indent: 0 }).map_err(|r| YamlWriteError::Alloc(r.why))?;
         }
         Value::Null
         | Value::Bool(_)
@@ -1814,21 +1675,13 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
                     Value::List(sub) if !sub.is_empty() => {
                         out.write_char('\n')?;
                         stack
-                            .try_push(WriteTask::ListItems {
-                                items: sub.as_slice(),
-                                idx: 0,
-                                indent: cur_indent + 2,
-                            })
+                            .try_push(WriteTask::ListItems { items: sub.as_slice(), idx: 0, indent: cur_indent + 2 })
                             .map_err(|r| YamlWriteError::Alloc(r.why))?;
                     }
                     Value::Map(sub) if !sub.is_empty() => {
                         out.write_char('\n')?;
                         stack
-                            .try_push(WriteTask::MapEntries {
-                                map: sub,
-                                idx: 0,
-                                indent: cur_indent + 2,
-                            })
+                            .try_push(WriteTask::MapEntries { map: sub, idx: 0, indent: cur_indent + 2 })
                             .map_err(|r| YamlWriteError::Alloc(r.why))?;
                     }
                     Value::Null
@@ -1859,21 +1712,13 @@ fn write_into_planted<A: Allocator + Copy, W: fmt::Write>(
                     Value::List(sub) if !sub.is_empty() => {
                         out.write_char('\n')?;
                         stack
-                            .try_push(WriteTask::ListItems {
-                                items: sub.as_slice(),
-                                idx: 0,
-                                indent: cur_indent + 2,
-                            })
+                            .try_push(WriteTask::ListItems { items: sub.as_slice(), idx: 0, indent: cur_indent + 2 })
                             .map_err(|r| YamlWriteError::Alloc(r.why))?;
                     }
                     Value::Map(sub) if !sub.is_empty() => {
                         out.write_char('\n')?;
                         stack
-                            .try_push(WriteTask::MapEntries {
-                                map: sub,
-                                idx: 0,
-                                indent: cur_indent + 2,
-                            })
+                            .try_push(WriteTask::MapEntries { map: sub, idx: 0, indent: cur_indent + 2 })
                             .map_err(|r| YamlWriteError::Alloc(r.why))?;
                     }
                     Value::Null
@@ -1927,7 +1772,8 @@ fn write_inline_value<A: Allocator, W: fmt::Write>(
         Value::Bytes(_) => return Err(YamlWriteError::UnsupportedBytes),
         Value::List(_) => out.write_str("[]"),
         Value::Map(_) => out.write_str("{}"),
-    }.map_err(YamlWriteError::from)
+    }
+    .map_err(YamlWriteError::from)
 }
 
 fn is_safe_plain_scalar(s: &str, plant_skip_keyword_quote: bool) -> bool {
@@ -1948,8 +1794,24 @@ fn is_safe_plain_scalar(s: &str, plant_skip_keyword_quote: bool) -> bool {
         }
         if matches!(
             ch,
-            '"' | '\'' | '\\' | '#' | ':' | '[' | ']' | '{' | '}' | ',' | '&' | '*' | '!' | '|'
-                | '>' | '%' | '@' | '`' | '?'
+            '"' | '\''
+                | '\\'
+                | '#'
+                | ':'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '%'
+                | '@'
+                | '`'
+                | '?'
         ) {
             return false;
         }
@@ -1960,11 +1822,7 @@ fn is_safe_plain_scalar(s: &str, plant_skip_keyword_quote: bool) -> bool {
     true
 }
 
-fn write_yaml_string<W: fmt::Write>(
-    s: &str,
-    out: &mut W,
-    plant_skip_keyword_quote: bool,
-) -> fmt::Result {
+fn write_yaml_string<W: fmt::Write>(s: &str, out: &mut W, plant_skip_keyword_quote: bool) -> fmt::Result {
     if is_safe_plain_scalar(s, plant_skip_keyword_quote) {
         return out.write_str(s);
     }
@@ -2006,10 +1864,7 @@ mod tests {
     use blaze_own::{String as OwnString, Vec as OwnVec, format_in, testing::heap};
     use blaze_sim::{Broke, Config};
 
-    use super::{
-        YamlError, YamlLimits, YamlWhy, YamlWriteError, read_in, to_string_in,
-        to_string_in_planted,
-    };
+    use super::{YamlError, YamlLimits, YamlWhy, YamlWriteError, read_in, to_string_in, to_string_in_planted};
 
     #[test]
     fn yaml_1_2_core_schema_and_norway_problem() {
@@ -2109,10 +1964,7 @@ mod tests {
         assert_eq!(ports[2].get("internal").and_then(Value::as_u64), Some(8080));
         assert_eq!(ports[2].get("tls").and_then(Value::as_bool), Some(true));
 
-        let same = val
-            .get("items_same_indent")
-            .and_then(Value::as_list)
-            .expect("same indent");
+        let same = val.get("items_same_indent").and_then(Value::as_list).expect("same indent");
         assert_eq!(same.len(), 2);
         assert_eq!(same[0].as_str(), Some("first"));
         assert_eq!(same[1].as_str(), Some("second"));
@@ -2155,36 +2007,11 @@ mod tests {
         assert_eq!(to_string_in(&Value::Bytes(bytes), alloc), Err(YamlWriteError::UnsupportedBytes));
     }
 
-    fn draw_value<A: Allocator + Copy>(
-        tape: &blaze_sim::Tape,
-        max_depth: usize,
-        alloc: A,
-    ) -> Value<A> {
+    fn draw_value<A: Allocator + Copy>(tape: &blaze_sim::Tape, max_depth: usize, alloc: A) -> Value<A> {
         const TEXTS: &[&str] = &[
-            "",
-            "hello",
-            "NO",
-            "yes",
-            "true",
-            "false",
-            "null",
-            "~",
-            "123",
-            "-42",
-            "0x10",
-            "0o77",
-            "3.14",
-            ".inf",
-            "-.inf",
-            ".nan",
-            " leading",
-            "trailing ",
-            "a: b",
-            "line1\nline2",
-            "quote\"and'and\\slash",
-            "café 🚀",
-            "- dash",
-            "[flow]",
+            "", "hello", "NO", "yes", "true", "false", "null", "~", "123", "-42", "0x10", "0o77", "3.14", ".inf",
+            "-.inf", ".nan", " leading", "trailing ", "a: b", "line1\nline2", "quote\"and'and\\slash", "café 🚀",
+            "- dash", "[flow]",
         ];
         const KEYS: &[&str] = &["a", "b", "c", "true", "NO", "123", "with space", "k:v", ""];
 
@@ -2209,10 +2036,7 @@ mod tests {
                     const FLOATS: &[f64] = &[0.0, -0.0, 1.5, -2.25, 1e20, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
                     Value::Float(FLOATS[tape.index(FLOATS.len(), "float")])
                 }
-                _ => Value::Text(OwnString::from_str_in(
-                    TEXTS[tape.index(TEXTS.len(), "text")],
-                    alloc,
-                )),
+                _ => Value::Text(OwnString::from_str_in(TEXTS[tape.index(TEXTS.len(), "text")], alloc)),
             }
         };
 
@@ -2222,11 +2046,7 @@ mod tests {
 
         loop {
             let can_nest = current_depth < max_depth;
-            let pick = if can_nest {
-                tape.int_in(0u8..=6, "node_kind")
-            } else {
-                0
-            };
+            let pick = if can_nest { tape.int_in(0u8..=6, "node_kind") } else { 0 };
 
             let produced = match pick {
                 5 => {
@@ -2321,11 +2141,7 @@ mod tests {
         let text = to_string_in_planted(val, alloc, plant_skip_keyword_quote)
             .map_err(|e| Broke::Oracle(format_in!(alloc, "write failed: {e}").as_str().into()))?;
         let parsed = read_in(text.as_str(), YamlLimits::SHIPPED, alloc).map_err(|e| {
-            Broke::Oracle(
-                format_in!(alloc, "read failed: {e}\nYAML:\n{}", text.as_str())
-                    .as_str()
-                    .into(),
-            )
+            Broke::Oracle(format_in!(alloc, "read failed: {e}\nYAML:\n{}", text.as_str()).as_str().into())
         })?;
         if &parsed != val {
             return Err(Broke::Oracle(
@@ -2365,8 +2181,8 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         const TOKENS: &[&str] = &[
-            "- ", ": ", "  ", "\n", "\r\n", "[", "]", "{", "}", ",", "\"", "'", "\\", "|", ">",
-            "|-", ">+", "---\n", "...\n", "# c\n", "a", "1", "true", "null", "\t", "''",
+            "- ", ": ", "  ", "\n", "\r\n", "[", "]", "{", "}", ",", "\"", "'", "\\", "|", ">", "|-", ">+", "---\n",
+            "...\n", "# c\n", "a", "1", "true", "null", "\t", "''",
         ];
         blaze_sim::check(Config::cases(256), |tape| -> Result<(), Broke> {
             let len = tape.int_in(0usize..=24, "hostile_len");

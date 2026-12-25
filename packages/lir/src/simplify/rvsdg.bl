@@ -23,25 +23,23 @@ use core::alloc::Allocator;
 use blaze_own::Erased;
 
 use super::{
-    decode::IntMode::Narrow,
     SimplifyError,
     aegraph::{AegraphOpts, aegraph_optimize},
+    at_u16, at_u32,
     bce::eliminate_redundant_checks,
     dce::{Edge, Item, coalesce_cfg, dead, each},
+    decode::IntMode::Narrow,
     ifconv::if_convert,
     licm::hoist_loop_invariants,
     loopnest::{fuse_adjacent_loops, interchange_and_tile_loops},
-    propagate,
+    propagate, set_at,
     slp::{slp_vectorize, vectorize_memchr_loops},
+    to_idx, to_u32,
     unroll::unroll_scalar_loops,
     unswitch::unswitch_loops,
     vectorize::auto_vectorize_loops_with_width,
-    at_u16, at_u32, set_at, to_idx, to_u32,
 };
-use crate::{
-    Block, BlockKind, Func, Op, Ty, View,
-    verify,
-};
+use crate::{Block, BlockKind, Func, Op, Ty, View, verify};
 
 /// Stack-tracked block limit for zero-allocation exact natural-loop & probability analysis.
 const MAX_TRACKED_BLOCKS: usize = 512;
@@ -162,10 +160,7 @@ struct Predecessors {
 }
 
 impl Predecessors {
-    const EMPTY: Self = Self {
-        words: [0; PRED_WORDS],
-        occupied: 0,
-    };
+    const EMPTY: Self = Self { words: [0; PRED_WORDS], occupied: 0 };
 
     fn insert(&mut self, block: usize) {
         let word = block / 64;
@@ -259,8 +254,7 @@ fn is_fma_fused(view: &View<'_>, inst: usize, block_start: usize, model: PortCos
     }
     let at = to_idx(at_u32(view.data, inst));
     let (l, r) = (to_idx(at_u32(view.extra, at)), to_idx(at_u32(view.extra, at + 1)));
-    (l >= block_start && l < inst && view.op(l) == Op::Fmul)
-        || (r >= block_start && r < inst && view.op(r) == Op::Fmul)
+    (l >= block_start && l < inst && view.op(l) == Op::Fmul) || (r >= block_start && r < inst && view.op(r) == Op::Fmul)
 }
 
 /// Checks if instruction `inst` is a fused SHA3 3-input bitwise op (`eor3` or `bcax`) in the same block.
@@ -326,69 +320,18 @@ fn inst_port_cost(
         Op::Return | Op::Resume | Op::Trap | Op::Cancelled | Op::GpuDiscard => alu_unit,
 
         Op::AddrSpaceCast | Op::GpuBuiltin => alu_unit,
-        Op::GpuBarrier | Op::SubgroupOp | Op::GpuDeriv | Op::TexSample | Op::RayQuery => {
-            alu_unit.saturating_mul(4)
-        }
+        Op::GpuBarrier | Op::SubgroupOp | Op::GpuDeriv | Op::TexSample | Op::RayQuery => alu_unit.saturating_mul(4),
 
-        Op::Add
-        | Op::Sub
-        | Op::Neg
-        | Op::And
-        | Op::Or
-        | Op::Not
-        | Op::Shl
-        | Op::Lshr
-        | Op::Ashr
-        | Op::Rotl
-        | Op::Rotr
-        | Op::UaddSat
-        | Op::SaddSat
-        | Op::UsubSat
-        | Op::SsubSat
-        | Op::Umin
-        | Op::Umax
-        | Op::Smin
-        | Op::Smax
-        | Op::UaddOverflow
-        | Op::SaddOverflow
-        | Op::UsubOverflow
-        | Op::SsubOverflow
-        | Op::Clz
-        | Op::Ctz
-        | Op::Popcnt
-        | Op::Bswap
-        | Op::Bitrev
-        | Op::Icmp
-        | Op::Select
-        | Op::Zext
-        | Op::Sext
-        | Op::Trunc
-        | Op::Bitcast
-        | Op::Freeze
-        | Op::PtrAdd
-        | Op::PtrAddr
-        | Op::Expose
-        | Op::FromExposed
-        | Op::PtrWithAddr
-        | Op::FuncAddr
-        | Op::DataAddr
-        | Op::TlsAddr
-        | Op::SlotAddr
-        | Op::Project
-        | Op::FrameAddress
-        | Op::ReturnAddress
-        | Op::StackPointer
-        | Op::StackSave
-        | Op::StackRestore => alu_unit * hw_vec_ops,
+        Op::Add | Op::Sub | Op::Neg | Op::And | Op::Or | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl
+        | Op::Rotr | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin
+        | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::Clz | Op::Ctz
+        | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
+        | Op::Bitcast | Op::Freeze | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
+        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::Project | Op::FrameAddress
+        | Op::ReturnAddress | Op::StackPointer | Op::StackSave | Op::StackRestore => alu_unit * hw_vec_ops,
         Op::DynAlloca => alu_unit.saturating_mul(12),
 
-        Op::Xor => {
-            if is_sha3_fused(view, inst, block_start, model) {
-                0
-            } else {
-                alu_unit * hw_vec_ops
-            }
-        }
+        Op::Xor => if is_sha3_fused(view, inst, block_start, model) { 0 } else { alu_unit * hw_vec_ops },
 
         Op::Mul | Op::Umulhi | Op::Smulhi | Op::UmulOverflow | Op::SmulOverflow | Op::Fmul => {
             u64::from(model.mul_cost) * CYC_SCALE * hw_vec_ops
@@ -410,25 +353,9 @@ fn inst_port_cost(
             }
         }
 
-        Op::Fcmp
-        | Op::Fneg
-        | Op::Fabs
-        | Op::FminNum
-        | Op::FmaxNum
-        | Op::Fminimum
-        | Op::Fmaximum
-        | Op::Fcopysign
-        | Op::Floor
-        | Op::Ceil
-        | Op::Ftrunc
-        | Op::Nearest
-        | Op::Fround
-        | Op::Fpext
-        | Op::Fptrunc
-        | Op::FptoUi
-        | Op::FptoSi
-        | Op::UitoFp
-        | Op::SitoFp => u64::from(model.mul_cost) * 75 * hw_vec_ops,
+        Op::Fcmp | Op::Fneg | Op::Fabs | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign
+        | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fpext | Op::Fptrunc | Op::FptoUi
+        | Op::FptoSi | Op::UitoFp | Op::SitoFp => u64::from(model.mul_cost) * 75 * hw_vec_ops,
 
         Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::Fdiv | Op::Frem | Op::Sqrt => {
             u64::from(model.div_cost) * CYC_SCALE * hw_vec_ops
@@ -438,32 +365,16 @@ fn inst_port_cost(
 
         Op::Store | Op::MaskedStore => u64::from(model.load_cost) * 80 * hw_vec_ops,
 
-        Op::Gather | Op::Scatter => {
-            u64::from(model.load_cost) * CYC_SCALE * u64::from(op_ty.lanes().max(1))
-        }
+        Op::Gather | Op::Scatter => u64::from(model.load_cost) * CYC_SCALE * u64::from(op_ty.lanes().max(1)),
 
-        Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence => {
-            u64::from(model.load_cost) * 200
-        }
+        Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence => u64::from(model.load_cost) * 200,
 
         Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => u64::from(model.load_cost) * 300,
 
-        Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::Bitmask => {
-            alu_unit * 2 * hw_vec_ops
-        }
+        Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::Bitmask => alu_unit * 2 * hw_vec_ops,
 
-        Op::ReduceAdd
-        | Op::ReduceMul
-        | Op::ReduceAnd
-        | Op::ReduceOr
-        | Op::ReduceXor
-        | Op::ReduceUmin
-        | Op::ReduceUmax
-        | Op::ReduceSmin
-        | Op::ReduceSmax
-        | Op::ReduceFadd
-        | Op::ReduceFmul
-        | Op::ReduceFmin
+        Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
+        | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
         | Op::ReduceFmax => u64::from(model.mul_cost) * CYC_SCALE * hw_vec_ops,
 
         Op::Br => {
@@ -486,17 +397,11 @@ fn inst_port_cost(
 
         Op::Switch => u64::from(model.branch_cost) * 150,
 
-        Op::Call
-        | Op::Invoke
-        | Op::TailCall
-        | Op::TargetIntrinsic
-        | Op::Asm
-        | Op::AsmBr
-        | Op::Suspend => u64::from(model.branch_cost) * CYC_SCALE + 500,
-
-        Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => {
-            u64::from(model.branch_cost) * CYC_SCALE + 1000
+        Op::Call | Op::Invoke | Op::TailCall | Op::TargetIntrinsic | Op::Asm | Op::AsmBr | Op::Suspend => {
+            u64::from(model.branch_cost) * CYC_SCALE + 500
         }
+
+        Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => u64::from(model.branch_cost) * CYC_SCALE + 1000,
     }
 }
 
@@ -528,9 +433,7 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
         let b32 = to_u32(b);
         let term = view.terminator(Block(b32));
         let top = view.op(term);
-        if view.block_kind(Block(b32)) == BlockKind::Cold
-            || matches!(top, Op::Trap | Op::Unreachable | Op::Resume)
-        {
+        if view.block_kind(Block(b32)) == BlockKind::Cold || matches!(top, Op::Trap | Op::Unreachable | Op::Resume) {
             set_at(&mut ends_in_cold_trap, b, true);
         }
         each(&view, term, |item| {
@@ -670,33 +573,28 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
                 });
             }
             // Exits and non-terminating instructions have no successors.
-            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
-            | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-            | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-            | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat
-            | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-            | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-            | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
-            | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
-            | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp
-            | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum
-            | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs
-            | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma
-            | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
-            | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr
-            | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy
-            | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore
-            | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert
-            | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
-            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
-            | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
-            | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
-            | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
-            | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Return
-            | Op::Unreachable | Op::Trap | Op::Resume | Op::TailCall | Op::TailCallIndirect
-            | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
-            | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
-            | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
+            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+            | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
+            | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax
+            | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+            | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
+            | Op::Icmp | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+            | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul
+            | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign
+            | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
+            | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+            | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+            | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
+            | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat
+            | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
+            | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad
+            | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic
+            | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Return
+            | Op::Unreachable | Op::Trap | Op::Resume | Op::TailCall | Op::TailCallIndirect | Op::Cancelled
+            | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+            | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
         }
     }
 
@@ -720,25 +618,14 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
 
         let mut raw_cost = 0u64;
         for inst in range.start..range.end {
-            raw_cost = raw_cost.saturating_add(inst_port_cost(
-                &view,
-                inst,
-                b,
-                range.start,
-                is_hdr,
-                model,
-            ));
+            raw_cost = raw_cost.saturating_add(inst_port_cost(&view, inst, b, range.start, is_hdr, model));
         }
         if raw_cost == 0 {
             continue;
         }
 
         // Multi-accumulator ILP credit for 4x+ unrolled loops (breaks serial loop-carried chains).
-        let effective_raw = if step_k >= 4 && d >= 1 {
-            (raw_cost * 80) / 100
-        } else {
-            raw_cost
-        };
+        let effective_raw = if step_k >= 4 && d >= 1 { (raw_cost * 80) / 100 } else { raw_cost };
 
         // Loop-depth execution weight: 1x outside loops, 16x depth-1, 256x depth-2 (`16^d`).
         let base_depth_weight: u64 = match d {
@@ -755,10 +642,7 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
         };
 
         let denom = u64::from(BASE_PROB) * u64::from(step_k);
-        let weighted = effective_raw
-            .saturating_mul(depth_weight)
-            .saturating_mul(u64::from(pb))
-            / denom;
+        let weighted = effective_raw.saturating_mul(depth_weight).saturating_mul(u64::from(pb)) / denom;
         let weighted = weighted.max(1);
 
         total_cost = total_cost.saturating_add(weighted);
@@ -767,18 +651,11 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
         }
     }
 
-    RegionCost {
-        total_cost,
-        loop_body_cost,
-        inst_count: to_u32(view.len()),
-    }
+    RegionCost { total_cost, loop_body_cost, inst_count: to_u32(view.len()) }
 }
 
 /// Runs the e-graph algebraic + strength-reduction + LICM + propagate + DCE + CFG-coalesce bundle.
-fn run_egraph_bundle<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<Func<A>, SimplifyError> {
+fn run_egraph_bundle<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
     let mut cur = view.to_func_in(alloc);
     for _ in 0..2 {
         let erased = Erased::new(alloc);
@@ -788,9 +665,7 @@ fn run_egraph_bundle<A: Allocator + Copy>(
         let cleaned = dead(prop.view(), alloc)?;
         let coalesced = coalesce_cfg(cleaned.view(), alloc)?;
 
-        let changed = coalesced.ops.len() != cur.ops.len()
-            || step.stats.any_change()
-            || hoisted > 0;
+        let changed = coalesced.ops.len() != cur.ops.len() || step.stats.any_change() || hoisted > 0;
         cur = coalesced;
         if !changed {
             break;
@@ -827,10 +702,7 @@ fn run_strategy_a<A: Allocator + Copy>(
 /// Strategy B: `loopnest -> egraph -> bce -> ifconv -> slp -> unroll -> egraph`.
 /// Loop-fusion/interchange-first unlocking cross-loop algebraic cancellation, SLP, and
 /// 4x multi-accumulator scalar unrolling.
-fn run_strategy_b<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<Func<A>, SimplifyError> {
+fn run_strategy_b<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
     let f1 = fuse_adjacent_loops(view, alloc)?.func;
     let f2 = interchange_and_tile_loops(f1.view(), 0, alloc)?.func;
     let f3 = run_egraph_bundle(f2.view(), alloc)?;
@@ -916,12 +788,7 @@ pub fn co_optimize_regions<A: Allocator + Copy>(
 
     Ok(RvsdgOutput {
         func: best_func,
-        stats: RvsdgStats {
-            rounds,
-            initial_cost,
-            final_cost: best_cost,
-            chosen_strategy,
-        },
+        stats: RvsdgStats { rounds, initial_cost, final_cost: best_cost, chosen_strategy },
     })
 }
 
@@ -943,15 +810,9 @@ mod tests {
     /// `fn filtered_sum(n: u64, thresh: u64) -> u64 { for i in 0..n { if i > thresh { acc += i; } } }`
     fn build_filtered_reduction_loop() -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
-        let [entry, hdr, body, then_b, join, exit] =
-            [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        let [entry, hdr, body, then_b, join, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
 
         b.begin(entry);
         let n = b.param(Ty::I64);
@@ -988,12 +849,7 @@ mod tests {
     /// `fn div_kernel(n: u64, k: u64) -> u64 { for i in 0..n { acc += (i / 10) + (i % 10) + (k * 4 - k * 4); } }`
     fn build_div_kernel() -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
@@ -1032,11 +888,7 @@ mod tests {
     #[test]
     fn rvsdg_co_optimizer_beats_baseline_cost_and_proves_equivalence() {
         let model = PortCostModel::apple_silicon();
-        let val_opts = ValidationOpts {
-            max_steps: 25_000,
-            random_samples: 64,
-            ..ValidationOpts::default_fast()
-        };
+        let val_opts = ValidationOpts { max_steps: 25_000, random_samples: 64, ..ValidationOpts::default_fast() };
 
         // 1. Filtered reduction loop: eliminates interior branch & unlocks 4x multi-acc unrolling!
         let filtered = build_filtered_reduction_loop();
@@ -1056,11 +908,7 @@ mod tests {
             val_opts,
             TestHeap,
         ));
-        assert!(
-            report_f.is_valid(),
-            "filtered reduction co-optimization diverged: {:?}",
-            report_f.counterexample
-        );
+        assert!(report_f.is_valid(), "filtered reduction co-optimization diverged: {:?}", report_f.counterexample);
 
         // Also check concrete trip counts directly with `eval::run_in`.
         for &(nv, tv) in &[(0u128, 0u128), (1, 0), (4, 2), (17, 7), (35, 10), (40, 100)] {
@@ -1069,12 +917,9 @@ mod tests {
             else {
                 panic!("orig filtered eval failed");
             };
-            let Outcome::Returned(b) = must_ok(eval::run_in(
-                opt_filtered.func.view(),
-                &[Val::Int(nv), Val::Int(tv)],
-                20_000,
-                TestHeap,
-            )) else {
+            let Outcome::Returned(b) =
+                must_ok(eval::run_in(opt_filtered.func.view(), &[Val::Int(nv), Val::Int(tv)], 20_000, TestHeap))
+            else {
                 panic!("opt filtered eval failed");
             };
             assert_eq!(a, b, "filtered mismatch at n={nv}, thresh={tv}");
@@ -1098,11 +943,7 @@ mod tests {
             val_opts,
             TestHeap,
         ));
-        assert!(
-            report_d.is_valid(),
-            "div kernel co-optimization diverged: {:?}",
-            report_d.counterexample
-        );
+        assert!(report_d.is_valid(), "div kernel co-optimization diverged: {:?}", report_d.counterexample);
 
         for &(nv, kv) in &[(0u128, 5u128), (1, 9), (9, 3), (10, 7), (25, 11), (53, 42)] {
             let Outcome::Returned(a) =
@@ -1110,12 +951,9 @@ mod tests {
             else {
                 panic!("orig div eval failed");
             };
-            let Outcome::Returned(b) = must_ok(eval::run_in(
-                opt_div.func.view(),
-                &[Val::Int(nv), Val::Int(kv)],
-                50_000,
-                TestHeap,
-            )) else {
+            let Outcome::Returned(b) =
+                must_ok(eval::run_in(opt_div.func.view(), &[Val::Int(nv), Val::Int(kv)], 50_000, TestHeap))
+            else {
                 panic!("opt div eval failed");
             };
             assert_eq!(a, b, "div mismatch at n={nv}, k={kv}");

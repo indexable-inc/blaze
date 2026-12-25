@@ -1,10 +1,10 @@
 //! Unit tests and `blaze-sim` property tests (with planted-bug controls) for canonical VT
 //! snapshot & restore (`snapshot.bl`).
 
-use core::fmt;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec as StdVec;
+use core::fmt;
 
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
@@ -25,24 +25,9 @@ enum SnapBroken {
     Dimensions { want: (usize, usize), got: (usize, usize) },
     ActiveScreen { want: Which, got: Which },
     Rows { screen: &'static str, want: (usize, usize), got: (usize, usize) },
-    Cell {
-        screen: &'static str,
-        row: usize,
-        x: usize,
-        want: CellView,
-        got: CellView,
-    },
-    Wrap {
-        screen: &'static str,
-        row: usize,
-        want: (bool, bool, RowPrompt),
-        got: (bool, bool, RowPrompt),
-    },
-    Cursor {
-        screen: &'static str,
-        want: CursorView,
-        got: CursorView,
-    },
+    Cell { screen: &'static str, row: usize, x: usize, want: CellView, got: CellView },
+    Wrap { screen: &'static str, row: usize, want: (bool, bool, RowPrompt), got: (bool, bool, RowPrompt) },
+    Cursor { screen: &'static str, want: CursorView, got: CursorView },
     Mode { mode: Mode, want: bool, got: bool },
     Region { want: crate::terminal::Region, got: crate::terminal::Region },
     Flags { want: crate::terminal::Flags, got: crate::terminal::Flags },
@@ -123,10 +108,7 @@ fn cursor_view<P: Planted<VtPlant>>(s: &Screen<'_, P>) -> CursorView {
     }
 }
 
-fn check_style_refs<P: Planted<VtPlant>>(
-    name: &'static str,
-    s: &Screen<'_, P>,
-) -> Result<(), Broken<SnapBroken>> {
+fn check_style_refs<P: Planted<VtPlant>>(name: &'static str, s: &Screen<'_, P>) -> Result<(), Broken<SnapBroken>> {
     let mut named: BTreeMap<u16, u32> = BTreeMap::new();
     for r in 0..s.pages.total() {
         for c in s.pages.cells(r) {
@@ -141,12 +123,7 @@ fn check_style_refs<P: Planted<VtPlant>>(
     for (&id, &n) in &named {
         let refs = s.styles.refs(id);
         if refs != n {
-            return Err(Broken::Oracle(SnapBroken::StyleRefs {
-                screen: name,
-                id,
-                refs,
-                named: n,
-            }));
+            return Err(Broken::Oracle(SnapBroken::StyleRefs { screen: name, id, refs, named: n }));
         }
     }
     if s.styles.live() != named.len() {
@@ -174,8 +151,7 @@ fn compare_screens<P: Planted<VtPlant>>(
     for r in 0..a.pages.total() {
         let ra = a.pages.row(r);
         let rb = b.pages.row(r);
-        if (ra.wrap, ra.wrap_continuation, ra.prompt) != (rb.wrap, rb.wrap_continuation, rb.prompt)
-        {
+        if (ra.wrap, ra.wrap_continuation, ra.prompt) != (rb.wrap, rb.wrap_continuation, rb.prompt) {
             return Err(Broken::Oracle(SnapBroken::Wrap {
                 screen: name,
                 row: r,
@@ -187,13 +163,7 @@ fn compare_screens<P: Planted<VtPlant>>(
             let va = cell_view(a, r, x);
             let vb = cell_view(b, r, x);
             if va != vb {
-                return Err(Broken::Oracle(SnapBroken::Cell {
-                    screen: name,
-                    row: r,
-                    x,
-                    want: va,
-                    got: vb,
-                }));
+                return Err(Broken::Oracle(SnapBroken::Cell { screen: name, row: r, x, want: va, got: vb }));
             }
         }
     }
@@ -205,38 +175,22 @@ fn compare_screens<P: Planted<VtPlant>>(
     check_style_refs(name, b)
 }
 
-fn compare_terminals<P: Planted<VtPlant>>(
-    a: &Terminal<'_, P>,
-    b: &Terminal<'_, P>,
-) -> Result<(), Broken<SnapBroken>> {
+fn compare_terminals<P: Planted<VtPlant>>(a: &Terminal<'_, P>, b: &Terminal<'_, P>) -> Result<(), Broken<SnapBroken>> {
     if (a.cols(), a.rows()) != (b.cols(), b.rows()) {
-        return Err(Broken::Oracle(SnapBroken::Dimensions {
-            want: (a.cols(), a.rows()),
-            got: (b.cols(), b.rows()),
-        }));
+        return Err(Broken::Oracle(SnapBroken::Dimensions { want: (a.cols(), a.rows()), got: (b.cols(), b.rows()) }));
     }
     if a.active() != b.active() {
-        return Err(Broken::Oracle(SnapBroken::ActiveScreen {
-            want: a.active(),
-            got: b.active(),
-        }));
+        return Err(Broken::Oracle(SnapBroken::ActiveScreen { want: a.active(), got: b.active() }));
     }
     compare_screens("primary", a.primary(), b.primary())?;
     if let (Some(aa), Some(ba)) = (a.alternate(), b.alternate()) {
         compare_screens("alternate", aa, ba)?;
     } else if a.active() == Which::Alternate {
-        return Err(Broken::Oracle(SnapBroken::ActiveScreen {
-            want: Which::Alternate,
-            got: Which::Primary,
-        }));
+        return Err(Broken::Oracle(SnapBroken::ActiveScreen { want: Which::Alternate, got: Which::Primary }));
     }
     for (mode, _, _, _) in MODES {
         if a.mode(mode) != b.mode(mode) {
-            return Err(Broken::Oracle(SnapBroken::Mode {
-                mode,
-                want: a.mode(mode),
-                got: b.mode(mode),
-            }));
+            return Err(Broken::Oracle(SnapBroken::Mode { mode, want: a.mode(mode), got: b.mode(mode) }));
         }
     }
     if a.region() != b.region() {
@@ -246,16 +200,10 @@ fn compare_terminals<P: Planted<VtPlant>>(
         return Err(Broken::Oracle(SnapBroken::Flags { want: *a.flags(), got: *b.flags() }));
     }
     if a.title() != b.title() {
-        return Err(Broken::Oracle(SnapBroken::Title {
-            want: a.title().to_vec(),
-            got: b.title().to_vec(),
-        }));
+        return Err(Broken::Oracle(SnapBroken::Title { want: a.title().to_vec(), got: b.title().to_vec() }));
     }
     if a.pwd() != b.pwd() {
-        return Err(Broken::Oracle(SnapBroken::Pwd {
-            want: a.pwd().to_vec(),
-            got: b.pwd().to_vec(),
-        }));
+        return Err(Broken::Oracle(SnapBroken::Pwd { want: a.pwd().to_vec(), got: b.pwd().to_vec() }));
     }
     if a.colors() != b.colors() {
         return Err(Broken::Oracle(SnapBroken::Colors));
@@ -435,20 +383,14 @@ fn snapshot_osc8_hyperlinks() {
     let s = restored.screen();
     let link_explicit = s.cell_link(s.pages.cell(s.r(0), 0));
     assert_ne!(link_explicit, 0);
-    assert_eq!(
-        s.links.get(link_explicit),
-        Some((&b"https://blaze.dev/vt"[..], LinkId::Explicit(b"doc42")))
-    );
+    assert_eq!(s.links.get(link_explicit), Some((&b"https://blaze.dev/vt"[..], LinkId::Explicit(b"doc42"))));
     assert_eq!(s.cell_link(s.pages.cell(s.r(0), 5)), 0);
     let link_open = s.cell_link(s.pages.cell(s.r(0), 6));
     assert_ne!(link_open, 0);
     assert_eq!(s.links.get(link_open).map(|(u, _)| u), Some(&b"https://example.com"[..]));
     // Cursor's open hyperlink also survives.
     assert_ne!(s.cursor.hyperlink, 0);
-    assert_eq!(
-        s.links.get(s.cursor.hyperlink).map(|(u, _)| u),
-        Some(&b"https://example.com"[..])
-    );
+    assert_eq!(s.links.get(s.cursor.hyperlink).map(|(u, _)| u), Some(&b"https://example.com"[..]));
 }
 
 #[test]
@@ -511,12 +453,28 @@ fn snapshot_rejects_incomplete_and_destructive_replay_before_reset() {
     t.screen_mut().saved = None;
     t.feed(b"keep");
     let malformed: &[&[u8]] = &[
-        b"\x1b[?40h\x1b[?3h", b"\x1b[?47h", b"\x1b]2;partial", b"\x1b[",
-        b"\x1b]2;\xff\x1b\\", b"\x1b[?+7h", b"\x1b[65536C", b"\x1b[1;2;3H",
-        b"\x1b[38;2;256;1;2m", b"\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1m",
-        b"\x1b[=32;1u", b"\x1b[>32u", b"\x1b[1;2 q", b"\x1b7\x1b7",
-        b"\x1b[3;1H", b"\x1b[1;9H", b"\x1b[1;3r", b"\x1b[2;1r",
-        b"\x1b[?69h\x1b[1;9s", b"\x1b[9C", b"\x1b[9G", b"\x1b[9X",
+        b"\x1b[?40h\x1b[?3h",
+        b"\x1b[?47h",
+        b"\x1b]2;partial",
+        b"\x1b[",
+        b"\x1b]2;\xff\x1b\\",
+        b"\x1b[?+7h",
+        b"\x1b[65536C",
+        b"\x1b[1;2;3H",
+        b"\x1b[38;2;256;1;2m",
+        b"\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1m",
+        b"\x1b[=32;1u",
+        b"\x1b[>32u",
+        b"\x1b[1;2 q",
+        b"\x1b7\x1b7",
+        b"\x1b[3;1H",
+        b"\x1b[1;9H",
+        b"\x1b[1;3r",
+        b"\x1b[2;1r",
+        b"\x1b[?69h\x1b[1;9s",
+        b"\x1b[9C",
+        b"\x1b[9G",
+        b"\x1b[9X",
     ];
     for &bytes in malformed {
         snap.primary_vt.clear();
@@ -766,9 +724,7 @@ impl SnapOp {
         match tape.below(34, "op") {
             0..=5 => {
                 let len = tape.int_in(1..=10usize, "len");
-                let s = (0..len)
-                    .map(|_| *tape.pick(&['a', 'b', 'Z', '0', ' ', '#'], "ch").unwrap())
-                    .collect();
+                let s = (0..len).map(|_| *tape.pick(&['a', 'b', 'Z', '0', ' ', '#'], "ch").unwrap()).collect();
                 SnapOp::PrintAscii(s)
             }
             6..=7 => SnapOp::PrintWide,
@@ -776,9 +732,7 @@ impl SnapOp {
             9 => SnapOp::Cr,
             10 => SnapOp::Lf,
             11 => SnapOp::Bs,
-            12..=13 => {
-                SnapOp::Cup(tape.int_in(1..=rows + 1, "r"), tape.int_in(1..=cols + 1, "c"))
-            }
+            12..=13 => SnapOp::Cup(tape.int_in(1..=rows + 1, "r"), tape.int_in(1..=cols + 1, "c")),
             14 => match tape.below(4, "dir") {
                 0 => SnapOp::Cuu(tape.int_in(1..=rows, "n")),
                 1 => SnapOp::Cud(tape.int_in(1..=rows, "n")),
@@ -886,10 +840,7 @@ impl SnapOp {
     }
 }
 
-fn snapshot_round_trip_property(
-    tape: &Tape,
-    plant: impl Planted<VtPlant>,
-) -> Result<(), Broken<SnapBroken>> {
+fn snapshot_round_trip_property(tape: &Tape, plant: impl Planted<VtPlant>) -> Result<(), Broken<SnapBroken>> {
     let cols = tape.int_in(2..=10u16, "cols");
     let rows = tape.int_in(2..=7u16, "rows");
     let ops = tape.vec(1..=45, "ops", |t| SnapOp::draw(t, cols, rows));
@@ -903,12 +854,10 @@ fn snapshot_round_trip_property(
         orig.feed(&stream);
     }
 
-    let snap = capture(&orig, heap())
-        .map_err(|e| Broken::Harness(alloc::format!("snapshot refused: {e:?}")))?;
+    let snap = capture(&orig, heap()).map_err(|e| Broken::Harness(alloc::format!("snapshot refused: {e:?}")))?;
     let mut restored = Terminal::new_planted(opts(cols, rows), heap(), plant)
         .map_err(|e| Broken::Harness(alloc::format!("heap refused: {e:?}")))?;
-    restore(&mut restored, &snap)
-        .map_err(|e| Broken::Harness(alloc::format!("restore failed: {e}")))?;
+    restore(&mut restored, &snap).map_err(|e| Broken::Harness(alloc::format!("restore failed: {e}")))?;
 
     compare_terminals(&orig, &restored)?;
 
@@ -932,12 +881,7 @@ fn snapshot_round_trip_property(
                 let va = cell_view(a, r, x);
                 let vb = cell_view(b, r, x);
                 if va != vb {
-                    return Err(Broken::Oracle(SnapBroken::Resized {
-                        row: r,
-                        x,
-                        want: va,
-                        got: vb,
-                    }));
+                    return Err(Broken::Oracle(SnapBroken::Resized { row: r, x, want: va, got: vb }));
                 }
             }
         }
@@ -981,7 +925,5 @@ impl SnapPlant {
 
 #[test]
 fn the_oracle_catches_every_snapshot_plant() {
-    controls(Config::cases(500), |tape, plant: SnapPlant| {
-        snapshot_round_trip_property(tape, plant.planted())
-    });
+    controls(Config::cases(500), |tape, plant: SnapPlant| snapshot_round_trip_property(tape, plant.planted()));
 }

@@ -537,11 +537,7 @@ fn mode_2031_reports_on_set() {
 #[test]
 fn mode_mouse_off_resets_event_and_format() {
     use crate::terminal::{MouseEvents, MouseFormat};
-    for (on, off, ev) in [
-        (9, 9, MouseEvents::X10),
-        (1000, 1003, MouseEvents::Normal),
-        (1003, 1002, MouseEvents::Any),
-    ] {
+    for (on, off, ev) in [(9, 9, MouseEvents::X10), (1000, 1003, MouseEvents::Normal), (1003, 1002, MouseEvents::Any)] {
         let mut t = fed(10, 2, alloc::format!("\x1b[?{on}h").as_bytes());
         assert_eq!(t.flags().mouse_event, ev);
         t.feed(alloc::format!("\x1b[?{off}l").as_bytes());

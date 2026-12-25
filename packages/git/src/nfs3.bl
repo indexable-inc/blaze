@@ -576,11 +576,8 @@ fn handle_nfs3<'a>(
             let cookie = request.u64()?;
             request.fixed(8)?; // cookieverf
             let plus = proc_id == NFS_PROC_READDIRPLUS;
-            let (mut dir_budget, limit, extra) = if plus {
-                (usize::try_from(request.u32()?).ok()?, 512, 88 + 16)
-            } else {
-                (usize::MAX, 2048, 0)
-            };
+            let (mut dir_budget, limit, extra) =
+                if plus { (usize::try_from(request.u32()?).ok()?, 512, 88 + 16) } else { (usize::MAX, 2048, 0) };
             let count = usize::try_from(request.u32()?).ok()?;
             request.accept(xid, out)?;
             // Status, post_op_attr, cookie verifier, list terminator and EOF.

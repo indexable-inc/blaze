@@ -29,13 +29,13 @@ use core::fmt;
 
 use blaze_core::handle::{Dir, File, Lock, ReadWrite, Unflushed};
 use blaze_core::request::{
-    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, LockOpts, LockOutcome,
-    OpenOpts, RenameFlushedOpts, RenameUnsyncedOpts, WriteFromOpts,
+    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, LockOpts, LockOutcome, OpenOpts, RenameFlushedOpts,
+    RenameUnsyncedOpts, WriteFromOpts,
 };
 use blaze_core::{FileName, LockMode};
 use blaze_machine::{
-    CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph,
-    StateId, StateNode, Stopped, Turn,
+    CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph, StateId, StateNode,
+    Stopped, Turn,
 };
 use blaze_own::Share;
 use blaze_own::planted::{NoPlant, Planted, Plants};
@@ -111,68 +111,20 @@ enum RenameFrom {
 }
 
 enum State<'io, 'a> {
-    Init {
-        lock_path: FileName,
-        ref_path: FileName,
-        oid_buf: DmaBuf<'a>,
-    },
-    Locking {
-        lock_path: FileName,
-        ref_path: FileName,
-        oid_buf: DmaBuf<'a>,
-    },
-    Opening {
-        lock_path: FileName,
-        ref_path: FileName,
-        oid_buf: DmaBuf<'a>,
-        lock: Lock<'io>,
-    },
-    Writing {
-        lock_path: FileName,
-        ref_path: FileName,
-        lock: Lock<'io>,
-        file: File<'io, Unflushed>,
-    },
-    Flushing {
-        ref_path: FileName,
-        lock: Lock<'io>,
-    },
-    ClosingBeforeRename {
-        ref_path: FileName,
-        lock: Lock<'io>,
-        from: RenameFrom,
-    },
-    Renaming {
-        ref_path: FileName,
-        lock: Lock<'io>,
-        sync_dir: bool,
-    },
-    SyncingDir {
-        ref_path: FileName,
-        lock: Lock<'io>,
-    },
-    Unlocking {
-        ref_path: FileName,
-    },
-    ClosingFileOnError {
-        lock: Lock<'io>,
-        err: FsError,
-    },
-    UnlockingOnError {
-        err: FsError,
-    },
-    ClosingFileOnCancel {
-        lock: Lock<'io>,
-        reason: CancelReason,
-    },
-    UnlockingOnCancel {
-        reason: CancelReason,
-    },
-    ClosingUnexpected {
-        pending: Option<FsRequest<'io, 'a>>,
-        second: Option<FsRequest<'io, 'a>>,
-        message: &'static str,
-    },
+    Init { lock_path: FileName, ref_path: FileName, oid_buf: DmaBuf<'a> },
+    Locking { lock_path: FileName, ref_path: FileName, oid_buf: DmaBuf<'a> },
+    Opening { lock_path: FileName, ref_path: FileName, oid_buf: DmaBuf<'a>, lock: Lock<'io> },
+    Writing { lock_path: FileName, ref_path: FileName, lock: Lock<'io>, file: File<'io, Unflushed> },
+    Flushing { ref_path: FileName, lock: Lock<'io> },
+    ClosingBeforeRename { ref_path: FileName, lock: Lock<'io>, from: RenameFrom },
+    Renaming { ref_path: FileName, lock: Lock<'io>, sync_dir: bool },
+    SyncingDir { ref_path: FileName, lock: Lock<'io> },
+    Unlocking { ref_path: FileName },
+    ClosingFileOnError { lock: Lock<'io>, err: FsError },
+    UnlockingOnError { err: FsError },
+    ClosingFileOnCancel { lock: Lock<'io>, reason: CancelReason },
+    UnlockingOnCancel { reason: CancelReason },
+    ClosingUnexpected { pending: Option<FsRequest<'io, 'a>>, second: Option<FsRequest<'io, 'a>>, message: &'static str },
 }
 
 /// Intentionally abandons a linear [`Lock`] handle without issuing [`FsRequest::Unlock`] ONLY
@@ -199,11 +151,7 @@ impl<'io, 'a> AtomicRefUpdateMachine<'io, 'a, NoPlant> {
         Self {
             dir: opts.dir,
             bytes,
-            state: State::Init {
-                lock_path: opts.lock_path,
-                ref_path: opts.ref_path,
-                oid_buf: opts.oid_buf,
-            },
+            state: State::Init { lock_path: opts.lock_path, ref_path: opts.ref_path, oid_buf: opts.oid_buf },
             plant: NoPlant,
         }
     }
@@ -217,11 +165,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> AtomicRefUpdateMachine<'io, 'a, P> {
         Self {
             dir: opts.dir,
             bytes,
-            state: State::Init {
-                lock_path: opts.lock_path,
-                ref_path: opts.ref_path,
-                oid_buf: opts.oid_buf,
-            },
+            state: State::Init { lock_path: opts.lock_path, ref_path: opts.ref_path, oid_buf: opts.oid_buf },
             plant,
         }
     }
@@ -284,25 +228,15 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                 }
                 let line = oid_buf.as_slice();
                 if !line.strip_suffix(b"\n").is_some_and(|hex| {
-                    hex.len() == 40
-                        && hex.iter().all(u8::is_ascii_hexdigit)
-                        && hex.iter().any(|&byte| byte != b'0')
+                    hex.len() == 40 && hex.iter().all(u8::is_ascii_hexdigit) && hex.iter().any(|&byte| byte != b'0')
                 }) {
                     oid_buf.release();
                     return Turn::Fail(RefUpdateError::UnexpectedState("invalid Git ref OID line"));
                 }
-                let req = dir.lock(LockOpts {
-                    path: lock_path.share(),
-                    mode: LockMode::Exclusive,
-                });
+                let req = dir.lock(LockOpts { path: lock_path.share(), mode: LockMode::Exclusive });
                 Turn::Ask {
                     request: FsRequest::Lock(req),
-                    next: Self {
-                        dir,
-                        bytes,
-                        state: State::Locking { lock_path, ref_path, oid_buf },
-                        plant,
-                    },
+                    next: Self { dir, bytes, state: State::Locking { lock_path, ref_path, oid_buf }, plant },
                 }
             }
             State::Locking { oid_buf, .. } => {
@@ -375,36 +309,17 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
         }
     }
 
-    fn resume(
-        self,
-        answer: FsAnswer<'io, 'a, '_>,
-        _cx: &mut (),
-    ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+    fn resume(self, answer: FsAnswer<'io, 'a, '_>, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         let Self { dir, bytes, state, plant } = self;
         match (state, answer) {
-            (
-                State::Locking { lock_path, ref_path, oid_buf },
-                FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))),
-            ) => {
-                let req = dir.open_write(OpenOpts {
-                    path: lock_path.share(),
-                    create: true,
-                    truncate: true,
-                });
+            (State::Locking { lock_path, ref_path, oid_buf }, FsAnswer::Locked(Ok(LockOutcome::Acquired(lock)))) => {
+                let req = dir.open_write(OpenOpts { path: lock_path.share(), create: true, truncate: true });
                 Turn::Ask {
                     request: FsRequest::OpenWrite(req),
-                    next: Self {
-                        dir,
-                        bytes,
-                        state: State::Opening { lock_path, ref_path, oid_buf, lock },
-                        plant,
-                    },
+                    next: Self { dir, bytes, state: State::Opening { lock_path, ref_path, oid_buf, lock }, plant },
                 }
             }
-            (
-                State::Locking { lock_path, oid_buf, .. },
-                FsAnswer::Locked(Ok(LockOutcome::Contended)),
-            ) => {
+            (State::Locking { lock_path, oid_buf, .. }, FsAnswer::Locked(Ok(LockOutcome::Contended))) => {
                 oid_buf.release();
                 Turn::Fail(RefUpdateError::Locked { lock_path })
             }
@@ -412,29 +327,18 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                 oid_buf.release();
                 Turn::Fail(RefUpdateError::Fs(err))
             }
-            (
-                State::Opening { lock_path, ref_path, oid_buf, lock },
-                FsAnswer::OpenedWrite(Ok(file)),
-            ) => {
+            (State::Opening { lock_path, ref_path, oid_buf, lock }, FsAnswer::OpenedWrite(Ok(file))) => {
                 let req = file.write_from(WriteFromOpts { at: ByteOffset(0), buf: oid_buf });
                 Turn::Ask {
                     request: FsRequest::WriteFrom(req),
-                    next: Self {
-                        dir,
-                        bytes,
-                        state: State::Writing { lock_path, ref_path, lock, file },
-                        plant,
-                    },
+                    next: Self { dir, bytes, state: State::Writing { lock_path, ref_path, lock, file }, plant },
                 }
             }
             (State::Opening { oid_buf, lock, .. }, FsAnswer::OpenedWrite(Err(err))) => {
                 oid_buf.release();
                 Self::unlock_or_fail_on_error(dir, bytes, plant, lock, err)
             }
-            (
-                State::Writing { lock_path, ref_path, lock, file },
-                FsAnswer::Written(Ok(buf)),
-            ) => {
+            (State::Writing { lock_path, ref_path, lock, file }, FsAnswer::Written(Ok(buf))) => {
                 buf.release();
                 if plant.has(RefUpdatePlant::SkipFlushBeforeRename) {
                     Turn::Ask {
@@ -442,23 +346,14 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                         next: Self {
                             dir,
                             bytes,
-                            state: State::ClosingBeforeRename {
-                                ref_path,
-                                lock,
-                                from: RenameFrom::Unsynced(lock_path),
-                            },
+                            state: State::ClosingBeforeRename { ref_path, lock, from: RenameFrom::Unsynced(lock_path) },
                             plant,
                         },
                     }
                 } else {
                     Turn::Ask {
                         request: FsRequest::Flush(file.flush()),
-                        next: Self {
-                            dir,
-                            bytes,
-                            state: State::Flushing { ref_path, lock },
-                            plant,
-                        },
+                        next: Self { dir, bytes, state: State::Flushing { ref_path, lock }, plant },
                     }
                 }
             }
@@ -466,66 +361,35 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                 buf_err.buf.release();
                 Turn::Ask {
                     request: FsRequest::Close(file.close()),
-                    next: Self {
-                        dir,
-                        bytes,
-                        state: State::ClosingFileOnError { lock, err: buf_err.error },
-                        plant,
-                    },
+                    next: Self { dir, bytes, state: State::ClosingFileOnError { lock, err: buf_err.error }, plant },
                 }
             }
-            (State::Flushing { ref_path, lock }, FsAnswer::Flushed(Ok((file, proof)))) => {
-                Turn::Ask {
-                    request: FsRequest::Close(file.close()),
-                    next: Self {
-                        dir,
-                        bytes,
-                        state: State::ClosingBeforeRename {
-                            ref_path,
-                            lock,
-                            from: RenameFrom::Flushed(proof),
-                        },
-                        plant,
-                    },
-                }
-            }
-            (State::Flushing { lock, .. }, FsAnswer::Flushed(Err((file, err)))) => Turn::Ask {
+            (State::Flushing { ref_path, lock }, FsAnswer::Flushed(Ok((file, proof)))) => Turn::Ask {
                 request: FsRequest::Close(file.close()),
                 next: Self {
                     dir,
                     bytes,
-                    state: State::ClosingFileOnError { lock, err },
+                    state: State::ClosingBeforeRename { ref_path, lock, from: RenameFrom::Flushed(proof) },
                     plant,
                 },
             },
-            (
-                State::ClosingBeforeRename { ref_path, lock, from },
-                FsAnswer::Closed(Ok(())),
-            ) => match from {
+            (State::Flushing { lock, .. }, FsAnswer::Flushed(Err((file, err)))) => Turn::Ask {
+                request: FsRequest::Close(file.close()),
+                next: Self { dir, bytes, state: State::ClosingFileOnError { lock, err }, plant },
+            },
+            (State::ClosingBeforeRename { ref_path, lock, from }, FsAnswer::Closed(Ok(()))) => match from {
                 RenameFrom::Flushed(flushed) => {
-                    let req =
-                        dir.rename_flushed(RenameFlushedOpts { flushed, to: ref_path.share() });
+                    let req = dir.rename_flushed(RenameFlushedOpts { flushed, to: ref_path.share() });
                     Turn::Ask {
                         request: FsRequest::RenameFlushed(req),
-                        next: Self {
-                            dir,
-                            bytes,
-                            state: State::Renaming { ref_path, lock, sync_dir: true },
-                            plant,
-                        },
+                        next: Self { dir, bytes, state: State::Renaming { ref_path, lock, sync_dir: true }, plant },
                     }
                 }
                 RenameFrom::Unsynced(from) => {
-                    let req =
-                        dir.rename_unsynced(RenameUnsyncedOpts { from, to: ref_path.share() });
+                    let req = dir.rename_unsynced(RenameUnsyncedOpts { from, to: ref_path.share() });
                     Turn::Ask {
                         request: FsRequest::RenameUnsynced(req),
-                        next: Self {
-                            dir,
-                            bytes,
-                            state: State::Renaming { ref_path, lock, sync_dir: false },
-                            plant,
-                        },
+                        next: Self { dir, bytes, state: State::Renaming { ref_path, lock, sync_dir: false }, plant },
                     }
                 }
             },
@@ -544,12 +408,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                 if sync_dir {
                     Turn::Ask {
                         request: FsRequest::SyncDir(dir.sync_dir()),
-                        next: Self {
-                            dir,
-                            bytes,
-                            state: State::SyncingDir { ref_path, lock },
-                            plant,
-                        },
+                        next: Self { dir, bytes, state: State::SyncingDir { ref_path, lock }, plant },
                     }
                 } else {
                     Turn::Ask {
@@ -562,18 +421,12 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                 request: FsRequest::Unlock(lock.unlock()),
                 next: Self { dir, bytes, state: State::Unlocking { ref_path }, plant },
             },
-            (State::Unlocking { ref_path }, FsAnswer::Unlocked(Ok(()))) => {
-                Turn::Done(RefUpdated { ref_path, bytes })
-            }
-            (State::Unlocking { .. }, FsAnswer::Unlocked(Err(err))) => {
-                Turn::Fail(RefUpdateError::Fs(err))
-            }
+            (State::Unlocking { ref_path }, FsAnswer::Unlocked(Ok(()))) => Turn::Done(RefUpdated { ref_path, bytes }),
+            (State::Unlocking { .. }, FsAnswer::Unlocked(Err(err))) => Turn::Fail(RefUpdateError::Fs(err)),
             (State::ClosingFileOnError { lock, err }, FsAnswer::Closed(_)) => {
                 Self::unlock_or_fail_on_error(dir, bytes, plant, lock, err)
             }
-            (State::UnlockingOnError { err }, FsAnswer::Unlocked(_)) => {
-                Turn::Fail(RefUpdateError::Fs(err))
-            }
+            (State::UnlockingOnError { err }, FsAnswer::Unlocked(_)) => Turn::Fail(RefUpdateError::Fs(err)),
             (State::ClosingFileOnCancel { lock, reason }, FsAnswer::Closed(_)) => Turn::Ask {
                 request: FsRequest::Unlock(lock.unlock()),
                 next: Self { dir, bytes, state: State::UnlockingOnCancel { reason }, plant },
@@ -628,13 +481,11 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     | State::Renaming { lock, .. }
                     | State::SyncingDir { lock, .. }
                     | State::ClosingFileOnError { lock, .. }
-                    | State::ClosingFileOnCancel { lock, .. } => {
-                        (Some(FsRequest::Unlock(lock.unlock())), None)
-                    }
+                    | State::ClosingFileOnCancel { lock, .. } => (Some(FsRequest::Unlock(lock.unlock())), None),
                     State::ClosingUnexpected { pending, second, .. } => (pending, second),
-                    State::Unlocking { .. }
-                    | State::UnlockingOnError { .. }
-                    | State::UnlockingOnCancel { .. } => (None, None),
+                    State::Unlocking { .. } | State::UnlockingOnError { .. } | State::UnlockingOnCancel { .. } => {
+                        (None, None)
+                    }
                 };
                 let r3 = answer.release();
                 // Up to three cleanup requests: one is asked now, the others wait in the state.
@@ -652,11 +503,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
         }
     }
 
-    fn on_cancel(
-        self,
-        stopped: Stopped,
-        _cx: &mut (),
-    ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+    fn on_cancel(self, stopped: Stopped, _cx: &mut ()) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
         let Self { dir, bytes, state, plant } = self;
         match state {
             State::Init { oid_buf, .. } | State::Locking { oid_buf, .. } => {
@@ -667,22 +514,12 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                 oid_buf.release();
                 CancelAction::Cleanup(Turn::Ask {
                     request: FsRequest::Unlock(lock.unlock()),
-                    next: Self {
-                        dir,
-                        bytes,
-                        state: State::UnlockingOnCancel { reason: stopped.reason },
-                        plant,
-                    },
+                    next: Self { dir, bytes, state: State::UnlockingOnCancel { reason: stopped.reason }, plant },
                 })
             }
             State::Writing { lock, file, .. } => CancelAction::Cleanup(Turn::Ask {
                 request: FsRequest::Close(file.close()),
-                next: Self {
-                    dir,
-                    bytes,
-                    state: State::ClosingFileOnCancel { lock, reason: stopped.reason },
-                    plant,
-                },
+                next: Self { dir, bytes, state: State::ClosingFileOnCancel { lock, reason: stopped.reason }, plant },
             }),
             State::Flushing { lock, .. }
             | State::ClosingBeforeRename { lock, .. }
@@ -691,24 +528,17 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
             | State::ClosingFileOnError { lock, .. }
             | State::ClosingFileOnCancel { lock, .. } => CancelAction::Cleanup(Turn::Ask {
                 request: FsRequest::Unlock(lock.unlock()),
+                next: Self { dir, bytes, state: State::UnlockingOnCancel { reason: stopped.reason }, plant },
+            }),
+            State::ClosingUnexpected { pending: Some(req), second, message } => CancelAction::Cleanup(Turn::Ask {
+                request: req,
                 next: Self {
                     dir,
                     bytes,
-                    state: State::UnlockingOnCancel { reason: stopped.reason },
+                    state: State::ClosingUnexpected { pending: second, second: None, message },
                     plant,
                 },
             }),
-            State::ClosingUnexpected { pending: Some(req), second, message } => {
-                CancelAction::Cleanup(Turn::Ask {
-                    request: req,
-                    next: Self {
-                        dir,
-                        bytes,
-                        state: State::ClosingUnexpected { pending: second, second: None, message },
-                        plant,
-                    },
-                })
-            }
             State::ClosingUnexpected { pending: None, second: Some(req), message } => {
                 CancelAction::Cleanup(Turn::Ask {
                     request: req,
@@ -723,9 +553,7 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
             State::Unlocking { .. }
             | State::UnlockingOnError { .. }
             | State::UnlockingOnCancel { .. }
-            | State::ClosingUnexpected { pending: None, second: None, .. } => {
-                CancelAction::Abandon
-            }
+            | State::ClosingUnexpected { pending: None, second: None, .. } => CancelAction::Abandon,
         }
     }
 }
@@ -757,72 +585,27 @@ pub fn atomic_ref_update_graph() -> MachineGraph<'static> {
         StateNode { id: OPENING, name: "Opening", loop_state: false, initial_handles: 0 },
         StateNode { id: WRITING, name: "Writing", loop_state: false, initial_handles: 0 },
         StateNode { id: FLUSHING, name: "Flushing", loop_state: false, initial_handles: 0 },
-        StateNode {
-            id: CLOSING_BEFORE_RENAME,
-            name: "ClosingBeforeRename",
-            loop_state: false,
-            initial_handles: 0,
-        },
+        StateNode { id: CLOSING_BEFORE_RENAME, name: "ClosingBeforeRename", loop_state: false, initial_handles: 0 },
         StateNode { id: RENAMING, name: "Renaming", loop_state: false, initial_handles: 0 },
         StateNode { id: SYNCING_DIR, name: "SyncingDir", loop_state: false, initial_handles: 0 },
         StateNode { id: UNLOCKING, name: "Unlocking", loop_state: false, initial_handles: 0 },
-        StateNode {
-            id: CLOSING_FILE_ON_ERROR,
-            name: "ClosingFileOnError",
-            loop_state: false,
-            initial_handles: 0,
-        },
-        StateNode {
-            id: UNLOCKING_ON_ERROR,
-            name: "UnlockingOnError",
-            loop_state: false,
-            initial_handles: 0,
-        },
-        StateNode {
-            id: CLOSING_FILE_ON_CANCEL,
-            name: "ClosingFileOnCancel",
-            loop_state: false,
-            initial_handles: 0,
-        },
-        StateNode {
-            id: UNLOCKING_ON_CANCEL,
-            name: "UnlockingOnCancel",
-            loop_state: false,
-            initial_handles: 0,
-        },
+        StateNode { id: CLOSING_FILE_ON_ERROR, name: "ClosingFileOnError", loop_state: false, initial_handles: 0 },
+        StateNode { id: UNLOCKING_ON_ERROR, name: "UnlockingOnError", loop_state: false, initial_handles: 0 },
+        StateNode { id: CLOSING_FILE_ON_CANCEL, name: "ClosingFileOnCancel", loop_state: false, initial_handles: 0 },
+        StateNode { id: UNLOCKING_ON_CANCEL, name: "UnlockingOnCancel", loop_state: false, initial_handles: 0 },
     ];
 
     static EDGES: [GraphEdge; 35] = [
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Fail,
-            handle_op: HandleOp::None,
-            label: "invalid_ref_update",
-        },
-        GraphEdge {
-            from: INIT,
-            kind: EdgeKind::Ask { to: LOCKING },
-            handle_op: HandleOp::None,
-            label: "acquire_lock",
-        },
+        GraphEdge { from: INIT, kind: EdgeKind::Fail, handle_op: HandleOp::None, label: "invalid_ref_update" },
+        GraphEdge { from: INIT, kind: EdgeKind::Ask { to: LOCKING }, handle_op: HandleOp::None, label: "acquire_lock" },
         GraphEdge {
             from: LOCKING,
             kind: EdgeKind::Ask { to: OPENING },
             handle_op: HandleOp::Open(LOCK_HANDLE),
             label: "lock_acquired_open_write",
         },
-        GraphEdge {
-            from: LOCKING,
-            kind: EdgeKind::Fail,
-            handle_op: HandleOp::None,
-            label: "lock_contended_or_err",
-        },
-        GraphEdge {
-            from: LOCKING,
-            kind: EdgeKind::Abandon,
-            handle_op: HandleOp::None,
-            label: "lock_cancel_abandon",
-        },
+        GraphEdge { from: LOCKING, kind: EdgeKind::Fail, handle_op: HandleOp::None, label: "lock_contended_or_err" },
+        GraphEdge { from: LOCKING, kind: EdgeKind::Abandon, handle_op: HandleOp::None, label: "lock_cancel_abandon" },
         GraphEdge {
             from: OPENING,
             kind: EdgeKind::Ask { to: WRITING },
@@ -877,12 +660,7 @@ pub fn atomic_ref_update_graph() -> MachineGraph<'static> {
             handle_op: HandleOp::Close(FILE_HANDLE),
             label: "flush_err_close_file",
         },
-        GraphEdge {
-            from: FLUSHING,
-            kind: EdgeKind::Abandon,
-            handle_op: HandleOp::None,
-            label: "flush_cancel_abandon",
-        },
+        GraphEdge { from: FLUSHING, kind: EdgeKind::Abandon, handle_op: HandleOp::None, label: "flush_cancel_abandon" },
         GraphEdge {
             from: CLOSING_BEFORE_RENAME,
             kind: EdgeKind::Ask { to: RENAMING },
@@ -943,18 +721,8 @@ pub fn atomic_ref_update_graph() -> MachineGraph<'static> {
             handle_op: HandleOp::Close(LOCK_HANDLE),
             label: "sync_dir_cancel_unlock",
         },
-        GraphEdge {
-            from: UNLOCKING,
-            kind: EdgeKind::Done,
-            handle_op: HandleOp::None,
-            label: "unlock_ok_done",
-        },
-        GraphEdge {
-            from: UNLOCKING,
-            kind: EdgeKind::Fail,
-            handle_op: HandleOp::None,
-            label: "unlock_err_fail",
-        },
+        GraphEdge { from: UNLOCKING, kind: EdgeKind::Done, handle_op: HandleOp::None, label: "unlock_ok_done" },
+        GraphEdge { from: UNLOCKING, kind: EdgeKind::Fail, handle_op: HandleOp::None, label: "unlock_err_fail" },
         GraphEdge {
             from: UNLOCKING,
             kind: EdgeKind::Abandon,
@@ -1005,13 +773,7 @@ pub fn atomic_ref_update_graph() -> MachineGraph<'static> {
         },
     ];
 
-    MachineGraph {
-        name: "AtomicRefUpdate",
-        entry: INIT,
-        grace_max_steps: 2,
-        states: &STATES,
-        edges: &EDGES,
-    }
+    MachineGraph { name: "AtomicRefUpdate", entry: INIT, grace_max_steps: 2, states: &STATES, edges: &EDGES }
 }
 
 #[cfg(test)]
@@ -1024,8 +786,7 @@ mod tests {
     use blaze_own::{Erased, FixedString, with_brand};
 
     use super::{
-        AtomicRefUpdateMachine, RefUpdateError, RefUpdateOpts, RefUpdatePlant, RefUpdated,
-        atomic_ref_update_graph,
+        AtomicRefUpdateMachine, RefUpdateError, RefUpdateOpts, RefUpdatePlant, RefUpdated, atomic_ref_update_graph,
     };
 
     static TEST_ALLOC: Erased<std::alloc::Global> = Erased::new(std::alloc::Global);
@@ -1073,10 +834,7 @@ mod tests {
         // Verify both linear handle slots (`0` = Lock, `1` = File) appear in emitted transitions.
         assert!(text.contains("(1 <<< 0)"), "missing Lock HandleSlot(0) in Lean:\n{text}");
         assert!(text.contains("(1 <<< 1)"), "missing File HandleSlot(1) in Lean:\n{text}");
-        assert!(
-            text.contains("theorem verified_machine_no_leak"),
-            "missing verified_machine_no_leak:\n{text}"
-        );
+        assert!(text.contains("theorem verified_machine_no_leak"), "missing verified_machine_no_leak:\n{text}");
         assert!(text.contains("end AtomicRefUpdate"), "missing end namespace:\n{text}");
     }
 
@@ -1101,10 +859,7 @@ mod tests {
                 oid_buf,
             });
             let res = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
-            assert_eq!(
-                res,
-                Err(DriveError::Machine(RefUpdateError::Locked { lock_path: lock_path.clone() }))
-            );
+            assert_eq!(res, Err(DriveError::Machine(RefUpdateError::Locked { lock_path: lock_path.clone() })));
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
         assert!(!contended_sim.exists(&ref_path), "contended update must not create ref_path");
@@ -1141,12 +896,7 @@ mod tests {
                 let root = handler.root();
                 let oid_buf = DmaBuf::from_slice_in(OID_LINE, alloc);
                 let machine = AtomicRefUpdateMachine::with_plant(
-                    RefUpdateOpts {
-                        dir: root,
-                        lock_path: lock_path.clone(),
-                        ref_path: ref_path.clone(),
-                        oid_buf,
-                    },
+                    RefUpdateOpts { dir: root, lock_path: lock_path.clone(), ref_path: ref_path.clone(), oid_buf },
                     RefUpdatePlant::SkipFlushBeforeRename,
                 );
                 let outcome = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
@@ -1159,10 +909,7 @@ mod tests {
                 break;
             }
         }
-        assert!(
-            caught_durability_loss,
-            "SkipFlushBeforeRename planted control must lose or tear ref on Sim::crash"
-        );
+        assert!(caught_durability_loss, "SkipFlushBeforeRename planted control must lose or tear ref on Sim::crash");
     }
 
     #[test]
@@ -1182,20 +929,12 @@ mod tests {
             let root = handler.root();
             let oid_buf = DmaBuf::from_slice_in(OID_LINE, alloc);
             let machine = AtomicRefUpdateMachine::with_plant(
-                RefUpdateOpts {
-                    dir: root,
-                    lock_path: lock_path.clone(),
-                    ref_path: ref_path.clone(),
-                    oid_buf,
-                },
+                RefUpdateOpts { dir: root, lock_path: lock_path.clone(), ref_path: ref_path.clone(), oid_buf },
                 RefUpdatePlant::None,
             );
             let res = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
             assert!(
-                matches!(
-                    res,
-                    Err(DriveError::Machine(RefUpdateError::Fs(FsError::NoSpace { .. })))
-                ),
+                matches!(res, Err(DriveError::Machine(RefUpdateError::Fs(FsError::NoSpace { .. })))),
                 "expected NoSpace fault on WriteFrom, got {res:?}"
             );
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
@@ -1212,20 +951,12 @@ mod tests {
             let root = handler.root();
             let oid_buf = DmaBuf::from_slice_in(OID_LINE, alloc);
             let machine = AtomicRefUpdateMachine::with_plant(
-                RefUpdateOpts {
-                    dir: root,
-                    lock_path: lock_path.clone(),
-                    ref_path: ref_path.clone(),
-                    oid_buf,
-                },
+                RefUpdateOpts { dir: root, lock_path: lock_path.clone(), ref_path: ref_path.clone(), oid_buf },
                 RefUpdatePlant::SkipUnlockOnError,
             );
             let res = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
             assert!(
-                matches!(
-                    res,
-                    Err(DriveError::Machine(RefUpdateError::Fs(FsError::NoSpace { .. })))
-                ),
+                matches!(res, Err(DriveError::Machine(RefUpdateError::Fs(FsError::NoSpace { .. })))),
                 "expected NoSpace fault on WriteFrom, got {res:?}"
             );
             let finish = handler.finish_task(ExitKind::Normal);

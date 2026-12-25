@@ -40,10 +40,7 @@ fn seconds_a_call(mut f: impl FnMut()) -> f64 {
 }
 
 fn input(len: usize, seed: u32) -> Vec<u8> {
-    (0u32..)
-        .take(len)
-        .map(|at| at.wrapping_add(seed).wrapping_mul(2_654_435_761).to_be_bytes()[0])
-        .collect()
+    (0u32..).take(len).map(|at| at.wrapping_add(seed).wrapping_mul(2_654_435_761).to_be_bytes()[0]).collect()
 }
 
 fn cell(len: usize, seconds: f64) -> String {
@@ -69,32 +66,19 @@ fn main() {
         let official = seconds_a_call(|| {
             black_box(blake3::hash(black_box(&data)));
         });
-        println!(
-            "{len:>9} | {} | {} | {}",
-            cell(len, ours),
-            cell(len, reference),
-            cell(len, official),
-        );
+        println!("{len:>9} | {} | {} | {}", cell(len, ours), cell(len, reference), cell(len, official),);
     }
 
     println!();
     println!("# many inputs (a tape of short inputs; M inputs a second, MB/s)");
-    println!(
-        "{:>14} | {:>22} | {:>22}",
-        "input bytes", "one at a time", "hash_many"
-    );
+    println!("{:>14} | {:>22} | {:>22}", "input bytes", "one at a time", "hash_many");
     for (name, lens) in tapes() {
         let total: usize = lens.iter().sum();
-        let datas: Vec<Vec<u8>> =
-            (0u32..).zip(&lens).map(|(at, &len)| input(len, at)).collect();
+        let datas: Vec<Vec<u8>> = (0u32..).zip(&lens).map(|(at, &len)| input(len, at)).collect();
         let inputs: Vec<&[u8]> = datas.iter().map(Vec::as_slice).collect();
         let mut out = vec![[0u8; 32]; inputs.len()];
         let rate = |seconds: f64| {
-            format!(
-                "{:>7.2} M/s {:>7.0} MB/s",
-                inputs.len() as f64 / seconds / 1e6,
-                total as f64 / seconds / 1e6
-            )
+            format!("{:>7.2} M/s {:>7.0} MB/s", inputs.len() as f64 / seconds / 1e6, total as f64 / seconds / 1e6)
         };
         let single = seconds_a_call(|| {
             for (input, slot) in inputs.iter().zip(out.iter_mut()) {
@@ -210,7 +194,8 @@ mod engines {
 
             println!();
             println!("# one block on {} (ns a compression, a chain of dependent ones)", isa.name());
-            let scalar = Engine::new(EngineOpts { single: Single::Scalar, degree: Degree::One, pair: Pair::Lanes, isa });
+            let scalar =
+                Engine::new(EngineOpts { single: Single::Scalar, degree: Degree::One, pair: Pair::Lanes, isa });
             let rows = Engine::new(EngineOpts { single: Single::Rows, degree: Degree::One, pair: Pair::Lanes, isa });
             let mut block = [0; 16];
             for (at, word) in (0u32..).zip(&mut block) {
@@ -241,7 +226,8 @@ mod engines {
                     }
                     black_box(hasher.finalize());
                 });
-                let engine = Engine::new(EngineOpts { single: Single::Scalar, degree: default, pair: Pair::Lanes, isa });
+                let engine =
+                    Engine::new(EngineOpts { single: Single::Scalar, degree: default, pair: Pair::Lanes, isa });
                 let ours = seconds_a_call(|| {
                     let mut hasher = Hasher::on(engine, Mode::Hash);
                     for part in data.chunks(piece) {
@@ -259,13 +245,9 @@ mod engines {
 
             println!();
             println!("# many at a time on {} (M inputs a second, by degree)", isa.name());
-            println!(
-                "{:>14} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8}",
-                "input bytes", "x1", "x2", "x4", "x8", "x16"
-            );
+            println!("{:>14} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8}", "input bytes", "x1", "x2", "x4", "x8", "x16");
             for (name, lens) in tapes() {
-                let datas: Vec<Vec<u8>> =
-                    (0u32..).zip(&lens).map(|(at, &len)| input(len, at)).collect();
+                let datas: Vec<Vec<u8>> = (0u32..).zip(&lens).map(|(at, &len)| input(len, at)).collect();
                 let inputs: Vec<&[u8]> = datas.iter().map(Vec::as_slice).collect();
                 let mut out = vec![[0u8; 32]; inputs.len()];
                 let rates: Vec<String> = Degree::ALL
@@ -347,10 +329,8 @@ fn tapes() -> Vec<(String, Vec<usize>)> {
 mod reference {
     use blaze_int::Int;
 
-    const IV: [u32; 8] = [
-        0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB,
-        0x5BE0_CD19,
-    ];
+    const IV: [u32; 8] =
+        [0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19];
     const SCHEDULE: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
     const CHUNK_START: u32 = 1;
     const CHUNK_END: u32 = 2;
@@ -370,8 +350,22 @@ mod reference {
 
     fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, len: u32, flags: u32) -> [u32; 16] {
         let mut s = [
-            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], IV[0], IV[1], IV[2], IV[3],
-            counter.truncate_to::<u32>(), (counter >> 32).truncate_to::<u32>(), len, flags,
+            cv[0],
+            cv[1],
+            cv[2],
+            cv[3],
+            cv[4],
+            cv[5],
+            cv[6],
+            cv[7],
+            IV[0],
+            IV[1],
+            IV[2],
+            IV[3],
+            counter.truncate_to::<u32>(),
+            (counter >> 32).truncate_to::<u32>(),
+            len,
+            flags,
         ];
         let mut m = *block;
         for _ in 0..7 {
@@ -431,8 +425,8 @@ mod reference {
         let left = cv(&node(&input[..left_chunks * 1024], counter));
         let right = cv(&node(&input[left_chunks * 1024..], counter + left_chunks as u64));
         let block = [
-            left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
-            right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
+            left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7], right[0], right[1], right[2],
+            right[3], right[4], right[5], right[6], right[7],
         ];
         (IV, block, 0, 64, PARENT)
     }

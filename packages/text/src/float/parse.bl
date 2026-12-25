@@ -482,8 +482,8 @@ fn trailing_zeros(a: &[u8], b: &[u8]) -> usize {
 
 #[test]
 fn long_decimal_exponents_preserve_limits_and_token_boundaries() {
-    use alloc::format;
     use crate::{Parse, parse_all};
+    use alloc::format;
 
     // Force the decimal converter and cancel the extra digits with the exponent.
     let zeros = "0".repeat(1000);
@@ -501,7 +501,7 @@ fn long_decimal_exponents_preserve_limits_and_token_boundaries() {
 
 #[test]
 fn short_f32_decimals_leave_midpoints_and_subnormals_to_the_exact_reader() {
-    use crate::{parse_all, parse::parse_float_exact};
+    use crate::{parse::parse_float_exact, parse_all};
 
     // The first midpoint above 1 is 1.000000059604644775390625. Both of these
     // decimals round to it as f64 but belong to opposite sides as f32.
@@ -515,10 +515,8 @@ fn short_f32_decimals_leave_midpoints_and_subnormals_to_the_exact_reader() {
     assert_eq!(decimal::<f64>(1, i64::MIN), None);
     assert_eq!(short_f32(1_250_000_000_000_000_000, -18), Some(1.25));
     for text in [
-        "1.000000059604644775", "1.000000059604644776",
-        "-1.000000059604644775", "-1.000000059604644776",
-        "16777217", "16777219", "1e-45", "7.006492321624085e-46",
-        "7.006492321624086e-46", "-1e-60", "1.1754943508222875e-38",
+        "1.000000059604644775", "1.000000059604644776", "-1.000000059604644775", "-1.000000059604644776", "16777217",
+        "16777219", "1e-45", "7.006492321624085e-46", "7.006492321624086e-46", "-1e-60", "1.1754943508222875e-38",
         "1e-22", "9999999999999999999e19", "3.4028235e38", "3.4028236e38",
     ] {
         assert_eq!(parse_all::<f32>(text).ok().map(f32::to_bits), parse_float_exact::<f32>(text).map(f32::to_bits));

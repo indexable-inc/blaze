@@ -24,11 +24,11 @@ use core::{fmt, num::NonZero};
 
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
-use blaze_stop::Stopped;
 use crate::{
     cx::Cx,
     sync::{Lock, Signal, wait_ready},
 };
+use blaze_stop::Stopped;
 
 /// What [`Barrier::new`] takes.
 #[blaze::args]
@@ -193,12 +193,7 @@ impl Barrier {
     /// back and is a [`BarrierError`]. Cost: the lock twice and one wait; the last arrival
     /// wakes every waiter (one notify).
     pub fn wait(&self, cx: &Cx) -> Result<Arrived, BarrierError> {
-        let stopped = |stopped, arrived| BarrierError {
-            barrier: self.name(),
-            parties: self.parties,
-            arrived,
-            stopped,
-        };
+        let stopped = |stopped, arrived| BarrierError { barrier: self.name(), parties: self.parties, arrived, stopped };
         let arrival = {
             let mut core = self.core.lock(cx).map_err(|why| stopped(why, 0))?;
             core.arrive()
@@ -242,8 +237,8 @@ mod tests {
     use core::{num::NonZero, time::Duration};
 
     use super::{Arrival, Arrived, Barrier, BarrierCore, BarrierOpts, BarrierPlant, Withdrawal};
-    use blaze_stop::Stopped;
     use crate::{cx::Cx, io::Io, mem::TASK_FRAME};
+    use blaze_stop::Stopped;
 
     /// Longer than any wait here: only the deadlines the tests set end them.
     const BUDGET: Duration = Duration::from_secs(3600);
@@ -294,7 +289,10 @@ mod tests {
     /// The control.
     #[test]
     fn the_core_catches_a_withdrawal_that_keeps_its_arrival() {
-        assert_eq!(releases_on_a_full_count(BarrierPlant::WithdrawKeepsArrival), Err("released before the count was full"));
+        assert_eq!(
+            releases_on_a_full_count(BarrierPlant::WithdrawKeepsArrival),
+            Err("released before the count was full")
+        );
     }
 
     /// One party: every wait is the last, at once.

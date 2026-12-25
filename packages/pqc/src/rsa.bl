@@ -61,7 +61,10 @@ impl BigUint {
     }
 
     fn bits_msb(&self, width: usize) -> impl Iterator<Item = u64> + '_ {
-        self.limbs.iter().take(width.div_ceil(64)).rev()
+        self.limbs
+            .iter()
+            .take(width.div_ceil(64))
+            .rev()
             .flat_map(|&word| (0..64).rev().map(move |shift| (word >> shift) & 1))
             .skip((64 - width % 64) % 64)
     }
@@ -150,13 +153,7 @@ impl MontCtx {
             r = Self::add_mod_raw(&r, &r, m, n);
         }
 
-        let mut ctx = Self {
-            m: m.clone(),
-            n,
-            n0_inv,
-            r: r.clone(),
-            r2: BigUint::zero(n),
-        };
+        let mut ctx = Self { m: m.clone(), n, n0_inv, r: r.clone(), r2: BigUint::zero(n) };
 
         // Compute R^2 mod m = (2 * R)^(64 * n) in Montgomery form (<= 26 Montgomery muls).
         let two_mont = Self::add_mod_raw(&r, &r, m, n);
@@ -369,16 +366,16 @@ impl RsaHash {
         // RFC 8017 §9.2 Notes 1 (DER DigestInfo prefixes with explicit NULL parameters).
         match self {
             Self::Sha256 => &[
-                0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
-                0x01, 0x05, 0x00, 0x04, 0x20,
+                0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
+                0x04, 0x20,
             ],
             Self::Sha384 => &[
-                0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
-                0x02, 0x05, 0x00, 0x04, 0x30,
+                0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00,
+                0x04, 0x30,
             ],
             Self::Sha512 => &[
-                0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
-                0x03, 0x05, 0x00, 0x04, 0x40,
+                0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00,
+                0x04, 0x40,
             ],
         }
     }
@@ -603,12 +600,7 @@ impl RsaPublicKey {
 /// Verify an RSA PKCS#1 v1.5 signature given a DER `RSAPublicKey` (the `subjectPublicKey` bit
 /// string payload from X.509 SPKI).
 #[must_use]
-pub fn rsa_verify_pkcs1v15(
-    public_key_der: &[u8],
-    hash: RsaHash,
-    message: &[u8],
-    signature: &[u8],
-) -> bool {
+pub fn rsa_verify_pkcs1v15(public_key_der: &[u8], hash: RsaHash, message: &[u8], signature: &[u8]) -> bool {
     let Ok(key) = RsaPublicKey::from_pkcs1_der(public_key_der) else {
         return false;
     };
@@ -617,12 +609,7 @@ pub fn rsa_verify_pkcs1v15(
 
 /// Verify an RSASSA-PSS signature (with `salt_len == hash_len`, MGF1) given a DER `RSAPublicKey`.
 #[must_use]
-pub fn rsa_verify_pss(
-    public_key_der: &[u8],
-    hash: RsaHash,
-    message: &[u8],
-    signature: &[u8],
-) -> bool {
+pub fn rsa_verify_pss(public_key_der: &[u8], hash: RsaHash, message: &[u8], signature: &[u8]) -> bool {
     let Ok(key) = RsaPublicKey::from_pkcs1_der(public_key_der) else {
         return false;
     };
@@ -633,9 +620,8 @@ pub fn rsa_verify_pss(
 // RSA Private Key (PKCS#1 / PKCS#8) CRT Signing
 // ---------------------------------------------------------------------------
 
-const PKCS8_ALG_ID_RSA: &[u8] = &[
-    0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
-];
+const PKCS8_ALG_ID_RSA: &[u8] =
+    &[0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
 
 /// RSA private key supporting PKCS#1 v1.5 and RSASSA-PSS CRT signing (`2048..=8192` bits).
 ///
@@ -735,22 +721,9 @@ impl RsaSigningKey {
         let mod_bytes = groups_of_eight(mod_bits);
 
         let mut pub_key_der_buf = [0u8; MAX_RSA_BYTES + 32];
-        let pub_key_der_len = encode_rsa_pub_der(n_bytes, e_bytes, &mut pub_key_der_buf)
-            .ok_or(InvalidRsaKey)?;
+        let pub_key_der_len = encode_rsa_pub_der(n_bytes, e_bytes, &mut pub_key_der_buf).ok_or(InvalidRsaKey)?;
 
-        Ok(Self {
-            pub_mont,
-            e,
-            p_mont,
-            q_mont,
-            dp,
-            dq,
-            qinv,
-            mod_bits,
-            mod_bytes,
-            pub_key_der_buf,
-            pub_key_der_len,
-        })
+        Ok(Self { pub_mont, e, p_mont, q_mont, dp, dq, qinv, mod_bits, mod_bytes, pub_key_der_buf, pub_key_der_len })
     }
 
     /// Parse attribute-free PKCS#8 v0 wrapping a PKCS#1 `RSAPrivateKey`.
@@ -821,13 +794,7 @@ impl RsaSigningKey {
 
     /// Sign `message` with RSASSA-PSS (`salt` must have length `hash.digest_len()`) into
     /// `out[..self.modulus_len()]`.
-    pub fn sign_pss(
-        &self,
-        hash: RsaHash,
-        message: &[u8],
-        salt: &[u8],
-        out: &mut [u8],
-    ) -> Result<usize, InvalidRsaKey> {
+    pub fn sign_pss(&self, hash: RsaHash, message: &[u8], salt: &[u8], out: &mut [u8]) -> Result<usize, InvalidRsaKey> {
         let k = self.mod_bytes;
         let h_len = hash.digest_len();
         let signature = out.get_mut(..k).ok_or(InvalidRsaKey)?;
@@ -886,7 +853,13 @@ fn write_der_len(len: usize, out: &mut [u8], pos: &mut usize) -> Option<()> {
 fn der_uint_encoded_len(bytes: &[u8]) -> usize {
     let pad = usize::from(bytes.first().is_some_and(|&b| b & 0x80 != 0));
     let body = bytes.len() + pad;
-    let len_hdr = if body < 128 { 1 } else if body < 256 { 2 } else { 3 };
+    let len_hdr = if body < 128 {
+        1
+    } else if body < 256 {
+        2
+    } else {
+        3
+    };
     1 + len_hdr + body
 }
 
@@ -917,10 +890,7 @@ fn encode_rsa_pub_der(n_bytes: &[u8], e_bytes: &[u8], out: &mut [u8]) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        RsaHash, RsaSigningKey, read_der_tlv, read_der_uint_bytes, rsa_verify_pkcs1v15,
-        rsa_verify_pss,
-    };
+    use super::{RsaHash, RsaSigningKey, read_der_tlv, read_der_uint_bytes, rsa_verify_pkcs1v15, rsa_verify_pss};
 
     #[test]
     fn rsa_rejects_inconsistent_private_components() {
@@ -1033,8 +1003,7 @@ mod tests {
         assert_eq!(sk.modulus_len(), 512);
         assert_eq!(sk.public_key_pkcs1_der(), pub_der);
         let mut sig = [0u8; 512];
-        let len =
-            crate::ok(sk.sign_pss(RsaHash::Sha384, b"rsa-4096 tls 1.3", &[0x11u8; 48], &mut sig), "sign");
+        let len = crate::ok(sk.sign_pss(RsaHash::Sha384, b"rsa-4096 tls 1.3", &[0x11u8; 48], &mut sig), "sign");
         assert_eq!(len, 512);
         assert!(rsa_verify_pss(pub_der, RsaHash::Sha384, b"rsa-4096 tls 1.3", &sig));
 

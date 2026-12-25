@@ -13,7 +13,12 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
     flags: &[
         cli::FlagSpec { long: "quiet", short: Some('n'), help: "print only what a command prints", .. },
         cli::FlagSpec { long: "silent", help: "the same", .. },
-        cli::FlagSpec { long: "regexp-extended", short: Some('E'), help: "( ) { } + ? | are special without a backslash", .. },
+        cli::FlagSpec {
+            long: "regexp-extended",
+            short: Some('E'),
+            help: "( ) { } + ? | are special without a backslash",
+            ..
+        },
         cli::FlagSpec { long: "extended", short: Some('r'), help: "the same", .. },
         cli::FlagSpec { long: "separate", short: Some('s'), help: "each FILE is a text of its own", .. },
         cli::FlagSpec { long: "null-data", short: Some('z'), help: "a zero byte ends a line", .. },
@@ -21,14 +26,46 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
         cli::FlagSpec { long: "posix", help: "without what GNU sed adds to POSIX", .. },
     ],
     opts: &[
-        cli::OptSpec { long: "expression", short: Some('e'), value_name: "SCRIPT", multiple: true, help: "a part of the script", .. },
-        cli::OptSpec { long: "file", short: Some('f'), value_name: "FILE", multiple: true, help: "a file with a part of the script", .. },
-        cli::OptSpec { long: "in-place", short: Some('i'), value_name: "SUFFIX", default_missing_value: Some(""), help: "write each FILE anew, and keep the old one with SUFFIX behind its name if one is given", .. },
-        cli::OptSpec { long: "line-length", short: Some('l'), value_name: "N", help: "how long the lines of the command l are", .. },
+        cli::OptSpec {
+            long: "expression",
+            short: Some('e'),
+            value_name: "SCRIPT",
+            multiple: true,
+            help: "a part of the script",
+            ..
+        },
+        cli::OptSpec {
+            long: "file",
+            short: Some('f'),
+            value_name: "FILE",
+            multiple: true,
+            help: "a file with a part of the script",
+            ..
+        },
+        cli::OptSpec {
+            long: "in-place",
+            short: Some('i'),
+            value_name: "SUFFIX",
+            default_missing_value: Some(""),
+            help: "write each FILE anew, and keep the old one with SUFFIX behind its name if one is given",
+            ..
+        },
+        cli::OptSpec {
+            long: "line-length",
+            short: Some('l'),
+            value_name: "N",
+            help: "how long the lines of the command l are",
+            ..
+        },
     ],
     positionals: &[
         cli::PositionalSpec { name: "SCRIPT", help: "the script, without -e and -f", .. },
-        cli::PositionalSpec { name: "FILE", multiple: true, help: "a file, - for standard input, which is also what is read without one", .. },
+        cli::PositionalSpec {
+            name: "FILE",
+            multiple: true,
+            help: "a file, - for standard input, which is also what is read without one",
+            ..
+        },
     ],
     after_help: "Patterns know letters, digits and case in ASCII, and cannot refer to their own groups.",
     ..

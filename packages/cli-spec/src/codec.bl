@@ -139,10 +139,8 @@ pub fn decode_cache_in<'a>(
                     if parts.next().is_some() || name.starts_with('-') || !crate::literal_name(name) {
                         return None;
                     }
-                    spec.subcommands.push(SubcommandSpec {
-                        name: String::from_str(name),
-                        description: String::from_str(desc),
-                    });
+                    spec.subcommands
+                        .push(SubcommandSpec { name: String::from_str(name), description: String::from_str(desc) });
                 }
                 Some(_) | None => return None,
             }
@@ -182,9 +180,7 @@ mod tests {
     #[test]
     fn cache_preserves_source_and_full_probe_label() {
         let alloc = blaze_own::testing::heap().alloc();
-        for source in [
-            SpecSource::Manual, SpecSource::Help, SpecSource::Fish, SpecSource::Man, SpecSource::Merged,
-        ] {
+        for source in [SpecSource::Manual, SpecSource::Help, SpecSource::Fish, SpecSource::Man, SpecSource::Merged] {
             let spec = CliSpec::empty_in("git show", source, alloc);
             let encoded = encode_cache_in(&spec, u128::MAX, u64::MAX, alloc);
             let decode = |cmd: &str| decode_cache_in(cmd, encoded.as_str(), u128::MAX, u64::MAX, alloc);
@@ -252,13 +248,17 @@ mod tests {
         let mut base = must_some(decode_cache_in(
             "tool",
             "v3\t0\t0\nhelp\ttool\nF\t--first\t\t\t\nF\t--second\t-x\t\tsecond\nS\tshow\t\nE\n",
-            0, 0, alloc,
+            0,
+            0,
+            alloc,
         ));
         {
             let incoming = must_some(decode_cache_in(
                 "tool",
                 "v3\t0\t0\nhelp\ttool\nF\t--first\t-x\t\t\nF\t\t-x\t<arg>\tfirst\nS\tshow\tShow it\nE\n",
-                0, 0, alloc,
+                0,
+                0,
+                alloc,
             ));
             base.merge_from(&incoming, alloc);
         }

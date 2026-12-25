@@ -119,7 +119,9 @@ pub fn setup(w: WorldRef<'_>) -> Result<Option<Setup>, String> {
         || mm.hop_time <= 0.0
         || mm.fidget_every <= 0.0
     {
-        return Err(format!("{LOOK}: MascotMotion's rates, times and sizes are above 0, blink_max at least blink_min: {mm:?}"));
+        return Err(format!(
+            "{LOOK}: MascotMotion's rates, times and sizes are above 0, blink_max at least blink_min: {mm:?}"
+        ));
     }
     let motion = Motion {
         breath_hz: mm.breath_hz,

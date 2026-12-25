@@ -263,7 +263,8 @@ impl Tell for Color {
 impl Take for Color {
     fn take<S: Source>(mut from: S) -> Result<Color, S::Error> {
         let digits = from.word()?;
-        let rgb = if digits.len() == 6 && !digits.starts_with('+') { u32::from_str_radix(digits, 16).ok() } else { None };
+        let rgb =
+            if digits.len() == 6 && !digits.starts_with('+') { u32::from_str_radix(digits, 16).ok() } else { None };
         match rgb {
             Some(rgb) => Ok(Color { rgb }),
             None => Err(from.refused("a colour")),

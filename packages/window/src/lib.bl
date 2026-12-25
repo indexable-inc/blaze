@@ -15,8 +15,13 @@ extern crate alloc;
 use alloc::{collections::VecDeque, vec::Vec};
 use core::fmt;
 
-use blaze_runtime::{cx::Cx, hosted::{self, Refused}, io::Io, narrow::Allowed};
 use blaze_output::term::KeyEvent;
+use blaze_runtime::{
+    cx::Cx,
+    hosted::{self, Refused},
+    io::Io,
+    narrow::Allowed,
+};
 
 /// A window's id.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

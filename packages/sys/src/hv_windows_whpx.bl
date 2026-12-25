@@ -16,13 +16,10 @@
 //!   borrowing `&mut self` for every host RAM view statically prevents aliasing live `WhpxVcpu<'_>`
 //!   execution.
 
-use crate::hv_pure::{
-    HvAarch64Regs, HvExit, HvMemoryAccess, HvStepControl,
-};
+use crate::hv_pure::{HvAarch64Regs, HvExit, HvMemoryAccess, HvStepControl};
 use crate::windows::whpx::{
-    self, AnonymousPrivateGuestRam, WHV_REGISTER_NAME, WHV_REGISTER_VALUE, WHV_UINT128,
-    WHV_RUN_VP_EXIT_CONTEXT, WhvError, WhvMapGpaRangeFlags, WhvPartition,
-    WhvVirtualProcessor,
+    self, AnonymousPrivateGuestRam, WHV_REGISTER_NAME, WHV_REGISTER_VALUE, WHV_RUN_VP_EXIT_CONTEXT, WHV_UINT128,
+    WhvError, WhvMapGpaRangeFlags, WhvPartition, WhvVirtualProcessor,
 };
 
 pub use crate::windows::whpx::AnonymousPrivateGuestRam as WhpxGuestRam;
@@ -183,11 +180,8 @@ impl WhpxVm {
         access: HvMemoryAccess,
     ) -> Result<(), WhpxError> {
         // SAFETY: forwards caller's identical lifetime and non-aliasing safety contract.
-        unsafe {
-            self.partition
-                .map_gpa_range(ram, host_offset, guest_gpa, size_in_bytes, hv_access_to_whpx(access))
-        }
-        .map_err(WhpxError::Whv)
+        unsafe { self.partition.map_gpa_range(ram, host_offset, guest_gpa, size_in_bytes, hv_access_to_whpx(access)) }
+            .map_err(WhpxError::Whv)
     }
 
     /// Unmaps `[guest_gpa .. guest_gpa + size_in_bytes)` from the partition's GPA space.
@@ -295,11 +289,7 @@ impl WhpxVcpu<'_> {
                 // GvaValid is bit 0 of that byte in WinHvPlatformDefs.h.
                 let [_, _, _, _, access, _, gva, gpa, syndrome, ..] = ctx.Payload;
                 let gva_valid = access & (1_u64 << 40) != 0;
-                HvExit::Exception {
-                    syndrome,
-                    virtual_address: if gva_valid { gva } else { 0 },
-                    physical_address: gpa,
-                }
+                HvExit::Exception { syndrome, virtual_address: if gva_valid { gva } else { 0 }, physical_address: gpa }
             }
             // x64 has a 40-byte VP context and Gpa is 24 bytes into the union.
             #[cfg(target_arch = "x86_64")]
@@ -318,19 +308,14 @@ impl WhpxVcpu<'_> {
         let mut vals = [WHV_REGISTER_VALUE::default(); 2];
         self.vp.get_registers(&names, &mut vals).map_err(WhpxError::Whv)?;
         let [esr, far] = vals;
-        Ok(HvExit::Exception {
-            syndrome: read_reg64(esr),
-            virtual_address: read_reg64(far),
-            physical_address,
-        })
+        Ok(HvExit::Exception { syndrome: read_reg64(esr), virtual_address: read_reg64(far), physical_address })
     }
 
     /// Reads the complete EL0/EL1 register snapshot in one batched `WHvGetVirtualProcessorRegisters` call.
     pub fn read_regs(&self) -> Result<HvAarch64Regs, WhpxError> {
         let mut vals = [WHV_REGISTER_VALUE::default(); 39];
         self.vp.get_registers(&READ_REG_NAMES, &mut vals).map_err(WhpxError::Whv)?;
-        let [x @ .., pc, pstate, sp_el0, tpidr_el0, elr_el1, spsr_el1, esr_el1, far_el1] =
-            vals.map(read_reg64);
+        let [x @ .., pc, pstate, sp_el0, tpidr_el0, elr_el1, spsr_el1, esr_el1, far_el1] = vals.map(read_reg64);
         Ok(HvAarch64Regs { x, pc, pstate, sp_el0, tpidr_el0, elr_el1, spsr_el1, esr_el1, far_el1 })
     }
 

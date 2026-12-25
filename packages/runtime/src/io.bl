@@ -55,14 +55,14 @@ use blaze_core::{
 };
 use blaze_rng::SplitMix64;
 
-use blaze_locale::Locale;
-use blaze_stop::Stopped;
-use blaze_disk_ledger::{Disk, DiskCounts};
 use crate::{
     Plant,
     cx::Cx,
     trace::{Record, RecordKind, Trace},
 };
+use blaze_disk_ledger::{Disk, DiskCounts};
+use blaze_locale::Locale;
+use blaze_stop::Stopped;
 
 /// What a world reads and does without its lock: the native clock, inline file calls, lent
 /// writes (std.md, "End state: efficiency", pieces 6, 7 and 11).
@@ -77,22 +77,22 @@ use port::Pending;
 pub use port::{Anchor, BUFFER, OutError, OutWhy, Size, Stream, Tty};
 mod start;
 pub use start::{ArgList, Born, Exit, HostFacts, Vars};
-/// [`Io::sip_key`]: a hash key from the world's random source.
-mod sip_key;
 /// [`LentDriver`]: the world's backend lent to a state machine over `blaze_core::Driver`
 /// (blaze-cas's plain store under the command), fenced to one directory.
 mod lend;
+/// [`Io::sip_key`]: a hash key from the world's random source.
+mod sip_key;
 pub use lend::LentDriver;
 /// Bytes read and written in order over runtime's streams (std's `io::{Read, Write, BufRead}`):
 /// [`ReadSome`], [`WriteAll`] and a [`BufReader`] over a buffer its caller lends.
 mod read_write;
 pub use read_write::{BufError, BufReader, BufReaderOpts, EmptyBuffer, ReadSome, Unread, Until, WriteAll};
-/// Zero-alloc typed linear standard I/O requests (`ReadStdinReq`, `WriteStdoutReq`,
-/// `WriteStderrReq`) and deterministic [`blaze_stdio_effects::SimStdioHandler`].
-pub mod req;
 /// Zero-LCD OS bulk slab I/O (`FixedSlabPool`, `BulkReader`, `SliceWriter`, `BulkWriter`,
 /// `BulkIo`, `SealedRoMap`) and deterministic sans-IO [`blaze_bulk_io::SimBulkIo`] for DSTs.
 pub mod bulk;
+/// Zero-alloc typed linear standard I/O requests (`ReadStdinReq`, `WriteStdoutReq`,
+/// `WriteStderrReq`) and deterministic [`blaze_stdio_effects::SimStdioHandler`].
+pub mod req;
 #[cfg(test)]
 mod tests;
 
@@ -130,22 +130,14 @@ pub struct Limits {
 impl Limits {
     /// One second for an abandoned value, 65,536 idle polls, 1,024 connections hung up by a
     /// close, 65,536 trace records: what blaze's own programs and the tests say.
-    pub const USUAL: Limits = Limits {
-        abandon_wait: Duration::from_secs(1),
-        poll_fuel: 1 << 16,
-        close_most: 1024,
-        trace_most: 1 << 16,
-    };
+    pub const USUAL: Limits =
+        Limits { abandon_wait: Duration::from_secs(1), poll_fuel: 1 << 16, close_most: 1024, trace_most: 1 << 16 };
 
     /// As [`Limits::USUAL`], with global trace recording off (`trace_most: 0`): `Cx::span` and
     /// `Cx::event` take no world lock on high-core workloads where worker telemetry is used
     /// instead.
-    pub const QUIET: Limits = Limits {
-        abandon_wait: Duration::from_secs(1),
-        poll_fuel: 1 << 16,
-        close_most: 1024,
-        trace_most: 0,
-    };
+    pub const QUIET: Limits =
+        Limits { abandon_wait: Duration::from_secs(1), poll_fuel: 1 << 16, close_most: 1024, trace_most: 0 };
 }
 
 /// What the simulation's generator of [`Io::offered_rng`] starts from, besides the seed: so it draws
@@ -207,7 +199,9 @@ impl Backend {
             Backend::Native(driver) => driver.boot(),
             Backend::Sim(sim) => Driver::boot(&**sim),
             // A guest's host table carries no boot: the guest says so, never a made-up one.
-            Backend::Guest(_) => Err(blaze_core::NoBoot { source: "a guest's host table", why: String::from("it carries no boot") }),
+            Backend::Guest(_) => {
+                Err(blaze_core::NoBoot { source: "a guest's host table", why: String::from("it carries no boot") })
+            }
         }
     }
 
@@ -229,7 +223,9 @@ impl Backend {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => crate::rt::write_out(stream, parts),
             // alloc: an error's message.
-            Backend::Sim(_) => Err(String::from("runtime: a simulated world's streams are its host's, and it has none")),
+            Backend::Sim(_) => {
+                Err(String::from("runtime: a simulated world's streams are its host's, and it has none"))
+            }
             // alloc: an error's message.
             Backend::Guest(guest) => guest.write(stream, parts).map_err(|error| error.to_string()),
         }
@@ -385,7 +381,14 @@ pub struct Io {
 impl Clone for Io {
     #[blaze::limit(panic, trusted = "Arc::clone only aborts on isize::MAX refcount overflow")]
     fn clone(&self) -> Io {
-        Io { reach: blaze_own::Share::share(&self.reach), offers: self.offers, limits: self.limits, plant: self.plant, control: self.control.clone(), peer_temp: self.peer_temp }
+        Io {
+            reach: blaze_own::Share::share(&self.reach),
+            offers: self.offers,
+            limits: self.limits,
+            plant: self.plant,
+            control: self.control.clone(),
+            peer_temp: self.peer_temp,
+        }
     }
 }
 
@@ -507,31 +510,90 @@ impl Offers {
 
     /// Capability names in wire order. The first name denotes the low bit.
     pub const NAMES: &'static [&'static str] = &[
-        "fs", "net", "env", "args", "clock", "rng", "mem", "host", "term", "keys", "roots", "locale", "user",
-        "procs", "code", "windows", "automation", "opener", "power", "audio", "audio_in", "camera", "screen",
-        "location", "bluetooth", "usb", "serial", "clipboard", "notify", "http", "streams", "out", "err",
+        "fs", "net", "env", "args", "clock", "rng", "mem", "host", "term", "keys", "roots", "locale", "user", "procs",
+        "code", "windows", "automation", "opener", "power", "audio", "audio_in", "camera", "screen", "location",
+        "bluetooth", "usb", "serial", "clipboard", "notify", "http", "streams", "out", "err",
     ];
 
     fn flags(self) -> [bool; Self::NAMES.len()] {
         [
-            self.fs, self.net, self.env, self.args, self.clock, self.rng, self.mem, self.host, self.term,
-            self.keys, self.roots, self.locale, self.user, self.procs, self.code, self.windows, self.automation,
-            self.opener, self.power, self.audio, self.audio_in, self.camera, self.screen, self.location,
-            self.bluetooth, self.usb, self.serial, self.clipboard, self.notify, self.http, self.streams, self.out,
-            self.err,
+            self.fs, self.net, self.env, self.args, self.clock, self.rng, self.mem, self.host, self.term, self.keys,
+            self.roots, self.locale, self.user, self.procs, self.code, self.windows, self.automation, self.opener,
+            self.power, self.audio, self.audio_in, self.camera, self.screen, self.location, self.bluetooth, self.usb,
+            self.serial, self.clipboard, self.notify, self.http, self.streams, self.out, self.err,
         ]
     }
 
     const fn from_flags(flags: [bool; Self::NAMES.len()]) -> Self {
         let [
-            fs, net, env, args, clock, rng, mem, host, term, keys, roots, locale, user, procs, code, windows,
-            automation, opener, power, audio, audio_in, camera, screen, location, bluetooth, usb, serial,
-            clipboard, notify, http, streams, out, err,
+            fs,
+            net,
+            env,
+            args,
+            clock,
+            rng,
+            mem,
+            host,
+            term,
+            keys,
+            roots,
+            locale,
+            user,
+            procs,
+            code,
+            windows,
+            automation,
+            opener,
+            power,
+            audio,
+            audio_in,
+            camera,
+            screen,
+            location,
+            bluetooth,
+            usb,
+            serial,
+            clipboard,
+            notify,
+            http,
+            streams,
+            out,
+            err,
         ] = flags;
         Self {
-            fs, net, env, args, clock, rng, mem, host, term, keys, roots, locale, user, procs, code, windows,
-            automation, opener, power, audio, audio_in, camera, screen, location, bluetooth, usb, serial,
-            clipboard, notify, http, streams, out, err,
+            fs,
+            net,
+            env,
+            args,
+            clock,
+            rng,
+            mem,
+            host,
+            term,
+            keys,
+            roots,
+            locale,
+            user,
+            procs,
+            code,
+            windows,
+            automation,
+            opener,
+            power,
+            audio,
+            audio_in,
+            camera,
+            screen,
+            location,
+            bluetooth,
+            usb,
+            serial,
+            clipboard,
+            notify,
+            http,
+            streams,
+            out,
+            err,
         }
     }
 
@@ -580,7 +642,9 @@ impl Io {
             // Spawner needs host. The procs offer is for inspecting unrelated processes.
             Effect::Spawn { .. } | Effect::Kill { .. } => (self.offers.host, "host"),
             // Standard input shares the standard output offer.
-            Effect::ReadStdin { .. } | Effect::WriteOut { stream: blaze_core::Stream::Stdout, .. } => (self.offers.out, "out"),
+            Effect::ReadStdin { .. } | Effect::WriteOut { stream: blaze_core::Stream::Stdout, .. } => {
+                (self.offers.out, "out")
+            }
             Effect::WriteOut { stream: blaze_core::Stream::Stderr, .. } => (self.offers.err, "err"),
             Effect::Listen { .. }
             | Effect::Unlisten { .. }
@@ -850,32 +914,35 @@ impl Io {
     /// [`Io::simulated`] over `workers`, made by a test's main with its slots registered
     /// ([`crate::workers::WorkersOpts`]): its tasks' `on_worker` holds `workers`' cells.
     pub fn simulated_on(world: SimWorld, workers: crate::workers::Workers) -> Io {
-        Io::over(Start {
-            // alloc: once per simulated world.
-            driver: Backend::Sim(Box::new({
-                let mut sim = Sim::new(world.seed, world.faults);
-                sim.set_above(world.above);
-                sim
-            })),
-            seed: Some(world.seed ^ RNG_SALT),
-            above: world.top,
-            env: Vars::given(world.env),
-            args: ArgList::given(world.args),
-            host: world.host,
-            offers: world.offers,
-            limits: world.limits,
-            // alloc: once per simulated world, its host.
-            hosted: Some(Box::new({
-                let mut host = SimHost::new();
-                host.ttys = world.ttys;
-                host
-            })),
-            // alloc: once per simulated world, its disk's ledger.
-            disk: Some(Box::new(Disk::new())),
-            plant: Plant::None,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            native_root_dir: None,
-        }, workers)
+        Io::over(
+            Start {
+                // alloc: once per simulated world.
+                driver: Backend::Sim(Box::new({
+                    let mut sim = Sim::new(world.seed, world.faults);
+                    sim.set_above(world.above);
+                    sim
+                })),
+                seed: Some(world.seed ^ RNG_SALT),
+                above: world.top,
+                env: Vars::given(world.env),
+                args: ArgList::given(world.args),
+                host: world.host,
+                offers: world.offers,
+                limits: world.limits,
+                // alloc: once per simulated world, its host.
+                hosted: Some(Box::new({
+                    let mut host = SimHost::new();
+                    host.ttys = world.ttys;
+                    host
+                })),
+                // alloc: once per simulated world, its disk's ledger.
+                disk: Some(Box::new(Disk::new())),
+                plant: Plant::None,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                native_root_dir: None,
+            },
+            workers,
+        )
     }
 
     /// The world of the hosted run the calling thread is in ([`crate::guest::Run`]), offering
@@ -897,7 +964,9 @@ impl Io {
     pub fn guest_grant(&self, kind: &str, name: &str) -> Result<(), crate::guest::WireError> {
         match &self.reach {
             Reach::Hosted => crate::guest::grant_of(&crate::guest::Run::current().table, kind, name),
-            Reach::Shared { .. } => Err(crate::guest::WireError { entry: "grant", refusal: blaze_wire::Refusal::Unknown }),
+            Reach::Shared { .. } => {
+                Err(crate::guest::WireError { entry: "grant", refusal: blaze_wire::Refusal::Unknown })
+            }
         }
     }
 
@@ -937,7 +1006,13 @@ impl Io {
         );
         Io {
             // alloc: once per world.
-            reach: Reach::Shared { world: Arc::new(Lock::new("runtime.io.world", World::new(start))), env, args, beside, workers },
+            reach: Reach::Shared {
+                world: Arc::new(Lock::new("runtime.io.world", World::new(start))),
+                env,
+                args,
+                beside,
+                workers,
+            },
             offers,
             limits,
             plant,
@@ -987,7 +1062,12 @@ fn is_terminal(
 
 /// `parts` on `stream` as one write, with nothing before it: the simulated host keeps and
 /// counts it ([`SimHost::writes`]), a real world's backend makes it.
-fn emit(driver: &mut Backend, hosted: &mut Option<Box<SimHost>>, stream: Stream, parts: &[&[u8]]) -> Result<(), String> {
+fn emit(
+    driver: &mut Backend,
+    hosted: &mut Option<Box<SimHost>>,
+    stream: Stream,
+    parts: &[&[u8]],
+) -> Result<(), String> {
     match hosted.as_deref_mut() {
         Some(host) => {
             host.writes[stream_at(stream)] += 1;
@@ -1230,8 +1310,9 @@ impl Io {
         }
         let mut world = self.world().lock();
         let World { driver, hosted, pending, trace, .. } = &mut *world;
-        pending[stream_at(stream)]
-            .flush(&mut |held: &[&[u8]]| written(&mut *driver, &mut *hosted, &mut *trace, stream, "runtime.io.write_out", held))?;
+        pending[stream_at(stream)].flush(&mut |held: &[&[u8]]| {
+            written(&mut *driver, &mut *hosted, &mut *trace, stream, "runtime.io.write_out", held)
+        })?;
         emit(driver, hosted, stream, parts)
     }
 
@@ -1254,8 +1335,9 @@ impl Io {
         let mut world = self.world().lock();
         let World { driver, hosted, ttys, pending, trace, .. } = &mut *world;
         let terminal = end && is_terminal(&mut *driver, &*hosted, &mut *ttys, stream);
-        let mut write =
-            |parts: &[&[u8]]| -> Result<(), String> { written(&mut *driver, &mut *hosted, &mut *trace, stream, parent, parts) };
+        let mut write = |parts: &[&[u8]]| -> Result<(), String> {
+            written(&mut *driver, &mut *hosted, &mut *trace, stream, parent, parts)
+        };
         pending[at].put(bytes, &mut write)?;
         if terminal {
             pending[at].flush(&mut write)?;
@@ -1275,7 +1357,8 @@ impl Io {
         }
         let mut world = self.world().lock();
         let World { driver, hosted, pending, trace, .. } = &mut *world;
-        pending[stream_at(stream)].flush(&mut |parts: &[&[u8]]| written(&mut *driver, &mut *hosted, &mut *trace, stream, parent, parts))
+        pending[stream_at(stream)]
+            .flush(&mut |parts: &[&[u8]]| written(&mut *driver, &mut *hosted, &mut *trace, stream, parent, parts))
     }
 
     /// Both streams' buffers written, standard output first; both are tried, and the first
@@ -1344,7 +1427,11 @@ impl Io {
             // A simulated host takes every write, so this flush cannot fail: the closure says
             // so in its type.
             let kept: Result<(), core::convert::Infallible> = held.flush(&mut |parts: &[&[u8]]| {
-                trace.push(Record { at: driver.now(), span: "runtime.out.write", kind: RecordKind::Opened { parent: "runtime.io.script" } });
+                trace.push(Record {
+                    at: driver.now(),
+                    span: "runtime.out.write",
+                    kind: RecordKind::Opened { parent: "runtime.io.script" },
+                });
                 host.writes[stream_at(stream)] += 1;
                 let kept = match stream {
                     Stream::Out => &mut host.out,
@@ -1507,7 +1594,10 @@ impl Io {
     pub fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
         match &self.reach {
             Reach::Shared { world, .. } => world.lock().driver.boot(),
-            Reach::Hosted => Err(blaze_core::NoBoot { source: "a hosted guest", why: String::from("its host table carries no boot") }),
+            Reach::Hosted => Err(blaze_core::NoBoot {
+                source: "a hosted guest",
+                why: String::from("its host table carries no boot"),
+            }),
         }
     }
 
@@ -1529,18 +1619,21 @@ impl Io {
         if !matches!(world.lock().driver, Backend::Native(_)) {
             return None;
         }
-        Some(Io::native_in(os, NativeWorld {
-            root,
-            above: 0,
-            threads: 1,
-            // alloc: none, an empty environment and command line.
-            env: Vars::given(Vec::new()),
-            args: ArgList::given(Vec::new()), // alloc: as above.
-            // alloc: once per second tree, the host's name (empty, as the start's).
-            host_name: Arc::from(""),
-            seed: None,
-            limits: self.limits,
-        }))
+        Some(Io::native_in(
+            os,
+            NativeWorld {
+                root,
+                above: 0,
+                threads: 1,
+                // alloc: none, an empty environment and command line.
+                env: Vars::given(Vec::new()),
+                args: ArgList::given(Vec::new()), // alloc: as above.
+                // alloc: once per second tree, the host's name (empty, as the start's).
+                host_name: Arc::from(""),
+                seed: None,
+                limits: self.limits,
+            },
+        ))
     }
 
     /// No native driver on this target: no second tree.
@@ -1712,11 +1805,7 @@ impl Io {
         // clone: the stamped effect's file name, a refcount.
         let file = name.clone();
         drop(fast::stamp(&mut world, |tag| {
-            if synced {
-                Effect::Write { file, bytes, tag }
-            } else {
-                Effect::WriteUnsynced { file, bytes, tag }
-            }
+            if synced { Effect::Write { file, bytes, tag } } else { Effect::WriteUnsynced { file, bytes, tag } }
         }));
     }
 
@@ -1781,11 +1870,7 @@ impl Io {
         let Reach::Shared { world, .. } = &self.reach else {
             return None;
         };
-        world
-            .lock()
-            .native_root_dir
-            .as_ref()
-            .map(blaze_own::Share::share)
+        world.lock().native_root_dir.as_ref().map(blaze_own::Share::share)
     }
 
     /// Whether this `Io` is backed by a real native OS driver (never silently falls back to
@@ -1994,11 +2079,7 @@ impl Io {
         yield_thread();
     }
 
-    fn poll_matching<T>(
-        &self,
-        until: Deadline,
-        mut find: impl FnMut(&mut World) -> Option<T>,
-    ) -> PollStep<T> {
+    fn poll_matching<T>(&self, until: Deadline, mut find: impl FnMut(&mut World) -> Option<T>) -> PollStep<T> {
         let mut got_yields = 0u32;
         loop {
             // Drop after the lock. Returning handles to the driver acquires it again.
@@ -2009,9 +2090,8 @@ impl Io {
             }
             if let Some(pw) = self.poll_wake() {
                 let yield_for_urgent = pw.urgent_waiters.load(Ordering::Acquire) > 0;
-                let yield_for_got = !world.got.is_empty()
-                    && pw.poll_waiters.load(Ordering::Acquire) > 0
-                    && got_yields < 4;
+                let yield_for_got =
+                    !world.got.is_empty() && pw.poll_waiters.load(Ordering::Acquire) > 0 && got_yields < 4;
                 if yield_for_urgent || yield_for_got {
                     if !yield_for_urgent {
                         got_yields += 1;
@@ -2214,9 +2294,7 @@ fn yield_thread() {
 
 #[inline]
 fn deadline_ns(until: Deadline) -> u64 {
-    until
-        .finite()
-        .map_or(u64::MAX, |d| blaze_int::Int::saturate::<u64>(d.get().as_nanos()))
+    until.finite().map_or(u64::MAX, |d| blaze_int::Int::saturate::<u64>(d.get().as_nanos()))
 }
 
 /// Driver handles have no Drop of their own. A stopped waiter never constructs
@@ -2427,7 +2505,58 @@ fn change(changed: &mut BTreeMap<FileName, u64>, effect: &Effect, stamp: u64) {
         // Everything else leaves every file's bytes and names as they were: a barrier orders
         // what was written and a prewarm/read-advise asks the page cache to read ahead, as a sync
         // and a write-back change no byte.
-        Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::ReadLink { .. } | Effect::ReadAdvise { .. } | Effect::Sync { .. } | Effect::SyncExisting { .. } | Effect::Barrier { .. } | Effect::Prewarm { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::List { .. } | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. } | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. } => {}
+        Effect::ReadAll { .. }
+        | Effect::Read { .. }
+        | Effect::ReadInto { .. }
+        | Effect::ReadMany { .. }
+        | Effect::ReadLink { .. }
+        | Effect::ReadAdvise { .. }
+        | Effect::Sync { .. }
+        | Effect::SyncExisting { .. }
+        | Effect::Barrier { .. }
+        | Effect::Prewarm { .. }
+        | Effect::WriteBack { .. }
+        | Effect::SyncDir { .. }
+        | Effect::List { .. }
+        | Effect::Mode { .. }
+        | Effect::Seal { .. }
+        | Effect::Private { .. }
+        | Effect::Times { .. }
+        | Effect::Stat { .. }
+        | Effect::Lstat { .. }
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. }
+        | Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Stamp { .. }
+        | Effect::Entries { .. }
+        | Effect::Flush { .. }
+        | Effect::Timer { .. }
+        | Effect::Map { .. }
+        | Effect::Spawn { .. }
+        | Effect::Kill { .. }
+        | Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. }
+        | Effect::Pressure { .. }
+        | Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. }
+        | Effect::MakeDir { .. }
+        | Effect::RemoveDir { .. }
+        | Effect::Ancestors { .. }
+        | Effect::Above { .. } => {}
     }
 }
 
@@ -2462,9 +2591,10 @@ mod forget_tests {
             assert!(got.is_empty() && abandoned.is_empty());
         }
         io.discard_settled(tag, Done::Connected { conn: Conn(2) });
-        assert!(matches!(io.asked().as_slice(), [
-            Effect::Hangup { conn: Conn(1), .. }, Effect::Hangup { conn: Conn(2), .. }
-        ]));
+        assert!(matches!(
+            io.asked().as_slice(),
+            [Effect::Hangup { conn: Conn(1), .. }, Effect::Hangup { conn: Conn(2), .. }]
+        ));
     }
 
     #[test]

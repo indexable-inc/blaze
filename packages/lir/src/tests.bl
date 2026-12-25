@@ -7,19 +7,19 @@
 //! the same function into either sink.
 
 use blaze_format_core::{Aligned, SpanRef};
-use blaze_own::testing::TestHeap;
 use blaze_ids::ContentId;
+use blaze_own::testing::TestHeap;
 use blaze_sim::{Config, Tape};
 
 use crate::{
     builder::{
-        AsmOperand, AsmPiece, BuildError, Builder, DataReloc, DefaultSink, Facts, Full, MemAttrs,
-        Param, RegKind, RequestsOnly, Sink, Variadic,
+        AsmOperand, AsmPiece, BuildError, Builder, DataReloc, DefaultSink, Facts, Full, MemAttrs, Param, RegKind,
+        RequestsOnly, Sink, Variadic,
     },
     flags::{AtomicRmw, FlagClass, Flags, FloatCond, IntCond, Ordering},
     func::{
-        AsmId, AsmOperandKind, Block, BlockKind, Conv, Ext, FnAttrs, Func, IntrinsicId, MemAttrsRec,
-        ParamFactsRec, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind, Value,
+        AsmId, AsmOperandKind, Block, BlockKind, Conv, Ext, FnAttrs, Func, IntrinsicId, MemAttrsRec, ParamFactsRec,
+        ParamKind, RefId, RefKind, SigId, SlotId, SlotKind, Value,
     },
     op::Op,
     parse_in, persist, print,
@@ -78,21 +78,8 @@ const V2F64: Ty = must(Ty::vector(Scalar::F64, 2));
 const V16I8: Ty = must(Ty::vector(Scalar::I8, 16));
 
 /// The types a plan's numbers pick from.
-const TYS: [Ty; 13] = [
-    Ty::I1,
-    Ty::I8,
-    Ty::I16,
-    Ty::I32,
-    Ty::I64,
-    Ty::I128,
-    Ty::F16,
-    Ty::F32,
-    Ty::F64,
-    Ty::F128,
-    Ty::PTR,
-    V4I32,
-    V2F64,
-];
+const TYS: [Ty; 13] =
+    [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::F16, Ty::F32, Ty::F64, Ty::F128, Ty::PTR, V4I32, V2F64];
 
 const INTS: [Ty; 7] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, V4I32, V16I8];
 const SCALAR_INTS: [Ty; 5] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128];
@@ -175,8 +162,7 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
         b.set_attrs(FnAttrs(FnAttrs::NOUNWIND).with_inline(crate::func::Inline::Hint));
         b.set_features("+avx2,+fma");
         let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
-        let pair_sig =
-            b.sig(Conv::SysV64, Variadic::No, &[], &[Param::of(Ty::I64), Param::of(Ty::F64)]);
+        let pair_sig = b.sig(Conv::SysV64, Variadic::No, &[], &[Param::of(Ty::I64), Param::of(Ty::F64)]);
         let callee = b.reference(RefKind::Func, 7);
         let pair = b.reference(RefKind::Func, 9);
         let data = b.data(b"hello", 0, &[]);
@@ -253,24 +239,22 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 }
                 self.b.vconst(ty, &words)
             }
-            crate::ty::Form::Scalar | crate::ty::Form::Scalable | crate::ty::Form::Compound => {
-                match ty.elem() {
-                    Scalar::Ptr => self.b.null(),
-                    Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => {
-                        self.b.fconst(ty, u128::from(seed) * 0x9e37_79b9_7f4a_7c15)
-                    }
-                    Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => {
-                        let value = match seed % 4 {
-                            0 => u128::from(seed),
-                            1 => (u128::from(seed) << 40) | 0xffff,
-                            2 => u128::MAX - u128::from(seed),
-                            _ => u128::from(seed) << 100,
-                        };
-                        self.b.iconst(ty, value)
-                    }
-                    Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => self.b.uninit(ty),
+            crate::ty::Form::Scalar | crate::ty::Form::Scalable | crate::ty::Form::Compound => match ty.elem() {
+                Scalar::Ptr => self.b.null(),
+                Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => {
+                    self.b.fconst(ty, u128::from(seed) * 0x9e37_79b9_7f4a_7c15)
                 }
-            }
+                Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => {
+                    let value = match seed % 4 {
+                        0 => u128::from(seed),
+                        1 => (u128::from(seed) << 40) | 0xffff,
+                        2 => u128::MAX - u128::from(seed),
+                        _ => u128::from(seed) << 100,
+                    };
+                    self.b.iconst(ty, value)
+                }
+                Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => self.b.uninit(ty),
+            },
         };
         self.keep(made)
     }
@@ -292,8 +276,22 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 let ty = pick(&INTS, a);
                 let op = pick(
                     &[
-                        Op::Add, Op::Sub, Op::Mul, Op::And, Op::Or, Op::Xor, Op::Shl, Op::Lshr, Op::Ashr,
-                        Op::Rotl, Op::Rotr, Op::Umin, Op::Smax, Op::UaddSat, Op::SsubSat, Op::Umulhi,
+                        Op::Add,
+                        Op::Sub,
+                        Op::Mul,
+                        Op::And,
+                        Op::Or,
+                        Op::Xor,
+                        Op::Shl,
+                        Op::Lshr,
+                        Op::Ashr,
+                        Op::Rotl,
+                        Op::Rotr,
+                        Op::Umin,
+                        Op::Smax,
+                        Op::UaddSat,
+                        Op::SsubSat,
+                        Op::Umulhi,
                     ],
                     x,
                 );
@@ -351,8 +349,12 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 let ty = pick(&SCALAR_INTS, a);
                 let op = pick(
                     &[
-                        Op::UaddOverflow, Op::SaddOverflow, Op::UsubOverflow, Op::SsubOverflow,
-                        Op::UmulOverflow, Op::SmulOverflow,
+                        Op::UaddOverflow,
+                        Op::SaddOverflow,
+                        Op::UsubOverflow,
+                        Op::SsubOverflow,
+                        Op::UmulOverflow,
+                        Op::SmulOverflow,
                     ],
                     x,
                 );
@@ -522,8 +524,11 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
 
     fn ret(&mut self, seed: u32) {
         let rets = self.rets.clone();
-        let values: Vec<Value> =
-            rets.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(must_ok(u32::try_from(i))))).collect();
+        let values: Vec<Value> = rets
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| self.value(ty, seed.wrapping_add(must_ok(u32::try_from(i)))))
+            .collect();
         self.b.ret(&values);
     }
 
@@ -838,7 +843,9 @@ fn each_broken_rule_is_refused() {
     let base = example();
     must_ok_msg(verify(base.view()), "the control verifies");
     // The last instruction of an operation.
-    let at = |func: &Func<TestHeap>, op: Op| must_some_msg(func.ops.iter().rposition(|&it| it == op.to_byte()), "the operation");
+    let at = |func: &Func<TestHeap>, op: Op| {
+        must_some_msg(func.ops.iter().rposition(|&it| it == op.to_byte()), "the operation")
+    };
 
     let mut func = base.clone();
     let br = at(&func, Op::Br);

@@ -18,6 +18,7 @@
 //! `to_vec_pretty`); a value's own maps (what flecs wrote) with their keys sorted, as serde_json's map held them.
 //! Each edit of the journal is read on its own ([`blaze_data::decode_list_isolated`]): one this app cannot read (a newer
 //! app's `op`) is said by its place and kept as it is on every write, never dropped and never taking the rest with it.
+use core::time::Duration;
 use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -25,7 +26,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use core::time::Duration;
 
 use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell};
 use harness_proto::frame::{MAX_FRAME, T_CBOR};
@@ -150,7 +150,12 @@ impl FromValue<H> for Call {
                 },
                 1 => Self::Query { expr: f.take("expr")? },
                 2 => Self::Get { path: f.take("path")? },
-                3 => Self::Set { path: f.take("path")?, component: f.take("component")?, value: f.take("value")?, save: save(f)? },
+                3 => Self::Set {
+                    path: f.take("path")?,
+                    component: f.take("component")?,
+                    value: f.take("value")?,
+                    save: save(f)?,
+                },
                 4 => Self::Token { name: f.take("name")?, value: f.take_opt("value")?, save: save(f)? },
                 5 => Self::Script { code: f.take("code")?, save: save(f)? },
                 6 => Self::Schema { component: f.take_opt("component")? },
@@ -326,7 +331,11 @@ fn connection(mut s: UnixStream, tx: &SyncSender<Pending>, wake: &crate::app::Wa
         return;
     }
     while let Ok(Some((t, body))) = frame_io::read(&mut s, a) {
-        let r = if t == T_CBOR { ask(&body, tx, wake, a) } else { Err(format!("a frame of type {t} where a request belongs")) };
+        let r = if t == T_CBOR {
+            ask(&body, tx, wake, a)
+        } else {
+            Err(format!("a frame of type {t} where a request belongs"))
+        };
         if answer(&mut s, &r, a).is_err() {
             return;
         }
@@ -348,7 +357,9 @@ fn ask(body: &[u8], tx: &SyncSender<Pending>, wake: &crate::app::Wake, a: H) -> 
     tx.try_send(Pending { call, answer }).map_err(|e| format!("the app cannot accept a world call: {e}"))?;
     wake();
     got.recv_timeout(ANSWER_WAIT).map_err(|e| match e {
-        RecvTimeoutError::Timeout => format!("the app did not answer within {}s (its main thread is busy)", ANSWER_WAIT.as_secs()),
+        RecvTimeoutError::Timeout => {
+            format!("the app did not answer within {}s (its main thread is busy)", ANSWER_WAIT.as_secs())
+        }
         RecvTimeoutError::Disconnected => format!("the app did not answer the world call: {e}"),
     })?
 }
@@ -387,15 +398,12 @@ const LIMITS: blaze_json::Limits = blaze_json::Limits {
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
     use blaze_sys::posix::io::OpenFlags;
     let flags = OpenFlags::NONBLOCK.with(OpenFlags::NO_FOLLOW).bits();
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(i32::from_ne_bytes(flags.to_ne_bytes()))
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+    let file =
+        match std::fs::OpenOptions::new().read(true).custom_flags(i32::from_ne_bytes(flags.to_ne_bytes())).open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
     let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
@@ -406,9 +414,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, S
     }
     let initial = usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024);
     let mut bytes = Vec::with_capacity(initial);
-    file.take(max_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.take(max_u64.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() > max_bytes {
         return Err(format!("{}: exceeds the {max_bytes}-byte limit", path.display()));
     }
@@ -454,7 +460,8 @@ pub fn journal_value(edits: &[Kept], a: H) -> Result<Value, blaze_own::AllocFail
 
 fn write_journal_at_bounded(path: &Path, edits: &[Kept], max_bytes: usize, a: H) -> Result<(), String> {
     // The calls' keys as serde wrote a struct (declaration order), their values' as built here (sorted).
-    let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
+    let options =
+        blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
     let value = journal_value(edits, a).map_err(|e| format!("building the journal: {e}"))?;
     let text = blaze_json::to_string_in(&value, options, a).map_err(|e| format!("the journal: {e}"))?;
     let bytes = text.as_bytes();
@@ -480,8 +487,13 @@ fn same_target(a: &Call, b: &Call) -> bool {
             matches!(b, Call::Set { path: q, component: d, .. } if path == q && component == d)
         }
         Call::Token { name, .. } => matches!(b, Call::Token { name: other, .. } if name == other),
-        Call::Emotion { .. } | Call::Query { .. } | Call::Get { .. } | Call::Script { .. }
-        | Call::Schema { .. } | Call::Saved | Call::Forget { .. } => false,
+        Call::Emotion { .. }
+        | Call::Query { .. }
+        | Call::Get { .. }
+        | Call::Script { .. }
+        | Call::Schema { .. }
+        | Call::Saved
+        | Call::Forget { .. } => false,
     }
 }
 
@@ -602,8 +614,14 @@ mod tests {
 
     #[test]
     fn a_later_edit_of_the_same_thing_replaces_the_earlier() -> Result<(), String> {
-        let set = |c: &str, v: i64| Call::Set { path: "hn.Theme.card".into(), component: c.into(), value: blaze_data::value!(in h(); v), save: true };
-        let token = |v: i64| Call::Token { name: "tone_accent".into(), value: Some(blaze_data::value!(in h(); v)), save: true };
+        let set = |c: &str, v: i64| Call::Set {
+            path: "hn.Theme.card".into(),
+            component: c.into(),
+            value: blaze_data::value!(in h(); v),
+            save: true,
+        };
+        let token =
+            |v: i64| Call::Token { name: "tone_accent".into(), value: Some(blaze_data::value!(in h(); v)), save: true };
         let script = Call::Script { code: "a {}".into(), save: true };
         let unread = Kept::Unread { why: "newer".into(), raw: json(r#"{"op": "later"}"#)? };
         let mut j = vec![unread.clone()];
@@ -611,7 +629,10 @@ mod tests {
             j = kept(j, e);
         }
         let edit = Kept::Edit;
-        assert_eq!(j, [unread, edit(script.clone()), edit(set("Shape", 1)), edit(set("Fill", 2)), edit(token(2)), edit(script)]);
+        assert_eq!(
+            j,
+            [unread, edit(script.clone()), edit(set("Shape", 1)), edit(set("Fill", 2)), edit(token(2)), edit(script)]
+        );
         Ok(())
     }
 
@@ -626,13 +647,30 @@ mod tests {
     #[test]
     fn a_call_reads_as_the_kernel_writes_it() -> Result<(), String> {
         let c = call(r#"{"op": "set", "path": "a.b", "component": "Fill", "value": {"x": 1}}"#)?;
-        assert_eq!(c, Call::Set { path: "a.b".into(), component: "Fill".into(), value: json(r#"{"x": 1}"#)?, save: false });
+        assert_eq!(
+            c,
+            Call::Set { path: "a.b".into(), component: "Fill".into(), value: json(r#"{"x": 1}"#)?, save: false }
+        );
         let mood = call(r#"{"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "blocked"}"#)?;
-        assert_eq!(mood, Call::Emotion { device: "/tmp/harnessd.sock".into(), session: 41, emotion: crate::app::emotion::Emotion::Blocked, reason: String::new() });
-        assert!(call(r#"{"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "invented"}"#).is_err());
+        assert_eq!(
+            mood,
+            Call::Emotion {
+                device: "/tmp/harnessd.sock".into(),
+                session: 41,
+                emotion: crate::app::emotion::Emotion::Blocked,
+                reason: String::new()
+            }
+        );
+        assert!(
+            call(r#"{"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "invented"}"#).is_err()
+        );
         assert!(call(r#"{"op": "nope"}"#).is_err());
         assert!(call(r#"{"op": "get"}"#).is_err(), "a field without a default must be there");
-        assert_eq!(call(r#"{"op": "get", "path": "x", "newer": 1}"#)?, Call::Get { path: "x".into() }, "an unknown key is skipped");
+        assert_eq!(
+            call(r#"{"op": "get", "path": "x", "newer": 1}"#)?,
+            Call::Get { path: "x".into() },
+            "an unknown key is skipped"
+        );
         Ok(())
     }
 
@@ -641,15 +679,22 @@ mod tests {
     #[test]
     fn the_journal_is_written_as_serde_wrote_it() -> Result<(), String> {
         let edits = [
-            Kept::Edit(Call::Set { path: "p".into(), component: "Fill".into(), value: json(r#"{"z": 1, "a": 2}"#)?, save: true }),
+            Kept::Edit(Call::Set {
+                path: "p".into(),
+                component: "Fill".into(),
+                value: json(r#"{"z": 1, "a": 2}"#)?,
+                save: true,
+            }),
             Kept::Edit(Call::Token { name: "t".into(), value: None, save: true }),
         ];
-        let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
+        let options =
+            blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
         let value = blaze_assert::test_asserts::expect_ok(journal_value(&edits, h()));
         let text = blaze_json::to_string_in(&value, options, h()).map_err(|e| format!("{e:?}"))?;
         let serde = "[\n  {\n    \"op\": \"set\",\n    \"path\": \"p\",\n    \"component\": \"Fill\",\n    \"value\": {\n      \"a\": 2,\n      \"z\": 1\n    },\n    \"save\": true\n  },\n  {\n    \"op\": \"token\",\n    \"name\": \"t\",\n    \"value\": null,\n    \"save\": true\n  }\n]";
         assert_eq!(text.as_str(), serde);
-        let back = blaze_data::decode_list_isolated(&Cursor::root(&json(serde)?, h()), |c| c.get::<Call>()).map_err(|e| format!("{e:?}"))?;
+        let back = blaze_data::decode_list_isolated(&Cursor::root(&json(serde)?, h()), |c| c.get::<Call>())
+            .map_err(|e| format!("{e:?}"))?;
         assert!(back.is_all_ok());
         Ok(())
     }

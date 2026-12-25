@@ -1,18 +1,12 @@
 //! One project answer. The caller owns both the input and the backing storage.
 use super::{Error, Query, Render, Source, Write, io};
+use crate::edit::{Change, Edit, Summary};
+use crate::files::RealDisk;
 use crate::query::Checks;
 use core::cell::Cell;
 use core::str;
-use crate::edit::{Change, Edit, Summary};
-use crate::files::RealDisk;
 
-pub type Replacement<'a>(
-    pub file: &'a str,
-    pub start: usize,
-    pub end: usize,
-    pub text: &'a str,
-    original: &'a str,
-)
+pub type Replacement<'a>(pub file: &'a str, pub start: usize, pub end: usize, pub text: &'a str, original: &'a str)
 
 pub type Fix<'a>(
     pub label: &'a str,
@@ -36,10 +30,7 @@ pub type Row<'a>(
 
 pub type Answer<'a>(&'a [u8], Vec<&'a str>)
 
-pub type Package<'a>(
-    pub name: &'a str,
-    pub path: &'a str,
-)
+pub type Package<'a>(pub name: &'a str, pub path: &'a str)
 
 pub type Packages<'a>(&'a [u8])
 
@@ -106,10 +97,7 @@ fn decode<'a>(bytes: &mut &'a [u8], sources: &[&'a str]) -> Result<Row<'a>, Erro
 }
 
 /// A single-use grant. A different operation or target cannot consume the answer.
-pub type Project<'a, R>(
-    input: R,
-    storage: &'a mut [u8],
-)
+pub type Project<'a, R>(input: R, storage: &'a mut [u8])
 
 type Rows<'a> = Result<Query<Answer<'a>>, Error>;
 
@@ -167,7 +155,9 @@ impl<'a, R: io::Read> Project<'a, R> {
 }
 
 impl<'a> Source for Packages<'a> {
-    fn previewable(self) -> bool { true }
+    fn previewable(self) -> bool {
+        true
+    }
     type Row = Package<'a>;
     type Entry = ();
     type Size = ();
@@ -199,7 +189,9 @@ impl Render for Package<'_> {
 }
 
 impl<'a> Source for Answer<'a> {
-    fn previewable(self) -> bool { true }
+    fn previewable(self) -> bool {
+        true
+    }
     type Row = Row<'a>;
 
     type Entry = ();
@@ -228,17 +220,14 @@ impl<'a> Source for Answer<'a> {
 }
 
 /// A callable path and the two kinds of inputs to its signature.
-pub type Command<'a>(
-    pub name: &'a str,
-    pub help: &'a str,
-    pub parameters: &'a str,
-    pub capabilities: &'a str,
-)
+pub type Command<'a>(pub name: &'a str, pub help: &'a str, pub parameters: &'a str, pub capabilities: &'a str)
 
 pub type Commands<'a>(Answer<'a>)
 
 impl<'a> Source for Commands<'a> {
-    fn previewable(self) -> bool { true }
+    fn previewable(self) -> bool {
+        true
+    }
     type Row = Command<'a>;
     type Entry = ();
     type Size = ();
@@ -257,12 +246,8 @@ impl<'a> Source for Commands<'a> {
         let mut bytes = self.0.0;
         while !bytes.is_empty() {
             let row = decode(&mut bytes, &self.0.1)?;
-            let command = Command {
-                name: row.crate_name,
-                help: row.message,
-                parameters: row.file,
-                capabilities: row.code,
-            };
+            let command =
+                Command { name: row.crate_name, help: row.message, parameters: row.file, capabilities: row.code };
             if tests.row(&command) && !emit(move command) {
                 break;
             }
@@ -280,11 +265,7 @@ impl Render for Command<'_> {
 
 impl Render for Row<'_> {
     fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
-        write!(
-            out,
-            "{} {}:{} {} {}",
-            self.crate_name, self.file, self.line, self.code, self.message
-        )?;
+        write!(out, "{} {}:{} {} {}", self.crate_name, self.file, self.line, self.code, self.message)?;
         let mut skipped = 0;
         let mut accept = None;
         for fix in move self.fixes {
@@ -317,17 +298,9 @@ impl Render for Row<'_> {
     }
 }
 
-pub type Plan<'a>(
-    edit: Edit<RealDisk>,
-    left: Vec<Row<'a>>,
-    overlaps: usize,
-    next: Option<&'a str>,
-)
+pub type Plan<'a>(edit: Edit<RealDisk>, left: Vec<Row<'a>>, overlaps: usize, next: Option<&'a str>)
 
-pub type Written(
-    pub summary: Summary,
-    pub overlaps: usize,
-)
+pub type Written(pub summary: Summary, pub overlaps: usize)
 
 pub type Preview<'a>(
     pub edit: &'a Edit<RealDisk>,
@@ -393,10 +366,7 @@ fn overlaps(a: &Replacement<'_>, b: &Replacement<'_>) -> bool {
     a.file == b.file && (a.start == b.start || (a.start < b.end && b.start < a.end))
 }
 
-fn plan<'a>(
-    move rows: Vec<Row<'a>>,
-    move choice: Option<(&str, u32, &str)>,
-) -> Result<Plan<'a>, Error> {
+fn plan<'a>(move rows: Vec<Row<'a>>, move choice: Option<(&str, u32, &str)>) -> Result<Plan<'a>, Error> {
     let mut left = Vec::new();
     let mut edits = Vec::new();
     let mut skipped = 0;
@@ -404,8 +374,9 @@ fn plan<'a>(
     for mut row in move rows {
         let index = row.fixes.iter().position(|f| {
             if let Some((file, line, label)) = move choice {
-                row.line == line && f.label == label && (row.file == file
-                    || row.file.strip_suffix(file).is_some_and(|prefix| prefix.ends_with('/')))
+                row.line == line
+                    && f.label == label
+                    && (row.file == file || row.file.strip_suffix(file).is_some_and(|prefix| prefix.ends_with('/')))
             } else {
                 f.kind == "sure" && f.outcome == "checks"
             }
@@ -492,9 +463,7 @@ mod tests {
                 outcome: "checks",
                 removed: "E0308",
                 first: "",
-                edits: vec![Replacement {
-                    file: "src/job.rs", start, end: start + 1, text, original: "a b c",
-                }],
+                edits: vec![Replacement { file: "src/job.rs", start, end: start + 1, text, original: "a b c" }],
             }],
         }
     }
@@ -531,8 +500,7 @@ mod tests {
     fn command_fields_survive_filtering() {
         let input = b"\x33\0\0\0\x08\0\0\0commands\0\0\0\0\0\0\0\0\x01\0\0\0f\x01\0\0\0x\0\0\0\0\x03\0\0\0Dir\x02\0\0\0go\0\0\0\0";
         let mut buf = [0; 51];
-        let rows = Project::new(&input[..], &mut buf)
-            .commands().unwrap().r#where(|row| row.name == "f").run().unwrap();
+        let rows = Project::new(&input[..], &mut buf).commands().unwrap().r#where(|row| row.name == "f").run().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].help, "go");
         assert_eq!(rows[0].parameters, "x");
@@ -543,12 +511,8 @@ mod tests {
     fn filters_a_project_answer_and_rejects_truncation() {
         let input = b"\x33\0\0\0\x05\0\0\0check\0\0\0\0\0\0\0\0\x01\0\0\0a\x01\0\0\0b\x07\0\0\0\x05\0\0\0E0507\x03\0\0\0bad\0\0\0\0";
         let mut buf = [0; 51];
-        let rows = Project::new(&input[..], &mut buf)
-            .check()
-            .unwrap()
-            .r#where(|row| row.code == "E0507")
-            .run()
-            .unwrap();
+        let rows =
+            Project::new(&input[..], &mut buf).check().unwrap().r#where(|row| row.code == "E0507").run().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line, 7);
         assert!(Project::new(&input[..10], &mut buf).check().is_err());

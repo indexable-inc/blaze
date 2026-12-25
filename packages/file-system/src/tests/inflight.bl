@@ -13,9 +13,12 @@ use blaze_core::wait::Deadline;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root};
-use blaze_int::Int;
-use blaze_runtime::{Cx, Plant, io::{Io, Limits}};
 use crate::{File, ReadWrite};
+use blaze_int::Int;
+use blaze_runtime::{
+    Cx, Plant,
+    io::{Io, Limits},
+};
 
 #[derive(Clone, Copy, Debug)]
 struct Op {
@@ -90,13 +93,18 @@ fn ops(plan: &Plan, io: &Io, cx: &Cx, file: &File<ReadWrite>) -> Result<(), Brok
             if let Ok(read) = ended {
                 let want = model.get(start..).map_or(&[][..], |rest| &rest[..rest.len().min(op.len)]);
                 if buf[..read] != *want {
-                    return Err(Broke::Oracle(format!("op {at} ({op:?}): read {:?}, but the file holds {want:?} there", &buf[..read])));
+                    return Err(Broke::Oracle(format!(
+                        "op {at} ({op:?}): read {:?}, but the file holds {want:?} there",
+                        &buf[..read]
+                    )));
                 }
             }
         }
         let in_flight = io.in_flight();
         if in_flight != 0 {
-            return Err(Broke::Oracle(format!("op {at} ({op:?}) returned with {in_flight} effects still in the driver")));
+            return Err(Broke::Oracle(format!(
+                "op {at} ({op:?}) returned with {in_flight} effects still in the driver"
+            )));
         }
         let now = contents(io, file);
         if now != model {
@@ -107,7 +115,9 @@ fn ops(plan: &Plan, io: &Io, cx: &Cx, file: &File<ReadWrite>) -> Result<(), Brok
         io.poll(Deadline::PASSED);
         let later = contents(io, file);
         if later != now {
-            return Err(Broke::Oracle(format!("op {at} ({op:?}): after it returned the file went from {now:?} to {later:?}")));
+            return Err(Broke::Oracle(format!(
+                "op {at} ({op:?}): after it returned the file went from {now:?} to {later:?}"
+            )));
         }
     }
     Ok(())

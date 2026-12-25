@@ -59,12 +59,7 @@ impl Drop for TempDir {
 }
 
 /// Every rules file with a test below.
-const TESTED: &[&str] = &[
-    "package-dropin-batteries",
-    "expand-hand-extent",
-    "rust-locks",
-    "std-to-core",
-];
+const TESTED: &[&str] = &["package-dropin-batteries", "expand-hand-extent", "rust-locks", "std-to-core"];
 
 fn rules_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../rules")
@@ -73,14 +68,8 @@ fn rules_dir() -> PathBuf {
 /// `fixture` analyzed by `rules` as the Rust file `place` (a relative path: what a rule's
 /// `file-path` sees). The temporary directory holds the file the analysis read, so it lives as
 /// long as the analysis.
-fn analyze(
-    rules: &str,
-    fixture: &Path,
-    place: &Path,
-) -> Result<(TempDir, Analysis), Box<dyn std::error::Error>> {
-    if place.file_name().is_none()
-        || !place.components().all(|part| matches!(part, std::path::Component::Normal(_)))
-    {
+fn analyze(rules: &str, fixture: &Path, place: &Path) -> Result<(TempDir, Analysis), Box<dyn std::error::Error>> {
+    if place.file_name().is_none() || !place.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
         return Err(format!("invalid relative fixture path: {}", place.display()).into());
     }
     let dir = TempDir::new()?;
@@ -113,11 +102,7 @@ fn check(name: &str) -> TestResult {
 
     let (_dir, analysis) = analyze(&rules, &bad, &place)?;
     let expected = std::fs::read_to_string(fixtures.join("bad.expected"))?;
-    assert_eq!(
-        findings(&analysis)?,
-        expected.lines().collect::<Vec<_>>(),
-        "{name}: bad.fixture's findings"
-    );
+    assert_eq!(findings(&analysis)?, expected.lines().collect::<Vec<_>>(), "{name}: bad.fixture's findings");
 
     let good = std::fs::read_to_string(fixtures.join("good.fixture"))?;
     let fixed = analysis.rewritten();
@@ -166,10 +151,7 @@ fn package_dropin_batteries() -> TestResult {
     check("package-dropin-batteries")
 }
 
-fn analyze_inline(
-    rules_name: &str,
-    source: &str,
-) -> Result<(TempDir, Analysis), Box<dyn std::error::Error>> {
+fn analyze_inline(rules_name: &str, source: &str) -> Result<(TempDir, Analysis), Box<dyn std::error::Error>> {
     let rules = std::fs::read_to_string(rules_dir().join(format!("{rules_name}.astlog")))?;
     let dir = TempDir::new()?;
     let file = dir.path().join("sample.rs");
@@ -384,9 +366,6 @@ fn every_rules_file_has_a_test() -> TestResult {
         }
     }
     found.sort();
-    assert_eq!(
-        found, TESTED,
-        "a rules file in packages/astlog/rules with no test in this file, or the reverse"
-    );
+    assert_eq!(found, TESTED, "a rules file in packages/astlog/rules with no test in this file, or the reverse");
     Ok(())
 }

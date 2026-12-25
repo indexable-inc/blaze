@@ -72,8 +72,8 @@ pub use classify::{Masks, classify};
 pub use cpu::Cpu;
 pub use lexer::{Base, DocStyle, FrontmatterAllowed, LiteralKind, Token, TokenKind, Tokens, tokenize};
 pub use monoid::{
-    BracketKind, BracketScanError, BracketScanResult, CheckedBracketScan, MultiStackMonoid, StackMonoid,
-    scan_brackets, scan_brackets_checked,
+    BracketKind, BracketScanError, BracketScanResult, CheckedBracketScan, MultiStackMonoid, StackMonoid, scan_brackets,
+    scan_brackets_checked,
 };
 pub use skip::{SkipError, SkipOptions, skip_body, skip_body_with};
 pub use utf8::{Invalid, Utf8, validate};

@@ -10,22 +10,17 @@
 
 use core::alloc::Allocator;
 
-
 use super::{
+    SimplifyError, at,
     counted::{CfgInfo, read_header_edge},
-    decode::{IntMode::ZeroIndex, disjoint_field},
-    SimplifyError,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each,
-        map_data_val, push_emit_val,
-        push_iconst_at, push_inst_at,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each, map_data_val,
+        push_emit_val, push_iconst_at, push_inst_at,
     },
-    at, idx_or_zero as to_idx, set_at, to_u32,
+    decode::{IntMode::ZeroIndex, disjoint_field},
+    idx_or_zero as to_idx, set_at, to_u32,
 };
-use crate::{
-    Block, BlockKind, Flags, Func, Op, Ty, View,
-    func::MemAttrsRec,
-};
+use crate::{Block, BlockKind, Flags, Func, Op, Ty, View, func::MemAttrsRec};
 
 /// Maximum recursion depth for affine address matching (Rule 18: bounded progress).
 const MAX_ADDR_DEPTH: u32 = 8;
@@ -151,7 +146,9 @@ fn decompose_iv_int<A: Allocator + Copy>(
             }
             IvFrame::CombineShl(factor) => {
                 let (sl, cl) = vals.pop()?;
-                with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(i64::try_from(factor).ok()?)?)) };
+                with alloc = wave_alloc {
+                    vals.push((sl.checked_mul(factor)?, cl.checked_mul(i64::try_from(factor).ok()?)?))
+                };
             }
             IvFrame::CombineAdd => {
                 let (sr, cr) = vals.pop()?;
@@ -191,13 +188,13 @@ fn decompose_iv_int<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use super::{decompose_iv_int, rewrite_local_aos_to_soa};
-    use blaze_own::testing::TestHeap;
     use crate::{
-        simplify::sound_tests::must_ok,
         BlockKind, Flags, IntCond, Op, Ty,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::{Conv, SlotKind},
+        simplify::sound_tests::must_ok,
     };
+    use blaze_own::testing::TestHeap;
 
     #[test]
     fn column_stride_must_not_unwrap_a_wrapped_index() {
@@ -322,12 +319,7 @@ fn push_bin_emit<A: Allocator>(
 
 /// Cap access alignment at the actual column alignment, which accounts
 /// for both the new element stride and the slot's alignment.
-fn column_mem_attr<A: Allocator>(
-    view: &View<'_>,
-    orig_attr: u32,
-    max_align: u8,
-    func: &mut Func<A>,
-) -> Option<u32> {
+fn column_mem_attr<A: Allocator>(view: &View<'_>, orig_attr: u32, max_align: u8, func: &mut Func<A>) -> Option<u32> {
     let Some(row) = orig_attr.checked_sub(1) else {
         return Some(0);
     };
@@ -414,10 +406,7 @@ fn scalar_field_bytes(ty: Ty, ptr_bits: u32) -> Option<u32> {
 /// - Rewrites every hot load/store to unit-stride `col_slot + iv * field_size` (unlocking 4x SIMD auto-vectorization),
 /// - Drops **cold** (write-only, never-loaded) field stores completely,
 /// - Keeps the function's signature and external ABI 100% unchanged!
-pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<SoaOutput<A>, SimplifyError> {
+pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<SoaOutput<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
@@ -549,9 +538,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 break;
             }
 
-            if !matches!(op, Op::Load | Op::Store)
-                || Flags(at(v.flags, inst)).contains(Flags::VOLATILE)
-            {
+            if !matches!(op, Op::Load | Op::Store) || Flags(at(v.flags, inst)).contains(Flags::VOLATILE) {
                 slot_ok = false;
                 break;
             }
@@ -654,12 +641,9 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 fi
             } else {
                 let fi = fields.len();
-                with alloc = wave_alloc { fields.push(LocalFieldSpec {
-                    offset: off_u32,
-                    size: f_size,
-                    ty: access_ty,
-                    loaded: !is_store,
-                }) };
+                with alloc = wave_alloc {
+                    fields.push(LocalFieldSpec { offset: off_u32, size: f_size, ty: access_ty, loaded: !is_store })
+                };
                 fi
             };
             with alloc = wave_alloc { accesses.push(LocalAosAccess { inst, iv_inst, field_idx, is_store }) };
@@ -786,8 +770,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             for inst in params_end..range.end {
                 let ai = at(&access_map, inst);
                 if ai == NONE {
-                    let mapped =
-                        copy_remapped_with_fixups(&v, inst, &val_map, None, &mut func, &mut fixups);
+                    let mapped = copy_remapped_with_fixups(&v, inst, &val_map, None, &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                     continue;
                 }
@@ -863,29 +846,15 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     push_emit_val(&mut func, EmitVal::resolve(&val_map, old_val), &mut fixups);
                     func.extra.push(col_ptr);
                     func.extra.push(0);
-                    let new_st = push_inst_at(
-                        &mut func,
-                        Op::Store,
-                        Flags(at(v.flags, inst)),
-                        Ty::NONE,
-                        st_at,
-                        mem_attr,
-                        loc,
-                    );
+                    let new_st =
+                        push_inst_at(&mut func, Op::Store, Flags(at(v.flags, inst)), Ty::NONE, st_at, mem_attr, loc);
                     set_at(&mut val_map, inst, new_st);
                 } else {
                     let ld_at = to_u32(func.extra.len());
                     func.extra.push(col_ptr);
                     func.extra.push(0);
-                    let new_ld = push_inst_at(
-                        &mut func,
-                        Op::Load,
-                        Flags(at(v.flags, inst)),
-                        field.ty,
-                        ld_at,
-                        mem_attr,
-                        loc,
-                    );
+                    let new_ld =
+                        push_inst_at(&mut func, Op::Load, Flags(at(v.flags, inst)), field.ty, ld_at, mem_attr, loc);
                     set_at(&mut val_map, inst, new_ld);
                     loads_here = loads_here.saturating_add(1);
                 }
@@ -894,13 +863,10 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
 
         apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in rewrite_local_aos_to_soa")?;
         let cleaned = dead(func.view(), alloc)?;
-        crate::verify::verify_in(cleaned.view(), cleaned.allocator())
-            .map_err(SimplifyError::Verify)?;
+        crate::verify::verify_in(cleaned.view(), cleaned.allocator()).map_err(SimplifyError::Verify)?;
 
-        let saved_pct = u32::try_from(
-            struct_stride.saturating_sub(hot_bytes.min(struct_stride)) * 100 / struct_stride,
-        )
-        .unwrap_or(0);
+        let saved_pct = u32::try_from(struct_stride.saturating_sub(hot_bytes.min(struct_stride)) * 100 / struct_stride)
+            .unwrap_or(0);
         total.loads_rewritten = total.loads_rewritten.saturating_add(loads_here);
         total.columns_created = total.columns_created.saturating_add(to_u32(hot_fields.len()));
         total.bandwidth_saved_pct = total.bandwidth_saved_pct.max(saved_pct);

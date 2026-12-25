@@ -222,10 +222,7 @@ impl Table {
 
     /// Appends `s` cut into the table's codes.
     pub fn encode(&self, s: &[u8], out: &mut Vec<u8>) -> Result<(), EncError> using alloc: Alloc<'_> {
-        let worst = s.len().checked_mul(2).ok_or(EncError::TooLong {
-            what: "an escaped FSST string",
-            len: s.len(),
-        })?;
+        let worst = s.len().checked_mul(2).ok_or(EncError::TooLong { what: "an escaped FSST string", len: s.len() })?;
         out.try_reserve(worst)?;
         let mut at = 0;
         while let Some(&byte) = s.get(at) {
@@ -284,7 +281,10 @@ impl Decoder {
         let mut from = 1 + n;
         for (c, &len) in lens.iter().enumerate() {
             if len == 0 || len > 8 {
-                return Err(EncError::Corrupt { what: "a symbol of no or more than 8 bytes", at: at.saturating_add(1 + c) });
+                return Err(EncError::Corrupt {
+                    what: "a symbol of no or more than 8 bytes",
+                    at: at.saturating_add(1 + c),
+                });
             }
             let symbol = bytes
                 .get(from..from + usize::from(len))
@@ -347,7 +347,8 @@ impl Decoder {
             }
             let len = usize::from(self.lens[usize::from(code)]);
             // 8 bytes a code are in `buf`: the whole word is written, `len` of it kept.
-            buf.get_mut(o..o + 8).ok_or(EncError::Buffer { index, need, have })?
+            buf.get_mut(o..o + 8)
+                .ok_or(EncError::Buffer { index, need, have })?
                 .copy_from_slice(&self.symbols[usize::from(code)].to_le_bytes());
             o += len;
             at += 1;

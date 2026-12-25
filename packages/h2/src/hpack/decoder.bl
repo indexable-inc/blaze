@@ -182,7 +182,8 @@ fn lookup<'t>(table: &'t Table<'_>, index: u32) -> Result<(&'t [u8], &'t [u8]), 
 }
 
 /// A string literal (section 5.2): `H` and a 7-bit-prefix length, then the octets.
-fn read_string(block: &[u8], at: &mut usize, into: &mut Vec<u8>, budget: u64) -> Result<u64, Halt> using alloc: Alloc<'_> {
+fn read_string(block: &[u8], at: &mut usize, into: &mut Vec<u8>, budget: u64) -> Result<u64, Halt>
+using alloc: Alloc<'_> {
     let Some(&first) = block.get(*at) else {
         return Err(HpackFault::Truncated.into());
     };

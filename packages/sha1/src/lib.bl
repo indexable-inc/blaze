@@ -21,7 +21,16 @@
 
 #![no_std]
 #![deny(unsafe_code)]
-#![cfg_attr(not(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2")), forbid(unsafe_code))]
+#![cfg_attr(
+    not(all(
+        not(miri),
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "sha2"
+    )),
+    forbid(unsafe_code)
+)]
 #![blaze::limit(io)]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![blaze::trust(
@@ -220,16 +229,34 @@ pub fn hmac(key: &[u8], message: &[u8]) -> [u8; DIGEST_LEN] {
 
 /// `state` after the whole 64-byte blocks of `blocks`.
 #[cfg_attr(
-    all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
+    all(
+        not(miri),
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "sha2"
+    ),
     expect(unsafe_code, reason = "calls the SHA-1 instructions only when the target guarantees them")
 )]
 fn compress(state: &mut [u32; 5], blocks: &[u8]) {
-    #[cfg(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"))]
+    #[cfg(all(
+        not(miri),
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "sha2"
+    ))]
     {
         // SAFETY: the target enables both NEON and the SHA-1 instructions.
         unsafe { aarch64::compress(state, blocks) }
     }
-    #[cfg(not(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2")))]
+    #[cfg(not(all(
+        not(miri),
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "sha2"
+    )))]
     portable(state, blocks);
 }
 
@@ -291,7 +318,13 @@ fn step(working: &mut [u32; 5], f: impl FnOnce(u32, u32, u32) -> u32, k: u32, wo
     *working = [t, a, b.rotate_left(30), c, d];
 }
 
-#[cfg(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"))]
+#[cfg(all(
+    not(miri),
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    target_feature = "sha2"
+))]
 #[expect(unsafe_code, reason = "NEON loads and stores use exact array widths on a CPU with the SHA-1 instructions")]
 mod aarch64 {
     use core::arch::aarch64::{

@@ -3,9 +3,15 @@
 //! text larger than the buffer goes through whole without being copied in,
 //! and that the integer writer says what `core::fmt` says.
 
+use crate::{
+    out::{BUFFER, HELD, OutError, OutWhy, Stream},
+    term::Tty,
+};
 use blaze_int::Int;
-use blaze_runtime::{test::expect_ok, io::{Io, Limits, SimWorld}};
-use crate::{out::{BUFFER, Stream, HELD, OutError, OutWhy}, term::Tty};
+use blaze_runtime::{
+    io::{Io, Limits, SimWorld},
+    test::expect_ok,
+};
 
 /// What the simulated host was handed on standard output, and in how many writes. Reading it
 /// hands over what the buffer still holds, as one write ([`Io::script`]).
@@ -66,7 +72,8 @@ fn a_text_larger_than_the_buffer_goes_through_whole() {
     let io = Io::sim(43);
     let cx = blaze_runtime::test::root(&io);
     let out = crate::out::Out::of(&io).expect("Io::sim offers out");
-    let big: String = (0..3 * BUFFER).map(|at| char::from(b'a' + u8::try_from(at % 26).expect("remainder below 26"))).collect();
+    let big: String =
+        (0..3 * BUFFER).map(|at| char::from(b'a' + u8::try_from(at % 26).expect("remainder below 26"))).collect();
     out.line(&cx, "a").unwrap();
     out.line(&cx, "b").unwrap();
     out.line(&cx, big.as_str()).unwrap();
@@ -211,7 +218,8 @@ fn a_display_that_fails_is_said() {
 fn a_streams_terminal_facts_are_the_worlds() {
     use crate::term::{Size, Tty};
     let io = Io::sim(3);
-    let (out, err) = (crate::out::Out::of(&io).expect("Io::sim offers out"), crate::out::Out::err(&io).expect("Io::sim offers err"));
+    let (out, err) =
+        (crate::out::Out::of(&io).expect("Io::sim offers out"), crate::out::Out::err(&io).expect("Io::sim offers err"));
     assert!(!out.is_terminal() && !err.is_terminal(), "not terminals by default");
     assert_eq!((out.size(), err.size()), (None, None));
 

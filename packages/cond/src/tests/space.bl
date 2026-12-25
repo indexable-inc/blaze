@@ -20,8 +20,10 @@ fn cubes_intern_only_their_distinct_suffixes() {
     assert_eq!(bdd.nodes(), 4);
     assert_eq!(bdd.models(arena, cube), Ok(1));
     assert!(bdd.eval(cube, |_| true));
-    assert_eq!(Cover::new().compute(arena, &mut bdd, Cond::TRUE, Cond::FALSE, u32::MAX),
-        Err(CondError::CoverCap { most: u32::MAX }));
+    assert_eq!(
+        Cover::new().compute(arena, &mut bdd, Cond::TRUE, Cond::FALSE, u32::MAX),
+        Err(CondError::CoverCap { most: u32::MAX })
+    );
     let x = bdd.var(arena, Var::new(2)).unwrap();
     let mut cover = Cover::new();
     // The high branch has produced the empty cube before its prefix is attached.
@@ -129,7 +131,10 @@ fn a_witness_reads_as_a_configuration() {
     assert!(found);
     let mut text = FixedString::<2048>::new();
     space.describe(&witness, &mut text).unwrap();
-    assert_eq!(text.as_str(), "`test` off, feature `tokio/full` on, feature `tokio/rt` on, target x86_64-pc-windows-msvc");
+    assert_eq!(
+        text.as_str(),
+        "`test` off, feature `tokio/full` on, feature `tokio/rt` on, target x86_64-pc-windows-msvc"
+    );
 }
 
 #[test]
@@ -235,8 +240,10 @@ fn malformed_predicates_are_refused_by_place() {
         text
     };
     assert_eq!(cfg::holds(&nested(cfg::MOST_DEPTH), |_| false), Ok(true));
-    assert_eq!(cfg::holds(&nested(cfg::MOST_DEPTH + 1), |_| false),
-        Err(ParseError::TooDeep { at: cfg::MOST_DEPTH * 4 }));
+    assert_eq!(
+        cfg::holds(&nested(cfg::MOST_DEPTH + 1), |_| false),
+        Err(ParseError::TooDeep { at: cfg::MOST_DEPTH * 4 })
+    );
 }
 
 #[test]
@@ -272,9 +279,8 @@ fn cfg_strings_decode_before_lookup() {
 fn cfg_string_errors_name_the_source_byte() {
     let arena = blaze_own::testing::arena();
     for body in [
-        r"\q", r"\x", r"\x1", r"\xg0", r"\x80", r"\xff", r"\u", r"\u12",
-        r"\u{}", r"\u{_1}", r"\u{1234567}", r"\u{D800}", r"\u{dfff}",
-        r"\u{110000}", r"\u{1", r"\u{G}", r"\π",
+        r"\q", r"\x", r"\x1", r"\xg0", r"\x80", r"\xff", r"\u", r"\u12", r"\u{}", r"\u{_1}", r"\u{1234567}",
+        r"\u{D800}", r"\u{dfff}", r"\u{110000}", r"\u{1", r"\u{G}", r"\π",
     ] {
         let mut text = FixedString::<64>::new();
         write!(text, "x=\"α{body}\"").unwrap();

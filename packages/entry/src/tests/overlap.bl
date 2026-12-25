@@ -12,20 +12,23 @@
 //! The pair passing under two workers of the `Threads` layout is in task/tests.bl: the
 //! simulation runs `Inline` only.
 
-use std::{alloc::Global, num::{NonZeroU32, NonZeroUsize}, time::Duration};
+use std::{
+    alloc::Global,
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
 
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{root, world};
-use blaze_stop::Stopped;
+use blaze_clock::Clock;
 use blaze_runtime::{
-    Cx,
-    Plant,
+    Cx, Plant,
     mem::TASK_FRAME,
     sync::{SendError, chan},
     task::{Class, LAYOUT, Layout, NoParallelism, Scope},
 };
-use blaze_clock::Clock;
+use blaze_stop::Stopped;
 
 #[derive(Debug)]
 struct Plan {
@@ -66,7 +69,9 @@ fn pair(plan: &Plan, cx: &Cx, scope: &Scope<'_>, jobs: &chan::Chan<u32, Global>,
         for value in 0..plan.values {
             match jobs.send(cx, value) {
                 Ok(()) => {}
-                Err(SendError::Stopped { value: back, stopped: Stopped::Deadline { .. } }) if back == value => return Ok(value),
+                Err(SendError::Stopped { value: back, stopped: Stopped::Deadline { .. } }) if back == value => {
+                    return Ok(value)
+                }
                 Err(other) => return Err(format!("send {value}: {other}")),
             }
         }
@@ -89,12 +94,14 @@ fn pair(plan: &Plan, cx: &Cx, scope: &Scope<'_>, jobs: &chan::Chan<u32, Global>,
         }
     }
     if ran || clock.now().since_start() != before || !jobs.is_empty() {
-        return Err(Broke::Oracle(format!("the refused producer ran ({ran}), time moved or a value went in ({})", jobs.len())));
+        return Err(Broke::Oracle(format!(
+            "the refused producer ran ({ran}), time moved or a value went in ({})",
+            jobs.len()
+        )));
     }
     // May overlap: inline, so it fills the channel and its next send stops at its deadline.
-    let task = scope.may_overlap("produce inline", TASK_FRAME, |cx| {
-        produce(&cx.until(clock.after(Duration::from_millis(50))))
-    });
+    let task = scope
+        .may_overlap("produce inline", TASK_FRAME, |cx| produce(&cx.until(clock.after(Duration::from_millis(50)))));
     let stopped_at = task.join(cx).map_err(|error| Broke::Oracle(format!("the inline producer: {error}")))?;
     if blaze_int::idx(stopped_at) != plan.capacity || jobs.len() != plan.capacity {
         return Err(Broke::Oracle(format!(
@@ -112,9 +119,7 @@ fn pair(plan: &Plan, cx: &Cx, scope: &Scope<'_>, jobs: &chan::Chan<u32, Global>,
 #[test]
 fn must_overlap_refuses_a_producer_and_consumer_under_one_worker() {
     assert_eq!(LAYOUT.workers(), 1);
-    blaze_sim::check(Config::cases(100), |tape| {
-        blaze_sim::case(plan(tape), (), |plan, ()| run(plan))
-    });
+    blaze_sim::check(Config::cases(100), |tape| blaze_sim::case(plan(tape), (), |plan, ()| run(plan)));
 }
 
 /// Each task's result, in spawn order, from a scope narrowed to `workers` (or not narrowed).

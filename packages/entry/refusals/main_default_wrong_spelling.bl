@@ -1,8 +1,8 @@
 //! refused: blaze_entry::main: a default's spelling does not fit its parameter
 // `data` is a folder, and `connect(..)` spells an endpoint (blaze_grant::grant::defaults `Shape::fits`).
 
-use blaze_runtime::Cx;
 use blaze_file_system::{Dir, ReadOnly};
+use blaze_runtime::Cx;
 
 #[blaze_entry::main(data = connect("example.com:443"))]
 pub fn main(_cx: &Cx, data: Dir<ReadOnly>) {

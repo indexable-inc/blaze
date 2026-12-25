@@ -20,8 +20,8 @@ mod manifest;
 mod rules;
 mod types;
 
-pub use edits::{SpanEdit, apply_span_edits};
 pub(crate) use edits::try_apply_span_edits;
+pub use edits::{SpanEdit, apply_span_edits};
 pub use manifest::rewrite_manifest;
 pub(crate) use manifest::toml_string;
 pub use rules::{insert_no_std_header, map_std_leaf_no_std_core, rewrite_rust_no_std_core};
@@ -29,8 +29,8 @@ pub use types::{StructAllocStats, rewrite_return_type_with_alloc, rewrite_struct
 
 use capabilities::propagate_and_rewrite_workspace_capabilities;
 use manifest::protected_packages;
-use rules::rewrite_rust_source_expressions;
 pub(crate) use rules::migration_shadows;
+use rules::rewrite_rust_source_expressions;
 
 use alloc::{
     borrow::ToOwned,
@@ -41,15 +41,19 @@ use alloc::{
 };
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
-use syntax::{AstNode, AstToken, Edition, SourceFile, SyntaxKind, ast::{self, HasName}};
+use syntax::{
+    AstNode, AstToken, Edition, SourceFile, SyntaxKind,
+    ast::{self, HasName},
+};
 
 use crate::{
     analyze::{CrateAnalysis, WorkspaceAnalysis, WorkspaceSnapshot},
     catalog::lookup_crate,
     questions::{AllocStrategy, CInteropChoice, ComptimeChoice, Decisions, DepChoice, SmLiftMode},
     sm_compiler::{
-        SmAllocMode, SmRefusal, SmRefusalKind, compile_file_functions_opts, compile_struct_sm, generate_blaze_c_toml_section,
-        generate_c_interop_scaffold, generate_comptime_scaffold, to_pascal_case, write_newtypes_scaffold,
+        SmAllocMode, SmRefusal, SmRefusalKind, compile_file_functions_opts, compile_struct_sm,
+        generate_blaze_c_toml_section, generate_c_interop_scaffold, generate_comptime_scaffold, to_pascal_case,
+        write_newtypes_scaffold,
     },
 };
 
@@ -143,7 +147,9 @@ pub fn convert_workspace(
             }
         }
         let summary_idx = crate_summaries.len();
-        with alloc = alloc { manifests.try_push(krate).map_err(|failure| failure.why)?; }
+        with alloc = alloc {
+            manifests.try_push(krate).map_err(|failure| failure.why)?;
+        }
         let Some(summary) = convert_one_crate(krate, decisions, &mut out_files, alloc)? else {
             return Ok(unchanged());
         };
@@ -153,13 +159,10 @@ pub fn convert_workspace(
                 continue;
             }
             if let Some(src) = out_files.get(rs_path).cloned() {
-                let file = WorkspaceFile {
-                    summary_idx,
-                    crate_ident: crate_ident.clone(),
-                    path: rs_path.clone(),
-                    src,
-                };
-                with alloc = alloc { ws_files.try_push(file).map_err(|failure| failure.why)?; }
+                let file = WorkspaceFile { summary_idx, crate_ident: crate_ident.clone(), path: rs_path.clone(), src };
+                with alloc = alloc {
+                    ws_files.try_push(file).map_err(|failure| failure.why)?;
+                }
             }
         }
         if summary.external_deps_before == 0 {
@@ -252,8 +255,9 @@ pub fn convert_workspace(
     }
     // Capability forwarding can introduce new package paths in callers.
     for index in changed_crates {
-        let (Some(summary), Some(&krate)) = (crate_summaries.get_mut(index), manifests.get(index))
-        else { return Ok(unchanged()) };
+        let (Some(summary), Some(&krate)) = (crate_summaries.get_mut(index), manifests.get(index)) else {
+            return Ok(unchanged())
+        };
         let mut dependencies = BTreeMap::new();
         for path in &krate.rs_files {
             if !is_build_script(krate, path) {
@@ -362,9 +366,27 @@ fn needs_std_prelude(root: &SourceFile) -> bool {
         if token.kind().is_trivia() {
             continue;
         }
-        if token.kind() == SyntaxKind::UNSAFE_KW || (!qualified && matches!(token.text().trim_start_matches("r#"),
-            "std" | "Vec" | "Box" | "String" | "ToString" | "ToOwned" | "to_string" | "to_owned"
-            | "print" | "println" | "eprint" | "eprintln" | "dbg" | "format" | "vec" | "thread_local"))
+        if token.kind() == SyntaxKind::UNSAFE_KW
+            || (!qualified
+                && matches!(
+                    token.text().trim_start_matches("r#"),
+                    "std"
+                        | "Vec"
+                        | "Box"
+                        | "String"
+                        | "ToString"
+                        | "ToOwned"
+                        | "to_string"
+                        | "to_owned"
+                        | "print"
+                        | "println"
+                        | "eprint"
+                        | "eprintln"
+                        | "dbg"
+                        | "format"
+                        | "vec"
+                        | "thread_local"
+                ))
         {
             return true;
         }
@@ -405,9 +427,13 @@ pub(crate) fn rewrite_expressions(
         let Some(func) = binding.syntax().ancestors().find_map(ast::Fn::cast) else { continue };
         let name = binding.name()?;
         let key = (func.syntax().text_range().start(), name.text().trim_start_matches("r#").to_owned());
-        let ty = binding.syntax().parent().and_then(ast::Param::cast)
+        let ty = binding
+            .syntax()
+            .parent()
+            .and_then(ast::Param::cast)
             .filter(|_| crate::analyze::compact_path(binding.syntax()) == name.text())
-            .and_then(|param| param.ty()).map(|ty| crate::analyze::compact_path(ty.syntax()));
+            .and_then(|param| param.ty())
+            .map(|ty| crate::analyze::compact_path(ty.syntax()));
         params.entry(key).and_modify(|prev| *prev = None).or_insert(ty);
     }
     let mut edits = Vec::new();
@@ -422,9 +448,13 @@ pub(crate) fn rewrite_expressions(
                 let key = (func.syntax().text_range().start(), value.trim_start_matches("r#").to_owned());
                 params.get(&key)?.as_deref()?
             }
-            ast::Expr::MethodCallExpr(call) if call.name_ref()?.text() == "as_nanos"
-                && value.starts_with("clock.now().since_start().saturating_sub(")
-                && value.ends_with(".since_start()).as_nanos()") => "u128",
+            ast::Expr::MethodCallExpr(call)
+                if call.name_ref()?.text() == "as_nanos"
+                    && value.starts_with("clock.now().since_start().saturating_sub(")
+                    && value.ends_with(".since_start()).as_nanos()") =>
+            {
+                "u128"
+            }
             _ => return None,
         };
         let size = |name: &str| ["u8", "u16", "u32", "usize", "u64", "u128"].iter().position(|&ty| ty == name);
@@ -474,8 +504,12 @@ fn collect_dependencies(code: &str, dependencies: &mut BTreeMap<String, BTreeSet
         }
         let features = dependencies.entry(ident.replace('_', "-")).or_default();
         match (ident, tokens.peek().copied()) {
-            ("blaze_entry", Some("requests")) => { features.insert("requests".to_owned()); }
-            ("blaze_runtime", Some("test")) => { features.insert("testing".to_owned()); }
+            ("blaze_entry", Some("requests")) => {
+                features.insert("requests".to_owned());
+            }
+            ("blaze_runtime", Some("test")) => {
+                features.insert("testing".to_owned());
+            }
             ("blaze_own", Some("Alloc")) => {
                 let mut tail = tokens.clone().skip_while(|s| matches!(*s, ":" | "::"));
                 if tail.next() == Some("global") {
@@ -490,8 +524,7 @@ fn collect_dependencies(code: &str, dependencies: &mut BTreeMap<String, BTreeSet
 /// Supply the missing prelude once per generated module, including collision submodules.
 pub fn machine_imports(code: &str, imports: &mut BTreeSet<&'static str>) {
     let lex = syntax::LexedStr::new(Edition::CURRENT, code);
-    let mut tokens = (0..lex.len()).filter(|&i| !lex.kind(i).is_trivia())
-        .map(|i| lex.text(i)).peekable();
+    let mut tokens = (0..lex.len()).filter(|&i| !lex.kind(i).is_trivia()).map(|i| lex.text(i)).peekable();
     let (mut before, mut previous) = ("", "");
     while let Some(text) = tokens.next() {
         let qualified = previous == "::" || (previous == ":" && before == ":");
@@ -567,10 +600,7 @@ fn convert_one_crate(
 
     let lift_mode = decisions.sm_lift_mode();
     let alloc_strategy = decisions.alloc_strategy();
-    let split_structs = matches!(
-        decisions.get("struct:split_mixed_io"),
-        None | Some("split_into_core_and_driver")
-    );
+    let split_structs = matches!(decisions.get("struct:split_mixed_io"), None | Some("split_into_core_and_driver"));
     let sm_alloc_mode = match alloc_strategy {
         AllocStrategy::KeepAllocForNow => SmAllocMode::PlainAlloc,
         AllocStrategy::ExplicitAllocHandle | AllocStrategy::CxFrameScratch => SmAllocMode::ExplicitAlloc,
@@ -604,7 +634,9 @@ fn convert_one_crate(
         };
         let Some((rewritten, edit_count, has_remaining_std)) =
             rewrite_expressions(slot, &active_crate_rewrites, alloc_strategy, lower_hash_bytes)
-        else { return Ok(None) };
+        else {
+            return Ok(None)
+        };
 
         if has_remaining_std {
             still_uses_std = true;
@@ -783,11 +815,8 @@ fn convert_one_crate(
     if !krate.newtype_candidates.is_empty() && decisions.emit_newtypes_module() {
         let mut scaffold = String::new();
         write_newtypes_scaffold(&krate.name, &krate.newtype_candidates, &mut scaffold);
-        let path = if krate.dir.is_empty() {
-            "src/newtypes.rs".to_owned()
-        } else {
-            format!("{}/src/newtypes.rs", krate.dir)
-        };
+        let path =
+            if krate.dir.is_empty() { "src/newtypes.rs".to_owned() } else { format!("{}/src/newtypes.rs", krate.dir) };
         if !out_files.contains_key(&path) {
             collect_dependencies(&scaffold, &mut dependencies);
             out_files.insert(path, scaffold);
@@ -844,11 +873,7 @@ fn convert_one_crate(
 fn file_disambiguator(rs_path: &str, file_idx: usize) -> String {
     let trimmed = rs_path.strip_suffix(".rs").unwrap_or(rs_path);
     let stem = trimmed.rsplit('/').next().unwrap_or("file");
-    let parent = trimmed
-        .rsplit('/')
-        .nth(1)
-        .filter(|p| !matches!(*p, "src" | "crates"))
-        .unwrap_or("");
+    let parent = trimmed.rsplit('/').nth(1).filter(|p| !matches!(*p, "src" | "crates")).unwrap_or("");
     // Each generated prefix must remain a valid identifier even for files
     // loaded via #[path] whose stems contain punctuation or start with digits.
     let mut prefix = format!("File{file_idx}_");
@@ -873,25 +898,20 @@ pub fn rewrite_rust_source(
     crate_rewrites: &[(&str, &str)],
     alloc_strategy: AllocStrategy,
 ) -> (String, usize, bool) {
-    let Some((pass_a, count_a, has_remaining_std)) =
-        rewrite_expressions(src, crate_rewrites, alloc_strategy, false)
-    else { return (src.to_owned(), 0, true) };
+    let Some((pass_a, count_a, has_remaining_std)) = rewrite_expressions(src, crate_rewrites, alloc_strategy, false)
+    else {
+        return (src.to_owned(), 0, true)
+    };
     if count_a != 0 && parsed_source(&pass_a).is_none() {
         return (src.to_owned(), 0, true);
     }
-    let mut bufs = [WorkspaceFile {
-        summary_idx: 0,
-        crate_ident: "local".to_owned(),
-        path: "src/lib.rs".to_owned(),
-        src: pass_a,
-    }];
+    let mut bufs =
+        [WorkspaceFile { summary_idx: 0, crate_ident: "local".to_owned(), path: "src/lib.rs".to_owned(), src: pass_a }];
     let mut count_b = 0usize;
     // The count is of calls into another crate of the workspace: a one-file workspace has none.
-    let Some(cross_crate) = propagate_and_rewrite_workspace_capabilities(
-        &mut bufs,
-        alloc_strategy,
-        &mut |_, edits| count_b = count_b.saturating_add(edits),
-    ) else {
+    let Some(cross_crate) = propagate_and_rewrite_workspace_capabilities(&mut bufs, alloc_strategy, &mut |_, edits| {
+        count_b = count_b.saturating_add(edits)
+    }) else {
         return (src.to_owned(), 0, true);
     };
     if cross_crate != 0 {

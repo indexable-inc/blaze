@@ -170,22 +170,10 @@ impl EntityId {
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
 pub enum SymbolSource {
-    Svg {
-        markup: String,
-        monochrome: bool,
-    },
-    FontGlyph {
-        font_name: Option<String>,
-        font_data_b64: Option<String>,
-        codepoint: u32,
-        tint: Option<[u8; 4]>,
-    },
-    Png {
-        data_b64: String,
-    },
-    Text {
-        text: String,
-    },
+    Svg { markup: String, monochrome: bool },
+    FontGlyph { font_name: Option<String>, font_data_b64: Option<String>, codepoint: u32, tint: Option<[u8; 4]> },
+    Png { data_b64: String },
+    Text { text: String },
 }
 
 impl SymbolSource {
@@ -202,15 +190,13 @@ impl SymbolSource {
     /// Deep-clone this symbol source into `alloc`.
     pub fn try_clone_in(&self) -> Result<SymbolSource, AllocFailure> using alloc: Alloc<'_> {
         Ok(match self {
-            Self::Svg { markup, monochrome } => SymbolSource::Svg {
-                markup: String::try_from_str(markup.as_str())?,
-                monochrome: *monochrome,
-            },
+            Self::Svg { markup, monochrome } => {
+                SymbolSource::Svg { markup: String::try_from_str(markup.as_str())?, monochrome: *monochrome }
+            }
             Self::FontGlyph { font_name, font_data_b64, codepoint, tint } => {
-                let name = LinearGuard::new(
-                    font_name.as_deref().map(|s| String::try_from_str(s)).transpose()?,
-                    |s| s.drop_with(alloc),
-                );
+                let name = LinearGuard::new(font_name.as_deref().map(|s| String::try_from_str(s)).transpose()?, |s| {
+                    s.drop_with(alloc)
+                });
                 let data = font_data_b64.as_deref().map(|s| String::try_from_str(s)).transpose()?;
                 SymbolSource::FontGlyph {
                     font_name: LinearGuard::dismiss(name),
@@ -219,12 +205,8 @@ impl SymbolSource {
                     tint: *tint,
                 }
             }
-            Self::Png { data_b64 } => {
-                SymbolSource::Png { data_b64: String::try_from_str(data_b64.as_str())? }
-            }
-            Self::Text { text } => {
-                SymbolSource::Text { text: String::try_from_str(text.as_str())? }
-            }
+            Self::Png { data_b64 } => SymbolSource::Png { data_b64: String::try_from_str(data_b64.as_str())? },
+            Self::Text { text } => SymbolSource::Text { text: String::try_from_str(text.as_str())? },
         })
     }
 }
@@ -298,9 +280,7 @@ impl EntityMeta {
             let value = String::try_from_str(v.as_str())?;
             copy.attrs.push((LinearGuard::dismiss(key), value));
         }
-        let clone_text = |text: &Option<String>| {
-            text.as_deref().map(|s| String::try_from_str(s)).transpose()
-        };
+        let clone_text = |text: &Option<String>| text.as_deref().map(|s| String::try_from_str(s)).transpose();
         replace_linear(&mut copy.symbol, clone_text(&self.symbol)?).drop_with(alloc);
         replace_linear(&mut copy.display_name, clone_text(&self.display_name)?).drop_with(alloc);
         replace_linear(&mut copy.badge, clone_text(&self.badge)?).drop_with(alloc);
@@ -375,10 +355,7 @@ impl fmt::Display for ApiError {
                 write!(f, "{kind} capacity exceeded (maximum {max})")
             }
             Self::CodepointOutOfRange { codepoint } => {
-                write!(
-                    f,
-                    "codepoint U+{codepoint:04X} is outside PUA range U+{PUA_START:04X}..=U+{PUA_END:04X}"
-                )
+                write!(f, "codepoint U+{codepoint:04X} is outside PUA range U+{PUA_START:04X}..=U+{PUA_END:04X}")
             }
             Self::CodepointInUse { codepoint, owner } => {
                 write!(f, "codepoint U+{codepoint:04X} is already assigned to symbol `{}`", owner.as_str())
@@ -502,7 +479,10 @@ impl<'a> DropWith<Alloc<'a>> for ApiError {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         match self {
-            Self::Allocation(_) | Self::TooLarge { .. } | Self::CapacityExceeded { .. } | Self::CodepointOutOfRange { .. } => {}
+            Self::Allocation(_)
+            | Self::TooLarge { .. }
+            | Self::CapacityExceeded { .. }
+            | Self::CodepointOutOfRange { .. } => {}
             Self::InvalidJson(text) | Self::UnknownOp(text) => text.drop_with(alloc),
             Self::InvalidField { reason, .. } | Self::InvalidBase64 { reason, .. } => reason.drop_with(alloc),
             Self::CodepointInUse { owner, .. } => owner.drop_with(alloc),
@@ -590,9 +570,7 @@ pub(crate) fn parse_codepoint_str(s: &str) -> Option<u32> {
 pub(crate) fn is_valid_symbol_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_SYMBOL_NAME_BYTES
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
 pub(crate) fn format_u64_pair<'b>(a: u64, b: u64, buf: &'b mut [u8; 48]) -> Option<&'b str> {

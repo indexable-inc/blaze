@@ -14,35 +14,54 @@ pub type Root<S: crate::State>(
     cursor: (usize, usize),
 )
 
-pub type Write<'a,S: crate::State + 'a> {
-    Row(usize, crate::Record<'a,S>) |
-    Sync |
-    Publish(Root<S>)
-}
+pub type Write<'a, S: crate::State + 'a> { Row(usize, crate::Record<'a, S>) | Sync | Publish(Root<S>) }
 
-impl<'a,S: crate::State + 'a> crate::Name<'a,S> {
-    pub fn checkpoint<E>(self, mut write: impl FnMut(Write<'a,S>) -> Result<(), E>) -> Result<(), E> {
-        for (i, row) in self.log().iter() { write(Write::Row(i, row))?; }
+impl<'a, S: crate::State + 'a> crate::Name<'a, S> {
+    pub fn checkpoint<E>(self, mut write: impl FnMut(Write<'a, S>) -> Result<(), E>) -> Result<(), E> {
+        for (i, row) in self.log().iter() {
+            write(Write::Row(i, row))?;
+        }
         write(Write::Sync)?;
-        write(Write::Publish(Root { id: self.id, initial: self.initial,
-            revision: self.revision, len: self.journal.len(), parent: self.parent, cursor: self.cursor }))
+        write(Write::Publish(Root {
+            id: self.id,
+            initial: self.initial,
+            revision: self.revision,
+            len: self.journal.len(),
+            parent: self.parent,
+            cursor: self.cursor,
+        }))
     }
 }
 
 impl<S: crate::State> Root<S> {
     /// Supply the published generation, copied into fresh working storage.
-    pub fn open<'a>(self, rows: &[Option<crate::Record<'a,S>>], arena: own::Arena<'a>)
-        -> Result<crate::Name<'a,S>, crate::Error<S>> where S: 'a
+    pub fn open<'a>(
+        self,
+        rows: &[Option<crate::Record<'a, S>>],
+        arena: own::Arena<'a>,
+    ) -> Result<crate::Name<'a, S>, crate::Error<S>>
+    where
+        S: 'a,
     {
         let mut head = self.initial;
         let mut journal = crate::Map::new(arena);
-        for (i,row) in rows.get(..self.len).ok_or(crate::Error::Missing)?.iter().enumerate() {
+        for (i, row) in rows.get(..self.len).ok_or(crate::Error::Missing)?.iter().enumerate() {
             let record = row.ok_or(crate::Error::Missing)?;
-            if record.owner != self.id { return Err(crate::Error::WrongName); }
+            if record.owner != self.id {
+                return Err(crate::Error::WrongName);
+            }
             journal.insert(i, record).map_err(crate::Error::Allocation)?;
             head = record.read();
         }
-        Ok(crate::Name { id: self.id, initial: self.initial, head, revision: self.revision,
-            journal, parent: self.parent, blocked: None, cursor: self.cursor })
+        Ok(crate::Name {
+            id: self.id,
+            initial: self.initial,
+            head,
+            revision: self.revision,
+            journal,
+            parent: self.parent,
+            blocked: None,
+            cursor: self.cursor,
+        })
     }
 }

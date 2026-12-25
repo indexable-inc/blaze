@@ -15,8 +15,8 @@ use crate::{
     SyntaxKind::{self, BLOCK_EXPR, CONST, FN, INT_NUMBER, TYPE_ALIAS},
     TextRange, TextSize, WalkEvent,
     view::{
-        self as ast, AstNode, HasAttrs as _, HasVisibility as _, IsString as _, LiteralKind, Node,
-        RangeItem as _, Token,
+        self as ast, AstNode, HasAttrs as _, HasVisibility as _, IsString as _, LiteralKind, Node, RangeItem as _,
+        Token,
     },
 };
 
@@ -253,17 +253,11 @@ pub(crate) fn validate_block_structure(root: Node<'_>) {
             stack.push(node);
         } else if node.kind() == SyntaxKind::R_CURLY {
             if let Some(pair) = stack.pop() {
-                assert_eq!(
-                    node.parent(),
-                    pair.parent(),
-                    "\nunpaired curlies:\n{}\n{:#?}\n",
-                    root.text(),
-                    root,
-                );
+                assert_eq!(node.parent(), pair.parent(), "\nunpaired curlies:\n{}\n{:#?}\n", root.text(), root,);
                 let valid_prefix = pair.prev_sibling_or_token().is_none_or(|prev| {
                     use SyntaxKind::{
-                        BANG, EFFECT_ROW, MACHINE_DEF, MACHINE_KW, MACHINE_STATE, SLASH, STATE_KW,
-                        USING_CLAUSE, USING_KW,
+                        BANG, EFFECT_ROW, MACHINE_DEF, MACHINE_KW, MACHINE_STATE, SLASH, STATE_KW, USING_CLAUSE,
+                        USING_KW,
                     };
                     let Some(parent) = pair.parent() else { return false };
                     let kind = parent.kind();
@@ -272,15 +266,11 @@ pub(crate) fn validate_block_structure(root: Node<'_>) {
                         .filter(|k| !k.is_trivia());
                     // Machine headers can also contain attributes, names and parameters.
                     if matches!(kind, MACHINE_DEF | MACHINE_STATE) {
-                        return prefix.any(|k| matches!(
-                            (kind, k),
-                            (MACHINE_DEF, MACHINE_KW) | (MACHINE_STATE, STATE_KW)
-                        ));
+                        return prefix
+                            .any(|k| matches!((kind, k), (MACHINE_DEF, MACHINE_KW) | (MACHINE_STATE, STATE_KW)));
                     }
-                    matches!(
-                        (kind, prefix.next()),
-                        (EFFECT_ROW, Some(SLASH | BANG)) | (USING_CLAUSE, Some(USING_KW))
-                    ) && prefix.next().is_none()
+                    matches!((kind, prefix.next()), (EFFECT_ROW, Some(SLASH | BANG)) | (USING_CLAUSE, Some(USING_KW)))
+                        && prefix.next().is_none()
                 });
                 assert!(
                     node.next_sibling_or_token().is_none() && valid_prefix,
@@ -295,9 +285,7 @@ pub(crate) fn validate_block_structure(root: Node<'_>) {
 }
 
 fn validate_numeric_name(name_ref: Option<ast::NameRef<'_>>, errors: &mut Vec<SyntaxError>) {
-    if let Some(int_token) =
-        int_token(name_ref).filter(|t| t.text().chars().any(|c| !c.is_ascii_digit()))
-    {
+    if let Some(int_token) = int_token(name_ref).filter(|t| t.text().chars().any(|c| !c.is_ascii_digit())) {
         errors.push(SyntaxError::new(
             "Tuple (struct) field access is only allowed through \
                 decimal integers with no underscores or suffix",
@@ -310,11 +298,7 @@ fn validate_numeric_name(name_ref: Option<ast::NameRef<'_>>, errors: &mut Vec<Sy
     }
 }
 
-fn validate_visibility(
-    vis: ast::Visibility<'_>,
-    extensions: Extensions,
-    errors: &mut Vec<SyntaxError>,
-) {
+fn validate_visibility(vis: ast::Visibility<'_>, extensions: Extensions, errors: &mut Vec<SyntaxError>) {
     let path_without_in_token = if let Some(inner) = vis.visibility_inner() {
         inner.in_token().is_none()
             && inner
@@ -326,8 +310,7 @@ fn validate_visibility(
         false
     };
     if path_without_in_token {
-        errors
-            .push(SyntaxError::new("incorrect visibility restriction", vis.syntax().text_range()));
+        errors.push(SyntaxError::new("incorrect visibility restriction", vis.syntax().text_range()));
     }
     let parent = match vis.syntax().parent() {
         Some(it) => it,
@@ -344,17 +327,13 @@ fn validate_visibility(
     // FIXME: disable validation if there's an attribute, since some proc macros use this syntax.
     // ideally the validation would run only on the fully expanded code, then this wouldn't be necessary.
     if impl_def.trait_().is_some() && impl_def.attrs().next().is_none() {
-        errors
-            .push(SyntaxError::new("Unnecessary visibility qualifier", vis.syntax().text_range()));
+        errors.push(SyntaxError::new("Unnecessary visibility qualifier", vis.syntax().text_range()));
     }
 }
 
 fn validate_range_expr(expr: ast::RangeExpr<'_>, errors: &mut Vec<SyntaxError>) {
     if expr.op_kind() == Some(ast::RangeOp::Inclusive) && expr.end().is_none() {
-        errors.push(SyntaxError::new(
-            "An inclusive range must have an end expression",
-            expr.syntax().text_range(),
-        ));
+        errors.push(SyntaxError::new("An inclusive range must have an end expression", expr.syntax().text_range()));
     }
 }
 
@@ -376,9 +355,7 @@ fn validate_path_keywords<'t>(
                 token.text_range(),
             ));
         }
-    } else if let Some(token) =
-        segment.crate_token().filter(|_| !is_path_start || has_use_prefix(path, prefixes))
-    {
+    } else if let Some(token) = segment.crate_token().filter(|_| !is_path_start || has_use_prefix(path, prefixes)) {
         errors.push(SyntaxError::new(
             "The `crate` keyword is only allowed as the first segment of a path",
             token.text_range(),
@@ -437,10 +414,7 @@ fn validate_trait_object_ty(ty: ast::DynTraitType<'_>) -> Option<SyntaxError> {
     let no_bounds = tbl.bounds().filter_map(|it| it.ty()).next().is_none();
 
     match no_bounds {
-        true => Some(SyntaxError::new(
-            "At least one trait is required for an object type",
-            ty.syntax().text_range(),
-        )),
+        true => Some(SyntaxError::new("At least one trait is required for an object type", ty.syntax().text_range())),
         false => None,
     }
 }
@@ -450,10 +424,7 @@ fn validate_impl_object_ty(ty: ast::ImplTraitType<'_>) -> Option<SyntaxError> {
     let no_bounds = tbl.bounds().filter_map(|it| it.ty()).next().is_none();
 
     match no_bounds {
-        true => Some(SyntaxError::new(
-            "At least one trait is required for an object type",
-            ty.syntax().text_range(),
-        )),
+        true => Some(SyntaxError::new("At least one trait is required for an object type", ty.syntax().text_range())),
         false => None,
     }
 }
@@ -476,7 +447,9 @@ fn validate_trait_object_ty_plus(ty: ast::DynTraitType<'_>) -> Option<SyntaxErro
     let tbl = ty.type_bound_list()?;
     let more_than_one_bound = tbl.bounds().nth(1).is_some();
 
-    if more_than_one_bound && !matches!(preceding_token.kind(), SyntaxKind::L_PAREN | SyntaxKind::L_ANGLE | SyntaxKind::EQ) {
+    if more_than_one_bound
+        && !matches!(preceding_token.kind(), SyntaxKind::L_PAREN | SyntaxKind::L_ANGLE | SyntaxKind::EQ)
+    {
         Some(SyntaxError::new("ambiguous `+` in a type", ty.syntax().text_range()))
     } else {
         None
@@ -490,7 +463,9 @@ fn validate_impl_object_ty_plus(ty: ast::ImplTraitType<'_>) -> Option<SyntaxErro
     let tbl = ty.type_bound_list()?;
     let more_than_one_bound = tbl.bounds().nth(1).is_some();
 
-    if more_than_one_bound && !matches!(preceding_token.kind(), SyntaxKind::L_PAREN | SyntaxKind::L_ANGLE | SyntaxKind::EQ) {
+    if more_than_one_bound
+        && !matches!(preceding_token.kind(), SyntaxKind::L_PAREN | SyntaxKind::L_ANGLE | SyntaxKind::EQ)
+    {
         Some(SyntaxError::new("ambiguous `+` in a type", ty.syntax().text_range()))
     } else {
         None
@@ -499,10 +474,8 @@ fn validate_impl_object_ty_plus(ty: ast::ImplTraitType<'_>) -> Option<SyntaxErro
 
 fn validate_macro_rules(mac: ast::MacroRules<'_>, errors: &mut Vec<SyntaxError>) {
     if let Some(vis) = mac.visibility() {
-        errors.push(SyntaxError::new(
-            "visibilities are not allowed on `macro_rules!` items",
-            vis.syntax().text_range(),
-        ));
+        errors
+            .push(SyntaxError::new("visibilities are not allowed on `macro_rules!` items", vis.syntax().text_range()));
     }
 }
 
@@ -517,11 +490,7 @@ fn validate_const(const_: ast::Const<'_>, errors: &mut Vec<SyntaxError>) {
     }
 }
 
-fn validate_let_expr<'t>(
-    let_: ast::LetExpr<'t>,
-    errors: &mut Vec<SyntaxError>,
-    chains: &mut Vec<(Node<'t>, bool)>,
-) {
+fn validate_let_expr<'t>(let_: ast::LetExpr<'t>, errors: &mut Vec<SyntaxError>, chains: &mut Vec<(Node<'t>, bool)>) {
     if let_.is_token().is_some() {
         return;
     }
@@ -552,9 +521,7 @@ fn validate_let_expr<'t>(
             }
             break;
         }
-        allowed = ast::IfExpr::can_cast(kind)
-            || ast::WhileExpr::can_cast(kind)
-            || ast::MatchGuard::can_cast(kind);
+        allowed = ast::IfExpr::can_cast(kind) || ast::WhileExpr::can_cast(kind) || ast::MatchGuard::can_cast(kind);
         break;
     }
     // Store outermost first so the next let can stop at its closest shared ancestor.

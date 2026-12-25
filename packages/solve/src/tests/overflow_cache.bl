@@ -76,7 +76,13 @@ fn ask_in_order(asks: &[(&str, u32)]) -> Vec<Answer> {
             let [c] = cl.as_slice() else { return Err(format!("line {}: a goal is one predicate", g.line)) };
             solver.set_recursion_limit(limit);
             let a = solver
-                .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
+                .evaluate(
+                    &mut tys,
+                    &world,
+                    TypingMode::Analysis,
+                    Goal { env, pred: c.pred, bound: c.bound },
+                    &mut reads,
+                )
                 .map_err(|s| format!("`{name}` at limit {limit}: the solve stopped: {s:?}"))?;
             out.push(a);
         }
@@ -104,7 +110,9 @@ fn warm_marker_cannot_bypass_a_smaller_recursion_limit() {
 /// overflows, so the answer depends on the depth and the first assertion is the cache's.
 #[test]
 fn a_parent_of_an_overflow_cache_hit_is_not_reused_deeper() {
-    let [child, shallow, deep] = ask_in_order(&[("child", 2), ("parent", 3), ("parent", 64)])[..] else { panic!("three answers") };
+    let [child, shallow, deep] = ask_in_order(&[("child", 2), ("parent", 3), ("parent", 64)])[..] else {
+        panic!("three answers")
+    };
     assert!(overflowed(child), "the child overflows at limit 2: {child:?}");
     assert!(overflowed(shallow), "the parent at limit 3 meets the child's overflow: {shallow:?}");
     assert_eq!(deep, Answer::Yes, "at limit 64 the parent holds; never the limit-3 overflow from the cache");

@@ -23,9 +23,12 @@ use blaze_core::{Done, Effect, FileName, Tag, lock::Lock, wait::Deadline};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::control_case;
-use blaze_wire::{self as wire, Answer, HostTable, code};
+use crate::{
+    hosting::{Hold, Holding, Hosting, Record},
+    layers::{By, Decide, Decision, Fakes, Folder, Question},
+};
 use blaze_runtime::{guest, io::Io};
-use crate::{hosting::{Hold, Holding, Hosting, Record}, layers::{By, Decide, Decision, Fakes, Folder, Question}};
+use blaze_wire::{self as wire, Answer, HostTable, code};
 
 const EXCHANGE: usize = 4096;
 const NAMES: [&str; 4] = ["a", "b", "d", "d/c"];
@@ -70,7 +73,11 @@ impl Step {
         matches!(
             self,
             Step::Escaped {
-                effect: Effect::Write { .. } | Effect::Append { .. } | Effect::Remove { .. } | Effect::Rename { .. } | Effect::MakeDir { .. }
+                effect: Effect::Write { .. }
+                    | Effect::Append { .. }
+                    | Effect::Remove { .. }
+                    | Effect::Rename { .. }
+                    | Effect::MakeDir { .. }
             }
         )
     }
@@ -78,7 +85,11 @@ impl Step {
 
 fn steps(tape: &Tape) -> Vec<Step> {
     let pick = |what| name(tape.one_of(&NAMES, what));
-    let bytes = |tape: &Tape| (0..tape.below(12, "a length")).map(|at| b'a' + u8::try_from(at % 26).expect("remainder below 26")).collect::<Vec<u8>>();
+    let bytes = |tape: &Tape| {
+        (0..tape.below(12, "a length"))
+            .map(|at| b'a' + u8::try_from(at % 26).expect("remainder below 26"))
+            .collect::<Vec<u8>>()
+    };
     let mut steps = Vec::new();
     while steps.is_empty() || tape.more(24, "another call") {
         let tag = Tag(0);
@@ -88,7 +99,8 @@ fn steps(tape: &Tape) -> Vec<Step> {
                 continue;
             }
             1 => {
-                steps.push(Step::Clock { which: *tape.one_of(&[wire::clock::MONOTONIC, wire::clock::WALL], "a clock") });
+                steps
+                    .push(Step::Clock { which: *tape.one_of(&[wire::clock::MONOTONIC, wire::clock::WALL], "a clock") });
                 continue;
             }
             2 => Effect::Random { len: 1 + tape.index(8, "random bytes"), tag },
@@ -136,7 +148,9 @@ fn made(hosting: &Hosting, steps: &[Step]) -> Vec<(Answer, Vec<u8>)> {
             hosting.put(0, &[0; 64]);
             let answer = make(hosting, &table, step);
             let back = match step {
-                Step::Escaped { .. } if answer.code == code::OK => hosting.head(usize::try_from(answer.value).expect("exchange length")),
+                Step::Escaped { .. } if answer.code == code::OK => {
+                    hosting.head(usize::try_from(answer.value).expect("exchange length"))
+                }
                 Step::Out { .. } | Step::Clock { .. } | Step::Escaped { .. } => Vec::new(),
             };
             (answer, back)
@@ -177,7 +191,8 @@ fn changing(steps: &[Step]) -> Vec<usize> {
 /// A withheld call's answer is the completion of its success.
 fn answered_as_performed(steps: &[Step], answers: &[(Answer, Vec<u8>)], at: usize) -> Result<(), Broke> {
     let (answer, back) = &answers[at];
-    let done = guest::codec::done(back).map_err(|error| Broke::Oracle(format!("call {at}'s answer is no completion: {error:?}")))?;
+    let done = guest::codec::done(back)
+        .map_err(|error| Broke::Oracle(format!("call {at}'s answer is no completion: {error:?}")))?;
     let expected = match &steps[at] {
         Step::Escaped { effect: Effect::Write { .. } } => Done::Written,
         Step::Escaped { effect: Effect::Append { .. } } => Done::Appended,
@@ -250,13 +265,19 @@ fn scripted(answers: Vec<Decision>) -> (Box<dyn Decide + Send>, Arc<Lock<Vec<usi
 
 fn asking(tape: &Tape) -> (Vec<Step>, Vec<Decision>) {
     let plan = steps(tape);
-    let answers = (0..plan.len()).map(|_| *tape.one_of(&[Decision::Yes, Decision::No, Decision::Pretend], "an answer")).collect();
+    let answers =
+        (0..plan.len()).map(|_| *tape.one_of(&[Decision::Yes, Decision::No, Decision::Pretend], "an answer")).collect();
     (plan, answers)
 }
 
 /// `steps` run under `ask` answered by `answers` on `world(seed)`, planted as `plant` says:
 /// the host, its world, its answers and the questions it asked.
-fn asked_run(seed: u64, steps: &[Step], answers: Vec<Decision>, plant: Plant) -> (Box<Hosting>, Io, Vec<(Answer, Vec<u8>)>, Vec<usize>) {
+fn asked_run(
+    seed: u64,
+    steps: &[Step],
+    answers: Vec<Decision>,
+    plant: Plant,
+) -> (Box<Hosting>, Io, Vec<(Answer, Vec<u8>)>, Vec<usize>) {
     let (decide, asked) = scripted(answers);
     let io = world(seed);
     let hosting = held(io.clone(), holding(Hold::Real, false, Some(decide), Fakes::default()));
@@ -291,15 +312,30 @@ fn run_ask(plan: &(Vec<Step>, Vec<Decision>), plant: Plant) -> Result<(), Broke>
     let dry_answers = made(&dry, steps);
     let (pretend, pretend_io, pretend_answers, asked) = asked_run(11, steps, vec![Decision::Pretend], plant);
     let ats = |hosting: &Hosting| withheld(hosting).into_iter().map(|(at, _)| at).collect::<Vec<usize>>();
-    if pretend_answers != dry_answers || ats(&pretend) != ats(&dry) || asked != changes || probe(&pretend_io) != probe(&dry_io) {
-        return Err(Broke::Oracle(format!("ask answered pretend is not the dry run: asked {asked:?}, withheld {:?} against {:?}", ats(&pretend), ats(&dry))));
+    if pretend_answers != dry_answers
+        || ats(&pretend) != ats(&dry)
+        || asked != changes
+        || probe(&pretend_io) != probe(&dry_io)
+    {
+        return Err(Broke::Oracle(format!(
+            "ask answered pretend is not the dry run: asked {asked:?}, withheld {:?} against {:?}",
+            ats(&pretend),
+            ats(&dry)
+        )));
     }
 
     let plain = held(world(13), Holding::of(Hold::Real));
     let plain_answers = made(&plain, steps);
     let (yes, yes_io, yes_answers, asked) = asked_run(13, steps, vec![Decision::Yes], plant);
-    if yes_answers != plain_answers || !withheld(&yes).is_empty() || asked != changes || probe(&yes_io) != real_world(13, steps) {
-        return Err(Broke::Oracle(format!("ask answered yes is not the plain run: asked {asked:?}, withheld {:?}", withheld(&yes))));
+    if yes_answers != plain_answers
+        || !withheld(&yes).is_empty()
+        || asked != changes
+        || probe(&yes_io) != real_world(13, steps)
+    {
+        return Err(Broke::Oracle(format!(
+            "ask answered yes is not the plain run: asked {asked:?}, withheld {:?}",
+            withheld(&yes)
+        )));
     }
 
     let (no, no_io, no_answers, asked) = asked_run(14, steps, vec![Decision::No], plant);
@@ -308,7 +344,10 @@ fn run_ask(plan: &(Vec<Step>, Vec<Decision>), plant: Plant) -> Result<(), Broke>
         return Err(Broke::Oracle(format!("call {at}, answered no, was answered {:?}", no_answers[*at])));
     }
     if withheld(&no) != refused || asked != changes || probe(&no_io) != real_world(14, &[]) {
-        return Err(Broke::Oracle(format!("ask answered no reached the world or the report: withheld {:?}", withheld(&no))));
+        return Err(Broke::Oracle(format!(
+            "ask answered no reached the world or the report: withheld {:?}",
+            withheld(&no)
+        )));
     }
 
     let (scripted, io, _, asked) = asked_run(12, steps, answers.clone(), plant);
@@ -324,14 +363,23 @@ fn run_ask(plan: &(Vec<Step>, Vec<Decision>), plant: Plant) -> Result<(), Broke>
         })
         .collect();
     if asked != changes || withheld(&scripted) != expect {
-        return Err(Broke::Oracle(format!("asked {asked:?} withheld {:?}, and the script says {expect:?}", withheld(&scripted))));
+        return Err(Broke::Oracle(format!(
+            "asked {asked:?} withheld {:?}, and the script says {expect:?}",
+            withheld(&scripted)
+        )));
     }
-    let let_through: Vec<Step> =
-        steps.iter().enumerate().filter(|(at, _)| !expect.iter().any(|(it, _)| it == at)).map(|(_, step)| step.clone()).collect();
+    let let_through: Vec<Step> = steps
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !expect.iter().any(|(it, _)| it == at))
+        .map(|(_, step)| step.clone())
+        .collect();
     let (after, expected) = (probe(&io), real_world(12, &let_through));
     match after == expected {
         true => Ok(()),
-        false => Err(Broke::Oracle(format!("ask left {after:?}, and a real run of what it let through leaves {expected:?}"))),
+        false => {
+            Err(Broke::Oracle(format!("ask left {after:?}, and a real run of what it let through leaves {expected:?}")))
+        }
     }
 }
 
@@ -395,7 +443,8 @@ fn run_replay(plan: &(Vec<Step>, bool), plant: Plant) -> Result<(), Broke> {
             return Err(Broke::Oracle(format!("the fixed clock answered {answer:?}")));
         }
     }
-    let record = Record::read(&recorder.record().write(blaze_own::testing::heap().alloc())).map_err(|error| Broke::Oracle(format!("the record does not read back: {error}")))?;
+    let record = Record::read(&recorder.record().write(blaze_own::testing::heap().alloc()))
+        .map_err(|error| Broke::Oracle(format!("the record does not read back: {error}")))?;
 
     let elsewhere = world(6);
     let replayed = held(elsewhere.clone(), Holding::of(Hold::Replay(record)));
@@ -405,12 +454,17 @@ fn run_replay(plan: &(Vec<Step>, bool), plant: Plant) -> Result<(), Broke> {
     };
     let again = made(&replayed, steps);
     if again != first || replayed.diverged().is_some() || replayed.unreplayed() != 0 {
-        return Err(Broke::Oracle(format!("the replay differs: {again:?} against {first:?}, diverged {:?}", replayed.diverged())));
+        return Err(Broke::Oracle(format!(
+            "the replay differs: {again:?} against {first:?}, diverged {:?}",
+            replayed.diverged()
+        )));
     }
     let out = elsewhere.script(|host| host.out.clone());
     match (probe(&elsewhere) == real_world(6, &[]), out) {
         (true, Some(out)) if out.is_empty() => Ok(()),
-        (files, out) => Err(Broke::Oracle(format!("the replay reached its world: files as they were {files}, written out {out:?}"))),
+        (files, out) => {
+            Err(Broke::Oracle(format!("the replay reached its world: files as they were {files}, written out {out:?}")))
+        }
     }
 }
 

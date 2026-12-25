@@ -7,17 +7,17 @@ use std::{cell::Cell, string::String as StdString};
 use blaze_own::{String, Vec};
 
 use super::{path, root};
-use blaze_runtime::{test::expect_ok, cx::Cx, io::Io};
+use crate::entry::{Error, Status, launch_in};
 use blaze_args::Args;
 use blaze_clock::Clock;
-use blaze_net::Net;
-use crate::entry::{Error, Status, launch_in};
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
 use blaze_grant::{
     grant::{Grant, Kind, LaunchAlloc, Manifest, Param, Spec},
     spec::{self, GrantName, Granted, Provider, RunSpec, Scope},
 };
-use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_net::Net;
 use blaze_output::out::Out;
+use blaze_runtime::{cx::Cx, io::Io, test::expect_ok};
 
 /// The allocator the tests' specs are in.
 fn a() -> LaunchAlloc {
@@ -65,12 +65,14 @@ fn with_fixture(seed: u64) -> Io {
 /// The manifests `#[blaze_entry::main]` would make for the programs below.
 static CAT: Manifest = Manifest::new(&[Param::of::<Out>("out"), Param::of::<Dir<ReadOnly>>("data")]);
 static STREAMS: Manifest = Manifest::new(&[
-    Param::of::<Out>("out"), Param::of::<Out>("err"), Param::of::<Args>("args"), Param::of::<Clock>("clock"),
+    Param::of::<Out>("out"),
+    Param::of::<Out>("err"),
+    Param::of::<Args>("args"),
+    Param::of::<Clock>("clock"),
 ]);
 static OWN_SPEC: Manifest = Manifest::new(&[Param::of::<Out>("out"), Param::of::<Spec>("spec")]);
-static WRITES: Manifest = Manifest::new(&[
-    Param::of::<Out>("out"), Param::of::<Dir<ReadWrite>>("cache"), Param::of::<Net>("api"),
-]);
+static WRITES: Manifest =
+    Manifest::new(&[Param::of::<Out>("out"), Param::of::<Dir<ReadWrite>>("cache"), Param::of::<Net>("api")]);
 static HELLO: Manifest = Manifest::new(&[Param::of::<Out>("out")]);
 static BOXES: Manifest = Manifest::new(&[Param::of::<blaze_runtime::mem::Heap>("heap")]);
 
@@ -115,7 +117,8 @@ fn launch_cat(io: &Io, fd3: Option<&[u8]>) -> (Status, StdString, bool) {
     RAN.with(|ran| ran.set(false));
     let mut said = StdString::new();
     let manifest = &CAT;
-    let status = launch_in(manifest, fd3, io.clone(), &mut said, crate::main!(@launch_body cat; out: Out, data: Dir<ReadOnly>));
+    let status =
+        launch_in(manifest, fd3, io.clone(), &mut said, crate::main!(@launch_body cat; out: Out, data: Dir<ReadOnly>));
     (status, said, RAN.with(Cell::get))
 }
 
@@ -148,7 +151,13 @@ fn every_shape_of_main_is_filled_and_runs() {
     let io = Io::sim(5);
     let spec = bare();
     let mut said = StdString::new();
-    let status = launch_in(&OWN_SPEC, Some(&delivered(&spec)), io.clone(), &mut said, crate::main!(@launch_body own_spec; out: Out, spec: Spec));
+    let status = launch_in(
+        &OWN_SPEC,
+        Some(&delivered(&spec)),
+        io.clone(),
+        &mut said,
+        crate::main!(@launch_body own_spec; out: Out, spec: Spec),
+    );
     assert_eq!((status, said.as_str()), (Status::OK, ""));
     assert_eq!(written(&io), std::format!("{}\n", spec.digest(a())));
 
@@ -159,7 +168,13 @@ fn every_shape_of_main_is_filled_and_runs() {
     spec.put_grant(granted("api", Scope::Net { at: text("example.com:443"), listen: false }));
     let manifest = &WRITES;
     let mut said = StdString::new();
-    let status = launch_in(manifest, Some(&delivered(&spec)), io.clone(), &mut said, crate::main!(@launch_body writes; out: Out, cache: Dir<ReadWrite>, api: Net));
+    let status = launch_in(
+        manifest,
+        Some(&delivered(&spec)),
+        io.clone(),
+        &mut said,
+        crate::main!(@launch_body writes; out: Out, cache: Dir<ReadWrite>, api: Net),
+    );
     assert_eq!((status, said.as_str(), written(&io).as_str()), (Status::OK, "", "wrote\n"));
 }
 
@@ -231,7 +246,13 @@ fn a_main_that_names_the_heap_is_handed_it() {
         "{\"params\":[{\"fills_itself\":true,\"kind\":\"heap\",\"name\":\"heap\"}],\"version\":1}"
     );
     let mut said = StdString::new();
-    let status = launch_in(manifest, None, Io::sim(9), &mut said, crate::main!(@launch_body boxes; heap: blaze_runtime::mem::Heap));
+    let status = launch_in(
+        manifest,
+        None,
+        Io::sim(9),
+        &mut said,
+        crate::main!(@launch_body boxes; heap: blaze_runtime::mem::Heap),
+    );
     assert_eq!((status, said.as_str()), (Status(7), ""));
 }
 
@@ -289,14 +310,20 @@ fn each_refusal_says_its_own_fix_and_starts_nothing() {
     let mut spec = bare();
     spec.put_grant(granted("data", Scope::Net { at: text("example.com:80"), listen: false }));
     let said = refused(Some(&delivered(&spec)));
-    assert!(said.contains("data (Dir<ReadOnly>): granted a `net`, and it takes a `dir`; add `--grant data=<folder>`"), "{said}");
+    assert!(
+        said.contains("data (Dir<ReadOnly>): granted a `net`, and it takes a `dir`; add `--grant data=<folder>`"),
+        "{said}"
+    );
 
     // A grant for a parameter `main` lacks, beside a missing one: every problem at once.
     let mut spec = bare();
     spec.put_grant(granted("cache", dir_scope("cache", true)));
     let said = refused(Some(&delivered(&spec)));
     assert!(said.starts_with("runtime: `main` was not started: 2 grants are missing or wrong\n"), "{said}");
-    assert!(said.contains("cache (dir): granted, and `main` has no parameter `cache`; remove its `--grant cache=..`"), "{said}");
+    assert!(
+        said.contains("cache (dir): granted, and `main` has no parameter `cache`; remove its `--grant cache=..`"),
+        "{said}"
+    );
     assert!(said.contains("data (Dir<ReadOnly>): no grant"), "{said}");
 
     // An unknown field.
@@ -335,7 +362,10 @@ fn a_grant_never_widens_and_an_unbuilt_provider_is_refused() {
     };
     let mut spec = bare();
     spec.put_grant(granted("cache", dir_scope("cache", false)));
-    spec.put_grant(Granted { provider: Some(Provider::Replay), ..granted("api", Scope::Net { at: text("example.com:443"), listen: false }) });
+    spec.put_grant(Granted {
+        provider: Some(Provider::Replay),
+        ..granted("api", Scope::Net { at: text("example.com:443"), listen: false })
+    });
     let (status, said) = launch(&spec);
     assert_eq!(status, Status::REFUSED);
     assert!(said.contains("cache (Dir<ReadWrite>): granted read only, and it writes"), "{said}");

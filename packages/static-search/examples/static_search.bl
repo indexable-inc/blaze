@@ -23,7 +23,9 @@ fn main() {
         let set = StaticSearch::try_new_in(&keys, System).unwrap_or_else(|e| panic!("{e}"));
         let probes: Vec<u32> = (0..1_000_000).map(|_| mix.next().truncate_to::<u32>()).collect();
         let ops = 1_000_000u64;
-        let tree = bench::ns_per_op(ops, || probes.iter().map(|&x| set.lower_bound(x).widen_to::<u64>()).fold(0, u64::wrapping_add));
+        let tree = bench::ns_per_op(ops, || {
+            probes.iter().map(|&x| set.lower_bound(x).widen_to::<u64>()).fold(0, u64::wrapping_add)
+        });
         let batched = bench::ns_per_op(ops, || {
             let (eights, _) = probes.as_chunks::<8>();
             let mut sum = 0u64;
@@ -34,8 +36,17 @@ fn main() {
             }
             sum
         });
-        let binary =
-            bench::ns_per_op(ops, || probes.iter().map(|&x| keys.partition_point(|&k| k < x).widen_to::<u64>()).fold(0, u64::wrapping_add));
-        bench::row(keys.len(), &[("StaticSearch", tree), ("lower_bounds x8", batched), ("partition_point", binary), ("bytes", format!("{} vs {}", set.bytes(), keys.len() * 4))]);
+        let binary = bench::ns_per_op(ops, || {
+            probes.iter().map(|&x| keys.partition_point(|&k| k < x).widen_to::<u64>()).fold(0, u64::wrapping_add)
+        });
+        bench::row(
+            keys.len(),
+            &[
+                ("StaticSearch", tree),
+                ("lower_bounds x8", batched),
+                ("partition_point", binary),
+                ("bytes", format!("{} vs {}", set.bytes(), keys.len() * 4)),
+            ],
+        );
     }
 }

@@ -700,8 +700,8 @@ mod tests {
     use std::format;
 
     use super::{
-        Choice, Secret, ct_eq_bytes, zeroize_bytes, zeroize_i16, zeroize_i32, zeroize_u128,
-        zeroize_u16, zeroize_u32, zeroize_u64,
+        Choice, Secret, ct_eq_bytes, zeroize_bytes, zeroize_i16, zeroize_i32, zeroize_u16, zeroize_u32, zeroize_u64,
+        zeroize_u128,
     };
 
     #[test]
@@ -771,14 +771,8 @@ mod tests {
         assert_eq!(Choice::FALSE.select_u16(0x1234, 0x5678), 0x5678);
         assert_eq!(Choice::TRUE.select_u32(0xdead_beef, 0xcafe_babe), 0xdead_beef);
         assert_eq!(Choice::FALSE.select_u32(0xdead_beef, 0xcafe_babe), 0xcafe_babe);
-        assert_eq!(
-            Choice::TRUE.select_u64(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
-            0x0123_4567_89ab_cdef
-        );
-        assert_eq!(
-            Choice::FALSE.select_u64(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
-            0xfedc_ba98_7654_3210
-        );
+        assert_eq!(Choice::TRUE.select_u64(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210), 0x0123_4567_89ab_cdef);
+        assert_eq!(Choice::FALSE.select_u64(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210), 0xfedc_ba98_7654_3210);
 
         let a = [0x11u8, 0x22, 0x33, 0x44];
         let b = [0xaau8, 0xbb, 0xcc, 0xdd];

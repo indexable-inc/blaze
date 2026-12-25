@@ -71,9 +71,8 @@ fn no_crate_has_more_of_stds_print_macros() -> std::io::Result<()> {
         })
         .collect();
     let mut wrong = Vec::new();
-    let mut names = fs::read_dir(crates)?
-        .map(|entry| entry.map(|it| it.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut names =
+        fs::read_dir(crates)?.map(|entry| entry.map(|it| it.file_name())).collect::<std::io::Result<Vec<_>>>()?;
     names.sort();
     for name in names {
         let name = name.to_string_lossy().into_owned();

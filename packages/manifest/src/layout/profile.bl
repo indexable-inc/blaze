@@ -247,7 +247,11 @@ impl ProfileError<'_> {
                 let mut out = prefix(manifest, span);
                 out.push('`');
                 push_key_prefix(&mut out, profile, package.as_ref());
-                let tail = blaze_own::format_in!(alloc, ".codegen-units = {written}` is invalid: expected an integer in `1..={}`", u32::MAX);
+                let tail = blaze_own::format_in!(
+                    alloc,
+                    ".codegen-units = {written}` is invalid: expected an integer in `1..={}`",
+                    u32::MAX
+                );
                 out.push_str(tail.as_str());
                 out
             }
@@ -318,7 +322,9 @@ impl UnknownProfileError<'_> {
             UnknownProfileError::UnknownProfile { profile } => {
                 let mut out = String::from_str_in("unknown profile `", alloc);
                 out.push_str(profile);
-                out.push_str("`: not a built-in profile (`dev`, `release`, `test`, `bench`) or defined under `[profile]`");
+                out.push_str(
+                    "`: not a built-in profile (`dev`, `release`, `test`, `bench`) or defined under `[profile]`",
+                );
                 out
             }
         }
@@ -465,7 +471,11 @@ impl<'a> Profiles<'a> {
     }
 
     /// Resolves the effective `overflow-checks` for `pkg_name` under `profile` (as a dependency).
-    pub fn resolve_overflow_checks<'p>(&self, profile: &'p str, pkg_name: &str) -> Result<bool, UnknownProfileError<'p>> {
+    pub fn resolve_overflow_checks<'p>(
+        &self,
+        profile: &'p str,
+        pkg_name: &str,
+    ) -> Result<bool, UnknownProfileError<'p>> {
         self.resolve_overflow_checks_for(profile, pkg_name, PackageScope::Dependency)
     }
 
@@ -492,7 +502,11 @@ impl<'a> Profiles<'a> {
     }
 
     /// Resolves the effective `codegen-units` for `pkg_name` under `profile` (`None` when unset).
-    pub fn resolve_codegen_units<'p>(&self, profile: &'p str, pkg_name: &str) -> Result<Option<NonZeroU32>, UnknownProfileError<'p>> {
+    pub fn resolve_codegen_units<'p>(
+        &self,
+        profile: &'p str,
+        pkg_name: &str,
+    ) -> Result<Option<NonZeroU32>, UnknownProfileError<'p>> {
         self.resolve_codegen_units_for(profile, pkg_name, PackageScope::Dependency)
     }
 
@@ -594,7 +608,10 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
         String::from_str_in(s, self.alloc)
     }
 
-    fn parse_profile_table(&self, entry: Item<'_, '_, '_>) -> Result<(ProfileTable<'a>, Option<Span>), ProfileError<'a>> {
+    fn parse_profile_table(
+        &self,
+        entry: Item<'_, '_, '_>,
+    ) -> Result<(ProfileTable<'a>, Option<Span>), ProfileError<'a>> {
         let name = entry.key();
         let table_span = self.span(entry.span());
         if entry.kind() != Kind::Table {
@@ -801,11 +818,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
         }
         Err(ProfileError::Layout(LayoutError::Expected {
             at,
-            key: if package.is_some() {
-                "profile.<name>.package.<spec>.opt-level"
-            } else {
-                "profile.<name>.opt-level"
-            },
+            key: if package.is_some() { "profile.<name>.package.<spec>.opt-level" } else { "profile.<name>.opt-level" },
             kind: "an integer `0..=3` or a string (`\"0\"`, `\"1\"`, `\"2\"`, `\"3\"`, `\"s\"`, `\"z\"`)",
         }))
     }
@@ -852,11 +865,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
         }
         Err(ProfileError::Layout(LayoutError::Expected {
             at,
-            key: if package.is_some() {
-                "profile.<name>.package.<spec>.debug"
-            } else {
-                "profile.<name>.debug"
-            },
+            key: if package.is_some() { "profile.<name>.package.<spec>.debug" } else { "profile.<name>.debug" },
             kind: "a bool, integer `0..=2`, or debug-info string",
         }))
     }
@@ -923,7 +932,13 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
 /// (whose path, for an error, is `path`; its id `id`): the table's `overflow-checks` when it
 /// is there, else the profile's built-in value. A value that is not a bool, or a `profile` or
 /// `profile.<name>` that is not a table, is refused naming its line.
-pub fn overflow_checks<'a>(text: &str, id: ManifestId, path: &str, profile: BuiltinProfile, alloc: Alloc<'a>) -> Result<bool, LayoutError<'a>> {
+pub fn overflow_checks<'a>(
+    text: &str,
+    id: ManifestId,
+    path: &str,
+    profile: BuiltinProfile,
+    alloc: Alloc<'a>,
+) -> Result<bool, LayoutError<'a>> {
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
         let at = |span: core::ops::Range<usize>| Span::new(id, span.start, span.end);
         let Some(profiles) = doc.root().get("profile") else {
@@ -942,7 +957,11 @@ pub fn overflow_checks<'a>(text: &str, id: ManifestId, path: &str, profile: Buil
             None => Ok(profile.default_overflow_checks()),
             Some(item) => match item.as_bool() {
                 Some(on) => Ok(on),
-                None => Err(LayoutError::Expected { at: at(item.span()), key: "profile.<name>.overflow-checks", kind: "a bool" }),
+                None => Err(LayoutError::Expected {
+                    at: at(item.span()),
+                    key: "profile.<name>.overflow-checks",
+                    kind: "a bool",
+                }),
             },
         }
     })

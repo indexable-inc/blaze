@@ -45,7 +45,14 @@ type Both(values: Code, places: Places)
 #[derive(Clone, Copy)]
 type Cx<'a>(env: &'a Env<'a>, run: &'a Run<'a>)
 
-type Run<'a>(program: &'a Program, record: &'a dyn Record, host: &'a dyn Host, labels: &'a Cell<usize>, depth: &'a Cell<usize>, patterns: &'a crate::matches::Patterns)
+type Run<'a>(
+    program: &'a Program,
+    record: &'a dyn Record,
+    host: &'a dyn Host,
+    labels: &'a Cell<usize>,
+    depth: &'a Cell<usize>,
+    patterns: &'a crate::matches::Patterns,
+)
 
 /// The input that a filter reads only some places of. See [`crate::plan`].
 trait Record {
@@ -80,7 +87,8 @@ type Place(path: Option<Rc<Path>>, value: Value)
 type Places = Box<dyn Fn(Cx<'_>, Place, &mut dyn FnMut(Place) -> Done) -> Done>;
 
 /// Changes what it finds in a value by a function, which may say that it is to go.
-type Editor = Box<dyn Fn(Cx<'_>, Value, &mut dyn FnMut(Value) -> Result<Option<Value>, Stop>) -> Result<Option<Value>, Stop>>;
+type Editor =
+    Box<dyn Fn(Cx<'_>, Value, &mut dyn FnMut(Value) -> Result<Option<Value>, Stop>) -> Result<Option<Value>, Stop>>;
 
 /// Gives the values of a pattern's variables, in the order of [`Pattern::names`].
 type Binder = Box<dyn Fn(Cx<'_>, &Value, &mut dyn FnMut(&[Value]) -> Done) -> Done>;
@@ -221,11 +229,15 @@ fn calls(ast: Ast, name: &str, arity: usize) -> bool {
         Ast::Array(items) => maybe(items),
         Ast::Object(entries) => entries.iter().any(|(key, value)| calls(key, name, arity) || calls(value, name, arity)),
         Ast::Reduce { source, init, update, .. } => here(source) || here(init) || here(update),
-        Ast::Foreach { source, init, update, extract, .. } => here(source) || here(init) || here(update) || maybe(extract),
+        Ast::Foreach { source, init, update, extract, .. } => {
+            here(source) || here(init) || here(update) || maybe(extract)
+        }
         Ast::Bind { source, body, .. } => here(source) || here(body),
         Ast::Label { body, .. } => here(body),
         Ast::Def { def, body } => calls(&def.body, name, arity) || here(body),
-        Ast::Call { name: called, args, .. } => *called == *name && args.len() == arity || args.iter().any(|arg| calls(arg, name, arity)),
+        Ast::Call { name: called, args, .. } => {
+            *called == *name && args.len() == arity || args.iter().any(|arg| calls(arg, name, arity))
+        }
     }
 }
 
@@ -256,7 +268,9 @@ impl Compiler {
                 if let Some(Value::Str(key)) = known(key) {
                     return Ok(match self.code(of, at)? {
                         Code::One(of) => Code::One(Box::new(move |cx, dot| field(of(cx, move dot)?, &key))),
-                        Code::Many(of) => Code::Many(Box::new(move |cx, dot, out| of(cx, move dot, &mut |value| out(field(move value, &key)?)))),
+                        Code::Many(of) => Code::Many(Box::new(move |cx, dot, out| {
+                            of(cx, move dot, &mut |value| out(field(move value, &key)?))
+                        })),
                     });
                 }
                 match (self.code(of, at)?, self.code(key, at)?) {
@@ -265,7 +279,9 @@ impl Compiler {
                         index(&of(cx, move dot)?, &key)
                     })),
                     (of, key) => Code::Many(Box::new(move |cx, dot, out| {
-                        key.run(cx, dot.clone(), &mut |key| of.run(cx, dot.clone(), &mut |value| out(index(&value, &key)?)))
+                        key.run(cx, dot.clone(), &mut |key| {
+                            of.run(cx, dot.clone(), &mut |value| out(index(&value, &key)?))
+                        })
                     })),
                 }
             }
@@ -278,7 +294,9 @@ impl Compiler {
             }
             Ast::Each(of) => {
                 let of = self.code(of, at)?;
-                Code::Many(Box::new(move |cx, dot, out| of.run(cx, move dot, &mut |value| each(&value, &mut |_, item| out(move item)))))
+                Code::Many(Box::new(move |cx, dot, out| {
+                    of.run(cx, move dot, &mut |value| each(&value, &mut |_, item| out(move item)))
+                }))
             }
             Ast::Try { body, catch } => {
                 let body = self.code(body, at)?;
@@ -296,9 +314,15 @@ impl Compiler {
                 }))
             }
             Ast::Pipe(first, second) => match (self.code(first, at)?, self.code(second, at)?) {
-                (Code::One(first), Code::One(second)) => Code::One(Box::new(move |cx, dot| second(cx, first(cx, move dot)?))),
-                (Code::One(first), Code::Many(second)) => Code::Many(Box::new(move |cx, dot, out| second(cx, first(cx, move dot)?, mut out))),
-                (Code::Many(first), second) => Code::Many(Box::new(move |cx, dot, out| first(cx, move dot, &mut |value| second.run(cx, move value, mut out)))),
+                (Code::One(first), Code::One(second)) => {
+                    Code::One(Box::new(move |cx, dot| second(cx, first(cx, move dot)?)))
+                }
+                (Code::One(first), Code::Many(second)) => {
+                    Code::Many(Box::new(move |cx, dot, out| second(cx, first(cx, move dot)?, mut out)))
+                }
+                (Code::Many(first), second) => Code::Many(Box::new(move |cx, dot, out| {
+                    first(cx, move dot, &mut |value| second.run(cx, move value, mut out))
+                })),
             },
             Ast::Comma(first, second) => {
                 let (first, second) = (self.code(first, at)?, self.code(second, at)?);
@@ -335,11 +359,17 @@ impl Compiler {
                     None => Code::One(Box::new(|_, dot| Ok(dot))),
                 };
                 match (self.code(cond, at)?, self.code(then, at)?, other) {
-                    (Code::One(cond), Code::One(then), Code::One(other)) => {
-                        Code::One(Box::new(move |cx, dot| if cond(cx, dot.clone())?.truthy() { then(cx, move dot) } else { other(cx, move dot) }))
-                    }
+                    (Code::One(cond), Code::One(then), Code::One(other)) => Code::One(Box::new(move |cx, dot| {
+                        if cond(cx, dot.clone())?.truthy() { then(cx, move dot) } else { other(cx, move dot) }
+                    })),
                     (cond, then, other) => Code::Many(Box::new(move |cx, dot, out| {
-                        cond.run(cx, dot.clone(), &mut |value| if value.truthy() { then.run(cx, dot.clone(), mut out) } else { other.run(cx, dot.clone(), mut out) })
+                        cond.run(cx, dot.clone(), &mut |value| {
+                            if value.truthy() {
+                                then.run(cx, dot.clone(), mut out)
+                            } else {
+                                other.run(cx, dot.clone(), mut out)
+                            }
+                        })
                     })),
                 }
             }
@@ -377,7 +407,9 @@ impl Compiler {
                         let first = init(cx, dot.clone())?;
                         fold(cx, move dot, move first)
                     })),
-                    Code::Many(init) => Code::Many(Box::new(move |cx, dot, out| init(cx, dot.clone(), &mut |first| out(fold(cx, dot.clone(), move first)?)))),
+                    Code::Many(init) => Code::Many(Box::new(move |cx, dot, out| {
+                        init(cx, dot.clone(), &mut |first| out(fold(cx, dot.clone(), move first)?))
+                    })),
                 }
             }
             Ast::Foreach { source, pattern, init, update, extract } => {
@@ -451,7 +483,11 @@ impl Compiler {
     fn var(mut self, name: Rc<str>, place: usize, at: At) -> Compiled<Code> {
         let Some(found) = at.find(&format!("${name}"), 0) else {
             let Some(value) = self.globals.get(name).cloned() else {
-                return Err(SyntaxError { what: format!("${name} is not defined"), start: place, end: place + name.len() + 1 });
+                return Err(SyntaxError {
+                    what: format!("${name} is not defined"),
+                    start: place,
+                    end: place + name.len() + 1,
+                });
             };
             return Ok(Code::One(Box::new(move |_, _| Ok(value.clone()))));
         };
@@ -469,7 +505,11 @@ impl Compiler {
         };
         let times = at.depth - found.depth;
         Ok(Box::new(move |cx| {
-            let label = if let Env::Vars { values, .. } = up(cx.env, times) { values.first().and_then(|value| value.number()) } else { None };
+            let label = if let Env::Vars { values, .. } = up(cx.env, times) {
+                values.first().and_then(|value| value.number())
+            } else {
+                None
+            };
             Stop::Break(label.unwrap_or(0.0) as usize)
         }))
     }
@@ -479,7 +519,9 @@ impl Compiler {
         let from = self.maybe(from, at)?.unwrap_or_else(null);
         let to = self.maybe(to, at)?.unwrap_or_else(null);
         Ok(Code::Many(Box::new(move |cx, dot, out| {
-            to.run(cx, dot.clone(), &mut |to| from.run(cx, dot.clone(), &mut |from| out(slice_key(move from, to.clone()))))
+            to.run(cx, dot.clone(), &mut |to| {
+                from.run(cx, dot.clone(), &mut |from| out(slice_key(move from, to.clone())))
+            })
         })))
     }
 
@@ -505,7 +547,9 @@ impl Compiler {
                 compute(op, left(cx, move dot)?, move right)
             })),
             (left, right) => Code::Many(Box::new(move |cx, dot, out| {
-                right.run(cx, dot.clone(), &mut |right| left.run(cx, dot.clone(), &mut |left| out(compute(op, move left, right.clone())?)))
+                right.run(cx, dot.clone(), &mut |right| {
+                    left.run(cx, dot.clone(), &mut |left| out(compute(op, move left, right.clone())?))
+                })
             })),
         })
     }
@@ -516,7 +560,8 @@ impl Compiler {
         for (key, value) in entries.iter() {
             codes.push((self.code(key, at)?, self.code(value, at)?));
         }
-        let simple = entries.iter().all(|(key, _)| known(key).is_some()) && codes.iter().all(|(_, value)| matches!(value, Code::One(_)));
+        let simple = entries.iter().all(|(key, _)| known(key).is_some())
+            && codes.iter().all(|(_, value)| matches!(value, Code::One(_)));
         if !simple {
             return Ok(Code::Many(Box::new(move |cx, dot, out| object_from(&codes, cx, &dot, Map::default(), mut out))));
         }
@@ -608,7 +653,9 @@ impl Compiler {
         };
         let _ = library;
         match &found.what {
-            What::Alias { ast, scope } => self.code(ast, &At { scope: scope.clone(), depth: at.depth, inlined: at.inlined }),
+            What::Alias { ast, scope } => {
+                self.code(ast, &At { scope: scope.clone(), depth: at.depth, inlined: at.inlined })
+            }
             What::Param(slot) => {
                 let (slot, times) = (*slot, at.depth - found.depth);
                 Ok(Code::Many(Box::new(move |cx, dot, out| {
@@ -680,7 +727,9 @@ impl Compiler {
                 Box::new(move |cx, dot, out| {
                     of(cx, move dot, &mut |place| {
                         let path = known_path(&place)?;
-                        each(&place.value, &mut |key, value| out(Place { path: Some(longer(path.clone(), move key)), value }))
+                        each(&place.value, &mut |key, value| {
+                            out(Place { path: Some(longer(path.clone(), move key)), value })
+                        })
                     })
                 })
             }
@@ -701,7 +750,9 @@ impl Compiler {
                     let ended = (outer.take(), done, &catch);
                     match move ended {
                         (Some(stop), _, _) => Err(stop),
-                        (None, Err(Stop::Error(error)), Some(catch)) => catch(cx, Place { path: None, value: error }, mut out),
+                        (None, Err(Stop::Error(error)), Some(catch)) => {
+                            catch(cx, Place { path: None, value: error }, mut out)
+                        }
                         (None, Err(Stop::Error(_)), None) => Ok(()),
                         (None, done, _) => done,
                     }
@@ -739,7 +790,9 @@ impl Compiler {
                     None => Box::new(|_, dot, out| out(move dot)),
                 };
                 Box::new(move |cx, dot, out| {
-                    cond.run(cx, dot.value.clone(), &mut |value| if value.truthy() { then(cx, dot.clone(), mut out) } else { other(cx, dot.clone(), mut out) })
+                    cond.run(cx, dot.value.clone(), &mut |value| {
+                        if value.truthy() { then(cx, dot.clone(), mut out) } else { other(cx, dot.clone(), mut out) }
+                    })
                 })
             }
             Ast::Reduce { source, pattern, init, update } => {
@@ -847,9 +900,18 @@ impl Compiler {
         })
     }
 
-    fn call_places(mut self, found: Rc<Name>, name: Rc<str>, args: [Rc<Ast>], place: usize, at: At) -> Compiled<Places> {
+    fn call_places(
+        mut self,
+        found: Rc<Name>,
+        name: Rc<str>,
+        args: [Rc<Ast>],
+        place: usize,
+        at: At,
+    ) -> Compiled<Places> {
         Ok(match &found.what {
-            What::Alias { ast, scope } => self.places(ast, &At { scope: scope.clone(), depth: at.depth, inlined: at.inlined })?,
+            What::Alias { ast, scope } => {
+                self.places(ast, &At { scope: scope.clone(), depth: at.depth, inlined: at.inlined })?
+            }
             What::Param(slot) => {
                 let (slot, times) = (*slot, at.depth - found.depth);
                 Box::new(move |cx, dot, out| {
@@ -959,7 +1021,10 @@ impl Compiler {
                         let old = crate::ops::take(&mut inner, &key)?;
                         match change(move old)? {
                             Some(new) => crate::ops::put(&mut inner, &key, move new)?,
-                            None => return without(std::mem::take(&mut inner), vec![Value::list(vec![key.clone()])]).map(Some),
+                            None => {
+                                return without(std::mem::take(&mut inner), vec![Value::list(vec![key.clone()])])
+                                    .map(Some)
+                            }
                         }
                         Ok(Some(std::mem::take(&mut inner)))
                     })
@@ -967,16 +1032,28 @@ impl Compiler {
             }
             Ast::Each(of) => {
                 let Some(of) = self.direct(of, at)? else { return Ok(None) };
-                Ok(Some(Box::new(move |cx, dot, change| of(cx, move dot, &mut |inner| edit_each(move inner, mut change).map(Some)))))
+                Ok(Some(Box::new(move |cx, dot, change| {
+                    of(cx, move dot, &mut |inner| edit_each(move inner, mut change).map(Some))
+                })))
             }
             Ast::Pipe(first, second) => {
-                let (Some(first), Some(second)) = (self.direct(first, at)?, self.direct(second, at)?) else { return Ok(None) };
-                Ok(Some(Box::new(move |cx, dot, change| first(cx, move dot, &mut |inner| second(cx, move inner, mut change)))))
+                let (Some(first), Some(second)) = (self.direct(first, at)?, self.direct(second, at)?) else {
+                    return Ok(None)
+                };
+                Ok(Some(Box::new(move |cx, dot, change| {
+                    first(cx, move dot, &mut |inner| second(cx, move inner, mut change))
+                })))
             }
-            Ast::Call { name, args, .. } if *name == *"select" && args.len() == 1 && self.function(name, 1, at).is_none() => {
+            Ast::Call { name, args, .. }
+                if *name == *"select" && args.len() == 1 && self.function(name, 1, at).is_none() =>
+            {
                 let Some(cond) = args.first() else { return Ok(None) };
                 let Code::One(cond) = self.code(cond, at)? else { return Ok(None) };
-                Ok(Some(Box::new(move |cx, dot, change| if cond(cx, dot.clone())?.truthy() { change(move dot) } else { Ok(Some(dot)) })))
+                Ok(Some(Box::new(
+                    move |cx, dot, change| {
+                        if cond(cx, dot.clone())?.truthy() { change(move dot) } else { Ok(Some(dot)) }
+                    },
+                )))
             }
             Ast::Slot(_)
             | Ast::Const(_)
@@ -1036,7 +1113,10 @@ fn looped(found: Rc<Name>, def: Rc<Def>) -> At {
 }
 
 /// Runs `body` and says apart how it ended and how `out` did.
-fn guarded(out: &mut dyn FnMut(Value) -> Done, body: &mut dyn FnMut(&mut dyn FnMut(Value) -> Done) -> Done) -> Result<Done, Stop> {
+fn guarded(
+    out: &mut dyn FnMut(Value) -> Done,
+    body: &mut dyn FnMut(&mut dyn FnMut(Value) -> Done) -> Done,
+) -> Result<Done, Stop> {
     let mut outer = None;
     let done = body(&mut |value| {
         out(move value).map_err(|stop| {
@@ -1057,16 +1137,18 @@ fn negate_moved(move value: Value) -> Result<Value, Stop> {
 fn map_code(move code: Code, move change: impl Fn(Value) -> Result<Value, Stop> + 'static) -> Code {
     match move code {
         Code::One(one) => Code::One(Box::new(move |cx, dot| change(one(cx, move dot)?))),
-        Code::Many(many) => Code::Many(Box::new(move |cx, dot, out| many(cx, move dot, &mut |value| out(change(move value)?)))),
+        Code::Many(many) => {
+            Code::Many(Box::new(move |cx, dot, out| many(cx, move dot, &mut |value| out(change(move value)?))))
+        }
     }
 }
 
 /// `left and right`, or `left or right`: `right` counts unless `left` is `ends`.
 fn logic(move left: Code, move right: Code, move ends: bool) -> Code {
     match (left, right) {
-        (Code::One(left), Code::One(right)) => {
-            Code::One(Box::new(move |cx, dot| Ok(Value::Bool(if left(cx, dot.clone())?.truthy() == ends { ends } else { right(cx, move dot)?.truthy() }))))
-        }
+        (Code::One(left), Code::One(right)) => Code::One(Box::new(move |cx, dot| {
+            Ok(Value::Bool(if left(cx, dot.clone())?.truthy() == ends { ends } else { right(cx, move dot)?.truthy() }))
+        })),
         (left, right) => Code::Many(Box::new(move |cx, dot, out| {
             left.run(cx, dot.clone(), &mut |value| {
                 if value.truthy() == ends {
@@ -1088,7 +1170,14 @@ fn collect(code: Code, cx: Cx<'_>, move dot: Value) -> Result<Vec<Value>, Stop> 
 }
 
 /// The texts of all combinations of the parts' results. The last part varies least.
-fn text_from(parts: [(bool, Code)], format: Rc<str>, cx: Cx<'_>, dot: Value, move tail: String, out: &mut dyn FnMut(Value) -> Done) -> Done {
+fn text_from(
+    parts: [(bool, Code)],
+    format: Rc<str>,
+    cx: Cx<'_>,
+    dot: Value,
+    move tail: String,
+    out: &mut dyn FnMut(Value) -> Done,
+) -> Done {
     let Some(((plain, last), rest)) = parts.split_last() else { return out(Value::Str(Rc::from(move tail))) };
     last.run(cx, dot.clone(), &mut |value| {
         let mut text = match (value.as_str(), *plain) {
@@ -1100,7 +1189,13 @@ fn text_from(parts: [(bool, Code)], format: Rc<str>, cx: Cx<'_>, dot: Value, mov
     })
 }
 
-fn object_from(entries: [(Code, Code)], cx: Cx<'_>, dot: Value, move made: Map, out: &mut dyn FnMut(Value) -> Done) -> Done {
+fn object_from(
+    entries: [(Code, Code)],
+    cx: Cx<'_>,
+    dot: Value,
+    move made: Map,
+    out: &mut dyn FnMut(Value) -> Done,
+) -> Done {
     let Some(((key, value), rest)) = entries.split_first() else { return out(Value::map(move made)) };
     key.run(cx, dot.clone(), &mut |key| {
         let Value::Str(key) = key else { return Err(fail(format!("Cannot use {} as object key", key.said()))) };
@@ -1126,7 +1221,13 @@ fn bind_any(binders: [Binder], cx: Cx<'_>, value: Value, out: &mut dyn FnMut(&[V
 }
 
 /// Sets what each key of a value gives, and goes on with every combination.
-fn set_parts(parts: [(Code, Option<usize>, Option<Setter>)], cx: Cx<'_>, value: Value, move values: Vec<Value>, out: &mut dyn FnMut(Vec<Value>) -> Done) -> Done {
+fn set_parts(
+    parts: [(Code, Option<usize>, Option<Setter>)],
+    cx: Cx<'_>,
+    value: Value,
+    move values: Vec<Value>,
+    out: &mut dyn FnMut(Vec<Value>) -> Done,
+) -> Done {
     let Some(((key, slot, below), rest)) = parts.split_first() else { return out(move values) };
     key.run(cx, value.clone(), &mut |key| {
         let item = index(value, &key)?;
@@ -1135,7 +1236,9 @@ fn set_parts(parts: [(Code, Option<usize>, Option<Setter>)], cx: Cx<'_>, value: 
             *place = item.clone();
         }
         match below {
-            Some(below) => below(cx, move item, move values, &mut |values| set_parts(rest, cx, value, move values, mut out)),
+            Some(below) => {
+                below(cx, move item, move values, &mut |values| set_parts(rest, cx, value, move values, mut out))
+            }
             None => set_parts(rest, cx, value, move values, mut out),
         }
     })
@@ -1174,7 +1277,11 @@ fn step_places(move of: Places, move key: Code) -> Places {
     })
 }
 
-fn with_each(move value: Code, move edit: Editor, move combine: impl Fn(Value, Value) -> Result<Value, Stop> + 'static) -> Code {
+fn with_each(
+    move value: Code,
+    move edit: Editor,
+    move combine: impl Fn(Value, Value) -> Result<Value, Stop> + 'static,
+) -> Code {
     let apply = move |edit: &Editor, cx: Cx<'_>, dot: Value, new: Value| {
         edit(cx, move dot, &mut |old| combine(move old, new.clone()).map(Some)).map(|value| value.unwrap_or_default())
     };
@@ -1183,7 +1290,9 @@ fn with_each(move value: Code, move edit: Editor, move combine: impl Fn(Value, V
             let new = value(cx, dot.clone())?;
             apply(&edit, cx, move dot, move new)
         })),
-        Code::Many(value) => Code::Many(Box::new(move |cx, dot, out| value(cx, dot.clone(), &mut |new| out(apply(&edit, cx, dot.clone(), move new)?)))),
+        Code::Many(value) => Code::Many(Box::new(move |cx, dot, out| {
+            value(cx, dot.clone(), &mut |new| out(apply(&edit, cx, dot.clone(), move new)?))
+        })),
     }
 }
 
@@ -1221,7 +1330,9 @@ fn edit_each(move value: Value, change: &mut dyn FnMut(Value) -> Result<Option<V
                 map.retain(|key| !lost.iter().any(|lost| **lost == *key));
             }
         }
-        Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) => return Err(fail(format!("Cannot iterate over {}", value.said()))),
+        Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) => {
+            return Err(fail(format!("Cannot iterate over {}", value.said())))
+        }
     }
     Ok(value)
 }

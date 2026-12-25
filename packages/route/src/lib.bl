@@ -9,14 +9,16 @@ type Way<const N: usize>(cost: u64, nodes: [usize; N], len: usize)
 
 impl<const N: usize> Way<N> {
     /// From start to finish, including both. A trip to the start has one stop.
-    fn stops(self) -> &[usize] { &self.nodes[..self.len] }
+    fn stops(self) -> &[usize] {
+        &self.nodes[..self.len]
+    }
 }
 
 /// Dijkstra in quadratic time, with space for N tentative costs and predecessors.
 /// Pick the lowest numbered stop on ties. None if either stop is outside the
 /// network or there is no path. Costs are summed without wrapping.
 fn fastest<const N: usize>(city: [[u32; N]; N], from: usize, to: usize) -> Way<N>? {
-    search(city, from, to, [0; N], mut |_,_| {})
+    search(city, from, to, [0; N], mut |_, _| {})
 }
 
 /// A* with a lower bound on the remaining cost at each stop. Visit the
@@ -25,21 +27,37 @@ fn fastest<const N: usize>(city: [[u32; N]; N], from: usize, to: usize) -> Way<N
 /// destination. Invalid endpoints or inconsistent estimates give None
 /// without visiting any links. The destination estimate must be zero and
 /// a link can reduce the estimate by at most the cost of that link.
-fn astar<const N: usize>(city: [[u32; N]; N], from: usize, to: usize, estimate: [u32; N],
-    mut visit: impl FnMut(usize,usize)) -> Way<N>? {
-    if from >= N || to >= N || estimate[to] != 0 { return None; }
+fn astar<const N: usize>(
+    city: [[u32; N]; N],
+    from: usize,
+    to: usize,
+    estimate: [u32; N],
+    mut visit: impl FnMut(usize, usize),
+) -> Way<N>? {
+    if from >= N || to >= N || estimate[to] != 0 {
+        return None;
+    }
     for i in 0..N {
         for j in 0..N {
             let link = city[i][j];
-            if link != 0 && estimate[i].saturating_sub(estimate[j]) > link { return None; }
+            if link != 0 && estimate[i].saturating_sub(estimate[j]) > link {
+                return None;
+            }
         }
     }
     search(city, from, to, estimate, mut visit)
 }
 
-fn search<const N: usize>(city: [[u32; N]; N], from: usize, to: usize, estimate: [u32; N],
-    mut visit: impl FnMut(usize,usize)) -> Way<N>? {
-    if from >= N || to >= N { return None; }
+fn search<const N: usize>(
+    city: [[u32; N]; N],
+    from: usize,
+    to: usize,
+    estimate: [u32; N],
+    mut visit: impl FnMut(usize, usize),
+) -> Way<N>? {
+    if from >= N || to >= N {
+        return None;
+    }
     let mut cost = [u64::MAX; N];
     let mut prev = [N; N];
     let mut done = [false; N];
@@ -54,8 +72,12 @@ fn search<const N: usize>(city: [[u32; N]; N], from: usize, to: usize, estimate:
                 best = score;
             }
         }
-        if at == N { return None; }
-        if at != from { visit(prev[at], at); }
+        if at == N {
+            return None;
+        }
+        if at != from {
+            visit(prev[at], at);
+        }
         if at == to {
             let mut way = Way { cost: cost[at], nodes: [0usize; N], len: 0 };
             for i in 0..N {
@@ -72,7 +94,9 @@ fn search<const N: usize>(city: [[u32; N]; N], from: usize, to: usize, estimate:
         done[at] = true;
         for next in 0..N {
             let link = city[at][next];
-            if link == 0 || done[next] { continue; }
+            if link == 0 || done[next] {
+                continue;
+            }
             let sum = cost[at].saturating_add(u64::from(link));
             if sum < cost[next] {
                 cost[next] = sum;
@@ -106,15 +130,16 @@ fn equal_routes_and_large_costs() {
 #[test]
 fn consistent_bounds_direct_the_search_away_from_a_dead_end() {
     let city = [[0, 1, 2, 6], [0, 0, 0, 8], [0, 0, 0, 1], [0; 4]];
-    let mut links = [(0,0); 2];
+    let mut links = [(0, 0); 2];
     let mut len = 0;
-    let way = astar(city, 0, 3, [3,5,1,0], mut |a,b| {
-        *links.get_mut(len).unwrap() = (a,b);
+    let way = astar(city, 0, 3, [3, 5, 1, 0], mut |a, b| {
+        *links.get_mut(len).unwrap() = (a, b);
         len += 1;
-    }).unwrap();
-    assert_eq!(links, [(0,2),(2,3)]);
+    })
+    .unwrap();
+    assert_eq!(links, [(0, 2), (2, 3)]);
     assert_eq!(way.cost, fastest(city, 0, 3).unwrap().cost);
-    assert_eq!(way.stops(), &[0,2,3]);
-    assert!(astar(city, 0, 3, [0,0,8,0], mut |_,_| panic!()).is_none());
-    assert!(astar(city, 0, 3, [0,0,0,1], mut |_,_| panic!()).is_none());
+    assert_eq!(way.stops(), &[0, 2, 3]);
+    assert!(astar(city, 0, 3, [0, 0, 8, 0], mut |_, _| panic!()).is_none());
+    assert!(astar(city, 0, 3, [0, 0, 0, 1], mut |_, _| panic!()).is_none());
 }

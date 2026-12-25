@@ -12,10 +12,9 @@ use core::fmt::{self, Write};
 
 use bfind_extract::visual_descriptor_rgba;
 use bfind_gpu::{
-    BLOOM_WORDS_UVEC4, COSINE_DIMS, COSINE_LANES, DispatchError, KernelId, MAX_BLOOM_CLAUSES,
-    WORKGROUP_SIZE, clause_mask_256, dispatch_bm25_batch_in, dispatch_cosine_batch_in,
-    dispatch_trigram_filter_in, emit_kernel_msl, emit_kernel_wgsl, pack_bm25_doc_stats, pack_bm25_query_params,
-    pack_embedding_64, pack_trigram_bloom_256,
+    BLOOM_WORDS_UVEC4, COSINE_DIMS, COSINE_LANES, DispatchError, KernelId, MAX_BLOOM_CLAUSES, WORKGROUP_SIZE,
+    clause_mask_256, dispatch_bm25_batch_in, dispatch_cosine_batch_in, dispatch_trigram_filter_in, emit_kernel_msl,
+    emit_kernel_wgsl, pack_bm25_doc_stats, pack_bm25_query_params, pack_embedding_64, pack_trigram_bloom_256,
 };
 use blaze_deflate::{Limits as DeflateLimits, MAX_RATIO, unzlib};
 use blaze_own::cap::{BrandedVec, Vec};
@@ -101,11 +100,7 @@ fn decode_png_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<
             }
         }
 
-        let limits = DeflateLimits {
-            most_out: u64::try_from(raw_len).ok()?,
-            most_ratio: MAX_RATIO,
-            most_header: 0,
-        };
+        let limits = DeflateLimits { most_out: u64::try_from(raw_len).ok()?, most_ratio: MAX_RATIO, most_header: 0 };
         // blaze_deflate::unzlib requires an owning Vec as its output sink.
         let mut raw = blaze_own::Vec::try_with_capacity_in(raw_len, alloc).ok()?;
         unzlib(idat.as_slice(), limits, alloc, &mut raw).ok()?;
@@ -115,10 +110,8 @@ fn decode_png_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<
 
         // Reconstruct in place. The preceding row stays available until the next row is complete.
         let mut prev: &[u8] = &[];
-        let mut rgba = LinearGuard::new(
-            BrandedVec::try_with_capacity_in(cx, pixels.checked_mul(4)?).ok()?,
-            |v| v.drop_with(cx),
-        );
+        let mut rgba =
+            LinearGuard::new(BrandedVec::try_with_capacity_in(cx, pixels.checked_mul(4)?).ok()?, |v| v.drop_with(cx));
         for row in raw.as_mut_slice().chunks_exact_mut(row_len) {
             let (&mut filter, cur) = row.split_first_mut()?;
             for i in 0..stride {
@@ -216,10 +209,7 @@ pub fn screen_trigram_bloom_via_gpu<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<LinearGuard<Vec<u32>, impl FnOnce(Vec<u32>) + use<'a>>, DispatchError> {
     if !matches!(u32::try_from(clauses_terms.len()), Ok(count) if count <= MAX_BLOOM_CLAUSES) {
-        return Err(DispatchError::TooManyClauses {
-            got: clauses_terms.len(),
-            max: MAX_BLOOM_CLAUSES,
-        });
+        return Err(DispatchError::TooManyClauses { got: clauses_terms.len(), max: MAX_BLOOM_CLAUSES });
     }
     if doc_texts.is_empty() {
         return dispatch_trigram_filter_in(&[], &[], alloc.local());
@@ -234,10 +224,10 @@ pub fn screen_trigram_bloom_via_gpu<'a>(
             doc_blooms.try_extend_from_slice(cx, &[w0, w1])?;
         }
 
-        let mut clause_masks = LinearGuard::new(
-            BrandedVec::try_with_capacity_in(cx, clauses_terms.len() * BLOOM_WORDS_UVEC4)?,
-            |v| v.drop_with(cx),
-        );
+        let mut clause_masks =
+            LinearGuard::new(BrandedVec::try_with_capacity_in(cx, clauses_terms.len() * BLOOM_WORDS_UVEC4)?, |v| {
+                v.drop_with(cx)
+            });
         for terms in clauses_terms {
             let [w0, w1] = clause_mask_256(terms);
             clause_masks.try_extend_from_slice(cx, &[w0, w1])?;
@@ -258,10 +248,10 @@ pub fn score_bm25_batch_via_gpu<'a>(
 ) -> Result<LinearGuard<Vec<f32>, impl FnOnce(Vec<f32>) + use<'a>>, DispatchError> {
     let params = pack_bm25_query_params(idf_exact, idf_prefix, k1, 0.0);
     BrandedAlloc::scope(alloc, |cx| {
-        let mut packed = LinearGuard::new(
-            BrandedVec::try_with_capacity_in(cx, packed_capacity(docs_stats.len(), 1)?)?,
-            |v| v.drop_with(cx),
-        );
+        let mut packed =
+            LinearGuard::new(BrandedVec::try_with_capacity_in(cx, packed_capacity(docs_stats.len(), 1)?)?, |v| {
+                v.drop_with(cx)
+            });
         for &(tf_exact, tf_prefix, dl_norm, path_prior) in docs_stats.iter() {
             packed.try_extend_from_slice(cx, &[pack_bm25_doc_stats(tf_exact, tf_prefix, dl_norm, path_prior)])?;
         }
@@ -279,14 +269,9 @@ impl Write for ShaderBytes {
 }
 
 /// Count emitted shader bytes without allocating the shaders themselves.
-pub fn try_format_gpu_info<'a>(
-    alloc: SharedAlloc<'a>,
-) -> Result<OwnString<SharedAlloc<'a>>, RenderError<'a>> {
+pub fn try_format_gpu_info<'a>(alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, RenderError<'a>> {
     let mut out = StackWriter::<1024>::new();
-    writeln!(
-        out,
-        "bfind-gpu compute kernels (packages/gpu · #[gpu::kernel] · workgroup_size={WORKGROUP_SIZE})"
-    )?;
+    writeln!(out, "bfind-gpu compute kernels (packages/gpu · #[gpu::kernel] · workgroup_size={WORKGROUP_SIZE})")?;
     for kid in KernelId::ALL {
         let desc = kid.entry_desc();
         let [x, y, z] = desc.threads().ok_or(fmt::Error)?;

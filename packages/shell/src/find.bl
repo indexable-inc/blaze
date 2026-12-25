@@ -27,13 +27,7 @@ pub struct FindBar {
 impl FindBar {
     /// Create a new find bar, optionally pre-populated with `initial` (filtered of `\r`/`\n` control chars).
     pub fn new(initial: Option<&str>) -> Self {
-        let mut bar = Self {
-            query: String::new(),
-            cursor: 0,
-            case_sensitive: false,
-            current: 0,
-            total_matches: 0,
-        };
+        let mut bar = Self { query: String::new(), cursor: 0, case_sensitive: false, current: 0, total_matches: 0 };
         if let Some(s) = initial {
             bar.insert_str(s);
         }
@@ -208,20 +202,12 @@ pub fn find_matches_in_lines(
             while let Some(window) = hay.get(pos..pos + nlen) {
                 if window == needle.as_slice() {
                     let end = pos + nlen;
-                    let (Some(&(x, _)), Some(&(last_x, _))) =
-                        (line.chars.get(pos), line.chars.get(end - 1))
-                    else {
+                    let (Some(&(x, _)), Some(&(last_x, _))) = (line.chars.get(pos), line.chars.get(end - 1)) else {
                         break;
                     };
                     let end_x = last_x + m.cw;
                     let w = (end_x - x).max(m.cw);
-                    matches.push(FindMatch {
-                        x,
-                        y: line.y,
-                        w,
-                        h: m.ch,
-                        line_idx,
-                    });
+                    matches.push(FindMatch { x, y: line.y, w, h: m.ch, line_idx });
                     if matches.len() == MAX_MATCHES {
                         return matches;
                     }
@@ -257,25 +243,15 @@ pub fn find_matches_in_lines(
             let mut pos = 0;
             while let Some(window) = hay_chars.get(pos..pos + nlen) {
                 if window == needle.as_slice() {
-                    let (Some(&start), Some(&last)) =
-                        (hay_orig.get(pos), hay_orig.get(pos + nlen - 1))
-                    else {
+                    let (Some(&start), Some(&last)) = (hay_orig.get(pos), hay_orig.get(pos + nlen - 1)) else {
                         break;
                     };
-                    let (Some(&(x, _)), Some(&(last_x, _))) =
-                        (line.chars.get(start), line.chars.get(last))
-                    else {
+                    let (Some(&(x, _)), Some(&(last_x, _))) = (line.chars.get(start), line.chars.get(last)) else {
                         break;
                     };
                     let end_x = last_x + m.cw;
                     let w = (end_x - x).max(m.cw);
-                    matches.push(FindMatch {
-                        x,
-                        y: line.y,
-                        w,
-                        h: m.ch,
-                        line_idx,
-                    });
+                    matches.push(FindMatch { x, y: line.y, w, h: m.ch, line_idx });
                     if matches.len() == MAX_MATCHES {
                         return matches;
                     }
@@ -330,24 +306,14 @@ fn word_left_boundary(s: &str, cursor: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CellMetrics, FindBar, FindMatch, VisualLine, find_matches_in_lines, scroll_delta_for_match,
-    };
+    use super::{CellMetrics, FindBar, FindMatch, VisualLine, find_matches_in_lines, scroll_delta_for_match};
 
     fn metrics(cw: f32, ch: f32) -> CellMetrics {
-        CellMetrics {
-            cw,
-            ch,
-            ..CellMetrics::default()
-        }
+        CellMetrics { cw, ch, ..CellMetrics::default() }
     }
 
     fn make_line(y: f32, start_x: f32, cw: f32, text: &str) -> VisualLine {
-        let chars = text
-            .chars()
-            .enumerate()
-            .map(|(i, ch)| (start_x + crate::count_f32(i) * cw, ch))
-            .collect();
+        let chars = text.chars().enumerate().map(|(i, ch)| (start_x + crate::count_f32(i) * cw, ch)).collect();
         VisualLine { y, chars }
     }
 
@@ -512,54 +478,15 @@ mod tests {
     #[test]
     fn find_matches_case_sensitive_vs_insensitive_and_multiple_per_line() {
         let m = metrics(8.0, 18.0);
-        let lines = vec![
-            make_line(100.0, 10.0, m.cw, "foo Foo FOO foo"),
-            make_line(120.0, 10.0, m.cw, "aaaa"),
-        ];
+        let lines = vec![make_line(100.0, 10.0, m.cw, "foo Foo FOO foo"), make_line(120.0, 10.0, m.cw, "aaaa")];
 
         // Case-insensitive: 4 matches on line 0.
         let insens = find_matches_in_lines(&lines, m, "foo", false);
         assert_eq!(insens.len(), 4);
-        assert_eq!(
-            insens[0],
-            FindMatch {
-                x: 10.0,
-                y: 100.0,
-                w: 24.0,
-                h: 18.0,
-                line_idx: 0,
-            }
-        );
-        assert_eq!(
-            insens[1],
-            FindMatch {
-                x: 10.0 + 4.0 * 8.0,
-                y: 100.0,
-                w: 24.0,
-                h: 18.0,
-                line_idx: 0,
-            }
-        );
-        assert_eq!(
-            insens[2],
-            FindMatch {
-                x: 10.0 + 8.0 * 8.0,
-                y: 100.0,
-                w: 24.0,
-                h: 18.0,
-                line_idx: 0,
-            }
-        );
-        assert_eq!(
-            insens[3],
-            FindMatch {
-                x: 10.0 + 12.0 * 8.0,
-                y: 100.0,
-                w: 24.0,
-                h: 18.0,
-                line_idx: 0,
-            }
-        );
+        assert_eq!(insens[0], FindMatch { x: 10.0, y: 100.0, w: 24.0, h: 18.0, line_idx: 0 });
+        assert_eq!(insens[1], FindMatch { x: 10.0 + 4.0 * 8.0, y: 100.0, w: 24.0, h: 18.0, line_idx: 0 });
+        assert_eq!(insens[2], FindMatch { x: 10.0 + 8.0 * 8.0, y: 100.0, w: 24.0, h: 18.0, line_idx: 0 });
+        assert_eq!(insens[3], FindMatch { x: 10.0 + 12.0 * 8.0, y: 100.0, w: 24.0, h: 18.0, line_idx: 0 });
 
         // Case-sensitive: only exact lowercase "foo" (indices 0 and 12).
         let sens = find_matches_in_lines(&lines, m, "foo", true);
@@ -627,56 +554,23 @@ mod tests {
         // target_y = 40.0 + 600.0 * 0.38 = 268.0
 
         // Comfortably inside [64.0, 616.0] -> no scroll.
-        let inside = FindMatch {
-            x: 10.0,
-            y: 200.0,
-            w: 40.0,
-            h: 18.0,
-            line_idx: 5,
-        };
+        let inside = FindMatch { x: 10.0, y: 200.0, w: 40.0, h: 18.0, line_idx: 5 };
         assert_eq!(scroll_delta_for_match(&inside, view_top, view_bottom), 0.0);
 
         // Exact top and bottom comfort edges -> still 0.0.
-        let top_edge = FindMatch {
-            x: 10.0,
-            y: 64.0,
-            w: 40.0,
-            h: 18.0,
-            line_idx: 1,
-        };
+        let top_edge = FindMatch { x: 10.0, y: 64.0, w: 40.0, h: 18.0, line_idx: 1 };
         assert_eq!(scroll_delta_for_match(&top_edge, view_top, view_bottom), 0.0);
 
-        let bottom_edge = FindMatch {
-            x: 10.0,
-            y: 598.0,
-            w: 40.0,
-            h: 18.0,
-            line_idx: 20,
-        };
-        assert_eq!(
-            scroll_delta_for_match(&bottom_edge, view_top, view_bottom),
-            0.0
-        );
+        let bottom_edge = FindMatch { x: 10.0, y: 598.0, w: 40.0, h: 18.0, line_idx: 20 };
+        assert_eq!(scroll_delta_for_match(&bottom_edge, view_top, view_bottom), 0.0);
 
         // Above comfort zone -> negative delta (scroll up).
-        let above = FindMatch {
-            x: 10.0,
-            y: 50.0,
-            w: 40.0,
-            h: 18.0,
-            line_idx: 0,
-        };
+        let above = FindMatch { x: 10.0, y: 50.0, w: 40.0, h: 18.0, line_idx: 0 };
         let d_above = scroll_delta_for_match(&above, view_top, view_bottom);
         assert!((d_above - (50.0 - 268.0)).abs() < 1e-4);
 
         // Below viewport -> positive delta (scroll down).
-        let below = FindMatch {
-            x: 10.0,
-            y: 900.0,
-            w: 40.0,
-            h: 18.0,
-            line_idx: 40,
-        };
+        let below = FindMatch { x: 10.0, y: 900.0, w: 40.0, h: 18.0, line_idx: 40 };
         let d_below = scroll_delta_for_match(&below, view_top, view_bottom);
         assert!((d_below - (900.0 - 268.0)).abs() < 1e-4);
     }

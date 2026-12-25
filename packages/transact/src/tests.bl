@@ -4,9 +4,11 @@ type Input = crate::fixtures::Input;
 type Error = crate::fixtures::Failure;
 type Problem = crate::fixtures::Problem;
 type Question = crate::fixtures::Question;
-type Name<'a> = crate::Name<'a,Table>;
+type Name<'a> = crate::Name<'a, Table>;
 
-fn empty() -> Table { Table::new([None; 8]) }
+fn empty() -> Table {
+    Table::new([None; 8])
+}
 
 fn set(tx: &mut Work<'_>, move (k, _, v): Input) -> Result<(), Error> {
     tx.put(k, Some(v))
@@ -50,7 +52,9 @@ fn no_caller_is_an_answer() {
 fn sort(tx: &mut Work<'_>, move _: Input) -> Result<(), Error> {
     let mut rows = tx.range(Question::Interval(0, 4))?;
     rows[..4].sort_unstable();
-    for (i, v) in rows[..4].iter().enumerate() { tx.put(i, *v)?; }
+    for (i, v) in rows[..4].iter().enumerate() {
+        tx.put(i, *v)?;
+    }
     Ok(())
 }
 
@@ -68,7 +72,9 @@ fn a_list_sorted_while_the_other_adds() {
 fn move_folder(tx: &mut Work<'_>, move (child, parent, _): Input) -> Result<(), Error> {
     let mut at = parent;
     for _ in 0..=8 {
-        if at == child { return Err(Error::Rejected(Problem::Cycle)); }
+        if at == child {
+            return Err(Error::Rejected(Problem::Cycle));
+        }
         let Some(next) = tx.get(at)? else {
             let target = u16::try_from(parent).map_err(|_| Error::Rejected(Problem::Overflow))?;
             return tx.put(child, Some(target));
@@ -176,18 +182,17 @@ fn each_concurrent_history_has_a_serial_witness() {
 }
 
 #[derive(Clone, Copy)]
-type Disk<'a>(
-    root: Option<crate::recovery::Root<Table>>,
-    rows: [crate::fixtures::Slot<'a>; 2],
-    arena: own::Arena<'a>,
-)
+type Disk<'a>(root: Option<crate::recovery::Root<Table>>, rows: [crate::fixtures::Slot<'a>; 2], arena: own::Arena<'a>)
 
 impl<'a> Disk<'a> {
     fn write(mut self, main: &Name<'a>, limit: usize) -> Result<(), ()> {
-        let mut remaining = limit; let mut staged = [None; 2];
+        let mut remaining = limit;
+        let mut staged = [None; 2];
         let mut synced = false;
         main.checkpoint(&mut |write| {
-            if remaining == 0 { return Err(()); }
+            if remaining == 0 {
+                return Err(());
+            }
             remaining -= 1;
             match write {
                 crate::recovery::Write::Row(i, r) => staged[i] = Some(r),
@@ -252,7 +257,9 @@ impl crate::State for Register {
     type Query = ();
     type Answer = ();
 
-    fn get(self, move _: ()) -> Option<Self::Value> { self.0 }
+    fn get(self, move _: ()) -> Option<Self::Value> {
+        self.0
+    }
     fn put(mut self, move _: (), move next: Option<Self::Value>) -> Result<(), ()> {
         self.0 = next;
         Ok(())
@@ -260,7 +267,7 @@ impl crate::State for Register {
     fn query(self, move _: ()) {}
 }
 
-fn publish(tx: &mut crate::Tx<'_,Register>, move value: u8) -> Result<(), crate::Error<Register>> {
+fn publish(tx: &mut crate::Tx<'_, Register>, move value: u8) -> Result<(), crate::Error<Register>> {
     let stamp = converge::Stamp { tick: u64::from(value), replica: 1 };
     tx.merge((), converge::Latest { stamp, value })
 }
@@ -303,13 +310,16 @@ fn nested_branches_reuse_unchanged_answers() {
 #[derive(Clone, Copy, Debug)]
 type Item(id: u64, package: Option<u16>)
 
-type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool>;
+type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64, u16), bool>;
 
-fn item(row: &Item) -> (u64, Option<u16>) { (row.id, row.package) }
+fn item(row: &Item) -> (u64, Option<u16>) {
+    (row.id, row.package)
+}
 
-fn rename<'a>(tx: &mut crate::Tx<'_,Snapshot<'a>>, move (id, owner): (u64,u16))
-    -> Result<(), crate::Error<Snapshot<'a>>>
-{
+fn rename<'a>(
+    tx: &mut crate::Tx<'_, Snapshot<'a>>,
+    move (id, owner): (u64, u16),
+) -> Result<(), crate::Error<Snapshot<'a>>> {
     tx.put(id, None)?;
     tx.put(id, Some(owner))
 }
@@ -326,7 +336,9 @@ fn overlay_exposes_a_single_final_row_to_the_store() {
 }
 
 fn repeat_write(tx: &mut Work<'_>, move (key, count, value): Input) -> Result<(), Error> {
-    for _ in 0..count { tx.put(key, Some(value))?; }
+    for _ in 0..count {
+        tx.put(key, Some(value))?;
+    }
     Ok(())
 }
 
@@ -337,7 +349,9 @@ fn repeated_writes_have_one_change_and_no_trace_limit() {
         let p = name.preview(repeat_write, (1, 256, 9)).unwrap();
         assert!(p.changes().eq([(1, Some(9))]));
         assert_eq!(p.reads().count(), 256);
-        for i in 0..128 { name.land(set, (0, 0, i)).unwrap(); }
+        for i in 0..128 {
+            name.land(set, (0, 0, i)).unwrap();
+        }
         let i = name.commit(p).unwrap();
         assert_eq!(i, 128);
         assert!(!name.log().get(i).unwrap().retried());

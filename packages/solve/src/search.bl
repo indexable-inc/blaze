@@ -37,7 +37,8 @@ impl PathKind {
         }
     }
 
-    pub const ALL: [PathKind; 4] = [PathKind::Inductive, PathKind::Unknown, PathKind::Coinductive, PathKind::ForcedAmbiguity];
+    pub const ALL: [PathKind; 4] =
+        [PathKind::Inductive, PathKind::Unknown, PathKind::Coinductive, PathKind::ForcedAmbiguity];
 }
 
 /// How many times a cycle head is rerun before its result is overflow
@@ -288,7 +289,9 @@ impl<'a> Inputs<'a> {
             if self.words_of(at) == w {
                 return Ok(at);
             }
-            at = *self.next.get(crate::index(at))
+            at = *self
+                .next
+                .get(crate::index(at))
                 .ok_or(SolveError::Malformed(crate::error::Malformed::Canonical { at }))?;
         }
         let id = crate::error::row(self.rows.len())?;
@@ -373,7 +376,9 @@ impl<'a> Inputs<'a> {
         }
         let target = if overflow {
             if let Some(&at) = self.overflow_index.get(&(input, depth)) {
-                let slot = self.overflow.get_mut(crate::index(at))
+                let slot = self
+                    .overflow
+                    .get_mut(crate::index(at))
                     .filter(|row| (row.input, row.depth) == (input, depth))
                     .ok_or(SolveError::Malformed(crate::error::Malformed::Canonical { at }))?;
                 Target::Replace(slot)
@@ -414,7 +419,9 @@ impl<'a> Inputs<'a> {
             }
             Target::Replace(slot) => slot.entry = entry,
             Target::Append(at) => {
-                with alloc = *self.map.allocator() { self.overflow.push(OverflowEntry { input, depth, entry }); }
+                with alloc = *self.map.allocator() {
+                    self.overflow.push(OverflowEntry { input, depth, entry });
+                }
                 self.overflow_index.insert((input, depth), at);
             }
         }
@@ -422,8 +429,10 @@ impl<'a> Inputs<'a> {
     }
 
     pub fn reads_of(&self, e: &Entry) -> &[u32] {
-        self.reads_pool.get(crate::index(e.reads.0)..)
-            .and_then(|tail| tail.get(..crate::index(e.reads.1))).unwrap_or(&[])
+        self.reads_pool
+            .get(crate::index(e.reads.0)..)
+            .and_then(|tail| tail.get(..crate::index(e.reads.1)))
+            .unwrap_or(&[])
     }
 
     /// The canonical input identities survive a change of fact snapshot. Their answers and
@@ -615,7 +624,9 @@ impl<'a> Inputs<'a> {
         }
         let (Some(value), Some(owner)) = (self.seed_val.get_mut(idx), self.seed_scope.get_mut(idx)) else { return };
         if value.is_none() {
-            with alloc = *self.map.allocator() { self.seeded.push(input); }
+            with alloc = *self.map.allocator() {
+                self.seeded.push(input);
+            }
             *owner = scope;
         } else if scope < *owner {
             *owner = scope;
@@ -633,7 +644,9 @@ impl<'a> Inputs<'a> {
         self.seed_max = 0;
         self.seeded.retain_mut(|&mut inp| {
             let idx = crate::index(inp);
-            let (Some(scope), Some(value)) = (self.seed_scope.get_mut(idx), self.seed_val.get_mut(idx)) else { return false };
+            let (Some(scope), Some(value)) = (self.seed_scope.get_mut(idx), self.seed_val.get_mut(idx)) else {
+                return false
+            };
             if *scope >= head {
                 *value = None;
                 *scope = NONE;
@@ -710,9 +723,8 @@ mod tests {
     fn provisional_depth_survives_compaction() -> Result<(), SolveError> {
         let mut inputs = Inputs::new_in(blaze_own::testing::heap().alloc());
         let input = inputs.intern(&[1])?;
-        let p = Prov {
-            input, heads: Heads::default(), highest: 2, path: PathKind::Unknown, ans: None, overflow: false,
-        };
+        let p =
+            Prov { input, heads: Heads::default(), highest: 2, path: PathKind::Unknown, ans: None, overflow: false };
         inputs.push_at_depth(p, 5, 0);
         inputs.push_at_depth(Prov { highest: 1, ..p }, 4, 2);
         inputs.push_at_depth(Prov { highest: 1, overflow: true, ..p }, 3, 1);
@@ -761,7 +773,10 @@ mod tests {
             out
         };
 
-        assert_eq!(chain(&inputs, a).as_slice(), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity), (3, PathKind::Inductive)]);
+        assert_eq!(
+            chain(&inputs, a).as_slice(),
+            [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity), (3, PathKind::Inductive)]
+        );
         assert_eq!(chain(&inputs, b).as_slice(), [(3, PathKind::Unknown)]);
         assert_eq!(chain(&inputs, c).as_slice(), []);
 

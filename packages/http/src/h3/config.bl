@@ -20,8 +20,8 @@ use std::sync::{Arc as StdArc, OnceLock};
 use blaze_own::{Arc, FixedVec, SharedAlloc, String, Vec};
 use blaze_quic::{SessionTicket, TransportConfig};
 use blaze_tls::{
-    CertVerifier, MAX_SERIALIZED_TICKET_LEN, OwnedPublicKey, QuicTicketData, ServerName,
-    TlsClientConfig, TlsServerConfig, X509Error, parse_certificate, verify_server_chain,
+    CertVerifier, MAX_SERIALIZED_TICKET_LEN, OwnedPublicKey, QuicTicketData, ServerName, TlsClientConfig,
+    TlsServerConfig, X509Error, parse_certificate, verify_server_chain,
 };
 
 use super::{Error, Step};
@@ -180,12 +180,7 @@ impl<'a> Tickets<'a> {
         blaze_sha256::Sha256::new().update(&self.trust).update(server_name.as_bytes()).finish()
     }
 
-    fn keep(
-        &mut self,
-        server_name: &str,
-        value: SessionTicket<'a>,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<(), Error<'a>> {
+    fn keep(&mut self, server_name: &str, value: SessionTicket<'a>, alloc: SharedAlloc<'a>) -> Result<(), Error<'a>> {
         let at = self.by_server.iter().position(|it| it.server.as_slice() == server_name.as_bytes());
         let kept = match at {
             Some(at) => self.by_server.as_mut_slice().get_mut(at),
@@ -194,7 +189,8 @@ impl<'a> Tickets<'a> {
                     .map_err(|why| config_error(alloc, format_args!("cannot keep ticket name: {why:?}")))?;
                 push_evicting(&mut self.by_server, Kept { server, values: FixedVec::new() })
             }
-        }.ok_or_else(|| config_error(alloc, format_args!("cannot store HTTP/3 ticket server")))?;
+        }
+        .ok_or_else(|| config_error(alloc, format_args!("cannot store HTTP/3 ticket server")))?;
         push_evicting(&mut kept.values, value)
             .ok_or_else(|| config_error(alloc, format_args!("cannot store HTTP/3 ticket")))?;
         Ok(())
@@ -208,15 +204,19 @@ impl<'a> Tickets<'a> {
         value: SessionTicket<'a>,
         alloc: SharedAlloc<'a>,
     ) -> Result<Ticket<'a>, Error<'a>> {
-        ServerName::try_from_str(server_name).map_err(|why|
-            config_error(alloc, format_args!("invalid ticket server name: {why}")))?;
+        ServerName::try_from_str(server_name)
+            .map_err(|why| config_error(alloc, format_args!("invalid ticket server name: {why}")))?;
         let mut raw = [0u8; MAX_SERIALIZED_TICKET_LEN];
-        let n = value.data().encode(&mut raw).ok_or_else(||
-            config_error(alloc, format_args!("cannot encode HTTP/3 ticket")))?;
-        let encoded = raw.get(..n).ok_or_else(||
-            config_error(alloc, format_args!("invalid encoded ticket size {n}")))?;
+        let n = value
+            .data()
+            .encode(&mut raw)
+            .ok_or_else(|| config_error(alloc, format_args!("cannot encode HTTP/3 ticket")))?;
+        let encoded = raw.get(..n).ok_or_else(|| config_error(alloc, format_args!("invalid encoded ticket size {n}")))?;
         let context = self.context(server_name);
-        let size = b"H3T1".len().checked_add(context.len()).and_then(|n| n.checked_add(encoded.len()))
+        let size = b"H3T1"
+            .len()
+            .checked_add(context.len())
+            .and_then(|n| n.checked_add(encoded.len()))
             .ok_or_else(|| config_error(alloc, format_args!("HTTP/3 ticket size overflow")))?;
         let allocation = |why| config_error(alloc, format_args!("cannot serialize HTTP/3 ticket: {why:?}"));
         let mut bytes = Vec::try_with_capacity_in(size, alloc).map_err(allocation)?;
@@ -238,10 +238,7 @@ impl<'a> Tickets<'a> {
         if ServerName::try_from_str(ticket.server_name.as_str()).is_err() {
             return Err(config_error(
                 alloc,
-                format_args!(
-                    "the ticket's {}-byte TLS server name is invalid",
-                    ticket.server_name.len()
-                ),
+                format_args!("the ticket's {}-byte TLS server name is invalid", ticket.server_name.len()),
             ));
         }
         let bytes = ticket.bytes.as_slice();
@@ -266,9 +263,7 @@ impl<'a> Tickets<'a> {
                 ),
             )
         })?;
-        if value.alpn() != ALPN
-            || value.issued_unix_s != ticket.issued_unix_s
-            || value.lifetime_s != ticket.lifetime_s
+        if value.alpn() != ALPN || value.issued_unix_s != ticket.issued_unix_s || value.lifetime_s != ticket.lifetime_s
         {
             return Err(config_error(
                 alloc,
@@ -278,8 +273,8 @@ impl<'a> Tickets<'a> {
         // Legacy tickets have no context. Treat them and tickets for a
         // different server or policy as expired, even for a 0-RTT request.
         if context == self.context(ticket.server_name.as_str()).as_slice() {
-            let boxed = SessionTicket::try_new(value, alloc).map_err(|why|
-                config_error(alloc, format_args!("cannot allocate HTTP/3 ticket: {why:?}")))?;
+            let boxed = SessionTicket::try_new(value, alloc)
+                .map_err(|why| config_error(alloc, format_args!("cannot allocate HTTP/3 ticket: {why:?}")))?;
             self.keep(ticket.server_name.as_str(), boxed, alloc)?;
         }
         Ok(())
@@ -313,8 +308,9 @@ impl<'a> Client<'a> {
         let mut config = self.quic.clone();
         let pinned = if let Some(template) = &self.pinned {
             let alloc = *Arc::allocator(template);
-            let check = Arc::try_new_in(PinnedVerifier::new(&template.pins), alloc).map_err(|err|
-                config_error(alloc, format_args!("cannot allocate connection verifier: {:?}", err.why)))?;
+            let check = Arc::try_new_in(PinnedVerifier::new(&template.pins), alloc).map_err(|err| {
+                config_error(alloc, format_args!("cannot allocate connection verifier: {:?}", err.why))
+            })?;
             config.verifier = check.clone();
             Some(check)
         } else {
@@ -332,48 +328,37 @@ pub(super) fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) 
 /// `blaze-quic`'s transport config of `limits`.
 fn transport<'a>(limits: &Transport, alloc: SharedAlloc<'a>) -> Result<TransportConfig, Error<'a>> {
     let mut transport = TransportConfig::default();
-    transport.max_idle_timeout(Some(limits.idle)).map_err(|()| {
-        config_error(alloc, format_args!("the idle timeout {:?} is past QUIC's", limits.idle))
-    })?;
+    transport
+        .max_idle_timeout(Some(limits.idle))
+        .map_err(|()| config_error(alloc, format_args!("the idle timeout {:?} is past QUIC's", limits.idle)))?;
     transport.keep_alive_interval(limits.keep_alive);
     Ok(transport)
 }
 
 /// Native `blaze-tls` server config of `identity`: TLS 1.3, ALPN `h3`, validated cert/key pair,
 /// and ephemeral random ticket key for 0-RTT resumption.
-pub fn server_tls<'a>(
-    identity: &Identity,
-    alloc: SharedAlloc<'a>,
-) -> Result<TlsServerConfig, Error<'a>> {
-    let mut tls = TlsServerConfig::new(&identity.cert_der, &identity.key_der).map_err(|why| {
-        config_error(alloc, format_args!("blaze-tls did not take the certificate and key: {why}"))
-    })?;
+pub fn server_tls<'a>(identity: &Identity, alloc: SharedAlloc<'a>) -> Result<TlsServerConfig, Error<'a>> {
+    let mut tls = TlsServerConfig::new(&identity.cert_der, &identity.key_der)
+        .map_err(|why| config_error(alloc, format_args!("blaze-tls did not take the certificate and key: {why}")))?;
     if !tls.alpn.push(ALPN) {
         return Err(config_error(alloc, format_args!("server TLS refused the h3 ALPN")));
     }
-    let ticket_key = crate::roots::os_random::<32>().map_err(|why| {
-        config_error(alloc, format_args!("OS random for server ticket key failed: {why}"))
-    })?;
+    let ticket_key = crate::roots::os_random::<32>()
+        .map_err(|why| config_error(alloc, format_args!("OS random for server ticket key failed: {why}")))?;
     tls.ticket_key = ticket_key;
     tls.accept_early_data = true;
     Ok(tls)
 }
 
 /// `blaze-quic` server config of `config`; a refusal is in `alloc`.
-pub(crate) fn server<'a>(
-    config: &ServerConfig,
-    alloc: SharedAlloc<'a>,
-) -> Result<blaze_quic::ServerConfig, Error<'a>> {
+pub(crate) fn server<'a>(config: &ServerConfig, alloc: SharedAlloc<'a>) -> Result<blaze_quic::ServerConfig, Error<'a>> {
     let tls = server_tls(&config.identity, alloc)?;
     let tp = transport(&config.transport, alloc)?;
     Ok(blaze_quic::ServerConfig::new(tls, tp))
 }
 
 /// `blaze-quic` client config of `config` with its resumption ticket store.
-pub(crate) fn client<'a>(
-    config: &ClientConfig,
-    alloc: SharedAlloc<'a>,
-) -> Result<Client<'a>, Error<'a>> {
+pub(crate) fn client<'a>(config: &ClientConfig, alloc: SharedAlloc<'a>) -> Result<Client<'a>, Error<'a>> {
     let mut tls = TlsClientConfig::new();
     if !tls.alpn.push(ALPN) {
         return Err(config_error(alloc, format_args!("client TLS refused the h3 ALPN")));
@@ -381,8 +366,8 @@ pub(crate) fn client<'a>(
     let mut pinned = None;
     let verifier: Arc<dyn CertVerifier + Send + Sync, SharedAlloc<'a>> = match &config.trust {
         Trust::Pinned(pins) => {
-            let template = Arc::try_new_in(PinnedVerifier::new(pins), alloc).map_err(|err|
-                config_error(alloc, format_args!("cannot allocate pin verifier: {:?}", err.why)))?;
+            let template = Arc::try_new_in(PinnedVerifier::new(pins), alloc)
+                .map_err(|err| config_error(alloc, format_args!("cannot allocate pin verifier: {:?}", err.why)))?;
             pinned = Some(template.clone());
             template
         }
@@ -477,14 +462,18 @@ impl fmt::Display for PinRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             PinRefused::NotPinned { sha256, pins } => {
-                write!(f, "the server's certificate (SHA-256 {}) is not one of the {pins} pinned", blaze_hex::Hex(&sha256))
+                write!(
+                    f,
+                    "the server's certificate (SHA-256 {}) is not one of the {pins} pinned",
+                    blaze_hex::Hex(&sha256)
+                )
             }
             PinRefused::NotDer(why) => {
                 write!(f, "the server's certificate is not DER this client reads: {why}")
             }
-            PinRefused::NotP256 => f.write_str(
-                "the server's certificate's key is not ECDSA P-256, which serverCertificateHashes needs",
-            ),
+            PinRefused::NotP256 => {
+                f.write_str("the server's certificate's key is not ECDSA P-256, which serverCertificateHashes needs")
+            }
             PinRefused::ValidTooLong { valid_s } => write!(
                 f,
                 "the server's certificate is valid {valid_s} s, past the 14 days serverCertificateHashes takes"
@@ -512,17 +501,12 @@ pub fn check_pinned(der: &[u8], pins: &[[u8; 32]], now_s: u64) -> Result<(), Pin
     if !facts.p256 {
         return Err(PinRefused::NotP256);
     }
-    let valid_s = facts.not_after_s.checked_sub(facts.not_before_s)
-        .ok_or(PinRefused::NotDer(DerWhy::TimeRange))?;
+    let valid_s = facts.not_after_s.checked_sub(facts.not_before_s).ok_or(PinRefused::NotDer(DerWhy::TimeRange))?;
     if valid_s > MOST_VALID.as_secs() {
         return Err(PinRefused::ValidTooLong { valid_s });
     }
     if !(facts.not_before_s..=facts.not_after_s).contains(&now_s) {
-        return Err(PinRefused::NotValidNow {
-            not_before_s: facts.not_before_s,
-            not_after_s: facts.not_after_s,
-            now_s,
-        });
+        return Err(PinRefused::NotValidNow { not_before_s: facts.not_before_s, not_after_s: facts.not_after_s, now_s });
     }
     Ok(())
 }
@@ -596,9 +580,7 @@ mod der {
                 DerWhy::NotA(part) => write!(f, "{part}"),
                 DerWhy::TimeCut => f.write_str("a time is cut off"),
                 DerWhy::TimeNonDigit => f.write_str("a time has a non-digit"),
-                DerWhy::TimeKind => {
-                    f.write_str("a validity time is neither UTCTime nor GeneralizedTime")
-                }
+                DerWhy::TimeKind => f.write_str("a validity time is neither UTCTime nor GeneralizedTime"),
                 DerWhy::TimeForm => f.write_str("a validity time is not YYMMDDHHMMSSZ"),
                 DerWhy::TimeRange => f.write_str("a validity time is out of range"),
                 DerWhy::TimeBefore1970 => f.write_str("a validity time is before 1970"),
@@ -634,9 +616,10 @@ mod der {
             if lead == 0 || (n == 1 && lead < 128) {
                 return Err(DerWhy::LengthForm);
             }
-            let len = encoded.iter().try_fold(0usize, |acc, byte| {
-                acc.checked_mul(256)?.checked_add(usize::from(*byte))
-            }).ok_or(DerWhy::LengthForm)?;
+            let len = encoded
+                .iter()
+                .try_fold(0usize, |acc, byte| acc.checked_mul(256)?.checked_add(usize::from(*byte)))
+                .ok_or(DerWhy::LengthForm)?;
             (len, tail)
         };
         let contents = rest.get(..len).ok_or(DerWhy::PastParent)?;
@@ -693,9 +676,7 @@ mod der {
         let digits = |part: &[u8]| -> Result<u64, DerWhy> {
             part.iter().try_fold(0u64, |acc, it| {
                 let digit = it.checked_sub(b'0').filter(|d| *d < 10).ok_or(DerWhy::TimeNonDigit)?;
-                acc.checked_mul(10)
-                    .and_then(|n| n.checked_add(u64::from(digit)))
-                    .ok_or(DerWhy::TimeRange)
+                acc.checked_mul(10).and_then(|n| n.checked_add(u64::from(digit))).ok_or(DerWhy::TimeRange)
             })
         };
         let width = match tag {
@@ -747,7 +728,8 @@ mod der {
         let mp = month.checked_add(9)? % 12;
         let month_start = mp.checked_mul(153)?.checked_add(2)?.checked_div(5)?;
         let doy = month_start.checked_add(day)?.checked_sub(1)?;
-        let doe = yoe.checked_mul(365)?
+        let doe = yoe
+            .checked_mul(365)?
             .checked_add(yoe.checked_div(4)?)?
             .checked_sub(yoe.checked_div(100)?)?
             .checked_add(doy)?;

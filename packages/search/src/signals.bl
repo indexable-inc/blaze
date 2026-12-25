@@ -220,11 +220,7 @@ impl<A: Allocator + Clone> Drop for SignalLedger<A> {
 impl<A: Allocator + Clone> SignalLedger<A> {
     /// Creates an empty signal ledger in `alloc`.
     pub fn new_in(alloc: A) -> Self {
-        Self {
-            events: cap::Vec::new(),
-            by_doc: Map::new(),
-            alloc,
-        }
+        Self { events: cap::Vec::new(), by_doc: Map::new(), alloc }
     }
 
     /// Number of recorded events.
@@ -265,14 +261,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     }
 
     /// Records a query-specific thumbs-up or thumbs-down vote from a human or LLM actor.
-    pub fn record_vote(
-        &mut self,
-        ts_ms: u64,
-        actor: ActorKind,
-        query: &str,
-        doc_id: DocId,
-        up: bool,
-    ) {
+    pub fn record_vote(&mut self, ts_ms: u64, actor: ActorKind, query: &str, doc_id: DocId, up: bool) {
         let sig = query_signature(query);
         self.record_event(SignalEvent {
             ts_ms,
@@ -295,13 +284,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     }
 
     /// Computes the capped, exponentially decayed Navboost score for `(query_sig, doc_id)` at `now_ms`.
-    pub fn navboost_score(
-        &self,
-        query_sig: u64,
-        doc_id: DocId,
-        now_ms: u64,
-        half_life_ms: u64,
-    ) -> f32 {
+    pub fn navboost_score(&self, query_sig: u64, doc_id: DocId, now_ms: u64, half_life_ms: u64) -> f32 {
         if query_sig == 0 {
             return 0.0;
         }
@@ -390,9 +373,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
             .checked_mul(BSG1_RECORD_LEN)
             .and_then(|n| n.checked_add(BSG1_HEADER_LEN))
             .ok_or(LedgerError::Truncated)?;
-        let expected_len = payload_len
-            .checked_add(blaze_blake3::OUT_LEN)
-            .ok_or(LedgerError::Truncated)?;
+        let expected_len = payload_len.checked_add(blaze_blake3::OUT_LEN).ok_or(LedgerError::Truncated)?;
 
         if bytes.len() < expected_len {
             return Err(LedgerError::Truncated);

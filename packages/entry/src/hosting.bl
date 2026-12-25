@@ -15,11 +15,11 @@ use core::{ffi::c_void, time::Duration};
 use blaze_core::{lock::Lock, wait::Deadline};
 use blaze_own::SharedAlloc;
 
+use crate::layers::{Decide, Fakes, Gate, Pass, Withheld};
 use blaze_int::Int;
-use blaze_wire::{self as wire, Answer, HostTable, code};
-use blaze_runtime::{io::Io, safety::IntNarrowExt};
-use crate::{layers::{Decide, Fakes, Gate, Pass, Withheld}};
 use blaze_output::out::Stream;
+use blaze_runtime::{io::Io, safety::IntNarrowExt};
+use blaze_wire::{self as wire, Answer, HostTable, code};
 
 /// What answers a hosted run's calls: a driver the host wraps
 /// around its world, with no change to the program.
@@ -58,7 +58,12 @@ impl Holding {
     /// a grant's own provider or layers are refused until the wire carries grants' effects
     /// apart). `record` is the record a `replay` is answered from, read by the host; `ask` the
     /// decider an `ask` layer needs; `fakes` the stand-ins a `fake` provider names.
-    pub fn of_spec<A: core::alloc::Allocator>(spec: &blaze_grant::spec::RunSpec<A>, record: Option<Record>, ask: Option<Box<dyn Decide + Send>>, fakes: Fakes) -> Result<Holding, HoldError> {
+    pub fn of_spec<A: core::alloc::Allocator>(
+        spec: &blaze_grant::spec::RunSpec<A>,
+        record: Option<Record>,
+        ask: Option<Box<dyn Decide + Send>>,
+        fakes: Fakes,
+    ) -> Result<Holding, HoldError> {
         use blaze_grant::spec::{Layer, Provider};
         for granted in &spec.grants {
             if granted.provider.is_some_and(|provider| provider != spec.provider) {
@@ -76,7 +81,8 @@ impl Holding {
             (Provider::Real | Provider::Fake, true) => Hold::Record,
             (Provider::Real | Provider::Fake, false) => Hold::Real,
         };
-        if matches!(hold, Hold::Replay(_)) && (spec.layers.has(Layer::Overlay) || spec.layers.has(Layer::Ask) || faked) {
+        if matches!(hold, Hold::Replay(_)) && (spec.layers.has(Layer::Overlay) || spec.layers.has(Layer::Ask) || faked)
+        {
             return Err(HoldError::ReplayHasNoLayers);
         }
         let ask = match (spec.layers.has(Layer::Ask), ask) {
@@ -385,11 +391,7 @@ impl Record {
 
 fn decode_exchange(at: usize, bytes: &[u8], row: &Called) -> Result<Exchange, RecordError> {
     let question = crate::guest::codec::read_effect(bytes)?;
-    let answer = if row.code == code::OK {
-        Ok(crate::guest::codec::done(&row.back)?)
-    } else {
-        Err(row.code)
-    };
+    let answer = if row.code == code::OK { Ok(crate::guest::codec::done(&row.back)?) } else { Err(row.code) };
     Ok(Exchange { at, question: question.under(blaze_core::Tag(0)), answer })
 }
 
@@ -423,7 +425,13 @@ impl core::fmt::Display for Diverged {
                 self.made.entry(),
                 self.made
             ),
-            None => write!(f, "runtime replay: call {} is past the record's end: the program made a `{}` ({:?})", self.at, self.made.entry(), self.made),
+            None => write!(
+                f,
+                "runtime replay: call {} is past the record's end: the program made a `{}` ({:?})",
+                self.at,
+                self.made.entry(),
+                self.made
+            ),
         }
     }
 }
@@ -475,7 +483,13 @@ pub struct Hosting {
 impl Hosting {
     /// A host over `io` giving `args` and `grants`, with an exchange of `exchange_len` bytes;
     /// its answers made in `alloc`.
-    pub fn new(io: Io, args: Vec<String>, grants: Vec<(String, String)>, exchange_len: usize, alloc: SharedAlloc<'static>) -> Box<Hosting> {
+    pub fn new(
+        io: Io,
+        args: Vec<String>,
+        grants: Vec<(String, String)>,
+        exchange_len: usize,
+        alloc: SharedAlloc<'static>,
+    ) -> Box<Hosting> {
         Hosting::holding(io, args, grants, exchange_len, Holding::of(Hold::Real), alloc)
     }
 
@@ -702,7 +716,8 @@ impl Hosting {
                     }
                     recorded => {
                         // clone: the report's copy of the record's call.
-                        *diverged = Some(Diverged { at: *next, recorded: recorded.map(|it| it.call.clone()), made: call });
+                        *diverged =
+                            Some(Diverged { at: *next, recorded: recorded.map(|it| it.call.clone()), made: call });
                         Answer::refused(code::FAILED)
                     }
                 }
@@ -713,7 +728,13 @@ impl Hosting {
     /// `call`, the `at`th, through the layers inside the record: `dry` and `ask` first (a
     /// changing effect withheld is answered as performed and never reaches the provider), then
     /// the provider: a fake standing in for the call's capability, else the world (`real`).
-    fn layered(&self, at: usize, call: &Call, effect: Option<&blaze_core::Effect>, real: impl FnOnce() -> Answer) -> Answer {
+    fn layered(
+        &self,
+        at: usize,
+        call: &Call,
+        effect: Option<&blaze_core::Effect>,
+        real: impl FnOnce() -> Answer,
+    ) -> Answer {
         if let Some(effect) = effect {
             let mut gate = self.gate.lock();
             if !gate.is_open() {
@@ -787,13 +808,18 @@ impl Hosting {
         // SAFETY: `at..end` is inside the exchange, checked above. The program writes the
         // exchange only between calls and is inside this one, so nothing writes it while the
         // slice lives (it ends before the entry returns).
-        Some(unsafe { core::slice::from_raw_parts(core::cell::UnsafeCell::raw_get(self.exchange.as_ptr()).add(at), len) })
+        Some(unsafe {
+            core::slice::from_raw_parts(core::cell::UnsafeCell::raw_get(self.exchange.as_ptr()).add(at), len)
+        })
     }
 
     /// `bytes` at `at` in the exchange, as a program would put them: a test's hostile program.
     #[cfg(test)]
     pub(crate) fn put(&self, at: usize, bytes: &[u8]) {
-        assert!(at.checked_add(bytes.len()).is_some_and(|end| end <= self.exchange.len()), "a test puts inside the exchange");
+        assert!(
+            at.checked_add(bytes.len()).is_some_and(|end| end <= self.exchange.len()),
+            "a test puts inside the exchange"
+        );
         for (cell, byte) in self.exchange[at..].iter().zip(bytes) {
             // SAFETY: no view of the exchange lives outside an entry, and none is running.
             unsafe { *cell.get() = *byte };
@@ -810,7 +836,11 @@ impl Hosting {
         // The answer comes from separate host storage and the guest cannot access the
         // exchange until this entry returns.
         unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), core::cell::UnsafeCell::raw_get(self.exchange.as_ptr()), bytes.len());
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                core::cell::UnsafeCell::raw_get(self.exchange.as_ptr()),
+                bytes.len(),
+            );
         }
         Answer::ok(bytes.len().widen_to::<u64>())
     }
@@ -860,13 +890,21 @@ unsafe extern "C" fn clock(host: *mut c_void, which: u32) -> Answer {
 unsafe extern "C" fn arg(host: *mut c_void, index: u64) -> Answer {
     // SAFETY: the table's own pointer.
     let hosting = unsafe { of(host) };
-    hosting.through(Call::Arg { index }, None, || match usize::try_from(index).ok().and_then(|index| hosting.args.get(index)) {
-        Some(arg) => hosting.answer_with(arg.as_bytes()),
-        None => Answer::refused(code::END),
+    hosting.through(Call::Arg { index }, None, || {
+        match usize::try_from(index).ok().and_then(|index| hosting.args.get(index)) {
+            Some(arg) => hosting.answer_with(arg.as_bytes()),
+            None => Answer::refused(code::END),
+        }
     })
 }
 
-unsafe extern "C" fn grant(host: *mut c_void, kind_at: usize, kind_len: usize, name_at: usize, name_len: usize) -> Answer {
+unsafe extern "C" fn grant(
+    host: *mut c_void,
+    kind_at: usize,
+    kind_len: usize,
+    name_at: usize,
+    name_len: usize,
+) -> Answer {
     // SAFETY: the table's own pointer.
     let hosting = unsafe { of(host) };
     let (Some(kind), Some(name)) = (hosting.range(kind_at, kind_len), hosting.range(name_at, name_len)) else {
@@ -877,7 +915,10 @@ unsafe extern "C" fn grant(host: *mut c_void, kind_at: usize, kind_len: usize, n
         // with no grant, and so does the host (D104: `fn main(cx: &Cx, out: Out)` runs with no
         // `--grant`).
         let given = blaze_grant::grant::Kind::fills_itself_named(kind)
-            || hosting.grants.iter().any(|(granted_kind, granted)| granted_kind.as_bytes() == kind && granted.as_bytes() == name);
+            || hosting
+                .grants
+                .iter()
+                .any(|(granted_kind, granted)| granted_kind.as_bytes() == kind && granted.as_bytes() == name);
         if given { Answer::ok(0) } else { Answer::refused(code::REFUSED) }
     })
 }

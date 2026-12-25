@@ -12,8 +12,8 @@ use core::alloc::Allocator;
 
 use blaze_data::Value;
 use blaze_own::String;
-use harness_proto::OwnedVec;
 use blaze_text::{Put, Writes, text_in};
+use harness_proto::OwnedVec;
 
 use crate::{Detail, Item, Transcript};
 
@@ -248,7 +248,13 @@ fn named_words<'n, P: Put + ?Sized>(act: Act, n: usize, names: impl Iterator<Ite
     match (shown, rest) {
         ([a], 0) => _ = out.str(a),
         ([init @ .., last], 0) => _ = out.join(init.iter(), ", ").str(" and ").str(last),
-        _ => _ = out.join(shown.iter(), ", ").str(" and ").int(rest).str(" more ").str(if rest == 1 { one } else { many }),
+        _ => {
+            _ = out.join(shown.iter(), ", ").str(" and ").int(rest).str(" more ").str(if rest == 1 {
+                one
+            } else {
+                many
+            })
+        }
     }
 }
 
@@ -263,7 +269,11 @@ pub fn summary<A: Allocator>(acts: impl IntoIterator<Item = Act>, alloc: A) -> S
 /// is said only when nothing that went well did more than look: the person cares what changed, not what was read on the
 /// way.
 #[must_use]
-pub fn told<A: Allocator>(ok: impl IntoIterator<Item = Act>, failed: impl IntoIterator<Item = Act>, alloc: A) -> String<A> {
+pub fn told<A: Allocator>(
+    ok: impl IntoIterator<Item = Act>,
+    failed: impl IntoIterator<Item = Act>,
+    alloc: A,
+) -> String<A> {
     told_named(ok, [], failed, alloc)
 }
 
@@ -271,7 +281,12 @@ pub fn told<A: Allocator>(ok: impl IntoIterator<Item = Act>, failed: impl IntoIt
 /// "Edited chat.rs and tokens.flecs, ran cargo test". `names`: what each act that went well was done to, in order (a
 /// [`Call::names`], or a run's calls' in turn); walked once for each kind that went well.
 #[must_use]
-pub fn told_named<'n, A: Allocator, N>(ok: impl IntoIterator<Item = Act>, names: N, failed: impl IntoIterator<Item = Act>, alloc: A) -> String<A>
+pub fn told_named<'n, A: Allocator, N>(
+    ok: impl IntoIterator<Item = Act>,
+    names: N,
+    failed: impl IntoIterator<Item = Act>,
+    alloc: A,
+) -> String<A>
 where
     N: IntoIterator<Item = (Act, &'n str)>,
     N::IntoIter: Clone,
@@ -391,7 +406,8 @@ fn draws_at<A: Allocator>(ui: &Value<A>, left: usize) -> bool {
 pub fn call<A: Allocator + Copy, B: Allocator + Copy>(t: &Transcript<A>, i: usize, alloc: B) -> Option<Call<B>> {
     let Item::Tool { block, name, input, result, done, .. } = t.items.get(i)? else { return None };
     let detail: Option<&Detail<A>> = t.details.get(block.as_str());
-    let (mut acts, mut fails, mut why, mut names) = (OwnedVec::new_in(alloc), OwnedVec::new_in(alloc), OwnedVec::new_in(alloc), OwnedVec::new_in(alloc));
+    let (mut acts, mut fails, mut why, mut names) =
+        (OwnedVec::new_in(alloc), OwnedVec::new_in(alloc), OwnedVec::new_in(alloc), OwnedVec::new_in(alloc));
     match detail {
         Some(d) => {
             for e in d.effects.iter() {
@@ -419,7 +435,11 @@ pub fn call<A: Allocator + Copy, B: Allocator + Copy>(t: &Transcript<A>, i: usiz
         }
         None => {
             // A Codex patch names every file it changed.
-            let n = if name == "apply_patch" { input.get("paths").and_then(Value::as_list).map_or(1, |p| p.len().max(1)) } else { 1 };
+            let n = if name == "apply_patch" {
+                input.get("paths").and_then(Value::as_list).map_or(1, |p| p.len().max(1))
+            } else {
+                1
+            };
             let a = Act::of_tool(name);
             match result {
                 Some(r) if r.error => {
@@ -476,7 +496,10 @@ fn name_of<A: Allocator>(act: Act, target: &str, alloc: A) -> Option<String<A>> 
             }
             let mut words = rest
                 .split_whitespace()
-                .skip_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())))
+                .skip_while(|w| {
+                    w.split_once('=')
+                        .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
+                })
                 .take(3)
                 .map(|w| if w.starts_with('/') { w.rsplit('/').next().unwrap_or(w) } else { w })
                 .peekable();
@@ -522,7 +545,12 @@ impl<A: Allocator> Run<A> {
     #[must_use]
     pub fn summary<B: Allocator>(&self, alloc: B) -> String<B> {
         let names = self.calls.iter().flat_map(|(_, c)| c.named());
-        told_named(self.calls.iter().flat_map(|(_, c)| c.acts.iter().copied()), names, self.calls.iter().flat_map(|(_, c)| c.fails.iter().copied()), alloc)
+        told_named(
+            self.calls.iter().flat_map(|(_, c)| c.acts.iter().copied()),
+            names,
+            self.calls.iter().flat_map(|(_, c)| c.fails.iter().copied()),
+            alloc,
+        )
     }
 
     /// How many of its calls failed.
@@ -576,7 +604,12 @@ fn quiet<A: Allocator>(it: &Item<A>) -> bool {
 /// The calls (and quiet items after each) gathered since the last thing that ends a run, as pieces: a run when there
 /// are two calls or more (the quiet items before its first call and after its last outside it: nothing came after
 /// those yet), else each an item. Leaves the call list empty.
-fn flush<B: Allocator + Copy>(pending: core::ops::Range<usize>, calls: &mut OwnedVec<(usize, Call<B>), B>, pieces: &mut OwnedVec<Piece<B>, B>, alloc: B) {
+fn flush<B: Allocator + Copy>(
+    pending: core::ops::Range<usize>,
+    calls: &mut OwnedVec<(usize, Call<B>), B>,
+    pieces: &mut OwnedVec<Piece<B>, B>,
+    alloc: B,
+) {
     if let [(first, _), .., (last, _)] = calls.as_slice() {
         let (first, last) = (*first, *last);
         pieces.extend((pending.start..first).map(Piece::Item));
@@ -725,7 +758,11 @@ mod tests {
         let kinds = ["skill", "read", "read", "search", "read", "list", "search", "build"];
         assert_eq!(summary(kinds.map(Act::of_effect), H), "Ran 1 build, searched 2 times");
         let looked = ["read", "list", "read", "skill"];
-        assert_eq!(summary(looked.map(Act::of_effect), H), "Read 2 files, listed 1 folder, read 1 skill", "only looking is said when it is all");
+        assert_eq!(
+            summary(looked.map(Act::of_effect), H),
+            "Read 2 files, listed 1 folder, read 1 skill",
+            "only looking is said when it is all"
+        );
         let edits = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"].map(|n| (Act::Edit, n));
         let said = text_in(H, |o| {
             named_words(Act::Edit, 5, edits.into_iter(), o);

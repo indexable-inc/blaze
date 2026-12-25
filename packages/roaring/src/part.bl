@@ -12,11 +12,11 @@ const MOST_RUNS: usize = (BITS_BYTES - 2) / 4;
 #[derive(Clone)]
 pub type Part {
     /// In order, at most [`MOST_FEW`].
-    Few(Vec<u16>)
-    | /// More than [`MOST_FEW`].
-      Many(Bits)
-    | /// In order, with at least one number missing between two.
-      Runs(Vec<Run>)
+    Few(Vec<u16>) |
+    /// More than [`MOST_FEW`].
+    Many(Bits) |
+    /// In order, with at least one number missing between two.
+    Runs(Vec<Run>)
 }
 
 /// Bit `n % 64` of word `n / 64` says whether `n` is there.
@@ -32,7 +32,9 @@ pub type Op { And | Or | Xor | Less }
 
 impl Op {
     /// Whether what only the right side has is in the result.
-    pub fn keeps_right(self) -> bool { matches!(self, Op::Or | Op::Xor) }
+    pub fn keeps_right(self) -> bool {
+        matches!(self, Op::Or | Op::Xor)
+    }
 
     fn holds(self, left: bool, right: bool) -> bool {
         match self {
@@ -45,7 +47,9 @@ impl Op {
 }
 
 impl Run {
-    pub fn count(self) -> u32 { u32::from(self.last - self.first) + 1 }
+    pub fn count(self) -> u32 {
+        u32::from(self.last - self.first) + 1
+    }
 }
 
 /// The places of the bits that are set, from the lowest.
@@ -64,9 +68,13 @@ pub fn boxed(move words: Vec<u64>) -> Box<[u64; WORDS]> {
 }
 
 impl Bits {
-    fn none() -> Bits { Bits { count: 0, words: boxed(vec![0; WORDS]) } }
+    fn none() -> Bits {
+        Bits { count: 0, words: boxed(vec![0; WORDS]) }
+    }
 
-    fn has(self, low: u16) -> bool { self.words[usize::from(low >> 6)] >> (low & 63) & 1 != 0 }
+    fn has(self, low: u16) -> bool {
+        self.words[usize::from(low >> 6)] >> (low & 63) & 1 != 0
+    }
 
     /// Set all bits of a run that has none yet.
     fn fill(mut self, run: Run) {
@@ -133,7 +141,7 @@ impl Bits {
                     few.extend(ones(word).map(|bit| at << 6 | bit));
                 }
                 Some(.Few(few))
-            },
+            }
             _ => Some(.Many(self)),
         }
     }
@@ -165,7 +173,11 @@ impl Part {
                 let before = bits.words[..word].iter().map(|word| word.count_ones()).sum::<u32>();
                 before + (bits.words[word] & u64::MAX >> (63 - (low & 63))).count_ones()
             },
-            .Runs(runs) => runs.iter().take_while(|run| run.first <= low).map(|run| u32::from(run.last.min(low) - run.first) + 1).sum(),
+            .Runs(runs) => runs
+                .iter()
+                .take_while(|run| run.first <= low)
+                .map(|run| u32::from(run.last.min(low) - run.first) + 1)
+                .sum(),
         }
     }
 
@@ -173,7 +185,8 @@ impl Part {
         let few = if let .Few(few) = self { few.as_slice() } else { &[] };
         let words = if let .Many(bits) = self { bits.words.as_slice() } else { &[] };
         let runs = if let .Runs(runs) = self { runs.as_slice() } else { &[] };
-        few.iter().copied()
+        few.iter()
+            .copied()
             .chain(words.iter().zip(0u16..).flat_map(|(&word, at)| ones(word).map(move |bit| at << 6 | bit)))
             .chain(runs.iter().flat_map(|run| run.first..=run.last))
     }
@@ -238,7 +251,9 @@ impl Part {
             (.Few(a), .Few(b)) => *a == *b,
             (.Runs(a), .Runs(b)) => *a == *b,
             (.Many(a), .Many(b)) => a.words == b.words,
-            (.Few(_) | .Many(_) | .Runs(_), .Few(_) | .Many(_) | .Runs(_)) => self.count() == other.count() && self.iter().eq(other.iter()),
+            (.Few(_) | .Many(_) | .Runs(_), .Few(_) | .Many(_) | .Runs(_)) => {
+                self.count() == other.count() && self.iter().eq(other.iter())
+            }
         }
     }
 
@@ -289,13 +304,16 @@ impl Part {
             },
             (.Runs(a), .Runs(b)) => from_runs(sweep(a, b, op)),
             // Never more than the list has.
-            (.Few(list), .Many(bits)) | (.Many(bits), .Few(list)) if op == .And => few(chosen(list, |low| bits.has(low))),
+            (.Few(list), .Many(bits)) | (.Many(bits), .Few(list)) if op == .And => {
+                few(chosen(list, |low| bits.has(low)))
+            }
             (.Few(list), .Many(bits)) if op == .Less => few(chosen(list, |low| !bits.has(low))),
             (.Few(list), .Runs(runs)) | (.Runs(runs), .Few(list)) if op == .And => few(in_runs(list, runs, true)),
             (.Few(list), .Runs(runs)) if op == .Less => few(in_runs(list, runs, false)),
             // Each list entry can add at most one run, even when splitting a longer one.
-            (.Runs(runs), .Few(list)) | (.Few(list), .Runs(runs)) if runs.len() + list.len() <= MOST_RUNS =>
-                from_runs(edit(runs, list, op)),
+            (.Runs(runs), .Few(list)) | (.Few(list), .Runs(runs)) if runs.len() + list.len() <= MOST_RUNS => {
+                from_runs(edit(runs, list, op))
+            }
             (.Many(_) | .Runs(_), .Few(b)) => self.bits().change(b, op),
             (.Few(a), .Many(_) | .Runs(_)) => other.bits().change(a, op),
             (.Many(a), .Many(b)) => a.with(b, op),
@@ -312,17 +330,23 @@ impl Bits {
             .Or => self.each(other, |a, b| a | b),
             .Xor => self.each(other, |a, b| a ^ b),
             .Less => self.each(other, |a, b| a & !b),
-        }.settled()
+        }
+        .settled()
     }
 
     #[inline]
     fn each(self, other: &Bits, move op: impl Fn(u64, u64) -> u64) -> Bits {
         let mut count = 0;
-        let words = self.words.iter().zip(other.words.iter()).map(|(a, b)| {
-            let word = op(*a, *b);
-            count += word.count_ones();
-            word
-        }).collect();
+        let words = self
+            .words
+            .iter()
+            .zip(other.words.iter())
+            .map(|(a, b)| {
+                let word = op(*a, *b);
+                count += word.count_ones();
+                word
+            })
+            .collect();
         Bits { count, words: boxed(move words) }
     }
 
@@ -420,12 +444,18 @@ fn edit(runs: &[Run], list: &[u16], op: Op) -> Vec<Run> {
     let mut rest = runs.iter().copied();
     let mut next = rest.next();
     for &low in list {
-        while let Some(run) = next && run.last < low {
+        while let Some(run) = next
+            && run.last < low
+        {
             append(mut out, run);
             next = rest.next();
         }
-        if let Some(run) = next && run.first <= low {
-            if op == .Or { continue; }
+        if let Some(run) = next
+            && run.first <= low
+        {
+            if op == .Or {
+                continue;
+            }
             if run.first < low {
                 append(mut out, Run { first: run.first, last: low - 1 });
             }
@@ -465,8 +495,8 @@ fn sweep(a: &[Run], b: &[Run], op: Op) -> Vec<Run> {
             (Some(first), false) => {
                 out.push(Run { first: first as u16, last: (at - 1) as u16 });
                 open = None;
-            },
-            (None, false) | (Some(_), true) => {},
+            }
+            (None, false) | (Some(_), true) => {}
         }
     }
 }

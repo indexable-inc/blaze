@@ -36,9 +36,9 @@ fn config() -> Config {
 
 /// The edge cases checked: under Miri, only the three that catch the plants and their control.
 fn edges() -> impl Iterator<Item = &'static data::Edge> {
-    data::EDGE.iter().filter(|edge| {
-        !cfg!(miri) || matches!(edge.name, "valid" | "s_plus_order" | "noncanonical_identity_r")
-    })
+    data::EDGE
+        .iter()
+        .filter(|edge| !cfg!(miri) || matches!(edge.name, "valid" | "s_plus_order" | "noncanonical_identity_r"))
 }
 
 fn judge(name: &str, want: Result<(), Refused>, got: Result<(), Refused>) -> Result<(), Broke> {
@@ -60,13 +60,19 @@ pub(crate) fn mixed_keys_refused(plant: Plant) -> Result<(), Broke> {
         }
         match VerifyingKey::decode_planted(key, plant).map(|_| ()) {
             Err(Refused::KeyMixedOrder) => {}
-            Ok(()) => return Err(Broke::Oracle(format!("PRIME_KEY + TORSION[{}]: a key of mixed order accepted", i + 1))),
+            Ok(()) => {
+                return Err(Broke::Oracle(format!("PRIME_KEY + TORSION[{}]: a key of mixed order accepted", i + 1)))
+            }
             Err(other) => {
-                return Err(Broke::Oracle(format!("PRIME_KEY + TORSION[{}]: refused for the wrong reason: {other:?}", i + 1)));
+                return Err(Broke::Oracle(format!(
+                    "PRIME_KEY + TORSION[{}]: refused for the wrong reason: {other:?}",
+                    i + 1
+                )));
             }
         }
     }
-    let minus_one = Point::decode(&data::TORSION[4]).map_err(|why| Broke::Oracle(format!("(0, -1) does not decode: {why:?}")))?;
+    let minus_one =
+        Point::decode(&data::TORSION[4]).map_err(|why| Broke::Oracle(format!("(0, -1) does not decode: {why:?}")))?;
     if minus_one.is_identity_planted(plant) {
         return Err(Broke::Oracle("(0, -1) taken for the identity".into()));
     }
@@ -98,7 +104,8 @@ pub(crate) fn s_bounds_hold(plant: Plant) -> Result<(), Broke> {
 /// T6: two points that share one coordinate are not equal: B and -B (same y), B and
 /// (0, -1) - B = (x, -y) (same x).
 pub(crate) fn distinct_points_differ(plant: Plant) -> Result<(), Broke> {
-    let minus_one = Point::decode(&data::TORSION[4]).map_err(|why| Broke::Oracle(format!("(0, -1) does not decode: {why:?}")))?;
+    let minus_one =
+        Point::decode(&data::TORSION[4]).map_err(|why| Broke::Oracle(format!("(0, -1) does not decode: {why:?}")))?;
     if BASEPOINT.equals_planted(&BASEPOINT.neg(), plant) {
         return Err(Broke::Oracle("two different points compared equal: B and -B".into()));
     }

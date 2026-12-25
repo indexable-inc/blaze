@@ -58,7 +58,8 @@ const CONNECTIONS: u32 = 1 << 20;
 
 /// Why a process or a socket fails here.
 #[cfg(windows)]
-const UNIX_ONLY: &str = "processes and sockets are built on Unix only; Windows' are lane usercode's (AppContainer and job objects)";
+const UNIX_ONLY: &str =
+    "processes and sockets are built on Unix only; Windows' are lane usercode's (AppContainer and job objects)";
 
 /// Values in slots of their own, each named by a [`Tag`] and by a generational handle: what a
 /// driver keeps of the spawns, watches and listens in flight. A handle of one removed, or
@@ -109,7 +110,10 @@ pub(crate) mod tagged {
                 Err(error) => {
                     // This infallible table has the same allocation contract as its Map.
                     // Keep the OS cause even when the requested layout itself overflowed.
-                    use std::{alloc::{Layout, handle_alloc_error}, io::Write as _};
+                    use std::{
+                        alloc::{Layout, handle_alloc_error},
+                        io::Write as _,
+                    };
                     let _ = writeln!(std::io::stderr(), "reserving driver tags: {error}");
                     let count = usize::try_from(MOST).unwrap_or(usize::MAX);
                     let layout = Layout::array::<Entry<T>>(count).unwrap_or_else(|_| Layout::new::<Entry<T>>());
@@ -202,7 +206,8 @@ pub(crate) mod tagged {
             for seed in 0..50 {
                 let mut rng = Rng::new(seed);
                 let mut tagged = Tagged::new(4);
-                let mut model: Map<Tag, u64, FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
+                let mut model: Map<Tag, u64, FixedState, Global> =
+                    Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
                 let mut ids = Vec::new();
                 for step in 0..2000u64 {
                     let tag = Tag(rng.below(16));
@@ -212,20 +217,12 @@ pub(crate) mod tagged {
                             assert_eq!(old, model.insert(tag, step), "seed {seed} step {step}");
                             ids.push(id);
                         }
-                        2 => assert_eq!(
-                            tagged.remove(tag),
-                            model.remove(&tag),
-                            "seed {seed} step {step}"
-                        ),
+                        2 => assert_eq!(tagged.remove(tag), model.remove(&tag), "seed {seed} step {step}"),
                         _ if !ids.is_empty() => {
                             let id = ids[rng.index(ids.len())];
                             let live = tagged.by_id(id).map(|(tag, &value)| (tag, value));
                             if let Some((tag, value)) = live {
-                                assert_eq!(
-                                    model.get(&tag),
-                                    Some(&value),
-                                    "seed {seed} step {step}"
-                                );
+                                assert_eq!(model.get(&tag), Some(&value), "seed {seed} step {step}");
                                 assert_eq!(tagged.id(tag), Some(id), "seed {seed} step {step}");
                                 if rng.one_in(2) {
                                     assert_eq!(tagged.remove_id(id), Some((tag, value)));
@@ -288,10 +285,7 @@ impl<T> Mailbox<T> {
         let items = VecDeque::with_capacity(room);
         let state = Lock::new("core.threads.inbox", Inbox { items, waiting: 0, closed: false });
         state.prewarm_contention();
-        Mailbox {
-            state,
-            ready: Signal::new("core.threads.inbox_ready"),
-        }
+        Mailbox { state, ready: Signal::new("core.threads.inbox_ready") }
     }
 
     /// `item` put in, or back once the mailbox is closed.
@@ -764,12 +758,7 @@ impl Threads {
     /// does a flush of the watch (its errand answers flushes only once it reads), so a change
     /// made after either is answered is heard.
     #[cfg(target_os = "linux")]
-    fn watch(
-        &mut self,
-        dir: crate::DirName,
-        since: Option<crate::Cursor>,
-        tag: Tag,
-    ) -> io::Result<()> {
+    fn watch(&mut self, dir: crate::DirName, since: Option<crate::Cursor>, tag: Tag) -> io::Result<()> {
         let starts = self.starting.len();
         if let Some(old) = self.watches.remove(tag) {
             old.control.stop();
@@ -792,12 +781,7 @@ impl Threads {
     }
 
     #[cfg(target_os = "linux")]
-    fn start_watch(
-        &mut self,
-        dir: crate::DirName,
-        since: Option<crate::Cursor>,
-        tag: Tag,
-    ) -> io::Result<()> {
+    fn start_watch(&mut self, dir: crate::DirName, since: Option<crate::Cursor>, tag: Tag) -> io::Result<()> {
         // The inotify walk names each folder under a named one; the runtime asks no journal on Linux
         // (it keeps none), so the root is refused by name ([`crate::journal::root_not_journaled`]'s rule).
         let crate::DirName::Named(dir) = dir else {
@@ -902,12 +886,7 @@ impl Threads {
     /// earlier one where there is one. A watch of `tag` already ends first, telling nothing
     /// more.
     #[cfg(target_os = "macos")]
-    fn watch(
-        &mut self,
-        dir: crate::DirName,
-        since: Option<crate::Cursor>,
-        tag: Tag,
-    ) -> io::Result<()> {
+    fn watch(&mut self, dir: crate::DirName, since: Option<crate::Cursor>, tag: Tag) -> io::Result<()> {
         if self.watches.get(tag).is_some() {
             self.retire(tag, false);
         }
@@ -917,8 +896,8 @@ impl Threads {
             None => crate::fsevents::Watch::new(Sink(Arc::clone(&self.shared)), &self.shared.root)?,
         };
         let (id, _) = self.watches.insert(tag, Watching(watch));
-        let (_, Watching(watch)) = self.watches.by_id_mut(id)
-            .ok_or_else(|| io::Error::other("new watch missing from driver"))?;
+        let (_, Watching(watch)) =
+            self.watches.by_id_mut(id).ok_or_else(|| io::Error::other("new watch missing from driver"))?;
         let mut first = None;
         let started = match since {
             None => watch.start(&self.shared.root, dir, tag),
@@ -953,10 +932,7 @@ impl Threads {
         let untold = &mut self.untold;
         watch.stop(|flush| untold.push(flush));
         #[cfg(test)]
-        self.shared
-            .off
-            .allocations
-            .fetch_add(watch.take_overhead(), core::sync::atomic::Ordering::Relaxed);
+        self.shared.off.allocations.fetch_add(watch.take_overhead(), core::sync::atomic::Ordering::Relaxed);
         self.shared.done.take_all(&mut self.inbox, Duration::ZERO);
         self.take_told();
         while let Some(flush) = self.untold.pop() {
@@ -993,18 +969,11 @@ impl Threads {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn watch(
-        &mut self,
-        _: crate::DirName,
-        since: Option<crate::Cursor>,
-        _: Tag,
-    ) -> io::Result<()> {
+    fn watch(&mut self, _: crate::DirName, since: Option<crate::Cursor>, _: Tag) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             match since {
-                None => {
-                    "watching files is built on Linux (inotify, fanotify) and macOS (FSEvents) only"
-                }
+                None => "watching files is built on Linux (inotify, fanotify) and macOS (FSEvents) only",
                 Some(_) => {
                     "the threads driver reads journals of changes on Linux and macOS only; on \
                      Windows the USN journal is read by the IOCP driver"
@@ -1133,18 +1102,13 @@ fn work(shared: &Shared, effect: Effect) -> bool {
     let tag = effect.tag();
     let done = shared.counted(|| {
         // alloc: an error's message.
-        run(&shared.root, &shared.descriptors, effect)
-            .unwrap_or_else(|error| Done::Failed(IoError(error.to_string())))
+        run(&shared.root, &shared.descriptors, effect).unwrap_or_else(|error| Done::Failed(IoError(error.to_string())))
     });
     shared.done.push(Told::Done(Completion { tag, done })).is_ok()
 }
 
 /// `f` of `file` under `root`, joined in the thread's path buffer.
-pub(crate) fn at<R>(
-    root: &Path,
-    file: &crate::FileName,
-    f: impl FnOnce(&Path) -> io::Result<R>,
-) -> io::Result<R> {
+pub(crate) fn at<R>(root: &Path, file: &crate::FileName, f: impl FnOnce(&Path) -> io::Result<R>) -> io::Result<R> {
     blaze_mem::scratch::with_path(|path| {
         path.push(root);
         path.push(file.as_str());
@@ -1154,11 +1118,7 @@ pub(crate) fn at<R>(
 
 /// `f` of the directory `dir` under `root` ([`crate::DirName::Root`] is `root` itself), joined
 /// in the thread's path buffer.
-pub(crate) fn at_dir<R>(
-    root: &Path,
-    dir: &crate::DirName,
-    f: impl FnOnce(&Path) -> io::Result<R>,
-) -> io::Result<R> {
+pub(crate) fn at_dir<R>(root: &Path, dir: &crate::DirName, f: impl FnOnce(&Path) -> io::Result<R>) -> io::Result<R> {
     blaze_mem::scratch::with_path(|path| {
         path.push(root);
         if let Some(name) = dir.name() {
@@ -1200,9 +1160,7 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
             [Some(from.share()), Some(to.share())]
         }
         Effect::Swap { a, b, .. } => [Some(a.share()), Some(b.share())],
-        Effect::Clone { to, .. } | Effect::CopyData { to, .. } | Effect::Link { to, .. } => {
-            [Some(to.share()), None]
-        }
+        Effect::Clone { to, .. } | Effect::CopyData { to, .. } | Effect::Link { to, .. } => [Some(to.share()), None],
         Effect::ReadAll { .. }
         | Effect::ReadLink { .. }
         | Effect::Read { .. }
@@ -1266,11 +1224,7 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
 pub(crate) const RUN_MOST: usize = 64;
 
 fn require_valid_span(valid: bool) -> io::Result<()> {
-    if valid {
-        Ok(())
-    } else {
-        Err(io::Error::new(io::ErrorKind::InvalidInput, "file span exceeds i64::MAX"))
-    }
+    if valid { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidInput, "file span exceeds i64::MAX")) }
 }
 
 fn valid_part(part: &crate::ReadPart) -> bool {
@@ -1424,10 +1378,8 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
                 .map_err(|why| io::Error::other(why.0))?;
             // The kept descriptor: an open only at the file's first read (`descriptors`).
             let opened = kept.file(root, &file, cache)?;
-            let read = at_priority(priority, || {
-                span.with_mut(|bytes| fs::read_into(&opened, bytes, from, cache))
-            })
-            .map_err(|error| named(&file, &error))?;
+            let read = at_priority(priority, || span.with_mut(|bytes| fs::read_into(&opened, bytes, from, cache)))
+                .map_err(|error| named(&file, &error))?;
             let len = u32::try_from(read).map_err(io::Error::other)?;
             Ok(Done::ReadInto { len })
         }
@@ -1534,9 +1486,7 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
             fs::seal(path, mode)?;
             Ok(Done::Moded)
         }),
-        Effect::Private { dir, .. } => {
-            Ok(Done::Private(at(root, &dir, |path| fs::private(path, &dir))?))
-        }
+        Effect::Private { dir, .. } => Ok(Done::Private(at(root, &dir, |path| fs::private(path, &dir))?)),
         Effect::Times { file, modified_ns, .. } => at(root, &file, |path| {
             fs::set_times(path, modified_ns)?;
             Ok(Done::Timed)
@@ -1563,18 +1513,14 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
             Ok(Done::Linked)
         }),
         Effect::Stat { file, .. } => Ok(Done::Stat(at(root, &file, |path| fs::stat(path, true))?)),
-        Effect::Lstat { file, .. } => {
-            Ok(Done::Stat(at(root, &file, |path| fs::stat(path, false))?))
-        }
+        Effect::Lstat { file, .. } => Ok(Done::Stat(at(root, &file, |path| fs::stat(path, false))?)),
         #[cfg(unix)]
         Effect::Stamp { files, .. } => {
             crate::journal::stamp_rows(&files)?;
             Ok(Done::Stamped(fs::stamps(root, &files)?))
         }
         #[cfg(unix)]
-        Effect::Entries { dir, .. } => {
-            Ok(Done::Entries(Box::new(at_dir(root, &dir, |path| fs::entries(path, &dir))?)))
-        }
+        Effect::Entries { dir, .. } => Ok(Done::Entries(Box::new(at_dir(root, &dir, |path| fs::entries(path, &dir))?))),
         #[cfg(windows)]
         Effect::Stamp { files, .. } => {
             crate::journal::stamp_rows(&files)?;
@@ -1649,10 +1595,7 @@ fn named(file: &crate::FileName, error: &io::Error) -> io::Error {
 }
 
 /// `f`, a read of [`crate::Priority`] `priority`, on this thread: at idle priority where asked.
-fn at_priority<R>(
-    priority: crate::Priority,
-    f: impl FnOnce() -> io::Result<R>,
-) -> io::Result<R> {
+fn at_priority<R>(priority: crate::Priority, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
     match priority {
         crate::Priority::Demand => f(),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1689,10 +1632,7 @@ fn link_bytes(file: &crate::FileName, target: PathBuf) -> io::Result<Vec<u8>> {
     match target.into_os_string().into_string() {
         Ok(target) => Ok(target.replace('\\', "/").into_bytes()),
         // alloc: an error path.
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{file}: a link's target that is not UTF-8"),
-        )),
+        Err(_) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{file}: a link's target that is not UTF-8"))),
     }
 }
 
@@ -1796,28 +1736,10 @@ enum Errand {
         spawn: Id<Arc<Life>>,
         tag: Tag,
     },
-    Connect {
-        at: crate::Address,
-        options: crate::sockopt::Tcp,
-        tag: Tag,
-    },
-    Recv {
-        socket: Arc<crate::net::Socket>,
-        most: usize,
-        into: Vec<u8>,
-        tag: Tag,
-    },
-    Send {
-        socket: Arc<crate::net::Socket>,
-        bytes: Vec<u8>,
-        tag: Tag,
-    },
-    Listen {
-        listener: crate::net::Listener,
-        stop: std::os::fd::OwnedFd,
-        listen: Id<Listening>,
-        tag: Tag,
-    },
+    Connect { at: crate::Address, options: crate::sockopt::Tcp, tag: Tag },
+    Recv { socket: Arc<crate::net::Socket>, most: usize, into: Vec<u8>, tag: Tag },
+    Send { socket: Arc<crate::net::Socket>, bytes: Vec<u8>, tag: Tag },
+    Listen { listener: crate::net::Listener, stop: std::os::fd::OwnedFd, listen: Id<Listening>, tag: Tag },
     #[cfg(target_os = "linux")]
     Watch {
         dir: crate::FileName,
@@ -1858,8 +1780,7 @@ fn dispatch(shared: &Arc<Shared>, errand: Errand) {
     drop(errands);
     let pool = Arc::clone(shared); // clone: the state a thread more shares.
     // alloc: a thread more, for the most errands at once; kept for the next.
-    let started =
-        std::thread::Builder::new().name("blaze-errand".into()).spawn(move || errand_thread(&pool));
+    let started = std::thread::Builder::new().name("blaze-errand".into()).spawn(move || errand_thread(&pool));
     if let Err(error) = started {
         let mut errands = lock(&shared.errands);
         let at = errands.errands.iter().rposition(|it| it.tag() == tag);
@@ -1937,15 +1858,9 @@ impl Errand {
                 Some(Told::Exited { spawn, completion: Completion { tag, done } })
             }
             Errand::Connect { tag, .. } => Some(Told::Done(Completion { tag, done })),
-            Errand::Recv { into, tag, .. } => {
-                Some(Told::Done(Completion { tag, done: Done::unread(into, why) }))
-            }
-            Errand::Send { bytes, tag, .. } => {
-                Some(Told::Done(Completion { tag, done: Done::unsent(bytes, why) }))
-            }
-            Errand::Listen { listen, tag, .. } => {
-                Some(Told::Listened { listen, completion: Completion { tag, done } })
-            }
+            Errand::Recv { into, tag, .. } => Some(Told::Done(Completion { tag, done: Done::unread(into, why) })),
+            Errand::Send { bytes, tag, .. } => Some(Told::Done(Completion { tag, done: Done::unsent(bytes, why) })),
+            Errand::Listen { listen, tag, .. } => Some(Told::Listened { listen, completion: Completion { tag, done } }),
             #[cfg(target_os = "linux")]
             Errand::Watch { control, watch, .. } => {
                 control.close();
@@ -2065,7 +1980,10 @@ fn accept_until_stopped(
     listen: Id<Listening>,
     tag: Tag,
 ) -> Option<Done> {
-    use blaze_sys::{Fd, posix::io::{PollEvents, PollFd}};
+    use blaze_sys::{
+        Fd,
+        posix::io::{PollEvents, PollFd},
+    };
     use std::os::fd::AsRawFd as _;
     // alloc: an error path.
     let failed = |error: io::Error| Some(Done::Failed(IoError(error.to_string())));
@@ -2095,9 +2013,7 @@ fn accept_until_stopped(
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionAborted
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
                 ) => {}
             Err(error) => return failed(error),
         }
@@ -2146,11 +2062,7 @@ fn failed_watch_replacement_releases_looks_and_ends_each_flush_once() {
     assert!(driver.is_held(Tag(2)));
     // The unsupported root fails synchronously, like failing to allocate
     // the replacement's control. No later start can release the stat.
-    driver.submit(&mut vec![Effect::Journal {
-        dir: crate::DirName::Root,
-        since: crate::Cursor::None,
-        tag: Tag(1),
-    }]);
+    driver.submit(&mut vec![Effect::Journal { dir: crate::DirName::Root, since: crate::Cursor::None, tag: Tag(1) }]);
     assert!(!driver.is_held(Tag(2)));
     assert_eq!(driver.in_flight(), 3);
     // A delayed failure from the removed generation owns no more flushes.
@@ -2175,10 +2087,7 @@ fn dropping_a_starting_watch_does_not_resubmit_held_looks() {
     let root = crate::temp::TempDir::for_test("threads-drop-watch-");
     let mut driver = Threads::new(root.path(), 1);
     let name = || crate::some(crate::FileName::new("missing"));
-    driver.submit(&mut vec![
-        Effect::Watch { dir: name(), tag: Tag(1) },
-        Effect::Stat { file: name(), tag: Tag(2) },
-    ]);
+    driver.submit(&mut vec![Effect::Watch { dir: name(), tag: Tag(1) }, Effect::Stat { file: name(), tag: Tag(2) }]);
     // No poll has taken the start, even if the worker has already finished.
     assert!(driver.is_held(Tag(2)));
     drop(driver);
@@ -2196,7 +2105,10 @@ struct Starting {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use blaze_sys::{Errno, Fd, linux::{PollEvents, PollFd}};
+    use blaze_sys::{
+        Errno, Fd,
+        linux::{PollEvents, PollFd},
+    };
     use std::{
         io,
         os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd},
@@ -2505,10 +2417,7 @@ impl Driver for Threads {
                 Effect::Unwatch { tag } => {
                     if !self.unwatch(tag) {
                         // alloc: an error path.
-                        self.tell(
-                            tag,
-                            Done::Failed(IoError(format!("nothing is watched as {tag:?}"))),
-                        );
+                        self.tell(tag, Done::Failed(IoError(format!("nothing is watched as {tag:?}"))));
                     }
                 }
                 Effect::Flush { watch, tag } => {
@@ -2581,9 +2490,7 @@ impl Driver for Threads {
                         self.in_flight += 1;
                         self.dispatch(Errand::Recv { socket, most, into, tag });
                     }
-                    None => {
-                        self.tell(tag, Done::unread(into, format_args!("no connection {conn:?}")))
-                    }
+                    None => self.tell(tag, Done::unread(into, format_args!("no connection {conn:?}"))),
                 },
                 #[cfg(unix)]
                 Effect::Send { conn, bytes, tag } => match self.socket(conn) {
@@ -2591,9 +2498,7 @@ impl Driver for Threads {
                         self.in_flight += 1;
                         self.dispatch(Errand::Send { socket, bytes, tag });
                     }
-                    None => {
-                        self.tell(tag, Done::unsent(bytes, format_args!("no connection {conn:?}")))
-                    }
+                    None => self.tell(tag, Done::unsent(bytes, format_args!("no connection {conn:?}"))),
                 },
                 #[cfg(unix)]
                 Effect::Hangup { conn, tag } => {
@@ -2686,10 +2591,7 @@ impl Driver for Threads {
         self.fire_timers();
         // The caller's deadline or the next timer's, whichever is sooner, on the driver's clock.
         let until = match self.ready.is_empty() {
-            true => self
-                .timers
-                .next_deadline()
-                .map_or(until, |at| until.min(Deadline::at(Duration::from_nanos(at)))),
+            true => self.timers.next_deadline().map_or(until, |at| until.min(Deadline::at(Duration::from_nanos(at)))),
             false => Deadline::PASSED,
         };
         self.shared.done.take_all(&mut self.inbox, until.left(self.start.elapsed()));

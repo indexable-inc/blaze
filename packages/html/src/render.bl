@@ -42,39 +42,14 @@ pub type RenderTable(
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
 pub type RenderBlock {
-    Heading(
-        level: u8,
-        align: TextAlign,
-        spans: Vec<RenderSpan>,
-    ) |
-    Paragraph(
-        align: TextAlign,
-        spans: Vec<RenderSpan>,
-    ) |
-    Image(
-        src: String,
-        alt: String,
-        width: Option<u32>,
-        height: Option<u32>,
-        align: TextAlign,
-    ) |
-    Bullet(
-        indent: u8,
-        marker: String,
-        spans: Vec<RenderSpan>,
-    ) |
-    Quote(
-        spans: Vec<RenderSpan>,
-    ) |
-    CodeFence(
-        lang: String,
-        code: String,
-    ) |
+    Heading(level: u8, align: TextAlign, spans: Vec<RenderSpan>) |
+    Paragraph(align: TextAlign, spans: Vec<RenderSpan>) |
+    Image(src: String, alt: String, width: Option<u32>, height: Option<u32>, align: TextAlign) |
+    Bullet(indent: u8, marker: String, spans: Vec<RenderSpan>) |
+    Quote(spans: Vec<RenderSpan>) |
+    CodeFence(lang: String, code: String) |
     Table(RenderTable) |
-    Details(
-        summary: Vec<RenderSpan>,
-        open: bool,
-    ) |
+    Details(summary: Vec<RenderSpan>, open: bool) |
     Rule |
     Blank
 }
@@ -133,10 +108,7 @@ pub fn render_html(
 }
 
 #[derive(Clone, Copy)]
-type ListKind {
-    Unordered |
-    Ordered(u32)
-}
+type ListKind { Unordered | Ordered(u32) }
 
 #[derive(Clone, Copy)]
 type Frame {
@@ -200,28 +172,13 @@ fn render_document_scoped(
             } => {
                 if entered_heading {
                     if let Some(level) = active_heading.take() {
-                        flush_spans(
-                            &mut blocks,
-                            &mut cur_spans,
-                            FlushTarget::Heading(level, cur_align),
-                            max_blocks,
-                        )?;
+                        flush_spans(&mut blocks, &mut cur_spans, FlushTarget::Heading(level, cur_align), max_blocks)?;
                     }
                 } else if entered_li {
                     if let Some((indent, marker)) = pending_li_marker.take() {
-                        flush_spans(
-                            &mut blocks,
-                            &mut cur_spans,
-                            FlushTarget::Bullet(indent, marker),
-                            max_blocks,
-                        )?;
+                        flush_spans(&mut blocks, &mut cur_spans, FlushTarget::Bullet(indent, marker), max_blocks)?;
                     } else if !cur_spans.is_empty() {
-                        flush_spans(
-                            &mut blocks,
-                            &mut cur_spans,
-                            FlushTarget::Paragraph(cur_align),
-                            max_blocks,
-                        )?;
+                        flush_spans(&mut blocks, &mut cur_spans, FlushTarget::Paragraph(cur_align), max_blocks)?;
                     }
                 } else if entered_p || matches!(tag, Tag::Div | Tag::Center | Tag::Figcaption | Tag::Dt | Tag::Dd) {
                     if !cur_spans.is_empty() {
@@ -322,15 +279,19 @@ fn render_document_scoped(
                                     doc.resolve_img(id)
                                 };
                                 if let Some(choice) = choice {
-                                    let src = LinearGuard::new(String::try_from_str(choice.src)?, |s| s.drop_with(alloc));
+                                    let src =
+                                        LinearGuard::new(String::try_from_str(choice.src)?, |s| s.drop_with(alloc));
                                     let alt = String::try_from_str(choice.alt)?;
-                                    crate::push_owned(&mut blocks, RenderBlock::Image {
-                                        src: LinearGuard::dismiss(move src),
-                                        alt,
-                                        width: choice.width,
-                                        height: choice.height,
-                                        align,
-                                    })?;
+                                    crate::push_owned(
+                                        &mut blocks,
+                                        RenderBlock::Image {
+                                            src: LinearGuard::dismiss(move src),
+                                            alt,
+                                            width: choice.width,
+                                            height: choice.height,
+                                            align,
+                                        },
+                                    )?;
                                 }
                             }
                             continue;
@@ -374,9 +335,7 @@ fn render_document_scoped(
                         if tag == Tag::Summary {
                             let summary = collect_inline_spans(doc, id, cx)?;
                             if !summary.is_empty() && blocks.len() < max_blocks {
-                                let open_flag = node
-                                    .parent
-                                    .map_or(false, |pid| doc.attr(pid, "open").is_some());
+                                let open_flag = node.parent.map_or(false, |pid| doc.attr(pid, "open").is_some());
                                 crate::push_owned(&mut blocks, RenderBlock::Details { summary, open: open_flag })?;
                             } else {
                                 summary.drop_with_alloc_elems(alloc);
@@ -423,7 +382,8 @@ fn render_document_scoped(
                                     )?;
                                     entered_p = true;
                                 }
-                                Tag::Div | Tag::Center | Tag::Section | Tag::Article | Tag::Header | Tag::Footer | Tag::Main | Tag::Figure | Tag::Figcaption | Tag::Details => {
+                                Tag::Div | Tag::Center | Tag::Section | Tag::Article | Tag::Header | Tag::Footer
+                                | Tag::Main | Tag::Figure | Tag::Figcaption | Tag::Details => {
                                     flush_open(
                                         &mut blocks,
                                         &mut cur_spans,
@@ -470,10 +430,8 @@ fn render_document_scoped(
                                         prev_align,
                                         max_blocks,
                                     )?;
-                                    let start = doc
-                                        .attr(id, "start")
-                                        .and_then(|s| s.trim().parse::<u32>().ok())
-                                        .unwrap_or(1);
+                                    let start =
+                                        doc.attr(id, "start").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(1);
                                     list_stack.try_push(cx, ListKind::Ordered(start)).map_err(|e| e.why)?;
                                     pushed_list = true;
                                 }
@@ -487,9 +445,7 @@ fn render_document_scoped(
                                         prev_align,
                                         max_blocks,
                                     )?;
-                                    let indent = u8::try_from(list_stack.len().saturating_sub(1))
-                                        .unwrap_or(4)
-                                        .min(4);
+                                    let indent = u8::try_from(list_stack.len().saturating_sub(1)).unwrap_or(4).min(4);
                                     let marker = match list_stack.last_mut() {
                                         Some(ListKind::Ordered(n)) => {
                                             let cur_n = *n;
@@ -533,28 +489,31 @@ fn render_document_scoped(
                                     }
                                 }
                                 Tag::Html | Tag::Head | Tag::Title | Tag::Meta | Tag::Link | Tag::Style
-                                | Tag::Script | Tag::Noscript | Tag::Template | Tag::Body | Tag::Nav
-                                | Tag::Aside | Tag::Summary | Tag::Pre | Tag::Hr | Tag::Br | Tag::H1
-                                | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 | Tag::Dd
-                                | Tag::Table | Tag::Thead | Tag::Tbody | Tag::Tfoot | Tag::Tr | Tag::Th
-                                | Tag::Td | Tag::Caption | Tag::Picture | Tag::Source | Tag::Img
-                                | Tag::Svg | Tag::Small | Tag::Sub | Tag::Sup | Tag::Span | Tag::Abbr
-                                | Tag::Time | Tag::Q | Tag::Area | Tag::Base | Tag::Col | Tag::Embed
+                                | Tag::Script | Tag::Noscript | Tag::Template | Tag::Body | Tag::Nav | Tag::Aside
+                                | Tag::Summary | Tag::Pre | Tag::Hr | Tag::Br | Tag::H1 | Tag::H2 | Tag::H3
+                                | Tag::H4 | Tag::H5 | Tag::H6 | Tag::Dd | Tag::Table | Tag::Thead | Tag::Tbody
+                                | Tag::Tfoot | Tag::Tr | Tag::Th | Tag::Td | Tag::Caption | Tag::Picture
+                                | Tag::Source | Tag::Img | Tag::Svg | Tag::Small | Tag::Sub | Tag::Sup | Tag::Span
+                                | Tag::Abbr | Tag::Time | Tag::Q | Tag::Area | Tag::Base | Tag::Col | Tag::Embed
                                 | Tag::Input | Tag::Param | Tag::Track | Tag::Wbr | Tag::Unknown => {}
                             }
                         }
 
-                        work.try_push(cx, Frame::Exit {
-                            tag,
-                            prev_align,
-                            prev_style,
-                            had_href,
-                            pushed_list,
-                            entered_quote,
-                            entered_heading,
-                            entered_li,
-                            entered_p,
-                        }).map_err(|e| e.why)?;
+                        work.try_push(
+                            cx,
+                            Frame::Exit {
+                                tag,
+                                prev_align,
+                                prev_style,
+                                had_href,
+                                pushed_list,
+                                entered_quote,
+                                entered_heading,
+                                entered_li,
+                                entered_p,
+                            },
+                        )
+                        .map_err(|e| e.why)?;
                         push_children_rev(doc, id, cx, &mut work, Frame::Enter)?;
                     }
                 }
@@ -580,12 +539,7 @@ fn render_document_scoped(
     Ok(LinearGuard::dismiss(move blocks))
 }
 
-type FlushTarget {
-    Heading(u8, TextAlign) |
-    Paragraph(TextAlign) |
-    Bullet(u8, Option<u32>) |
-    Quote
-}
+type FlushTarget { Heading(u8, TextAlign) | Paragraph(TextAlign) | Bullet(u8, Option<u32>) | Quote }
 
 fn flush_open(
     blocks: &mut Vec<RenderBlock>,
@@ -625,7 +579,9 @@ fn flush_spans(
     }
     let taken = LinearGuard::new(move taken, |v| v.drop_with_alloc_elems(alloc));
     let blk = match target {
-        FlushTarget::Heading(level, align) => RenderBlock::Heading { level, align, spans: LinearGuard::dismiss(move taken) },
+        FlushTarget::Heading(level, align) => {
+            RenderBlock::Heading { level, align, spans: LinearGuard::dismiss(move taken) }
+        }
         FlushTarget::Paragraph(align) => RenderBlock::Paragraph { align, spans: LinearGuard::dismiss(move taken) },
         FlushTarget::Bullet(indent, number) => {
             let marker = match number {
@@ -641,9 +597,10 @@ fn flush_spans(
 
 fn trim_span_edges(spans: &mut Vec<RenderSpan>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     // Move surviving spans forward in order, then consume the whitespace spans.
-    let leading = spans.iter().take_while(|span| {
-        !span.style.code && !span.style.kbd && span.text.as_str().trim_start().is_empty()
-    }).count();
+    let leading = spans
+        .iter()
+        .take_while(|span| !span.style.code && !span.style.kbd && span.text.as_str().trim_start().is_empty())
+        .count();
     if leading > 0 {
         // The prefix was counted on this same, unchanged slice.
         spans.as_mut_slice().rotate_left(leading);
@@ -702,9 +659,7 @@ fn append_collapsed_text(
     // A single ancestor's URL can otherwise be compared and cloned for every styled run.
     let href = href.filter(|url| url.len() <= 8 * 1024 && crate::href::safe_href(url) == *url);
     let mut buf = LinearGuard::new(String::try_with_capacity(raw.len().min(4096))?, |s| s.drop_with(alloc));
-    let mut prev_ws = spans
-        .last()
-        .map_or(false, |s| s.text.as_str().ends_with(' '));
+    let mut prev_ws = spans.last().map_or(false, |s| s.text.as_str().ends_with(' '));
     let at_start = spans.is_empty();
 
     for ch in raw.chars() {
@@ -760,10 +715,7 @@ fn collect_pre_code(
                 }
                 if *tag == Tag::Code && lang.is_empty() {
                     for word in doc.attr(nid, "class").unwrap_or("").split_whitespace() {
-                        if let Some(rest) = word
-                            .strip_prefix("language-")
-                            .or_else(|| word.strip_prefix("lang-"))
-                        {
+                        if let Some(rest) = word.strip_prefix("language-").or_else(|| word.strip_prefix("lang-")) {
                             lang.try_push_str(rest)?;
                             break;
                         }
@@ -792,10 +744,7 @@ fn collect_inline_spans(
     let mut spans = LinearGuard::new(Vec::<RenderSpan>::new(), |v| v.drop_with_alloc_elems(alloc));
     let mut style = InlineStyle::default();
     let mut href_stack = LinearGuard::new(BrandedVec::<&str>::new(), |v| v.free(cx));
-    let mut stack = LinearGuard::new(
-        BrandedVec::<(NodeId, bool, InlineStyle, bool)>::new(),
-        |v| v.free(cx),
-    );
+    let mut stack = LinearGuard::new(BrandedVec::<(NodeId, bool, InlineStyle, bool)>::new(), |v| v.free(cx));
 
     push_children_rev(doc, root, cx, &mut stack, |cid| (cid, true, style, false))?;
 
@@ -840,18 +789,16 @@ fn collect_inline_spans(
                         append_collapsed_text(&mut spans, " ", style, None)?;
                         continue;
                     }
-                    Tag::Html | Tag::Head | Tag::Title | Tag::Meta | Tag::Link | Tag::Style
-                    | Tag::Script | Tag::Noscript | Tag::Template | Tag::Body | Tag::Main
-                    | Tag::Article | Tag::Section | Tag::Header | Tag::Footer | Tag::Nav
-                    | Tag::Aside | Tag::Div | Tag::P | Tag::Center | Tag::Figure
-                    | Tag::Figcaption | Tag::Details | Tag::Summary | Tag::Blockquote
-                    | Tag::Pre | Tag::Hr | Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5
-                    | Tag::H6 | Tag::Ul | Tag::Ol | Tag::Li | Tag::Dl | Tag::Dt | Tag::Dd
-                    | Tag::Table | Tag::Thead | Tag::Tbody | Tag::Tfoot | Tag::Tr | Tag::Th
-                    | Tag::Td | Tag::Caption | Tag::Picture | Tag::Source | Tag::Img
-                    | Tag::Svg | Tag::Small | Tag::Sub | Tag::Sup | Tag::Span | Tag::Abbr
-                    | Tag::Time | Tag::Q | Tag::Area | Tag::Base | Tag::Col | Tag::Embed
-                    | Tag::Input | Tag::Param | Tag::Track | Tag::Wbr | Tag::Unknown => {}
+                    Tag::Html | Tag::Head | Tag::Title | Tag::Meta | Tag::Link | Tag::Style | Tag::Script
+                    | Tag::Noscript | Tag::Template | Tag::Body | Tag::Main | Tag::Article | Tag::Section
+                    | Tag::Header | Tag::Footer | Tag::Nav | Tag::Aside | Tag::Div | Tag::P | Tag::Center
+                    | Tag::Figure | Tag::Figcaption | Tag::Details | Tag::Summary | Tag::Blockquote | Tag::Pre
+                    | Tag::Hr | Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 | Tag::Ul | Tag::Ol
+                    | Tag::Li | Tag::Dl | Tag::Dt | Tag::Dd | Tag::Table | Tag::Thead | Tag::Tbody | Tag::Tfoot
+                    | Tag::Tr | Tag::Th | Tag::Td | Tag::Caption | Tag::Picture | Tag::Source | Tag::Img | Tag::Svg
+                    | Tag::Small | Tag::Sub | Tag::Sup | Tag::Span | Tag::Abbr | Tag::Time | Tag::Q | Tag::Area
+                    | Tag::Base | Tag::Col | Tag::Embed | Tag::Input | Tag::Param | Tag::Track | Tag::Wbr
+                    | Tag::Unknown => {}
                 }
                 stack.try_push(cx, (nid, false, saved, pushed_href)).map_err(|e| e.why)?;
                 push_children_rev(doc, nid, cx, &mut stack, |cid| (cid, true, style, false))?;

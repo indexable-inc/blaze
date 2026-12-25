@@ -217,7 +217,10 @@ fn bulk_operations_copy_bytes_with_their_provenance() {
     b.ret(&[x, y]);
     let f = must_ok_msg(b.finish_checked(), "f builds");
     let outcome = must_ok_msg(run_in(f.view(), &[], FUEL, TestHeap), "the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(0xABAB_ABAB), Val::Int(0xABAB_ABAB)].to_vec_in(TestHeap)));
+    assert_eq!(
+        outcome,
+        Outcome::<TestHeap>::Returned([Val::Int(0xABAB_ABAB), Val::Int(0xABAB_ABAB)].to_vec_in(TestHeap))
+    );
 
     let mut b = start(&[], &[]);
     let a = b.slot(4, 2, SlotKind::Temp);
@@ -228,7 +231,10 @@ fn bulk_operations_copy_bytes_with_their_provenance() {
     let f = must_ok_msg(b.finish_checked(), "f builds");
     let outcome = must_ok_msg(run_in(f.view(), &[], FUEL, TestHeap), "the evaluator runs it");
     // The memcpy is the instruction after the entry's `slot_addr` and `iconst`.
-    assert_eq!(outcome, Outcome::<TestHeap>::Undefined { inst: four.index() + 1, why: "a `memcpy` of overlapping bytes" });
+    assert_eq!(
+        outcome,
+        Outcome::<TestHeap>::Undefined { inst: four.index() + 1, why: "a `memcpy` of overlapping bytes" }
+    );
 }
 
 /// What the evaluator cannot answer it refuses by name: an `i64` load of a stored pointer's
@@ -279,10 +285,8 @@ fn a_call_returning_two_values_is_projected() {
     let r = b.binary(Op::Add, Flags::NONE, tens, a);
     b.ret(&[r]);
     let f = must_ok_msg(b.finish_checked(), "f builds");
-    let outcome = must_ok_msg(
-        run_calls_in(f.view(), F, &[Val::Int(5)], FUEL, &FG { g }, TestHeap),
-        "the evaluator runs it",
-    );
+    let outcome =
+        must_ok_msg(run_calls_in(f.view(), F, &[Val::Int(5)], FUEL, &FG { g }, TestHeap), "the evaluator runs it");
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(76)].to_vec_in(TestHeap)));
 }
 
@@ -440,8 +444,10 @@ fn partial_copy_cannot_splice_different_offsets_into_one_pointer() {
     b.ret(&[mixed]);
     let f = must_ok_msg(b.finish_checked(), "partial copy builds");
     let what = "a pointer loaded from parts of pointers";
-    assert_eq!(run_in(f.view(), &[], FUEL, TestHeap).map(|_| ()),
-        Err(EvalError::Unsupported { inst: mixed.index(), op: Op::Load, what }));
+    assert_eq!(
+        run_in(f.view(), &[], FUEL, TestHeap).map(|_| ()),
+        Err(EvalError::Unsupported { inst: mixed.index(), op: Op::Load, what })
+    );
 }
 
 #[test]
@@ -454,7 +460,8 @@ fn empty_bulk_operations_check_alignment_without_dereferencing() {
     let cmp = b.memcmp(p, null, zero, MemAttrs::aligned(2));
     b.ret(&[cmp]);
     let f = must_ok_msg(b.finish_checked(), "empty operations build");
-    let run = |offset| must_ok_msg(run_in(f.view(), &[Val::Ptr { slot: Val::NO_SLOT, offset }], FUEL, TestHeap), "runs");
+    let run =
+        |offset| must_ok_msg(run_in(f.view(), &[Val::Ptr { slot: Val::NO_SLOT, offset }], FUEL, TestHeap), "runs");
     assert_eq!(run(0), Outcome::<TestHeap>::Returned([Val::Int(0)].to_vec_in(TestHeap)));
     assert_eq!(run(1), undefined(cmp, "an access less aligned than it says"));
 }
@@ -471,8 +478,10 @@ fn displaced_pointer_does_not_prove_nonnull() {
     let loaded = b.load(Ty::PTR, Flags::NONE, p, 0, attrs);
     b.ret(&[loaded]);
     let f = must_ok_msg(b.finish_checked(), "load builds");
-    assert!(matches!(run_in(f.view(), &[], FUEL, TestHeap),
-        Err(EvalError::Unsupported { op: Op::Load, what: "a nonnull promise on a pointer outside its allocation", .. })));
+    assert!(matches!(
+        run_in(f.view(), &[], FUEL, TestHeap),
+        Err(EvalError::Unsupported { op: Op::Load, what: "a nonnull promise on a pointer outside its allocation", .. })
+    ));
 }
 
 #[test]

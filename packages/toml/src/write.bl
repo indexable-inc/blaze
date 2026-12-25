@@ -239,7 +239,7 @@ pub fn write_string<B: Allocator>(text: &str, out: &mut String<B>) {
 /// `text` as a TOML string in `form`; refused, with nothing written, when the form cannot
 /// hold it ([`StringForm::holds`]).
 pub fn write_string_in_form(text: &str, form: StringForm, out: &mut cap::String) -> Result<(), StringForm>
-    using alloc: Alloc<'_> {
+using alloc: Alloc<'_> {
     match form.holds(text) {
         true => {
             write_string_as(text, form, &mut TextSink(out, alloc));
@@ -349,7 +349,7 @@ pub fn write_dotted_key<K: AsRef<str>>(parts: &[K], out: &mut cap::String) using
 /// `value` as an inline TOML value (`1`, `"x"`, `[1, 2]`, `{ a = 1 }`) appended to `out`,
 /// walked with a stack in the same capability as the output.
 pub fn write_inline<'a, A: Allocator>(value: &Value<A>, out: &mut cap::String) -> Result<(), WriteError<Alloc<'a>>>
-    using alloc: Alloc<'a> {
+using alloc: Alloc<'a> {
     inline(value, &mut TextSink(out, alloc), &[], alloc)
 }
 
@@ -434,11 +434,18 @@ fn entry<'v, A: Allocator>(value: &'v Value<A>, path: Path, options: DocumentOpt
     // A nonzero cursor is reached only after checking this immutable list once.
     match value {
         Value::Map(map) => Entry::Table(map),
-        Value::List(list) if element != 0 || (!list.is_empty() && list.as_slice().iter().all(|v| matches!(v, Value::Map(_)))) => {
+        Value::List(list)
+            if element != 0 || (!list.is_empty() && list.as_slice().iter().all(|v| matches!(v, Value::Map(_)))) =>
+        {
             Entry::Tables(list.as_slice().get(element).and_then(Value::as_map))
         }
-        Value::List(_) | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-        | Value::Text(_) | Value::Bytes(_) => Entry::Plain,
+        Value::List(_)
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Text(_)
+        | Value::Bytes(_) => Entry::Plain,
     }
 }
 
@@ -512,7 +519,8 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
             let header_due = match array {
                 true => true,
                 false => {
-                    child.is_empty() || child.iter().any(|(_, v)| matches!(entry(v, path.child(), options, 0), Entry::Plain))
+                    child.is_empty()
+                        || child.iter().any(|(_, v)| matches!(entry(v, path.child(), options, 0), Entry::Plain))
                 }
             };
             if header_due {

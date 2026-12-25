@@ -28,9 +28,9 @@
 
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicIsize, AtomicPtr, Ordering, fence};
+use core::ptr::{self, NonNull};
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicIsize, AtomicPtr, Ordering, fence};
-use core::ptr::{self, NonNull};
 
 use crate::CachePadded;
 

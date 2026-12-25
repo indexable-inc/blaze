@@ -15,15 +15,14 @@ fn lesson_events_follow_the_operation_that_actually_happened() {
         assert_eq!(next_effect(mut s), None);
     }
     for (id, kind, level, size) in [
-        (101,5,0.5,1.0), (105,5,0.5,1.4), (114,4,0.2,0.7),
-        (112,3,0.6,0.9), (115,5,0.5,0.8), (106,5,0.5,1.4), (113,5,0.5,0.8),
-        (110,5,0.5,1.4), (117,5,0.4,1.2), (129,5,0.4,1.2),
+        (101, 5, 0.5, 1.0), (105, 5, 0.5, 1.4), (114, 4, 0.2, 0.7), (112, 3, 0.6, 0.9), (115, 5, 0.5, 0.8),
+        (106, 5, 0.5, 1.4), (113, 5, 0.5, 0.8), (110, 5, 0.5, 1.4), (117, 5, 0.4, 1.2), (129, 5, 0.4, 1.2),
     ] {
         step(&mut s, id, 1);
         assert_eq!(next_effect(mut s), Some((kind, level, size, 0.0, 0.0)));
         assert_eq!(next_effect(mut s), None);
     }
-    for id in [119,120,121,126] {
+    for id in [119, 120, 121, 126] {
         step(&mut s, id, 0);
         assert_eq!(next_effect(mut s), Some((3, 0.4, 0.8, 0.0, 0.0)));
         step(&mut s, id, 0);
@@ -63,7 +62,10 @@ fn an_upgrade_marks_every_third_removed_token_in_order() {
         assert_eq!(next_effect(mut s), Some((5, 0.7, 1.4, 0.0, 0.0)));
         for i in (0..removed).step_by(3) {
             let side = (i * 37 % 60) as f64 - 30.0;
-            assert_eq!(next_effect(mut s), Some((6, 0.3, 0.8 + (i%5) as f64 * 0.15, side/40.0, 0.5 + i as f64 * 0.012)));
+            assert_eq!(
+                next_effect(mut s),
+                Some((6, 0.3, 0.8 + (i % 5) as f64 * 0.15, side / 40.0, 0.5 + i as f64 * 0.012))
+            );
         }
         assert_eq!(next_effect(mut s), None);
     }
@@ -118,7 +120,9 @@ fn project_motion_follows_definitions_across_renames_and_layouts() {
             let (_, label) = patch.split_once(key.as_str()).unwrap();
             assert_eq!(label.split_once('>').unwrap().1.split_once('<').unwrap().0, *name);
         }
-        if id == 114 { assert!(patch.contains(r#"data-id="7""#)); }
+        if id == 114 {
+            assert!(patch.contains(r#"data-id="7""#));
+        }
     }
 }
 
@@ -267,13 +271,20 @@ fn numeric_questions_can_be_composed() {
 #[test]
 fn predicates_preserve_order_and_totals() {
     let mut rows = [""; packages::COUNT];
-    let mut sizes: std::vec::Vec<usize> = packages::DATA.lines().map(|row| row.split(',').nth(1).unwrap().parse().unwrap()).collect();
+    let mut sizes: std::vec::Vec<usize> =
+        packages::DATA.lines().map(|row| row.split(',').nth(1).unwrap().parse().unwrap()).collect();
     sizes.sort_unstable();
     let filtered = packages::run(&mut rows, "packages.where(.tests > 100 && .lines < 5k)").unwrap();
-    assert_eq!(filtered.n, packages::DATA.lines().filter(|row| {
-        let fields = |n| row.split(',').nth(n).unwrap().parse::<usize>().unwrap();
-        fields(3) > 100 && fields(1) < 5000
-    }).count());
+    assert_eq!(
+        filtered.n,
+        packages::DATA
+            .lines()
+            .filter(|row| {
+                let fields = |n| row.split(',').nth(n).unwrap().parse::<usize>().unwrap();
+                fields(3) > 100 && fields(1) < 5000
+            })
+            .count()
+    );
     let sum = packages::run(&mut rows, "packages.sort(-.lines).take(2).sum(.lines)").unwrap();
     assert_eq!(sum.sum, Some(sizes.iter().rev().take(2).sum::<usize>() as u32));
     assert!(packages::run(&mut rows, "packages.count().take(2)").is_none());

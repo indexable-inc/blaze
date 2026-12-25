@@ -226,7 +226,13 @@ impl From<AllocFailure> for CadError {
 }
 
 impl CadError {
-    pub(crate) fn argument(kind: NodeKind, name: Option<&str>, arg: &'static str, value: Value, accepted: &'static str) -> Self {
+    pub(crate) fn argument(
+        kind: NodeKind,
+        name: Option<&str>,
+        arg: &'static str,
+        value: Value,
+        accepted: &'static str,
+    ) -> Self {
         Self::Argument { kind, name: name.map(Name::new), arg, value, accepted }
     }
 }
@@ -263,7 +269,12 @@ impl Show for CadError {
             }
             CadError::ShortSide { kind, name, side, arcs, length } => {
                 named(out, *kind, name);
-                out.str(": side ").int(*side).str(" is ").show(length).str(" long, and the arcs at its ends take ").show(arcs);
+                out.str(": side ")
+                    .int(*side)
+                    .str(" is ")
+                    .show(length)
+                    .str(" long, and the arcs at its ends take ")
+                    .show(arcs);
                 out.str("; make their radius smaller or the side longer");
             }
             CadError::Full { what, most } => {
@@ -340,7 +351,11 @@ impl Show for CompileError {
                 out.str("node ").int(*id).str(" is not in this graph");
             }
             CompileError::WrongChoices { sites, given } => {
-                out.str("the choices have ").int(*given).str(" sites and the tape ").int(*sites).str("; choices are made by `eval_box` on the same tape");
+                out.str("the choices have ")
+                    .int(*given)
+                    .str(" sites and the tape ")
+                    .int(*sites)
+                    .str("; choices are made by `eval_box` on the same tape");
             }
         }
     }
@@ -403,7 +418,11 @@ impl Show for DecodeError {
                 out.str("instruction ").int(*at).str(" has the unknown op ").int(u64::from(*byte));
             }
             DecodeError::Operand { at, operand } => {
-                out.str("instruction ").int(*at).str(" reads value ").int(u64::from(*operand)).str(", which is not before it");
+                out.str("instruction ")
+                    .int(*at)
+                    .str(" reads value ")
+                    .int(u64::from(*operand))
+                    .str(", which is not before it");
             }
             DecodeError::Pool { at } => {
                 out.str("instruction ").int(*at).str(" reads constants past the pool");
@@ -453,7 +472,14 @@ impl Show for EvalError {
                 out.str("field sample ").int(*index).str(" has a non-finite coordinate, value or gradient");
             }
             EvalError::Lengths { x, y, z, out: o } => {
-                out.str("eval_points: x has ").int(*x).str(" values, y ").int(*y).str(", z ").int(*z).str(" and out ").int(*o);
+                out.str("eval_points: x has ")
+                    .int(*x)
+                    .str(" values, y ")
+                    .int(*y)
+                    .str(", z ")
+                    .int(*z)
+                    .str(" and out ")
+                    .int(*o);
                 out.str("; all four must be equal");
             }
             EvalError::GradLengths { x, y, z, vals, grads } => {

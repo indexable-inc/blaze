@@ -16,9 +16,9 @@ use blaze_mem::Frame;
 use blaze_own::Vec;
 
 use crate::{Key, Kv, KvError};
-use blaze_stop::Stopped;
-use blaze_runtime::{cx::Cx, mem::Bytes};
 use blaze_file_system::{Dir, Durable, ReadOnly, ReadWrite, Rights, Unsynced};
+use blaze_runtime::{cx::Cx, mem::Bytes};
+use blaze_stop::Stopped;
 
 /// What a blob is: the BLAKE3 of its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -112,7 +112,9 @@ impl fmt::Display for BlobsError {
             (Some(blob), BlobsKind::Stopped(stopped)) => write!(f, "blaze_kv::blobs {op:?} of blob {blob}: {stopped}"),
             (None, BlobsKind::Store(under)) => write!(f, "blaze_kv::blobs {op:?} of the store: {under}"),
             (None, BlobsKind::Stopped(stopped)) => write!(f, "blaze_kv::blobs {op:?} of the store: {stopped}"),
-            (None, BlobsKind::Corrupt { found }) => write!(f, "blaze_kv::blobs {op:?} of the store: bytes that hash to {found}"),
+            (None, BlobsKind::Corrupt { found }) => {
+                write!(f, "blaze_kv::blobs {op:?} of the store: bytes that hash to {found}")
+            }
         }
     }
 }
@@ -166,9 +168,11 @@ impl<#[blaze::linear] P: Rights> Blobs<P> {
 
     /// Whether the store has the blob `id`.
     pub fn has(&self, cx: &Cx, id: &BlobId) -> Result<bool, BlobsError> {
-        self.kv
-            .has(cx, &id.key())
-            .map_err(|error| BlobsError { op: BlobsOp::Has, blob: Some(*id), kind: BlobsKind::Store(error) })
+        self.kv.has(cx, &id.key()).map_err(|error| BlobsError {
+            op: BlobsOp::Has,
+            blob: Some(*id),
+            kind: BlobsKind::Store(error),
+        })
     }
 
     /// The id of every blob in the store, sorted, in `frame`.
@@ -178,7 +182,10 @@ impl<#[blaze::linear] P: Rights> Blobs<P> {
         let mut ids = Vec::new_in(frame);
         for id in keys.iter().filter_map(BlobId::from_key) {
             ids.try_reserve(1).map_err(|_| {
-                refuse(BlobsKind::Stopped(Stopped::OutOfMemory { arena: "blaze_kv::blobs list", asked: size_of::<BlobId>() }))
+                refuse(BlobsKind::Stopped(Stopped::OutOfMemory {
+                    arena: "blaze_kv::blobs list",
+                    asked: size_of::<BlobId>(),
+                }))
             })?;
             ids.push(id);
         }
@@ -236,15 +243,19 @@ impl Blobs<ReadWrite> {
 
     /// The blob `id` gone from the store, with nothing synced: a crash may bring it back.
     pub fn delete_unsynced(&self, cx: &Cx, id: &BlobId, unsynced: Unsynced) -> Result<(), BlobsError> {
-        self.kv
-            .delete_unsynced(cx, &id.key(), unsynced)
-            .map_err(|error| BlobsError { op: BlobsOp::Delete, blob: Some(*id), kind: BlobsKind::Store(error) })
+        self.kv.delete_unsynced(cx, &id.key(), unsynced).map_err(|error| BlobsError {
+            op: BlobsOp::Delete,
+            blob: Some(*id),
+            kind: BlobsKind::Store(error),
+        })
     }
 
     /// The blob `id` gone from the store, and a crash keeps it gone. It waits for the device.
     pub fn delete_synced(&self, cx: &Cx, id: &BlobId) -> Result<(), BlobsError> {
-        self.kv
-            .delete_synced(cx, &id.key())
-            .map_err(|error| BlobsError { op: BlobsOp::Delete, blob: Some(*id), kind: BlobsKind::Store(error) })
+        self.kv.delete_synced(cx, &id.key()).map_err(|error| BlobsError {
+            op: BlobsOp::Delete,
+            blob: Some(*id),
+            kind: BlobsKind::Store(error),
+        })
     }
 }

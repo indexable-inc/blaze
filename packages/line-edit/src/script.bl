@@ -25,31 +25,27 @@ pub type Command(
     pub what: What,
 )
 
-pub type When {
-    Always
-    | At(Place)
-    | Between(Place, Until)
-}
+pub type When { Always | At(Place) | Between(Place, Until) }
 
 pub type Place {
     /// The line with this number.
-    Line(u64)
-    | /// Every so many lines from the first one on.
-      Step(first: u64, step: u64)
-    | Last
-    | Match(Which)
-    | /// Before the first line, for a range that may end in it.
-      Start
+    Line(u64) |
+    /// Every so many lines from the first one on.
+    Step(first: u64, step: u64) |
+    Last |
+    Match(Which) |
+    /// Before the first line, for a range that may end in it.
+    Start
 }
 
 pub type Until {
-    Line(u64)
-    | /// So many lines more.
-      More(u64)
-    | /// Up to a line whose number divides by this.
-      Multiple(u64)
-    | Last
-    | Match(Which)
+    Line(u64) |
+    /// So many lines more.
+    More(u64) |
+    /// Up to a line whose number divides by this.
+    Multiple(u64) |
+    Last |
+    Match(Which)
 }
 
 /// The number of a pattern, or none for the one that was used last.
@@ -57,35 +53,35 @@ pub type Which = Option<usize>;
 
 pub type What {
     /// The start of a block; if the line is not meant, the script goes on at this command.
-    Open(usize)
-    | Append(Vec<u8>)
-    | Insert(Vec<u8>)
-    | Change(Vec<u8>)
-    | Jump(usize)
-    | JumpIfDone(usize)
-    | JumpIfNot(usize)
-    | Delete
-    | DeleteFirst
-    | Print
-    | PrintFirst
-    | Next
-    | Join
-    | Keep
-    | KeepToo
-    | Take
-    | TakeToo
-    | Swap
-    | List(Option<usize>)
-    | Number
-    | Name
-    | Clear
-    | Quit(print: bool, status: u8)
-    | ReadFile(String)
-    | ReadLine(String)
-    | Write(usize)
-    | WriteFirst(usize)
-    | Substitute(Substitute)
-    | Translate(Translate)
+    Open(usize) |
+    Append(Vec<u8>) |
+    Insert(Vec<u8>) |
+    Change(Vec<u8>) |
+    Jump(usize) |
+    JumpIfDone(usize) |
+    JumpIfNot(usize) |
+    Delete |
+    DeleteFirst |
+    Print |
+    PrintFirst |
+    Next |
+    Join |
+    Keep |
+    KeepToo |
+    Take |
+    TakeToo |
+    Swap |
+    List(Option<usize>) |
+    Number |
+    Name |
+    Clear |
+    Quit(print: bool, status: u8) |
+    ReadFile(String) |
+    ReadLine(String) |
+    Write(usize) |
+    WriteFirst(usize) |
+    Substitute(Substitute) |
+    Translate(Translate)
 }
 
 pub type Substitute(
@@ -102,19 +98,12 @@ pub type Substitute(
 )
 
 #[derive(PartialEq, Eq, Debug)]
-pub type Part {
-    Text(Vec<u8>)
-    | Group(usize)
-    | Case(Case)
-}
+pub type Part { Text(Vec<u8>) | Group(usize) | Case(Case) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type Case { Upper | Lower | FirstUpper | FirstLower | End }
 
-pub type Translate {
-    Bytes(Box<[u8; 256]>)
-    | Chars(Vec<(char, char)>)
-}
+pub type Translate { Bytes(Box<[u8; 256]>) | Chars(Vec<(char, char)>) }
 
 /// How a script is read.
 #[derive(Clone, Copy, Debug)]
@@ -135,7 +124,14 @@ impl Script {
             silent: text.starts_with("#n"),
             numbers: false,
         };
-        let mut reader = Reader { rest: text.chars().peekable(), how, script, open: Vec::new(), labels: Vec::new(), jumps: Vec::new() };
+        let mut reader = Reader {
+            rest: text.chars().peekable(),
+            how,
+            script,
+            open: Vec::new(),
+            labels: Vec::new(),
+            jumps: Vec::new(),
+        };
         while reader.command()? {}
         reader.finish()
     }
@@ -197,7 +193,7 @@ impl Reader<'_> {
             '#' if plain => {
                 while self.rest.next_if(|c| *c != '\n').is_some() {}
                 return Ok(true);
-            },
+            }
             ':' if plain => {
                 self.blanks();
                 let label = self.word();
@@ -206,7 +202,7 @@ impl Reader<'_> {
                 }
                 self.labels.push((label, self.script.commands.len()));
                 return Ok(true);
-            },
+            }
             '}' if plain => {
                 let Some(from) = self.open.pop() else { return Err("a } has no {".to_owned()) };
                 let end = self.script.commands.len();
@@ -215,12 +211,12 @@ impl Reader<'_> {
                 }
                 self.end()?;
                 return Ok(true);
-            },
+            }
             '{' => {
                 self.open.push(self.script.commands.len());
                 self.script.commands.push(Command { when: when, others, what: What::Open(0) });
                 return Ok(true);
-            },
+            }
             'a' => What::Append(self.text()?),
             'i' => What::Insert(self.text()?),
             'c' => What::Change(self.text()?),
@@ -236,7 +232,7 @@ impl Reader<'_> {
                     't' => What::JumpIfDone(0),
                     _ => What::JumpIfNot(0),
                 }
-            },
+            }
             's' => What::Substitute(self.substitute()?),
             'y' => What::Translate(self.translate()?),
             'r' => What::ReadFile(self.file()?),
@@ -247,15 +243,15 @@ impl Reader<'_> {
                 self.blanks();
                 let status = self.number().unwrap_or(0);
                 What::Quit { print: name == 'q', status: u8::try_from(status & 0xFF).unwrap_or(0) }
-            },
+            }
             'l' => {
                 self.blanks();
                 What::List(self.number().and_then(|wide| usize::try_from(wide).ok()))
-            },
+            }
             '=' => {
                 self.script.numbers = true;
                 What::Number
-            },
+            }
             'd' => What::Delete,
             'D' => What::DeleteFirst,
             'p' => What::Print,
@@ -291,7 +287,7 @@ impl Reader<'_> {
             Some(';' | '\n') => {
                 self.rest.next();
                 Ok(())
-            },
+            }
             Some(c) => Err(format!("'{c}' stands behind a command")),
         }
     }
@@ -319,7 +315,9 @@ impl Reader<'_> {
         if self.rest.next_if_eq(&',').is_none() {
             return match from {
                 Place::Line(0) => Err("there is no line 0".to_owned()),
-                Place::Line(_) | Place::Step { .. } | Place::Last | Place::Match(_) | Place::Start => Ok(When::At(move from)),
+                Place::Line(_) | Place::Step { .. } | Place::Last | Place::Match(_) | Place::Start => {
+                    Ok(When::At(move from))
+                }
             };
         }
         self.blanks();
@@ -329,7 +327,7 @@ impl Reader<'_> {
                 self.rest.next();
                 let Some(count) = self.number() else { return Err("an address needs a number".to_owned()) };
                 if more { Until::More(count) } else { Until::Multiple(count) }
-            },
+            }
             Some(_) | None => match self.place()? {
                 Some(Place::Line(line)) => Until::Line(line),
                 Some(Place::Last) => Until::Last,
@@ -365,11 +363,11 @@ impl Reader<'_> {
                     None | Some(0) => Place::Line(first),
                     Some(step) => Place::Step { first, step },
                 }
-            },
+            }
             '$' => {
                 self.rest.next();
                 Place::Last
-            },
+            }
             '/' | '\\' => {
                 self.rest.next();
                 let end = if c == '/' { Some('/') } else { self.rest.next() };
@@ -378,7 +376,9 @@ impl Reader<'_> {
                 };
                 let text = self.until(end, true)?.ok_or("an address pattern has no end")?;
                 let mut with = With::default();
-                while !self.how.posix && let Some(flag) = self.rest.next_if(|c| *c == 'I' || *c == 'M') {
+                while !self.how.posix
+                    && let Some(flag) = self.rest.next_if(|c| *c == 'I' || *c == 'M')
+                {
                     if flag == 'I' {
                         with.fold = true;
                     } else {
@@ -386,7 +386,7 @@ impl Reader<'_> {
                     }
                 }
                 Place::Match(self.pattern(&text, with)?)
-            },
+            }
             _ => return Ok(None),
         }))
     }
@@ -402,7 +402,10 @@ impl Reader<'_> {
                     return Ok(None);
                 }
                 out.push(c);
-                if c == '[' && let Some(&mark) = self.rest.peek() && matches!(mark, ':' | '.' | '=') {
+                if c == '['
+                    && let Some(&mark) = self.rest.peek()
+                    && matches!(mark, ':' | '.' | '=')
+                {
                     // A named set has its own end.
                     let mut before = self.rest.next();
                     out.extend(before);
@@ -424,7 +427,7 @@ impl Reader<'_> {
                 '[' if pattern => {
                     out.push(c);
                     set = Some(out.len());
-                },
+                }
                 '\\' => match self.rest.next() {
                     None => return Ok(None),
                     Some(next) if next == end => {
@@ -445,7 +448,7 @@ impl Reader<'_> {
                             }
                             out.push(end);
                         }
-                    },
+                    }
                     Some(next) => out.extend(['\\', next]),
                 },
                 _ => out.push(c),
@@ -460,7 +463,11 @@ impl Reader<'_> {
             return if with == With::default() { Ok(None) } else { Err("an empty pattern takes no flags".to_owned()) };
         }
         let one = Pattern::new(text, self.how.dialect, with)?;
-        let lines = if self.how.zero { None } else { Pattern::new(text, self.how.dialect, With { in_lines: true, ..with }).ok() };
+        let lines = if self.how.zero {
+            None
+        } else {
+            Pattern::new(text, self.how.dialect, With { in_lines: true, ..with }).ok()
+        };
         self.script.patterns.push(Known { one: one, lines: lines });
         Ok(Some(self.script.patterns.len() - 1))
     }
@@ -515,7 +522,7 @@ impl Reader<'_> {
             None => {
                 self.script.files.push(move name);
                 self.script.files.len() - 1
-            },
+            }
         })
     }
 
@@ -531,7 +538,7 @@ impl Reader<'_> {
             'c' => {
                 let c = self.rest.next_if(char::is_ascii)?;
                 return u8::try_from(c).ok().map(|c| char::from(c.to_ascii_uppercase() ^ 0x40));
-            },
+            }
             'x' => (2, 16),
             'd' => (3, 10),
             'o' => (3, 8),
@@ -551,7 +558,15 @@ impl Reader<'_> {
         let end = self.rest.next().filter(|c| *c != '\n' && *c != '\\').ok_or(missing)?;
         let text = self.until(end, true)?.ok_or(missing)?;
         let new = self.until(end, false)?.ok_or(missing)?;
-        let mut done = Substitute { which: None, parts: Vec::new(), groups: false, first: 1, all: false, print: false, write: None };
+        let mut done = Substitute {
+            which: None,
+            parts: Vec::new(),
+            groups: false,
+            first: 1,
+            all: false,
+            print: false,
+            write: None,
+        };
         let mut with = With::default();
         loop {
             match self.rest.peek() {
@@ -565,12 +580,12 @@ impl Reader<'_> {
                         return Err("there is no match 0".to_owned());
                     }
                     continue;
-                },
+                }
                 Some('w') => {
                     self.rest.next();
                     done.write = Some(self.output()?);
                     break;
-                },
+                }
                 Some(_) | None => break,
             }
             self.rest.next();
@@ -579,7 +594,9 @@ impl Reader<'_> {
         self.replacement(&new, mut done)?;
         let most = done.which.and_then(|which| self.script.patterns.get(which)).map_or(10, |known| known.one.groups());
         for part in &done.parts {
-            if let Part::Group(group) = part && group > 0 {
+            if let Part::Group(group) = part
+                && group > 0
+            {
                 done.groups = true;
                 if group >= most {
                     return Err(format!("the pattern has no group {group}"));
@@ -590,8 +607,16 @@ impl Reader<'_> {
     }
 
     fn replacement(self, new: &str, mut done: Substitute) -> Result<(), String> {
-        let script = Script { commands: Vec::new(), patterns: Vec::new(), files: Vec::new(), silent: false, numbers: false };
-        let mut inner = Reader { rest: new.chars().peekable(), how: self.how, script, open: Vec::new(), labels: Vec::new(), jumps: Vec::new() };
+        let script =
+            Script { commands: Vec::new(), patterns: Vec::new(), files: Vec::new(), silent: false, numbers: false };
+        let mut inner = Reader {
+            rest: new.chars().peekable(),
+            how: self.how,
+            script,
+            open: Vec::new(),
+            labels: Vec::new(),
+            jumps: Vec::new(),
+        };
         let mut text = String::new();
         while let Some(c) = inner.rest.next() {
             let part = match c {
@@ -611,13 +636,13 @@ impl Reader<'_> {
                             let c = inner.escaped(next).unwrap_or(next);
                             text.push(c);
                             continue;
-                        },
+                        }
                     }
-                },
+                }
                 _ => {
                     text.push(c);
                     continue;
-                },
+                }
             };
             if !text.is_empty() {
                 done.parts.push(Part::Text(std::mem::take(mut text).into_bytes()));

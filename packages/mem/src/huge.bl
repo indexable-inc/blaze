@@ -90,9 +90,7 @@ pub fn chosen_in(host: &HostMemory) -> Result<Pages, OsError> {
 /// has pages (else an error naming the pool), base pages for `off`.
 pub fn pages_for(host: &HostMemory) -> Result<Pages, OsError> {
     match host.huge_pages {
-        HugeChoice::Transparent => {
-            Ok(if host.transparent_offered() { Pages::Transparent } else { Pages::Base })
-        }
+        HugeChoice::Transparent => Ok(if host.transparent_offered() { Pages::Transparent } else { Pages::Base }),
         HugeChoice::Reserved => {
             crate::os::reserved_pool_in(host.huge_pool_2m)?;
             Ok(Pages::Reserved)

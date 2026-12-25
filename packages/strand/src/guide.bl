@@ -20,32 +20,42 @@ impl<const N: usize> Guide<N> {
     /// Each link stays within 60° of its rest direction. A paused frame
     /// initializes a new guide at rest and leaves an existing guide unchanged.
     /// Simulate at most eight 1/120 s steps after a stall.
-    pub fn advance(mut self, rest: [math::Vec3; N], acceleration: math::Vec3,
-                   stiffness: f64, damping: f64, dt: f64) -> [math::Vec3; N] {
+    pub fn advance(
+        mut self,
+        rest: [math::Vec3; N],
+        acceleration: math::Vec3,
+        stiffness: f64,
+        damping: f64,
+        dt: f64,
+    ) -> [math::Vec3; N] {
         if !self.ready {
             self.position = rest;
             self.ready = true;
         }
-        if !(dt >= f64::EPSILON) { return self.position; }
-        let time = dt.min(8.0/120.0);
-        let steps = (math::ceil(time*120.0) as usize).max(1);
+        if !(dt >= f64::EPSILON) {
+            return self.position;
+        }
+        let time = dt.min(8.0 / 120.0);
+        let steps = (math::ceil(time * 120.0) as usize).max(1);
         let h = time / steps as f64;
         let k = stiffness.max(0.0);
         // Implicit spring and drag before the length projection.
-        let scale = h / (1.0 + h * (damping.max(0.0) + h*k));
+        let scale = h / (1.0 + h * (damping.max(0.0) + h * k));
         for _ in 0..steps {
             let mut leader = math::Vec3::ZERO;
             let mut anchor = math::Vec3::ZERO;
             for i in 0..N {
                 let old = self.position[i];
                 let force = acceleration + (rest[i] - old) * k;
-                let predicted = old + (self.velocity[i] + force*h) * scale;
+                let predicted = old + (self.velocity[i] + force * h) * scale;
                 let next = leader + project(predicted - leader, rest[i] - anchor);
                 self.position[i] = next;
-                self.velocity[i] = (next - old) * (1.0/h);
+                self.velocity[i] = (next - old) * (1.0 / h);
                 // Give the parent the opposite impulse without disturbing
                 // the already satisfied length of its own link.
-                if i > 0 { self.velocity[i-1] += (predicted - next) * (1.0/h); }
+                if i > 0 {
+                    self.velocity[i - 1] += (predicted - next) * (1.0 / h);
+                }
                 leader = next;
                 anchor = rest[i];
             }
@@ -57,16 +67,24 @@ impl<const N: usize> Guide<N> {
 // Closest point on a sphere clipped to the cone about the rest link.
 fn project(trial: math::Vec3, span: math::Vec3) -> math::Vec3 {
     let square = span.dot(span);
-    if square == 0.0 { return span; }
-    let Some(direction) = trial.normalized() else { return span; };
+    if square == 0.0 {
+        return span;
+    }
+    let Some(direction) = trial.normalized() else {
+        return span;
+    };
     let length = math::sqrt(square);
     let along = direction.dot(span);
-    if along >= length*0.5 { return direction*length; }
+    if along >= length * 0.5 {
+        return direction * length;
+    }
     // Keep the tangent perpendicular near opposite directions, where
     // subtracting nearly parallel vectors would corrupt its normal.
     let tangent = span.cross(trial.cross(span));
-    let Some(side) = tangent.normalized() else { return span; };
-    span*0.5 + side*math::sqrt(0.75*square)
+    let Some(side) = tangent.normalized() else {
+        return span;
+    };
+    span * 0.5 + side * math::sqrt(0.75 * square)
 }
 
 #[cfg(test)]
@@ -96,29 +114,29 @@ mod tests {
         let mut chain = super::Guide::default();
         let rest = hanging();
         for _ in 0..120 {
-            let p = chain.advance(rest, GRAVITY, 240.0, 10.0, 1.0/60.0);
-            assert!((p[3]-rest[3]).length() < 1e-12);
+            let p = chain.advance(rest, GRAVITY, 240.0, 10.0, 1.0 / 60.0);
+            assert!((p[3] - rest[3]).length() < 1e-12);
         }
         for _ in 0..30 {
-            chain.advance(rest, GUST, 240.0, 10.0, 1.0/60.0);
+            chain.advance(rest, GUST, 240.0, 10.0, 1.0 / 60.0);
         }
-        let bent = chain.advance(rest, GRAVITY, 240.0, 10.0, 1.0/60.0);
+        let bent = chain.advance(rest, GRAVITY, 240.0, 10.0, 1.0 / 60.0);
         assert!(bent[3].x > 0.02 && bent[3].y < 0.0);
         for _ in 0..180 {
-            let p = chain.advance(rest, GRAVITY, 240.0, 10.0, 1.0/60.0);
-            assert!((p[3]-rest[3]).length() < 0.18);
+            let p = chain.advance(rest, GRAVITY, 240.0, 10.0, 1.0 / 60.0);
+            assert!((p[3] - rest[3]).length() < 0.18);
         }
         let quiet = chain.advance(rest, GRAVITY, 240.0, 10.0, 0.0);
-        assert!((quiet[3]-rest[3]).length() < 0.0001);
+        assert!((quiet[3] - rest[3]).length() < 0.0001);
     }
 
     #[test]
     fn the_tip_transfers_its_pull_to_the_parent_on_the_following_step() {
         let mut chain = super::Guide::default();
         let rest = [math::Vec3::new(0.0, 0.0, -1.0), math::Vec3::new(1.0, 0.0, -2.0)];
-        let first = chain.advance(rest, GRAVITY, 0.0, 0.0, 1.0/120.0);
+        let first = chain.advance(rest, GRAVITY, 0.0, 0.0, 1.0 / 120.0);
         assert_eq!(first[0], rest[0]);
-        let second = chain.advance(rest, math::Vec3::ZERO, 0.0, 0.0, 1.0/120.0);
+        let second = chain.advance(rest, math::Vec3::ZERO, 0.0, 0.0, 1.0 / 120.0);
         assert!(second[0].x > 0.0003);
     }
 
@@ -138,23 +156,31 @@ mod tests {
         let mut fine = chain;
         let rest = hanging();
         for _ in 0..12 {
-            chain.advance(rest, GUST, 240.0, 10.0, 1.0/30.0);
-            for _ in 0..4 { fine.advance(rest, GUST, 240.0, 10.0, 1.0/120.0); }
+            chain.advance(rest, GUST, 240.0, 10.0, 1.0 / 30.0);
+            for _ in 0..4 {
+                fine.advance(rest, GUST, 240.0, 10.0, 1.0 / 120.0);
+            }
             assert_eq!(chain, fine);
         }
         chain.advance(rest, GRAVITY, 240.0, 10.0, 8.0);
-        for _ in 0..8 { fine.advance(rest, GRAVITY, 240.0, 10.0, 1.0/120.0); }
+        for _ in 0..8 {
+            fine.advance(rest, GRAVITY, 240.0, 10.0, 1.0 / 120.0);
+        }
         assert_eq!(chain, fine);
     }
 
     #[test]
     fn storms_preserve_each_length_and_limit_bending_even_with_coincident_joints() {
         let mut chain = super::Guide::default();
-        let rest = [math::Vec3::new(0.02, 0.0, -0.03), math::Vec3::new(0.02, 0.0, -0.03),
-                    math::Vec3::new(0.01, 0.01, -0.08), math::Vec3::new(0.0, 0.0, -0.15)];
+        let rest = [
+            math::Vec3::new(0.02, 0.0, -0.03),
+            math::Vec3::new(0.02, 0.0, -0.03),
+            math::Vec3::new(0.01, 0.01, -0.08),
+            math::Vec3::new(0.0, 0.0, -0.15),
+        ];
         for i in 0..240 {
             let force = math::Vec3::new(if i % 40 < 20 { 160.0 } else { -160.0 }, 10.0, 60.0);
-            let p = chain.advance(rest, force, 240.0, 10.0, 1.0/60.0);
+            let p = chain.advance(rest, force, 240.0, 10.0, 1.0 / 60.0);
             let mut start = math::Vec3::ZERO;
             let mut anchor = math::Vec3::ZERO;
             for j in 0..4 {

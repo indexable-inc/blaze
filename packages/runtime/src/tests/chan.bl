@@ -17,8 +17,6 @@ use std::{
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{CONTROL_SEEDS, control_case, root, world};
-use blaze_flat::is_flat;
-use blaze_stop::Stopped;
 use crate::{
     Plant,
     sync::{
@@ -27,6 +25,8 @@ use crate::{
     },
     task::said,
 };
+use blaze_flat::is_flat;
+use blaze_stop::Stopped;
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -68,8 +68,18 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                 match (offered, room, closed) {
                     (Ok(()), true, _) => model.push_back(next),
                     (Err(Offer::Full(v)), false, false) | (Err(Offer::Closed(v)), false, true) if v == next => {}
-                    (Ok(()), false, _) => return Err(Broke::Oracle(format!("step {step}: value {next} went in with {} of {} held, closed {closed}", model.len(), plan.capacity))),
-                    _ => return Err(Broke::Oracle(format!("step {step}: value {next} was refused with room and the queue open"))),
+                    (Ok(()), false, _) => {
+                        return Err(Broke::Oracle(format!(
+                            "step {step}: value {next} went in with {} of {} held, closed {closed}",
+                            model.len(),
+                            plan.capacity
+                        )))
+                    }
+                    _ => {
+                        return Err(Broke::Oracle(format!(
+                            "step {step}: value {next} was refused with room and the queue open"
+                        )))
+                    }
                 }
                 next += 1;
             }
@@ -90,7 +100,11 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
             }
         }
         if queue.len() > plan.capacity {
-            return Err(Broke::Oracle(format!("step {step}: the queue holds {}, its capacity {}", queue.len(), plan.capacity)));
+            return Err(Broke::Oracle(format!(
+                "step {step}: the queue holds {}, its capacity {}",
+                queue.len(),
+                plan.capacity
+            )));
         }
     }
     waits(plan.seed, capacity, plant)
@@ -114,7 +128,11 @@ fn waits(seed: u64, capacity: NonZeroUsize, plant: Plant) -> Result<(), Broke> {
     let brief = cx.until(cx.deadline_after(Duration::from_millis(5)));
     match chan.send(&brief, 99) {
         Err(SendError::Stopped { value: 99, stopped: Stopped::Deadline { .. } }) => {}
-        other => return Err(Broke::Oracle(format!("a send to a full channel gave {other:?}, not its deadline and its value"))),
+        other => {
+            return Err(Broke::Oracle(format!(
+                "a send to a full channel gave {other:?}, not its deadline and its value"
+            )))
+        }
     }
     chan.close();
     for value in 0..count {
@@ -194,7 +212,11 @@ fn many_steps(plan: &Many, slip: Slip) -> Result<(), Broke> {
                         next[usize::from(producer)] += 1;
                     }
                     (Err(SendError::Full { value, .. }), false) if value == msg => {}
-                    (sent, room) => return Err(Broke::Oracle(format!("step {step}: a send of {msg:?} gave {sent:?} with room {room}"))),
+                    (sent, room) => {
+                        return Err(Broke::Oracle(format!(
+                            "step {step}: a send of {msg:?} gave {sent:?} with room {room}"
+                        )))
+                    }
                 }
             }
             None => {
@@ -206,7 +228,11 @@ fn many_steps(plan: &Many, slip: Slip) -> Result<(), Broke> {
             }
         }
         if chan.len() != model.len() {
-            return Err(Broke::Oracle(format!("step {step}: the channel holds {}, the model {}", chan.len(), model.len())));
+            return Err(Broke::Oracle(format!(
+                "step {step}: the channel holds {}, the model {}",
+                chan.len(),
+                model.len()
+            )));
         }
     }
     chan.close();
@@ -224,9 +250,7 @@ fn many_steps(plan: &Many, slip: Slip) -> Result<(), Broke> {
 
 #[test]
 fn flat_messages_from_many_producers_come_out_once_in_order() {
-    blaze_sim::check(Config::cases(300), |tape| {
-        blaze_sim::case(many(tape), Slip::None, many_run)
-    });
+    blaze_sim::check(Config::cases(300), |tape| blaze_sim::case(many(tape), Slip::None, many_run));
 }
 
 #[test]

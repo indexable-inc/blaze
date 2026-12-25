@@ -21,8 +21,8 @@ use blaze_sim::{Broke, Config, Tape};
 use crate::lexer::{Plant, tokenize_planted};
 use crate::skip::skip_body_in;
 use crate::{
-    Base, Cpu, DocStyle, FrontmatterAllowed, LiteralKind, Masks, SkipError, SkipOptions, Token, TokenKind,
-    classify, skip_body, skip_body_with, tokenize, validate,
+    Base, Cpu, DocStyle, FrontmatterAllowed, LiteralKind, Masks, SkipError, SkipOptions, Token, TokenKind, classify,
+    skip_body, skip_body_with, tokenize, validate,
 };
 
 /// The widest path this machine runs, detected once here (the crate itself detects nothing).
@@ -262,14 +262,20 @@ fn tree_sources() -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut paths = Vec::new();
     rust_files(&root().join("packages"), &mut paths)?;
     paths.sort();
-    paths.into_iter().map(|path| {
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok((path, bytes))
-    }).collect()
+    paths
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((path, bytes))
+        })
+        .collect()
 }
 
 /// `check` on every file, on all cores; the first failure, if any.
-fn over_files(files: &[(PathBuf, Vec<u8>)], check: impl Fn(&Path, &[u8]) -> Result<(), String> + Sync) -> Result<(), String> {
+fn over_files(
+    files: &[(PathBuf, Vec<u8>)],
+    check: impl Fn(&Path, &[u8]) -> Result<(), String> + Sync,
+) -> Result<(), String> {
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
     std::thread::scope(|scope| {
@@ -316,14 +322,48 @@ fn fn_bodies(text: &str) -> Vec<usize> {
                 after_fn = false;
             }
             R::Semi => after_fn = false,
-            R::Ident | R::OpenBrace | R::LineComment { .. } | R::BlockComment { .. }
-            | R::Whitespace | R::Frontmatter { .. } | R::InvalidIdent | R::RawIdent
-            | R::ForcedKeywordIdent | R::UnknownPrefix | R::UnknownPrefixLifetime
-            | R::RawLifetime | R::GuardedStrPrefix | R::Literal { .. } | R::Lifetime { .. }
-            | R::Comma | R::Dot | R::OpenParen | R::CloseParen | R::CloseBrace | R::OpenBracket
-            | R::CloseBracket | R::At | R::Pound | R::Tilde | R::Question | R::Colon | R::Dollar
-            | R::Eq | R::Bang | R::Lt | R::Gt | R::Minus | R::And | R::Or | R::Plus | R::Star
-            | R::Slash | R::Caret | R::Percent | R::Unknown | R::Eof => {}
+            R::Ident
+            | R::OpenBrace
+            | R::LineComment { .. }
+            | R::BlockComment { .. }
+            | R::Whitespace
+            | R::Frontmatter { .. }
+            | R::InvalidIdent
+            | R::RawIdent
+            | R::ForcedKeywordIdent
+            | R::UnknownPrefix
+            | R::UnknownPrefixLifetime
+            | R::RawLifetime
+            | R::GuardedStrPrefix
+            | R::Literal { .. }
+            | R::Lifetime { .. }
+            | R::Comma
+            | R::Dot
+            | R::OpenParen
+            | R::CloseParen
+            | R::CloseBrace
+            | R::OpenBracket
+            | R::CloseBracket
+            | R::At
+            | R::Pound
+            | R::Tilde
+            | R::Question
+            | R::Colon
+            | R::Dollar
+            | R::Eq
+            | R::Bang
+            | R::Lt
+            | R::Gt
+            | R::Minus
+            | R::And
+            | R::Or
+            | R::Plus
+            | R::Star
+            | R::Slash
+            | R::Caret
+            | R::Percent
+            | R::Unknown
+            | R::Eof => {}
         }
         at += len;
     }
@@ -372,7 +412,10 @@ fn every_path_is_the_same_on_a_sample_of_the_trees() -> Result<(), String> {
                 padded[..block.len()].copy_from_slice(block);
                 let (got, want) = (classify(cpu, &padded), oracle_masks(&padded));
                 if got != want {
-                    return Err(format!("{what}: classify on {} gives {got:?}, the byte predicates {want:?}", cpu.name()));
+                    return Err(format!(
+                        "{what}: classify on {} gives {got:?}, the byte predicates {want:?}",
+                        cpu.name()
+                    ));
                 }
             }
         }
@@ -414,10 +457,7 @@ fn shared_byte_scanner_preserves_tokens_and_newline_offsets() {
     for cpu in cpus() {
         assert_eq!(tokenize(&text, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(), expected_tokens);
         assert_eq!(skip_body_with(cpu, &text, SkipOptions::RUST_2015), expected_body);
-        assert_eq!(
-            tokenize(&unterminated, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(),
-            expected_unterminated,
-        );
+        assert_eq!(tokenize(&unterminated, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(), expected_unterminated,);
     }
 
     let mut expected_newlines = Vec::new();
@@ -481,19 +521,19 @@ fn token_spans_match_at_every_word_offset() -> Result<(), Broke> {
 
 const PIECES: &[&str] = &[
     "r", "b", "c", "k", "br", "cr", "r#", "k#", "r#a", "k#fn", "r#_", "#", "##", "#\"", "##\"a\"##", "\"", "\"a\"",
-    "\"\\\"\"", "\"\\\\\"", "\"\\\\\\\"\"", "\"a\\\nb\"", "\"{\"", "\"}\"", "\"//\"", "\"/*\"", "'", "'a", "'a'", "'\\''",
-    "'\\\\'", "'{'", "'}'", "'\"'", "'ab", "'ab'", "'r#a", "'r#", "'1", "'1a'", "'a#", "'1#", "b'a'", "b'\\''", "b'{'",
-    "b\"x\"", "c\"x\"", "b\"{\"", "br\"x\"", "br#\"x\"#", "cr#\"a\"b\"#", "r\"a\"", "r\"{\"", "r#\"a\"#", "r##\"a\"#\"##",
-    "r#\"unterminated", "r#x", "r#{", "br#{", "cr#}", "r###", "0x", "0b", "0o", "0x_", "0b_1", "1e", "1e+", "1e+r",
-    "1e-5", "1E5", "1.", "1.0", "1.0e5", "1..2", "1.a", "1._", "12u8", "0b102", "0xFFg", "1e5f32", "1.e3", "0.0.0",
-    "0e", "00", "0_0", "//", "///", "////", "//!", "// {\n", "/// }\n", "/*", "*/", "/**", "/*!", "/**/", "/***/",
-    "/* { */", "/* /* */ */", "/* /* */", "/*/", "/*/*/", "/*/ */", "\n", "\r\n", "\t", " ", "\x0b", "\x0c", "{",
-    "}", "{}", "[", "]", "(", ")", ";", ".", "..", "...", "-", "--", "---", "----", "+", "=>", "::", "é", "éa", "aé",
-    "🦀", "a🦀", "🦀a", "\u{200d}", "a\u{200d}🦀", "\u{2028}", "\u{85}", "\u{200E}", "\u{200F}", "\u{a0}", "\0", "№",
-    "'é'", "'é", "'🦀'", "_", "__", "a_b", "fn", "x\"y\"", "r\"\"r\"\"", "\"a\"suffix", "\"a\"r\"b\"", "\"a\"é",
-    "'a'b\"x\"", "#[cfg(x)]", "#!", "\\", "\\\"", "'\\n'", "'\n'", "'\n", "'\n'", "' '", "'/", "'a/", "b'", "b'ab'",
-    "'''", "''", "'\\", "\"\\", "b\"\\", "c'", "k'a", "abc'", "abc#", "abc\"", "---\n", "---cargo\n---\n",
-    "---x\nuse y;\n", "  ---\n---\n", "----\n---\n", "---\n//!\n", "--- a b\n---", "--- -\n --- \n",
+    "\"\\\"\"", "\"\\\\\"", "\"\\\\\\\"\"", "\"a\\\nb\"", "\"{\"", "\"}\"", "\"//\"", "\"/*\"", "'", "'a", "'a'",
+    "'\\''", "'\\\\'", "'{'", "'}'", "'\"'", "'ab", "'ab'", "'r#a", "'r#", "'1", "'1a'", "'a#", "'1#", "b'a'",
+    "b'\\''", "b'{'", "b\"x\"", "c\"x\"", "b\"{\"", "br\"x\"", "br#\"x\"#", "cr#\"a\"b\"#", "r\"a\"", "r\"{\"",
+    "r#\"a\"#", "r##\"a\"#\"##", "r#\"unterminated", "r#x", "r#{", "br#{", "cr#}", "r###", "0x", "0b", "0o", "0x_",
+    "0b_1", "1e", "1e+", "1e+r", "1e-5", "1E5", "1.", "1.0", "1.0e5", "1..2", "1.a", "1._", "12u8", "0b102", "0xFFg",
+    "1e5f32", "1.e3", "0.0.0", "0e", "00", "0_0", "//", "///", "////", "//!", "// {\n", "/// }\n", "/*", "*/", "/**",
+    "/*!", "/**/", "/***/", "/* { */", "/* /* */ */", "/* /* */", "/*/", "/*/*/", "/*/ */", "\n", "\r\n", "\t", " ",
+    "\x0b", "\x0c", "{", "}", "{}", "[", "]", "(", ")", ";", ".", "..", "...", "-", "--", "---", "----", "+", "=>",
+    "::", "é", "éa", "aé", "🦀", "a🦀", "🦀a", "\u{200d}", "a\u{200d}🦀", "\u{2028}", "\u{85}", "\u{200E}", "\u{200F}",
+    "\u{a0}", "\0", "№", "'é'", "'é", "'🦀'", "_", "__", "a_b", "fn", "x\"y\"", "r\"\"r\"\"", "\"a\"suffix",
+    "\"a\"r\"b\"", "\"a\"é", "'a'b\"x\"", "#[cfg(x)]", "#!", "\\", "\\\"", "'\\n'", "'\n'", "'\n", "'\n'", "' '", "'/",
+    "'a/", "b'", "b'ab'", "'''", "''", "'\\", "\"\\", "b\"\\", "c'", "k'a", "abc'", "abc#", "abc\"", "---\n",
+    "---cargo\n---\n", "---x\nuse y;\n", "  ---\n---\n", "----\n---\n", "---\n//!\n", "--- a b\n---", "--- -\n --- \n",
 ];
 
 /// The fillers put before a piece, so that every byte of it falls at every lane.
@@ -946,19 +986,56 @@ fn the_oracle_catches_a_lifetime_taken_as_a_char_literal_start() {
 /// U+2028, U+2029; "Identifiers": XID_Start beyond ASCII) beside one it does not (U+FEFF, an
 /// unknown token; an emoji, an invalid identifier).
 const FIRST_BYTE_TRICKS: [&str; 40] = [
-    "r#\"", "r#\"a\"#", "r#a", "r#é", "r#", "k#fn", "k#é", "k#", "b'", "b'a'", "b\"", "br#\"x\"#", "c\"", "cr\"x\"",
-    "c'a'", "'a", "'a'", "'é", "'é'", "'r#a", "0x", "0xé", "1..2", "1.e3", "1.é", "/**/", "/***/", "//!", "///",
-    "////", "/*!*/", "#\"", "##", "\u{FEFF}", "\u{2028}x", "\u{85}\u{200E}\u{200F}\u{2029}", "éa_ü", "🦀x", "a🦀",
+    "r#\"",
+    "r#\"a\"#",
+    "r#a",
+    "r#é",
+    "r#",
+    "k#fn",
+    "k#é",
+    "k#",
+    "b'",
+    "b'a'",
+    "b\"",
+    "br#\"x\"#",
+    "c\"",
+    "cr\"x\"",
+    "c'a'",
+    "'a",
+    "'a'",
+    "'é",
+    "'é'",
+    "'r#a",
+    "0x",
+    "0xé",
+    "1..2",
+    "1.e3",
+    "1.é",
+    "/**/",
+    "/***/",
+    "//!",
+    "///",
+    "////",
+    "/*!*/",
+    "#\"",
+    "##",
+    "\u{FEFF}",
+    "\u{2028}x",
+    "\u{85}\u{200E}\u{200F}\u{2029}",
+    "éa_ü",
+    "🦀x",
+    "a🦀",
     "---\n---\n",
 ];
 
 /// Operator prefixes, non-ASCII identifiers and whitespace, unterminated forms and raw strings,
 /// drawn between the corpus's pieces.
 const FIRST_BYTE_PARTS: &[&str] = &[
-    "!", "!=", "%=", "&&", "&=", "*=", "+=", "-=", "->", "-", "--", "---", "..=", "...", "::", "<<=", ">>=", "<-", "=>",
-    "==", "^=", "|=", "||", "@", "~", "?", "$", ";", ",", "`", "\\", "\0", "\x7f", "é", "ñame", "日本", "a\u{300}",
-    "\u{2028}", "\u{200E}", "\u{85}", "\u{a0}", "\u{FEFF}", "🦀", "\u{200d}", "\"abc", "\"a\\\"", "/* open", "/* /* */",
-    "'a", "'ab", "b'x", "c\"x", "r#\"x\"", "r##\"x\"#", "br\"", "cr#", "0b", "0o7", "0x_", "1e+", "1.0f32", "_",
+    "!", "!=", "%=", "&&", "&=", "*=", "+=", "-=", "->", "-", "--", "---", "..=", "...", "::", "<<=", ">>=", "<-",
+    "=>", "==", "^=", "|=", "||", "@", "~", "?", "$", ";", ",", "`", "\\", "\0", "\x7f", "é", "ñame", "日本",
+    "a\u{300}", "\u{2028}", "\u{200E}", "\u{85}", "\u{a0}", "\u{FEFF}", "🦀", "\u{200d}", "\"abc", "\"a\\\"",
+    "/* open", "/* /* */", "'a", "'ab", "b'x", "c\"x", "r#\"x\"", "r##\"x\"#", "br\"", "cr#", "0b", "0o7", "0x_",
+    "1e+", "1.0f32", "_",
 ];
 
 fn first_byte_soup(tape: &Tape) -> String {
@@ -981,7 +1058,11 @@ fn same_as_the_char_match(what: &str, text: &str) -> Result<(), Broke> {
             let want: Vec<Token> = crate::lexer::first::tokenize_reference(text, frontmatter, cpu).collect();
             let got: Vec<Token> = tokenize(text, frontmatter, cpu).collect();
             if got != want {
-                let at = got.iter().zip(&want).position(|(ours, theirs)| ours != theirs).unwrap_or(got.len().min(want.len()));
+                let at = got
+                    .iter()
+                    .zip(&want)
+                    .position(|(ours, theirs)| ours != theirs)
+                    .unwrap_or(got.len().min(want.len()));
                 return Err(Broke::Oracle(format!(
                     "{what} ({frontmatter:?}, {}): token {at} differs: the table's {:?}, the char match's {:?}; the text: {text:?}",
                     cpu.name(),
@@ -1008,7 +1089,9 @@ fn advance_token_by_first_byte_is_the_char_match() {
             }
         }
     }
-    blaze_sim::check(Config::cases(2000), |tape: &Tape| same_as_the_char_match("a first-byte soup", &first_byte_soup(tape)));
+    blaze_sim::check(Config::cases(2000), |tape: &Tape| {
+        same_as_the_char_match("a first-byte soup", &first_byte_soup(tape))
+    });
 }
 
 #[test]
@@ -1066,7 +1149,8 @@ fn hex_and_raw_strings_match_scalar_and_rustc_lexer() {
     }
     for (idx, text) in cases.iter().enumerate() {
         for cpu in cpus() {
-            if let Err(e) = same_tokens(&format!("hex/raw case {idx}"), text, FrontmatterAllowed::No, cpu, Plant::Clean) {
+            if let Err(e) = same_tokens(&format!("hex/raw case {idx}"), text, FrontmatterAllowed::No, cpu, Plant::Clean)
+            {
                 panic!("{}", broke(e));
             }
         }

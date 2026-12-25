@@ -100,10 +100,7 @@ impl VerifyingShare {
 /// Feldman Verifiable Secret Sharing polynomial commitments `[C_0, C_1, ..., C_{t-1}]` where
 /// `C_k = [a_k]G` for a degree `t - 1` Shamir polynomial.
 #[derive(Clone, Debug)]
-pub type VerifiableSecretSharingCommitment(
-    commitments: [GroupElement; MAX_PARTICIPANTS],
-    len: usize,
-)
+pub type VerifiableSecretSharingCommitment(commitments: [GroupElement; MAX_PARTICIPANTS], len: usize)
 
 impl PartialEq for VerifiableSecretSharingCommitment {
     fn eq(self, other: &Self) -> bool {
@@ -118,10 +115,7 @@ impl VerifiableSecretSharingCommitment {
     /// (`MIN_THRESHOLD <= t <= MAX_PARTICIPANTS`).
     pub fn new(slice: &[GroupElement]) -> Result<Self, FrostError> {
         if slice.len() < usize::from(MIN_THRESHOLD) {
-            return Err(FrostError::InsufficientSigners {
-                required: MIN_THRESHOLD,
-                actual: slice.len(),
-            });
+            return Err(FrostError::InsufficientSigners { required: MIN_THRESHOLD, actual: slice.len() });
         }
         let mut commitments = [GroupElement::BASEPOINT; MAX_PARTICIPANTS];
         participant_slots(&mut commitments, slice.len())?.copy_from_slice(slice);
@@ -156,7 +150,10 @@ impl VerifiableSecretSharingCommitment {
     /// Evaluates `sum_{k=0}^{t-1} [id^k] C_k` using Horner's method on Edwards points.
     #[must_use]
     pub fn evaluate_at(self, move id: ParticipantId) -> Point {
-        self.as_slice().iter().rev().map(GroupElement::to_point)
+        self.as_slice()
+            .iter()
+            .rev()
+            .map(GroupElement::to_point)
             .reduce(|acc, point| acc.mul_u16(id.get()).add(&point))
             .unwrap_or(Point::IDENTITY)
     }
@@ -194,14 +191,7 @@ impl KeyPackage {
     ) -> Result<Self, FrostError> {
         validate_threshold_params(min_signers, max_signers)?;
         let verifying_share = signing_share.verifying_share()?;
-        Ok(Self {
-            identifier,
-            signing_share,
-            verifying_share,
-            group_public_key,
-            min_signers,
-            max_signers,
-        })
+        Ok(Self { identifier, signing_share, verifying_share, group_public_key, min_signers, max_signers })
     }
 
     /// This participant's non-zero identifier.
@@ -256,10 +246,7 @@ impl fmt::Debug for KeyPackage {
 
 /// Pair associating a participant identifier with its public verifying share.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type VerifyingShareEntry(
-    pub identifier: ParticipantId,
-    pub verifying_share: VerifyingShare,
-)
+pub type VerifyingShareEntry(pub identifier: ParticipantId, pub verifying_share: VerifyingShare)
 
 /// Public verification material shared by all participants and the coordinator.
 ///
@@ -304,10 +291,7 @@ impl PublicKeyPackage {
         let mut buf = [placeholder; MAX_PARTICIPANTS];
         let entries = participant_slots(&mut buf, shares.len())?;
         if shares.len() < usize::from(min_signers) {
-            return Err(FrostError::InsufficientSigners {
-                required: min_signers,
-                actual: shares.len(),
-            });
+            return Err(FrostError::InsufficientSigners { required: min_signers, actual: shares.len() });
         }
 
         entries.copy_from_slice(shares);
@@ -349,22 +333,13 @@ impl PublicKeyPackage {
     }
 }
 
-pub(crate) fn participant_slots<T>(
-    slots: &mut [T; MAX_PARTICIPANTS],
-    count: usize,
-) -> Result<&mut [T], FrostError> {
-    slots.get_mut(..count).ok_or(FrostError::TooManyParticipants {
-        max: MAX_PARTICIPANTS,
-        actual: count,
-    })
+pub(crate) fn participant_slots<T>(slots: &mut [T; MAX_PARTICIPANTS], count: usize) -> Result<&mut [T], FrostError> {
+    slots.get_mut(..count).ok_or(FrostError::TooManyParticipants { max: MAX_PARTICIPANTS, actual: count })
 }
 
 /// Validates threshold parameters (`MIN_THRESHOLD <= min_signers <= max_signers <= MAX_PARTICIPANTS`).
 pub(crate) fn validate_threshold_params(min_signers: u16, max_signers: u16) -> Result<(), FrostError> {
-    if min_signers < MIN_THRESHOLD
-        || min_signers > max_signers
-        || usize::from(max_signers) > MAX_PARTICIPANTS
-    {
+    if min_signers < MIN_THRESHOLD || min_signers > max_signers || usize::from(max_signers) > MAX_PARTICIPANTS {
         return Err(FrostError::InvalidParameters { min_signers, max_signers });
     }
     Ok(())

@@ -145,9 +145,7 @@ pub(crate) fn with_long_components(text: &str, compare: impl FnOnce(&[Long]) -> 
 /// Numeric identifiers sort by value then spelling length, before alphanumeric ones.
 fn cmp_identifier(a: &str, digits: Option<&str>, b: &str) -> Ordering {
     match (digits, significant(b)) {
-        (Some(ta), Some(tb)) => {
-            ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| a.len().cmp(&b.len()))
-        }
+        (Some(ta), Some(tb)) => ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| a.len().cmp(&b.len())),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => a.cmp(b),

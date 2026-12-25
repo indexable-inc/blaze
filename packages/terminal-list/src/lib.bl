@@ -142,7 +142,10 @@ impl Screen<'_> {
     }
 
     pub fn render<'a, T>(
-        &self, out: &mut impl Write, view: &mut View, items: &'a [T],
+        &self,
+        out: &mut impl Write,
+        view: &mut View,
+        items: &'a [T],
         item: impl Fn(&'a T) -> Item<'a>,
     ) -> fmt::Result {
         let rows = usize::from(self.rows);
@@ -152,9 +155,8 @@ impl Screen<'_> {
         for row in self.header.iter().take(head) {
             self.row(out, row)?;
         }
-        let visible = view.visible(items.len(), height, |i| {
-            items.get(i).map_or(0, |row| item(row).label.lines().count().max(1))
-        });
+        let visible =
+            view.visible(items.len(), height, |i| items.get(i).map_or(0, |row| item(row).label.lines().count().max(1)));
         let mut remaining = height;
         if items.is_empty() && remaining > 0 {
             self.row(out, core::slice::from_ref(&self.empty))?;

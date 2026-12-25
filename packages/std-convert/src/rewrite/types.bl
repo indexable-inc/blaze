@@ -32,10 +32,7 @@ pub struct StructAllocStats {
 /// Skips `#[repr(C)]`, `#[repr(transparent)]`, `Serialize`/`Deserialize`/`Copy` derives, structs
 /// already carrying `'a` or an `Allocator` parameter, and `#[cfg(test)]` items.
 /// Returns zero edits if the sink rejects the output.
-pub fn rewrite_struct_alloc_fields_into(
-    src: &str,
-    out: &mut impl core::fmt::Write,
-) -> StructAllocStats {
+pub fn rewrite_struct_alloc_fields_into(src: &str, out: &mut impl core::fmt::Write) -> StructAllocStats {
     let (rewritten, stats) = match struct_alloc_edits(src) {
         Some((text, stats)) => (Some(text), stats),
         None => (None, StructAllocStats::default()),
@@ -67,12 +64,8 @@ fn struct_alloc_edits(src: &str) -> Option<(String, StructAllocStats)> {
         let Some(name_tok) = st.name() else { continue };
         let sname = name_tok.text().to_string();
 
-        let attr_txt: String = st
-            .syntax()
-            .children()
-            .filter(|c| c.kind() == SyntaxKind::ATTR)
-            .map(|c| c.text().to_string())
-            .collect();
+        let attr_txt: String =
+            st.syntax().children().filter(|c| c.kind() == SyntaxKind::ATTR).map(|c| c.text().to_string()).collect();
         let attr_txt: String = attr_txt.chars().filter(|c| !c.is_whitespace()).collect();
         if attr_txt.contains("repr(")
             || attr_txt.contains("Serialize")
@@ -102,11 +95,7 @@ fn struct_alloc_edits(src: &str) -> Option<(String, StructAllocStats)> {
                 if let Some((rewritten, stored)) = rewrite_owned_type(&raw, &lt, &shadowed) {
                     stores_alloc |= stored;
                     let r = ty.syntax().text_range();
-                    field_edits.push(SpanEdit {
-                        start: r.start().into(),
-                        end: r.end().into(),
-                        replacement: rewritten,
-                    });
+                    field_edits.push(SpanEdit { start: r.start().into(), end: r.end().into(), replacement: rewritten });
                 }
             }
         }
@@ -182,8 +171,7 @@ fn struct_alloc_edits(src: &str) -> Option<(String, StructAllocStats)> {
 }
 
 pub(super) fn pick_fresh_alloc_lifetime(func: &ast::Fn) -> String {
-    let outer = func.syntax().ancestors().find_map(ast::Impl::cast)
-        .and_then(|imp| imp.generic_param_list());
+    let outer = func.syntax().ancestors().find_map(ast::Impl::cast).and_then(|imp| imp.generic_param_list());
     fresh_alloc_lifetime(core::iter::once(func.syntax()).chain(outer.iter().map(|g| g.syntax())))
 }
 
@@ -262,11 +250,7 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
             if matches!(head, "String" | "std::string::String" | "alloc::string::String") {
                 stores_alloc = true;
                 lifetime_budget = lifetime_budget.checked_sub(lt.len())?;
-                edits.push(SpanEdit {
-                    start,
-                    end,
-                    replacement: format!("blaze_own::String<blaze_own::Alloc<{lt}>>"),
-                });
+                edits.push(SpanEdit { start, end, replacement: format!("blaze_own::String<blaze_own::Alloc<{lt}>>") });
             }
             continue;
         };
@@ -307,11 +291,7 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
         let pos = usize::from(close.text_range().start()).checked_sub(PREFIX.len())?;
         let separator = if follows_comma(&close) { " " } else { ", " };
         edits.push(SpanEdit { start, end, replacement: target.to_owned() });
-        edits.push(SpanEdit {
-            start: pos,
-            end: pos,
-            replacement: format!("{separator}{hash}blaze_own::Alloc<{lt}>"),
-        });
+        edits.push(SpanEdit { start: pos, end: pos, replacement: format!("{separator}{hash}blaze_own::Alloc<{lt}>") });
     }
     if edits.is_empty() {
         return None;

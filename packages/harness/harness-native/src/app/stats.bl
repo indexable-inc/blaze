@@ -10,9 +10,9 @@
 //! (src/window.bl re-arms a 250 ms timer while [`App::stats_arm`] says so); a tick's own redraw never counts as one.
 use super::*;
 use crate::pane::{TermFocus, TermGrid};
-use harness_native_ui_node_api::Node;
 use core::panic::Location;
 use core::sync::atomic::{AtomicU32, Ordering};
+use harness_native_ui_node_api::Node;
 use std::time::{Duration, Instant};
 
 /// Frames the rings and the sparkline hold.
@@ -196,13 +196,7 @@ impl App {
         if on {
             let node = View::of(w.entity_from_id(self.ids.main)).child("hn.Stats");
             let (why, gpu) = (self.stats.why, self.stats.gpu_clock.take());
-            self.stats = Stats {
-                shown: true,
-                node: Some(node.id()),
-                why,
-                gpu_clock: gpu,
-                ..Stats::default()
-            };
+            self.stats = Stats { shown: true, node: Some(node.id()), why, gpu_clock: gpu, ..Stats::default() };
         } else {
             if let Some(n) = self.stats.node.take() {
                 w.entity_from_id(n).destruct();
@@ -297,8 +291,7 @@ impl App {
         // Redrawing while something other than this overlay's tick keeps asking for frames (20 or more in the last second:
         // an animation, a stream); the daemon's 400 ms list poll alone (3 frames each) reads as idle.
         let asked = s.stamps.iter().filter(|(_, a)| *a).count();
-        let busy = asked >= 20
-            && s.last_real.is_some_and(|(t, _)| now - t < TICK + Duration::from_millis(50));
+        let busy = asked >= 20 && s.last_real.is_some_and(|(t, _)| now - t < TICK + Duration::from_millis(50));
         let state = if busy {
             "redrawing"
         } else if self.breathing() {
@@ -414,9 +407,7 @@ impl App {
     /// The sparkline: one bar a frame (newest at the right), as tall as its CPU + GPU time against twice the budget, in
     /// the node's Fill (its `hot` child's over budget), with a faint line at the budget.
     pub(super) fn emit_spark(&self, d: &mut Draw, e: EntityView<'_>, r: [f32; 4], alpha: f32) {
-        let pick = |f: Option<Fill>| {
-            f.map_or([1.0; 4], |f| rgba(if self.dark { f.dark } else { f.light }))
-        };
+        let pick = |f: Option<Fill>| f.map_or([1.0; 4], |f| rgba(if self.dark { f.dark } else { f.light }));
         let ok = pick(e.try_cloned::<&Fill>());
         let hot = pick(e.lookup_child("hot").and_then(|h| h.try_cloned::<&Fill>()));
         let budget = e.try_cloned::<&StatsSpark>().map_or(16.67, |s| s.budget_ms).max(0.1);

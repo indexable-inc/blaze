@@ -16,13 +16,11 @@ use crate::GuardedVec;
 use blaze_own::cap::BrandedVec;
 use blaze_own::{Box as OwnBox, BrandedAlloc, LinearGuard, SharedAlloc, String as OwnString};
 
-use crate::ast::{
-    DEFAULT_FUZZY_DIST, DEFAULT_NEAR_SLOP, FieldKind, FileKind, QueryExpr,
-};
+use crate::ast::{DEFAULT_FUZZY_DIST, DEFAULT_NEAR_SLOP, FieldKind, FileKind, QueryExpr};
 use crate::error::ParseError;
 use crate::range::{
-    RangeFilter, parse_depth_range, parse_dimension_range, parse_duration_range, parse_mtime_range,
-    parse_pages_range, parse_resolution_range, parse_size_range,
+    RangeFilter, parse_depth_range, parse_dimension_range, parse_duration_range, parse_mtime_range, parse_pages_range,
+    parse_resolution_range, parse_size_range,
 };
 
 /// Maximum expression nesting depth (rule 18: bounded progress).
@@ -183,11 +181,8 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     fn take_while(&mut self, mut pred: impl FnMut(char) -> bool) -> &'t str {
-        let (head, tail) = self
-            .rest
-            .find(|ch| !pred(ch))
-            .and_then(|end| self.rest.split_at_checked(end))
-            .unwrap_or((self.rest, ""));
+        let (head, tail) =
+            self.rest.find(|ch| !pred(ch)).and_then(|end| self.rest.split_at_checked(end)).unwrap_or((self.rest, ""));
         self.rest = tail;
         head
     }
@@ -232,7 +227,8 @@ impl<'t, 'a> Parser<'t, 'a> {
     /// Attempts to consume `NEAR/N` (case-insensitive) or uppercase `NEAR`.
     fn consume_near(&mut self) -> Result<Option<u16>, ParseError> {
         let start_offset = self.offset();
-        let (head, tail) = self.rest
+        let (head, tail) = self
+            .rest
             .find(is_keyword_boundary)
             .and_then(|end| self.rest.split_at_checked(end))
             .unwrap_or((self.rest, ""));
@@ -278,7 +274,9 @@ impl<'t, 'a> Parser<'t, 'a> {
             }
             let item_offset = self.offset();
             let rhs = self.parse_and(depth)?;
-            branches.try_push(rhs).map_err(|err| ParseError::AllocationFailed { offset: item_offset, source: err.why })?;
+            branches
+                .try_push(rhs)
+                .map_err(|err| ParseError::AllocationFailed { offset: item_offset, source: err.why })?;
         }
 
         QueryExpr::try_or(branches, self.alloc).map_err(|source| ParseError::AllocationFailed { offset, source })
@@ -440,7 +438,8 @@ impl<'t, 'a> Parser<'t, 'a> {
                 }
                 let escaped = self.advance_char().ok_or(unclosed)?;
                 let mut bytes = [0; 4];
-                decoded.try_extend_from_slice(cx, escaped.encode_utf8(&mut bytes).as_bytes())
+                decoded
+                    .try_extend_from_slice(cx, escaped.encode_utf8(&mut bytes).as_bytes())
                     .map_err(allocation_failed)?;
             }
         })
@@ -469,8 +468,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 if digits.is_empty() {
                     max_slop = DEFAULT_NEAR_SLOP;
                 } else {
-                    max_slop = parse_u16_strict(digits)
-                        .ok_or(ParseError::InvalidNearSlop { offset: slop_offset })?;
+                    max_slop = parse_u16_strict(digits).ok_or(ParseError::InvalidNearSlop { offset: slop_offset })?;
                 }
             } else if let Some(b) = self.try_parse_boost_suffix()? {
                 boost = b;
@@ -519,10 +517,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             match flag {
                 'i' => case_insensitive = true,
                 other => {
-                    return Err(ParseError::InvalidRegexFlag {
-                        offset: flags_offset + rel_idx,
-                        flag: other,
-                    });
+                    return Err(ParseError::InvalidRegexFlag { offset: flags_offset + rel_idx, flag: other });
                 }
             }
         }
@@ -620,30 +615,19 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     /// Parses a single field value or comma-separated OR list (`ext:rs,ts`, `kind:video,image`).
-    fn parse_field_atom_or_csv(
-        &mut self,
-        field: FieldKind,
-        val_offset: usize,
-    ) -> Result<QueryExpr<'a>, ParseError> {
+    fn parse_field_atom_or_csv(&mut self, field: FieldKind, val_offset: usize) -> Result<QueryExpr<'a>, ParseError> {
         let mut alts = GuardedVec::new_in(self.alloc);
         loop {
             let item_offset = self.offset();
             let raw_word = self.take_while(is_field_value_char);
-            let cleaned = if field == FieldKind::Ext {
-                raw_word.trim_start_matches('.')
-            } else {
-                raw_word
-            };
+            let cleaned = if field == FieldKind::Ext { raw_word.trim_start_matches('.') } else { raw_word };
             if cleaned.is_empty() {
-                return Err(ParseError::ExpectedFieldValue {
-                    offset: item_offset,
-                    field: field.as_str(),
-                });
+                return Err(ParseError::ExpectedFieldValue { offset: item_offset, field: field.as_str() });
             }
             let (fuzzy_opt, boost) = self.parse_term_modifiers()?;
             let allocation_failed = |source| ParseError::AllocationFailed { offset: item_offset, source };
-            let term = QueryExpr::try_term(cleaned, fuzzy_opt.unwrap_or(0), boost, self.alloc)
-                .map_err(allocation_failed)?;
+            let term =
+                QueryExpr::try_term(cleaned, fuzzy_opt.unwrap_or(0), boost, self.alloc).map_err(allocation_failed)?;
             alts.try_push(term).map_err(|err| allocation_failed(err.why))?;
 
             if let Some(after_comma) = self.rest.strip_prefix(',') {
@@ -651,10 +635,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 self.rest = after_comma;
                 self.token(self.offset())?;
                 if self.is_eof() || self.peek_char().is_some_and(|c| c.is_ascii_whitespace() || c == ')' || c == '|') {
-                    return Err(ParseError::ExpectedFieldValue {
-                        offset: self.offset(),
-                        field: field.as_str(),
-                    });
+                    return Err(ParseError::ExpectedFieldValue { offset: self.offset(), field: field.as_str() });
                 }
             } else {
                 break;
@@ -722,8 +703,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 let dist = if digits.is_empty() {
                     DEFAULT_FUZZY_DIST
                 } else {
-                    parse_u8_strict(digits)
-                        .ok_or(ParseError::InvalidFuzzyDist { offset: dist_offset })?
+                    parse_u8_strict(digits).ok_or(ParseError::InvalidFuzzyDist { offset: dist_offset })?
                 };
                 fuzzy = Some(dist);
             } else if let Some(b) = self.try_parse_boost_suffix()? {
@@ -743,7 +723,8 @@ impl<'t, 'a> Parser<'t, 'a> {
         let boost_offset = self.offset() + 1;
         self.token(self.offset())?;
         self.rest = after_caret;
-        let num_str = self.take_while(|c| !c.is_ascii_whitespace() && c != '(' && c != ')' && c != '|' && c != '~' && c != ',');
+        let num_str =
+            self.take_while(|c| !c.is_ascii_whitespace() && c != '(' && c != ')' && c != '|' && c != '~' && c != ',');
         if num_str.is_empty() {
             return Err(ParseError::InvalidBoost { offset: boost_offset });
         }
@@ -785,8 +766,13 @@ fn merge_near_operands<'a>(
             words.try_push(lower).map_err(|err| allocation_failed(err.why))?;
             (words, raw, raw_lower, slop, boost)
         }
-        QueryExpr::And(_) | QueryExpr::Or(_) | QueryExpr::Not(_) | QueryExpr::Regex { .. }
-        | QueryExpr::Field { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
+        QueryExpr::And(_)
+        | QueryExpr::Or(_)
+        | QueryExpr::Not(_)
+        | QueryExpr::Regex { .. }
+        | QueryExpr::Field { .. }
+        | QueryExpr::Range(_)
+        | QueryExpr::SimilarTo { .. } => {
             return Err(ParseError::ExpectedTermAfterNear { offset });
         }
     };
@@ -810,8 +796,13 @@ fn merge_near_operands<'a>(
             combined_slop = combined_slop.max(max_slop);
             boost *= weight;
         }
-        QueryExpr::And(_) | QueryExpr::Or(_) | QueryExpr::Not(_) | QueryExpr::Regex { .. }
-        | QueryExpr::Field { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
+        QueryExpr::And(_)
+        | QueryExpr::Or(_)
+        | QueryExpr::Not(_)
+        | QueryExpr::Regex { .. }
+        | QueryExpr::Field { .. }
+        | QueryExpr::Range(_)
+        | QueryExpr::SimilarTo { .. } => {
             return Err(ParseError::ExpectedTermAfterNear { offset });
         }
     }
@@ -830,8 +821,7 @@ fn validate_and_normalize_kind_expr<'a>(
     match expr {
         QueryExpr::Term { lower, fuzzy_max_dist, boost, .. } => {
             let kind = FileKind::parse(lower.as_str()).ok_or(ParseError::InvalidFileKind { offset })?;
-            QueryExpr::try_term(kind.as_str(), fuzzy_max_dist, boost, alloc)
-                .map_err(allocation_failed)
+            QueryExpr::try_term(kind.as_str(), fuzzy_max_dist, boost, alloc).map_err(allocation_failed)
         }
         QueryExpr::And(items) => {
             let mut out = GuardedVec::new_in(alloc);
@@ -854,8 +844,11 @@ fn validate_and_normalize_kind_expr<'a>(
             let inner = OwnBox::try_new_in(v, alloc).map_err(|err| allocation_failed(err.why))?;
             Ok(QueryExpr::Not(inner))
         }
-        QueryExpr::Phrase { .. } | QueryExpr::Regex { .. } | QueryExpr::Field { .. }
-        | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => Err(ParseError::InvalidFileKind { offset }),
+        QueryExpr::Phrase { .. }
+        | QueryExpr::Regex { .. }
+        | QueryExpr::Field { .. }
+        | QueryExpr::Range(_)
+        | QueryExpr::SimilarTo { .. } => Err(ParseError::InvalidFileKind { offset }),
     }
 }
 

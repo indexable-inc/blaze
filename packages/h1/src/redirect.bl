@@ -65,7 +65,12 @@ impl Follow {
     /// is no redirect, else the next hop, or why it is not followed.
     /// The caller must check its permissions for each destination and drop credentials
     /// (including Authorization and Cookie) on an origin change. A hop carries no headers.
-    pub fn next<'a>(&mut self, from: Origin<'a>, status: u16, location: Option<&'a [u8]>) -> Result<Option<Hop<'a>>, Why> {
+    pub fn next<'a>(
+        &mut self,
+        from: Origin<'a>,
+        status: u16,
+        location: Option<&'a [u8]>,
+    ) -> Result<Option<Hop<'a>>, Why> {
         if !is_redirect(status) {
             return Ok(None);
         }
@@ -150,11 +155,12 @@ pub(crate) struct Endpoint<'a> {
 
 impl Endpoint<'_> {
     pub(crate) fn same(&self, other: Endpoint<'_>) -> bool {
-        self.port == other.port && match (&self.host, &other.host) {
-            (Host::Name(a), Host::Name(b)) => a.eq_ignore_ascii_case(b),
-            (Host::V6(a), Host::V6(b)) => a == b,
-            (Host::Name(_), Host::V6(_)) | (Host::V6(_), Host::Name(_)) => false,
-        }
+        self.port == other.port
+            && match (&self.host, &other.host) {
+                (Host::Name(a), Host::Name(b)) => a.eq_ignore_ascii_case(b),
+                (Host::V6(a), Host::V6(b)) => a == b,
+                (Host::Name(_), Host::V6(_)) | (Host::V6(_), Host::Name(_)) => false,
+            }
     }
 }
 
@@ -186,7 +192,9 @@ pub(crate) fn endpoint<'a>(origin: Origin<'a>) -> Option<Endpoint<'a>> {
         let (host, suffix) = (authority.get(..end)?, authority.get(end..)?);
         let name = host.strip_suffix('.').unwrap_or(host);
         if name.split('.').any(|label| {
-            label.is_empty() || label.starts_with('-') || label.ends_with('-')
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
                 || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         }) {
             return None;
@@ -221,8 +229,5 @@ fn redirect_checks_uri_bytes_before_discarding_the_fragment() {
         Ok(Some(Hop { target: "/%2F?q=%3F", .. }))
     ));
     let v6 = Origin { scheme: "https", authority: "[::1]" };
-    assert!(matches!(
-        follow.next(v6, 307, Some(b"//[0:0:0:0:0:0:0:1]:443/")),
-        Ok(Some(_))
-    ));
+    assert!(matches!(follow.next(v6, 307, Some(b"//[0:0:0:0:0:0:0:1]:443/")), Ok(Some(_))));
 }

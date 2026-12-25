@@ -67,9 +67,7 @@ impl SkipNameContext {
                 *this = Self::All;
             }
             // If we have some new values to skip, add them
-            (Self::Values(existing_values), Self::Values(new_values)) => {
-                existing_values.extend(new_values)
-            }
+            (Self::Values(existing_values), Self::Values(new_values)) => existing_values.extend(new_values),
         }
     }
 
@@ -98,9 +96,7 @@ pub(crate) fn is_skip_attr(segments: &[ast::PathSegment]) -> bool {
     }
     match tail {
         [] => true,
-        [kind] => ["macros", "attributes"]
-            .iter()
-            .any(|&n| n == pprust::path_segment_to_string(kind)),
+        [kind] => ["macros", "attributes"].iter().any(|&n| n == pprust::path_segment_to_string(kind)),
         [_, _, ..] => false,
     }
 }

@@ -5,21 +5,19 @@ use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::decode::decompress_in_inner;
 use crate::{
-    CompressOpts, Level, ZstdDecoder, ZstdDict, ZstdEncoder, ZstdError, ZstdLimits, compress_in,
-    compress_with_dict_in, decompress_in, decompress_with_dict_in, frame_content_size,
+    CompressOpts, Level, ZstdDecoder, ZstdDict, ZstdEncoder, ZstdError, ZstdLimits, compress_in, compress_with_dict_in,
+    decompress_in, decompress_with_dict_in, frame_content_size,
 };
 
 const EMPTY_L3_CHECK_HEX: &[u8] = b"28b52ffd240001000099e9d851";
-const SHORT_L3_CHECK_HEX: &[u8] =
-    b"28b52ffd045889000068656c6c6f207a73746420776f726c6421a51c0cb6";
+const SHORT_L3_CHECK_HEX: &[u8] = b"28b52ffd045889000068656c6c6f207a73746420776f726c6421a51c0cb6";
 const RLE_4K_L3_CHECK_HEX: &[u8] = b"28b52ffd04584d00001041410100fbf70116c3582b6d";
 const REPEAT_L1_CHECK_HEX: &[u8] = b"28b52ffd044875020082c4101a80c7190380514411b2b818bf8b133130c1e54fe394988395e809c441b9c0582efd3e4d7da3d576822b93fb25c2607180e01bad16a9a55ac65320d77790c3c051b321010048bd163f4401a167287d";
 const REPEAT_L3_CHECK_HEX: &[u8] = b"28b52ffd045855020022440f17903b6300846734815aed253488991e1691229af3dc0c024064fc38b7ed9da7c8e285fe9085e7721aa82bccb9822f5871d9b1be966d6722064157c9500200eab504bf84b10905a167287d";
 const REPEAT_L19_CHECK_HEX: &[u8] = b"28b52ffd04683d020022840e11907d90821ca4c389f57f2280a0ba1e0725a0a7d7b5aa793fbcd9713f3a7f9dc21f5ab6f83ca41f9ee12bda5671fdf926d5fc600a19e7d97b1e0200eab504bf84b10905a167287d";
 const HUFF_PROSE_L3_CHECK_HEX: &[u8] = b"28b52ffd04583d060062cd2d24f052ac0340db7ed165d8635db77800552134675539ab2ae63322e82e8e4e914d046ca634918a9a32be56aa11d4f4994e23237cae316c3d04e4c3a383a342d9d09864605c5854504c482422201e1c1a18bea09080706050403020f0455a95b9eaf6ad464d48e5e4f0734bbee4c6a79e3bd86ef380cad675a33bcc9aecaf3f511921ca0124789bd7be919ca7aeea7687e57bb4327f6a76eab9c3acc917d8ed54b5e65db4af0ef725e8b9cda77ea7b92bbbc3c81bddc54a031007c330947b54088f4064522cc1a7b9";
 
-const REPEAT_JSON_LINE: &[u8] =
-    br#"{"id":1234,"name":"blaze-std","ok":true,"tags":["zstd","lz4","snappy"]}"#;
+const REPEAT_JSON_LINE: &[u8] = br#"{"id":1234,"name":"blaze-std","ok":true,"tags":["zstd","lz4","snappy"]}"#;
 const PROSE_LINE: &[u8] = b"The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs! Sphinx of black quartz, judge my vow. How vexingly quick daft zebras jump. 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz\n";
 
 fn repeat_bytes<'a>(
@@ -29,10 +27,9 @@ fn repeat_bytes<'a>(
     storage: Alloc<'a>,
 ) -> impl Deref<Target = cap::Vec<u8>> + 'a {
     with alloc = storage {
-        let mut out = LinearGuard::new(
-            cap::Vec::with_capacity((chunk.len() + suffix.len()) * times),
-            move |v| v.drop_with(storage),
-        );
+        let mut out = LinearGuard::new(cap::Vec::with_capacity((chunk.len() + suffix.len()) * times), move |v| {
+            v.drop_with(storage)
+        });
         for _ in 0..times {
             out.extend_from_slice(chunk);
             out.extend_from_slice(suffix);
@@ -68,8 +65,7 @@ fn c_zstd_1_5_7_interop_vectors() {
     let expected_json = repeat_bytes(REPEAT_JSON_LINE, b"\n", 40, alloc);
     for hex_vec in [REPEAT_L1_CHECK_HEX, REPEAT_L3_CHECK_HEX, REPEAT_L19_CHECK_HEX] {
         let compressed = blaze_hex::decode_in(hex_vec, alloc).expect("hex");
-        let decoded =
-            decompress_in(compressed.as_slice(), ZstdLimits::SHIPPED, alloc).expect("repeat");
+        let decoded = decompress_in(compressed.as_slice(), ZstdLimits::SHIPPED, alloc).expect("repeat");
         assert_eq!(decoded.as_slice(), expected_json.as_slice());
     }
 
@@ -107,9 +103,13 @@ fn skippable_and_concatenated_frames() {
     let decoded = decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc).expect("concat");
     assert_eq!(decoded.as_slice(), b"first frame payload second frame payload!");
 
-    with alloc = alloc { stream.extend_from_slice(f1.as_slice()); }
+    with alloc = alloc {
+        stream.extend_from_slice(f1.as_slice());
+    }
     let end = stream.len();
-    with alloc = alloc { stream.extend_from_slice(b"junk"); }
+    with alloc = alloc {
+        stream.extend_from_slice(b"junk");
+    }
     assert_eq!(decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc), Err(ZstdError::BadMagic));
     stream.truncate(end);
     *stream.last_mut().expect("final frame checksum") ^= 1;
@@ -133,10 +133,7 @@ fn skippable_and_concatenated_frames() {
 
     // Enforce most_frames limit.
     let tight_frames = ZstdLimits { most_frames: 2, ..ZstdLimits::SHIPPED };
-    assert_eq!(
-        decompress_in(stream.as_slice(), tight_frames, alloc),
-        Err(ZstdError::TooManyFrames { limit: 2 })
-    );
+    assert_eq!(decompress_in(stream.as_slice(), tight_frames, alloc), Err(ZstdError::TooManyFrames { limit: 2 }));
 }
 
 #[test]
@@ -154,10 +151,7 @@ fn compression_ratio_and_multiblock_round_trip() {
             compressed.len(),
             rep_json.len()
         );
-        assert_eq!(
-            frame_content_size(compressed.as_slice()),
-            Ok(Some(u64::try_from(rep_json.len()).unwrap_or(0)))
-        );
+        assert_eq!(frame_content_size(compressed.as_slice()), Ok(Some(u64::try_from(rep_json.len()).unwrap_or(0))));
         let decoded = decompress_in(compressed.as_slice(), ZstdLimits::SHIPPED, alloc).expect("dec");
         assert_eq!(decoded.as_slice(), rep_json.as_slice());
     }
@@ -174,10 +168,7 @@ fn compression_ratio_and_multiblock_round_trip() {
     assert!(big.len() > 131_072);
     let big_comp = compress_in(big.as_slice(), CompressOpts::DEFAULT, alloc).expect("big comp");
     assert!(big_comp.len() < big.len() / 5);
-    assert_eq!(
-        frame_content_size(big_comp.as_slice()),
-        Ok(Some(u64::try_from(big.len()).unwrap_or(0)))
-    );
+    assert_eq!(frame_content_size(big_comp.as_slice()), Ok(Some(u64::try_from(big.len()).unwrap_or(0))));
     let big_dec = decompress_in(big_comp.as_slice(), ZstdLimits::SHIPPED, alloc).expect("big dec");
     assert_eq!(big_dec.as_slice(), big.as_slice());
 
@@ -205,8 +196,7 @@ fn compression_ratio_and_multiblock_round_trip() {
         comp_buf.clear();
         dec_buf.clear();
         enc.compress_into(payload, opts, &mut comp_buf).expect("reuse enc");
-        dec.decompress_into(comp_buf.as_slice(), ZstdLimits::SHIPPED, &mut dec_buf)
-            .expect("reuse dec");
+        dec.decompress_into(comp_buf.as_slice(), ZstdLimits::SHIPPED, &mut dec_buf).expect("reuse dec");
         assert_eq!(dec_buf.as_slice(), payload);
     }
 }
@@ -217,8 +207,7 @@ fn window_descriptor_and_biased_size_boundaries() -> Result<(), ZstdError> {
     let limits = ZstdLimits { most_window_bytes: 1023, ..ZstdLimits::SHIPPED };
     for (wd, window_bytes) in [(0, 1024u64), (7, 1920), (8, 2048), (255, 15u64 << 38)] {
         let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, wd, 1, 0, 0];
-        assert_eq!(decompress_in(&frame, limits, alloc),
-            Err(ZstdError::WindowTooLarge { window_bytes, limit: 1023 }));
+        assert_eq!(decompress_in(&frame, limits, alloc), Err(ZstdError::WindowTooLarge { window_bytes, limit: 1023 }));
     }
     for size in [255usize, 256, 65_791, 65_792] {
         let data = [0u8; 65_792];
@@ -247,10 +236,7 @@ fn bomb_limits_and_header_refusals() {
     // Bomb limit: most_output_bytes on 4 KiB RLE vector.
     let rle_vec = blaze_hex::decode_in(RLE_4K_L3_CHECK_HEX, alloc).expect("hex");
     let small_out = ZstdLimits { most_output_bytes: 1_024, ..ZstdLimits::SHIPPED };
-    assert_eq!(
-        decompress_in(rle_vec.as_slice(), small_out, alloc),
-        Err(ZstdError::OutputTooLarge { limit: 1_024 })
-    );
+    assert_eq!(decompress_in(rle_vec.as_slice(), small_out, alloc), Err(ZstdError::OutputTooLarge { limit: 1_024 }));
 
     // Bomb limit: most_window_bytes (rle_vec declares a 2 MiB window).
     let small_win = ZstdLimits { most_window_bytes: 64 * 1024, ..ZstdLimits::SHIPPED };
@@ -260,18 +246,12 @@ fn bomb_limits_and_header_refusals() {
     ));
 
     // Bad magic & truncated.
-    assert_eq!(
-        decompress_in(b"not zstd", ZstdLimits::SHIPPED, alloc),
-        Err(ZstdError::BadMagic)
-    );
+    assert_eq!(decompress_in(b"not zstd", ZstdLimits::SHIPPED, alloc), Err(ZstdError::BadMagic));
     assert_eq!(decompress_in(b"", ZstdLimits::SHIPPED, alloc), Err(ZstdError::Truncated));
 
     // Reserved bit set in FHD (bit 3 = 0x08).
     let reserved_frame = [0x28u8, 0xB5, 0x2F, 0xFD, 0x08, 0x00];
-    assert_eq!(
-        decompress_in(&reserved_frame, ZstdLimits::SHIPPED, alloc),
-        Err(ZstdError::ReservedBitSet)
-    );
+    assert_eq!(decompress_in(&reserved_frame, ZstdLimits::SHIPPED, alloc), Err(ZstdError::ReservedBitSet));
 
     // Unsupported dictionary id (dict_id_flag = 1, dict_id = 42).
     let dict_frame = [0x28u8, 0xB5, 0x2F, 0xFD, 0x21, 42, 0x00];
@@ -302,9 +282,7 @@ fn truncated_or_oversized_sequence_tables_are_refused() {
     let alloc = h.alloc();
     // A single raw literal followed by one sequence. Each table is RLE.
     for [ll, of, ml] in [[36, 0, 0], [1, 32, 0], [1, 0, 53]] {
-        let frame = [
-            0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x45, 0, 0, 8, b'x', 1, 0x54, ll, of, ml, 1,
-        ];
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x45, 0, 0, 8, b'x', 1, 0x54, ll, of, ml, 1];
         assert_eq!(decompress_in(&frame, ZstdLimits::SHIPPED, alloc), Err(ZstdError::CorruptFse));
     }
     // The LL distribution ends before the first probability is complete.
@@ -373,19 +351,13 @@ fn dictionary_offsets_expire_after_the_frame_window() {
     let dict = [b'd'; 2048];
     // A 1024-byte RLE block fills the window. The last block uses RLE sequence
     // codes for a three-byte match at offset (1 << 11) + 3 - 3 = 2048.
-    let exact = [
-        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x02, 0x20, 0, b'x',
-        0x45, 0, 0, 0, 1, 0x54, 0, 11, 0, 3, 8,
-    ];
-    let out = decompress_with_dict_in(&exact, &dict, ZstdLimits::SHIPPED, alloc)
-        .expect("dictionary at window boundary");
+    let exact = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x02, 0x20, 0, b'x', 0x45, 0, 0, 0, 1, 0x54, 0, 11, 0, 3, 8];
+    let out =
+        decompress_with_dict_in(&exact, &dict, ZstdLimits::SHIPPED, alloc).expect("dictionary at window boundary");
     assert_eq!(out.as_slice().get(1024..), Some(&b"ddd"[..]));
 
     // One literal before the match puts its start beyond the window.
-    let beyond = [
-        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x02, 0x20, 0, b'x',
-        0x4d, 0, 0, 8, b'y', 1, 0x54, 1, 11, 0, 3, 8,
-    ];
+    let beyond = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x02, 0x20, 0, b'x', 0x4d, 0, 0, 8, b'y', 1, 0x54, 1, 11, 0, 3, 8];
     assert!(matches!(
         decompress_with_dict_in(&beyond, &dict, ZstdLimits::SHIPPED, alloc),
         Err(ZstdError::BadOffset { offset: 2048, .. })
@@ -399,10 +371,7 @@ fn block_sizes_respect_the_frame_window() {
     // No content size, 1024-byte window, final block of size 1025.
     for header in [0x09u8, 0x0b, 0x0d] {
         let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, header, 0x20, 0];
-        assert_eq!(
-            decompress_in(&frame, ZstdLimits::SHIPPED, alloc),
-            Err(ZstdError::BlockTooLarge { size: 1025 })
-        );
+        assert_eq!(decompress_in(&frame, ZstdLimits::SHIPPED, alloc), Err(ZstdError::BlockTooLarge { size: 1025 }));
     }
 
     // Four compressed bytes: RLE literals and zero sequences.
@@ -426,10 +395,7 @@ fn frame_header_alone_does_not_reserve_output() {
     let before = out.capacity();
     // Single segment, 8 MiB content size, missing the first block header.
     let frame = [0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0, 0, 0x80, 0];
-    assert_eq!(
-        decoder.decompress_into(&frame, ZstdLimits::SHIPPED, &mut out),
-        Err(ZstdError::Truncated)
-    );
+    assert_eq!(decoder.decompress_into(&frame, ZstdLimits::SHIPPED, &mut out), Err(ZstdError::Truncated));
     assert_eq!(out.capacity(), before);
 }
 
@@ -476,9 +442,7 @@ fn sequence_budget_includes_literals_and_minimum_match() {
     let h = heap();
     let alloc = h.alloc();
     // One literal, one sequence with RLE codes LL=1, OF=0 (repeat 1), ML=0 (length 3).
-    let frame = [
-        0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x45, 0, 0, 8, b'x', 1, 0x54, 1, 0, 0, 1,
-    ];
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x45, 0, 0, 8, b'x', 1, 0x54, 1, 0, 0, 1];
     let tight = ZstdLimits { most_output_bytes: 3, ..ZstdLimits::SHIPPED };
     assert_eq!(decompress_in(&frame, tight, alloc), Err(ZstdError::OutputTooLarge { limit: 3 }));
     let exact = ZstdLimits { most_output_bytes: 4, ..tight };
@@ -500,10 +464,8 @@ fn draw_payload<'a>(
 ) -> impl Deref<Target = cap::Vec<u8>> + 'a {
     let len = tape.int_in(min_len..=max_len, "len");
     let mode = tape.int_in(0u8..=4, "mode");
-    let mut data = LinearGuard::new(
-        with alloc = storage { cap::Vec::with_capacity(len) },
-        move |v| v.drop_with(storage),
-    );
+    let mut data =
+        LinearGuard::new(with alloc = storage { cap::Vec::with_capacity(len) }, move |v| v.drop_with(storage));
     with alloc = storage {
         match mode {
             0 => {
@@ -581,30 +543,24 @@ fn property_zstd_round_trip_and_hostile_bytes_never_panic() {
         let checksum = tape.coin("checksum");
         let opts = CompressOpts { level, checksum };
 
-        let compressed = compress_in(data.as_slice(), opts, alloc).map_err(|e| {
-            Broke::oracle(format(alloc, format_args!("compress_in failed: {e}")))
-        })?;
+        let compressed = compress_in(data.as_slice(), opts, alloc)
+            .map_err(|e| Broke::oracle(format(alloc, format_args!("compress_in failed: {e}"))))?;
         let expected_fcs = u64::try_from(data.len()).unwrap_or(0);
         let actual = frame_content_size(compressed.as_slice());
         if actual != Ok(Some(expected_fcs)) {
-            return Err(Broke::oracle(format(
-                alloc,
-                format_args!("frame_content_size mismatch: {actual:?}"),
-            )));
+            return Err(Broke::oracle(format(alloc, format_args!("frame_content_size mismatch: {actual:?}"))));
         }
-        let decoded =
-            decompress_in(compressed.as_slice(), ZstdLimits::SHIPPED, alloc).map_err(|e| {
-                Broke::oracle(format(alloc, format_args!("decompress_in failed: {e}")))
-            })?;
+        let decoded = decompress_in(compressed.as_slice(), ZstdLimits::SHIPPED, alloc)
+            .map_err(|e| Broke::oracle(format(alloc, format_args!("decompress_in failed: {e}"))))?;
         if decoded.as_slice() != data.as_slice() {
             return Err(Broke::Oracle("round-trip payload mismatch".into()));
         }
 
         // Hostile mutated bytes must never panic (only return Ok or typed Err).
-        let mut hostile = LinearGuard::new(
-            with alloc = alloc { cap::Vec::from_slice(compressed.as_slice()) },
-            move |v| v.drop_with(alloc),
-        );
+        let mut hostile =
+            LinearGuard::new(with alloc = alloc { cap::Vec::from_slice(compressed.as_slice()) }, move |v| {
+                v.drop_with(alloc)
+            });
         let muts = tape.int_in(1usize..=8usize, "mutations");
         for _ in 0..muts {
             if !hostile.is_empty() {
@@ -615,16 +571,11 @@ fn property_zstd_round_trip_and_hostile_bytes_never_panic() {
                 }
             }
         }
-        let tiny_limits = ZstdLimits {
-            most_output_bytes: 8_192,
-            most_window_bytes: 8_192,
-            most_frames: 8,
-        };
+        let tiny_limits = ZstdLimits { most_output_bytes: 8_192, most_window_bytes: 8_192, most_frames: 8 };
         let header = frame_content_size(hostile.as_slice());
         if let Ok(output) = decompress_in(hostile.as_slice(), tiny_limits, alloc) {
-            let first = header.map_err(|e| {
-                Broke::oracle(format(alloc, format_args!("decoded frame has invalid header: {e}")))
-            })?;
+            let first = header
+                .map_err(|e| Broke::oracle(format(alloc, format_args!("decoded frame has invalid header: {e}"))))?;
             // Later concatenated frames can add output beyond the first declared size.
             if let Some(size) = first {
                 if !matches!(usize::try_from(size), Ok(n) if n <= output.len()) {
@@ -644,9 +595,8 @@ fn the_oracle_catches_skipped_checksum() {
         let alloc = h.alloc();
         let data = draw_payload(tape, 1, 512, alloc);
         let opts = CompressOpts { level: Level::Default, checksum: true };
-        let mut corrupted = compress_in(data.as_slice(), opts, alloc).map_err(|e| {
-            Broke::oracle(format(alloc, format_args!("compress_in failed: {e}")))
-        })?;
+        let mut corrupted = compress_in(data.as_slice(), opts, alloc)
+            .map_err(|e| Broke::oracle(format(alloc, format_args!("compress_in failed: {e}"))))?;
 
         // Flip a bit in the trailing 4-byte XXH64 content checksum.
         let tail_offset = tape.int_in(1usize..=4usize, "cksum_byte");
@@ -658,13 +608,8 @@ fn the_oracle_catches_skipped_checksum() {
 
         match decompress_in_inner(corrupted.as_slice(), ZstdLimits::SHIPPED, alloc, plant) {
             Err(ZstdError::ChecksumMismatch { .. }) => Ok(()),
-            Ok(_) => Err(Broke::Oracle(
-                "corrupted content checksum was accepted without ChecksumMismatch".into(),
-            )),
-            Err(other) => Err(Broke::oracle(format(
-                alloc,
-                format_args!("expected ChecksumMismatch, got {other}"),
-            ))),
+            Ok(_) => Err(Broke::Oracle("corrupted content checksum was accepted without ChecksumMismatch".into())),
+            Err(other) => Err(Broke::oracle(format(alloc, format_args!("expected ChecksumMismatch, got {other}")))),
         }
     });
 }
@@ -711,9 +656,8 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
             with_dict.len(),
             plain.len()
         );
-        let decoded = dec
-            .decompress_with_dict(with_dict.as_slice(), dict.bytes(), ZstdLimits::SHIPPED)
-            .expect("dict decompress");
+        let decoded =
+            dec.decompress_with_dict(with_dict.as_slice(), dict.bytes(), ZstdLimits::SHIPPED).expect("dict decompress");
         assert_eq!(decoded.as_slice(), sample, "{level:?}: round-trip mismatch");
 
         // Reusing the same decoder across multiple frames with the same dict must stay exact.
@@ -735,12 +679,8 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
         let wrong_dict = b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
         let bad = decompress_with_dict_in(with_dict.as_slice(), wrong_dict, ZstdLimits::SHIPPED, alloc);
         assert!(bad.is_err(), "{level:?}: wrong dictionary must not match checksum");
-        let bad_append = dec.decompress_with_dict_into(
-            with_dict.as_slice(),
-            wrong_dict,
-            ZstdLimits::SHIPPED,
-            &mut out2,
-        );
+        let bad_append =
+            dec.decompress_with_dict_into(with_dict.as_slice(), wrong_dict, ZstdLimits::SHIPPED, &mut out2);
         assert!(bad_append.is_err());
         assert_eq!(out2.as_slice().get(..prefix), Some(b"prefix".as_slice()));
         assert_eq!(out2.as_slice().get(prefix..), Some(sample2.as_slice()));
@@ -749,16 +689,12 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
     // Empty input and multi-block (> 128 KiB) input with dictionary.
     let empty_c = enc.compress_with_dict(b"", &dict, CompressOpts::DEFAULT).expect("empty");
     assert_eq!(
-        dec.decompress_with_dict(empty_c.as_slice(), dict.bytes(), ZstdLimits::SHIPPED)
-            .expect("empty dec")
-            .as_slice(),
+        dec.decompress_with_dict(empty_c.as_slice(), dict.bytes(), ZstdLimits::SHIPPED).expect("empty dec").as_slice(),
         b""
     );
     let big = repeat_bytes(sample, b"\n", 600, alloc);
     assert!(big.len() > 150_000);
     let big_c = enc.compress_with_dict(big.as_slice(), &dict, CompressOpts::DEFAULT).expect("big");
-    let big_d = dec
-        .decompress_with_dict(big_c.as_slice(), dict.bytes(), ZstdLimits::SHIPPED)
-        .expect("big dec");
+    let big_d = dec.decompress_with_dict(big_c.as_slice(), dict.bytes(), ZstdLimits::SHIPPED).expect("big dec");
     assert_eq!(big_d.as_slice(), big.as_slice());
 }

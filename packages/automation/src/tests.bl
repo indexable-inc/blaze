@@ -1,5 +1,8 @@
-use blaze_runtime::{Plant, test::{root, world}};
 use blaze_output::term::{Key, KeyEvent};
+use blaze_runtime::{
+    Plant,
+    test::{root, world},
+};
 
 #[test]
 fn automation_records_the_key_press() {

@@ -37,20 +37,12 @@ impl ContentId {
 
     /// [`ContentId::of`] of each of `inputs` under `domain`, into the same place of `out`, the
     /// inputs side by side. Refuses, writing nothing, when `out` is not one slot an input.
-    pub fn of_each(
-        domain: &'static str,
-        inputs: &[&[u8]],
-        out: &mut [ContentId],
-    ) -> Result<(), CountMismatch> {
+    pub fn of_each(domain: &'static str, inputs: &[&[u8]], out: &mut [ContentId]) -> Result<(), CountMismatch> {
         each_under(&context_key(domain), inputs, out)
     }
 
     /// [`ContentId::of_each`] for a [`Domain`].
-    pub fn of_each_domain(
-        domain: &Domain,
-        inputs: &[&[u8]],
-        out: &mut [ContentId],
-    ) -> Result<(), CountMismatch> {
+    pub fn of_each_domain(domain: &Domain, inputs: &[&[u8]], out: &mut [ContentId]) -> Result<(), CountMismatch> {
         each_under(domain.key(), inputs, out)
     }
 }
@@ -161,7 +153,9 @@ mod tests {
     fn of_each_across_chunk_edges_is_official_and_streamed() {
         let lens = chunk_edges();
         let most = *lens.iter().max().expect("lengths");
-        let bytes: Vec<u8> = (0..most.narrow_or_stop::<u32>()).map(|at| (at.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
+        let bytes: Vec<u8> = (0..most.narrow_or_stop::<u32>())
+            .map(|at| (at.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>())
+            .collect();
         let inputs: Vec<&[u8]> = lens.iter().map(|&len| &bytes[..len]).collect();
         for domain in DOMAINS {
             let key = blaze_blake3::context_key(domain);

@@ -24,8 +24,8 @@
 //! over 8 KiB, cheaper than sampling would be; sampling is where a trial is dear (FSST's
 //! table, in [`super::strs`]).
 
-use blaze_int::Int;
 use crate::Dict;
+use blaze_int::Int;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use super::bits::{BLOCK, PAD};
@@ -105,8 +105,7 @@ fn write_blocks(
     values: &[u64],
     policy: IntPolicy,
     #[blaze::consumes] out: &mut Vec<u8>,
-) -> Result<[usize; 5], EncError>
-using alloc: Alloc<'_> {
+) -> Result<[usize; 5], EncError> using alloc: Alloc<'_> {
     let len = len32(values.len(), "an integer column")?;
     let blocks = super::groups(values.len(), BLOCK);
     out.put(&[KIND_BLOCKS])?;
@@ -120,11 +119,12 @@ using alloc: Alloc<'_> {
         let start = len32(out.len() - bodies, "an integer column's bytes")?;
         plan.write_body(chunk, out.zeros(plan.size(chunk.len()) - ENTRY)?)?;
         let at = dir + ENTRY * b;
-        let slot = out.get_mut(at..at + ENTRY).ok_or(EncError::Corrupt {
-            what: "a missing block directory entry", at,
-        })?;
+        let slot =
+            out.get_mut(at..at + ENTRY).ok_or(EncError::Corrupt { what: "a missing block directory entry", at })?;
         plan.write_entry(start, slot);
-        let count = Scheme::ALL.iter().zip(counts.iter_mut())
+        let count = Scheme::ALL
+            .iter()
+            .zip(counts.iter_mut())
             .find_map(|(&s, count)| (s == plan.scheme()).then_some(count))
             .ok_or(EncError::Corrupt { what: "an unlisted block scheme", at })?;
         *count += 1;
@@ -135,10 +135,10 @@ using alloc: Alloc<'_> {
 
 /// The dictionary of `values`: its distinct values in first-use order, and each row's code
 /// widened to the `u64` a column holds.
-fn dictionary<'a>(values: &[u64]) -> Result<(
-    LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>,
-    LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>,
-), EncError> using alloc: Alloc<'a> {
+fn dictionary<'a>(
+    values: &[u64],
+) -> Result<(LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>, LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>), EncError>
+using alloc: Alloc<'a> {
     let mut dict = Dict::<u32, u64, Alloc<'a>>::new_in(alloc);
     for &v in values {
         let _ = dict.try_push(v).map_err(|refused| EncError::Alloc(refused.why))?;
@@ -159,8 +159,7 @@ pub fn encode_ints(
     values: &[u64],
     policy: IntPolicy,
     #[blaze::consumes] out: &mut Vec<u8>,
-) -> Result<IntChoice, EncError>
-using alloc: Alloc<'_> {
+) -> Result<IntChoice, EncError> using alloc: Alloc<'_> {
     let len = len32(values.len(), "an integer column")?;
     let start = out.len();
     let dict = match policy.dict {
@@ -313,16 +312,24 @@ impl<'a> IntView<'a> {
                 let len = blaze_int::idx(read32(bytes, 1, "a column's length")?);
                 let values_size = blaze_int::idx(read32(bytes, 5, "a dictionary's values size")?);
                 let values_at = at.saturating_add(9);
-                let rest = bytes.get(9..).ok_or(EncError::Corrupt { what: "missing dictionary values", at: values_at })?;
+                let rest =
+                    bytes.get(9..).ok_or(EncError::Corrupt { what: "missing dictionary values", at: values_at })?;
                 let (values, size) = Blocks::open(rest, values_at, max_get)?;
                 if size != values_size {
-                    return Err(EncError::Corrupt { what: "a dictionary's values of another size", at: at.saturating_add(5) });
+                    return Err(EncError::Corrupt {
+                        what: "a dictionary's values of another size",
+                        at: at.saturating_add(5),
+                    });
                 }
                 let codes_at = values_at.saturating_add(size);
-                let encoded = rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: codes_at })?;
+                let encoded =
+                    rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: codes_at })?;
                 let (codes, codes_size) = Blocks::open(encoded, codes_at, max_get)?;
                 if codes.len != len {
-                    return Err(EncError::Corrupt { what: "a dictionary's codes of another length", at: at.saturating_add(1) });
+                    return Err(EncError::Corrupt {
+                        what: "a dictionary's codes of another length",
+                        at: at.saturating_add(1),
+                    });
                 }
                 IntView::Blocks(codes).check_codes(values.len, codes_at)?;
                 Ok((IntView::Dict { values, codes }, 9 + size + codes_size))
@@ -388,7 +395,9 @@ impl<'a> IntView<'a> {
         match self {
             IntView::Blocks(blocks) => blocks.get(i),
             IntView::Dict { values, codes } => {
-                if i >= codes.len { return 0; }
+                if i >= codes.len {
+                    return 0;
+                }
                 values.get(code_index(codes.get(i)))
             }
         }

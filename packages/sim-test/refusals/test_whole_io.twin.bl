@@ -1,6 +1,6 @@
 // The twin: the same test names the one capability it uses.
-use blaze_runtime::Cx;
 use blaze_clock::Clock;
+use blaze_runtime::Cx;
 
 #[blaze_sim_test::test]
 fn sleeps(_cx: &Cx, clock: Clock) {

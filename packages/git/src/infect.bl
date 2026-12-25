@@ -20,10 +20,7 @@ use crate::{
     guarded::{Scratch, Text, guard},
     pack_write::{MAX_PACK, PackWriteOpts, unpack_pack_into_store, write_pack_from_store_planted, write_pack_index_v2},
     refs::{HeadFile, packed_record, parse_head, parse_loose_ref, valid_ref_name},
-    slab::{
-        SlabCompression, SlabWriter, build_commit_graph_from_store, encode_reftable,
-        encode_slab_index,
-    },
+    slab::{SlabCompression, SlabWriter, build_commit_graph_from_store, encode_reftable, encode_slab_index},
     storage::{MemStore, ObjectStore, RefStore, RefTarget, RepoStore},
 };
 
@@ -66,15 +63,12 @@ impl<'a> InfectBuilder<'a> {
     pub fn feed_loose_object(&mut self, oid: Oid, compressed_bytes: &[u8]) -> Result<(), GitError> {
         let mut whole = OutputVec::new_in(self.alloc);
         let most = self.limits.most_object.min(MAX_PACK.most_object);
-        let (kind, body_start) =
-            git_store::loose(compressed_bytes, &oid, most, self.alloc, &mut whole)
-                .map_err(|(at, why)| GitError {
-                    file: GitFile::LooseObject(oid),
-                    at,
-                    kind: ErrorKind::ObjectStore(why),
-                })?;
+        let (kind, body_start) = git_store::loose(compressed_bytes, &oid, most, self.alloc, &mut whole)
+            .map_err(|(at, why)| GitError { file: GitFile::LooseObject(oid), at, kind: ErrorKind::ObjectStore(why) })?;
         let body = whole.as_slice().get(body_start..).ok_or(GitError {
-            file: GitFile::LooseObject(oid), at: crate::offset(body_start), kind: ErrorKind::Malformed,
+            file: GitFile::LooseObject(oid),
+            at: crate::offset(body_start),
+            kind: ErrorKind::Malformed,
         })?;
         self.store.write_object(kind, body)?;
         self.stats.loose_objects_in = self.stats.loose_objects_in.saturating_add(1);
@@ -93,9 +87,7 @@ impl<'a> InfectBuilder<'a> {
     /// Ingests `.git/HEAD` bytes.
     pub fn feed_head(&mut self, head_bytes: &[u8]) -> Result<(), GitError> {
         match parse_head(head_bytes)? {
-            HeadFile::Symbolic(sym) => {
-                self.store.write_head(&RefTarget::Symbolic(Text::from_str_in(sym, self.alloc)))
-            }
+            HeadFile::Symbolic(sym) => self.store.write_head(&RefTarget::Symbolic(Text::from_str_in(sym, self.alloc))),
             HeadFile::Detached(oid) => self.store.write_head(&RefTarget::Direct(oid)),
         }
     }
@@ -212,9 +204,8 @@ fn build_bgit_image<'a, S: RepoStore<'a> + ?Sized>(
     let head = store.read_head(alloc)?;
     let mut refs = Scratch::new();
     store.list_refs_into("", &mut refs)?;
-    let refs_out = crate::narrow(refs.len(), GitError {
-        file: GitFile::RefTable, at: 0, kind: ErrorKind::BudgetExceeded,
-    })?;
+    let refs_out =
+        crate::narrow(refs.len(), GitError { file: GitFile::RefTable, at: 0, kind: ErrorKind::BudgetExceeded })?;
     let mut reftable_bytes = Scratch::new();
     encode_reftable(head.as_ref(), refs.as_slice(), &mut reftable_bytes)?;
 
@@ -270,7 +261,12 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
 
     let mut pack_bytes = Scratch::new();
     let written = write_pack_from_store_planted(
-        store, oids.as_slice(), pack_opts, alloc, &mut pack_bytes, blaze_own::planted::NoPlant,
+        store,
+        oids.as_slice(),
+        pack_opts,
+        alloc,
+        &mut pack_bytes,
+        blaze_own::planted::NoPlant,
     )?;
     let mut idx_bytes = Scratch::new();
     write_pack_index_v2(&pack_bytes, &written, &mut idx_bytes)?;

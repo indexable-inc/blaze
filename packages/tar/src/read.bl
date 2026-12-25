@@ -25,7 +25,8 @@ use core::alloc::Allocator;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use blaze_own::{
-    Alloc, Erased, Int as _, cap::Vec,
+    Alloc, Erased, Int as _,
+    cap::Vec,
     planted::{NoPlant, Planted},
 };
 
@@ -348,10 +349,9 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
                 let kind = match indexed.tag() {
                     Tag::File => Kind::File,
                     Tag::Dir => Kind::Dir,
-                    Tag::Symlink => Kind::Symlink {
-                        target: target_text(&self.target)?,
-                        resolved: target_text(&self.resolved)?,
-                    },
+                    Tag::Symlink => {
+                        Kind::Symlink { target: target_text(&self.target)?, resolved: target_text(&self.resolved)? }
+                    }
                     Tag::HardLink => Kind::HardLink { target: target_text(&self.resolved)? },
                 };
                 Ok(Some(Event::Entry(Entry { path, kind, size, mode, mtime })))
@@ -386,7 +386,9 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
                     self.have = 0;
                     // `offset` counts the input of earlier steps; this step's is `at`.
                     let block = BLOCK.widen_to::<u64>();
-                    self.entry_at = self.offset.checked_add((*at).widen_to::<u64>())
+                    self.entry_at = self
+                        .offset
+                        .checked_add((*at).widen_to::<u64>())
                         .and_then(|end| end.checked_sub(block))
                         .ok_or(Why::Number(Field::Size))?;
                     if let Some(out) = self.header()? {
@@ -495,11 +497,7 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
         let ustar = h.get(257..263).ok_or(Why::Truncated)? == b"ustar\0";
         let overrides = self.pending.take().unwrap_or(Overrides::EMPTY);
         let name = cstring(h.get(..100).ok_or(Why::Truncated)?).map_err(Why::Path)?;
-        let prefix = if ustar {
-            cstring(h.get(345..500).ok_or(Why::Truncated)?).map_err(Why::Path)?
-        } else {
-            &[]
-        };
+        let prefix = if ustar { cstring(h.get(345..500).ok_or(Why::Truncated)?).map_err(Why::Path)? } else { &[] };
         if !overrides.path {
             self.raw.clear();
             if !prefix.is_empty() {
@@ -569,7 +567,8 @@ impl<P: Planted<TarPlant>> ReaderState<P> {
             self.state = State::Header;
             return Ok(None);
         }
-        let indexed = self.paths.record(path, tag, &self.target, &mut self.resolved, self.limits.most_path, self.plant)?;
+        let indexed =
+            self.paths.record(path, tag, &self.target, &mut self.resolved, self.limits.most_path, self.plant)?;
         self.state = match size {
             0 => State::Header,
             _ => State::Body { left: size, pad },
@@ -749,7 +748,8 @@ fn pax_record(data: &[u8]) -> Result<VerifiedRecord<'_>, Why> {
     let Ok(len) = usize::try_from(decimal(digits)?) else {
         return Err(Why::Number(Field::Pax));
     };
-    let record = data.get(digits.len()..len)
+    let record = data
+        .get(digits.len()..len)
         .and_then(|bytes| bytes.strip_prefix(b" "))
         .and_then(|bytes| bytes.strip_suffix(b"\n"))
         .ok_or(Why::PaxRecord)?;

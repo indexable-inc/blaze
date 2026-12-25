@@ -7,18 +7,18 @@
 
 #![blaze::limit(io)]
 
-use blaze_int::Int;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use blaze_int::Int;
 use core::ops::Deref;
 
 use blaze_rng::SplitMix64;
 use blaze_sys::bulk_io::{ReadAction, ReadProgress};
 
 use super::{
-    BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
-    DisjointWrite, Errno, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SliceWriter,
-    validate_disjoint_fixed_writes, validate_disjoint_writes,
+    BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter, DisjointWrite, Errno,
+    FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SliceWriter, validate_disjoint_fixed_writes,
+    validate_disjoint_writes,
 };
 
 /// Sector granularity (512 B) used when tearing unsynced writes across simulated power loss.
@@ -251,11 +251,7 @@ impl SimBulkIo {
 
     /// Returns total unsynced byte count across all files (for `StorageFaultState`).
     pub fn unsynced_tail_bytes(&self) -> usize {
-        self.files
-            .values()
-            .flat_map(|f| f.unsynced.iter())
-            .map(|w| w.bytes.len())
-            .sum()
+        self.files.values().flat_map(|f| f.unsynced.iter()).map(|w| w.bytes.len()).sum()
     }
 
     /// Returns count of files currently holding unsynced writes.
@@ -339,12 +335,7 @@ impl SimBulkIo {
     /// Promotes the `pending_idx`-th file among files currently holding unsynced writes to durable
     /// ahead of earlier pending files (simulating `StorageFault::ReorderedSync`).
     pub fn sync_pending_slot(&mut self, pending_idx: usize) -> bool {
-        let Some(file) = self
-            .files
-            .values_mut()
-            .filter(|f| !f.unsynced.is_empty())
-            .nth(pending_idx)
-        else {
+        let Some(file) = self.files.values_mut().filter(|f| !f.unsynced.is_empty()).nth(pending_idx) else {
             return false;
         };
         file.sync();
@@ -381,11 +372,7 @@ impl SimBulkIo {
             return None;
         }
         if (self.rng.next_u64() % u64::from(denom)) == 0 {
-            if (self.rng.next_u64() & 1) == 0 {
-                Some(Errno::Intr)
-            } else {
-                Some(Errno::Again)
-            }
+            if (self.rng.next_u64() & 1) == 0 { Some(Errno::Intr) } else { Some(Errno::Again) }
         } else {
             None
         }
@@ -462,8 +449,7 @@ impl SimBulkIo {
                             self.eintr_retries = self.eintr_retries.saturating_add(1);
                         }
                     } else {
-                        let more =
-                            usize::try_from(offset).map_or(false, |off| off < file_bytes.len());
+                        let more = usize::try_from(offset).map_or(false, |off| off < file_bytes.len());
                         progress.on_probe(Ok(if more { 1 } else { 0 }), &mut self.stats);
                     }
                 }
@@ -473,19 +459,12 @@ impl SimBulkIo {
         }
     }
 
-    fn write_slice_with_faults(
-        &mut self,
-        path: &[u8],
-        file_offset: u64,
-        bytes: &[u8],
-    ) -> Result<(), BulkError> {
+    fn write_slice_with_faults(&mut self, path: &[u8], file_offset: u64, bytes: &[u8]) -> Result<(), BulkError> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let base_off = usize::try_from(file_offset).map_err(|_| BulkError::InvalidArg {
-            op: BulkOp::WriteFixed,
-            what: "file offset exceeds usize",
-        })?;
+        let base_off = usize::try_from(file_offset)
+            .map_err(|_| BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "file offset exceeds usize" })?;
         let mut transferred = 0usize;
         let mut retries = 0usize;
 
@@ -565,10 +544,7 @@ impl BulkReader for SimBulkReader<'_> {
         outcomes: &mut [Result<BatchReadOutcome, BulkError>],
     ) -> Result<usize, BulkError> {
         if requests.len() != outcomes.len() {
-            return Err(BulkError::OutputMismatch {
-                requests: requests.len(),
-                outcomes: outcomes.len(),
-            });
+            return Err(BulkError::OutputMismatch { requests: requests.len(), outcomes: outcomes.len() });
         }
         let mut ok_count = 0usize;
         for (idx, (req, out)) in requests.iter().zip(outcomes.iter_mut()).enumerate() {
@@ -604,10 +580,8 @@ pub struct SimSliceWriter<'a> {
 
 impl SliceWriter for SimSliceWriter<'_> {
     fn prepare_output(&mut self, total_bytes: u64) -> Result<(), BulkError> {
-        let total = usize::try_from(total_bytes).map_err(|_| BulkError::InvalidArg {
-            op: BulkOp::Preallocate,
-            what: "simulated output exceeds usize",
-        })?;
+        let total = usize::try_from(total_bytes)
+            .map_err(|_| BulkError::InvalidArg { op: BulkOp::Preallocate, what: "simulated output exceeds usize" })?;
         let file = self.io.files.entry(self.path.clone()).or_default();
         file.set_len(total);
         Ok(())
@@ -620,10 +594,8 @@ impl SliceWriter for SimSliceWriter<'_> {
     ) -> Result<u64, BulkError> {
         let total = if self.io.plant == SimBulkPlant::SkipOverlapCheck {
             slices.iter().try_fold(0u64, |acc, s| {
-                acc.checked_add(s.bytes.len().widen_to::<u64>()).ok_or(BulkError::InvalidArg {
-                    op: BulkOp::WriteFixed,
-                    what: "total write length overflow",
-                })
+                acc.checked_add(s.bytes.len().widen_to::<u64>())
+                    .ok_or(BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "total write length overflow" })
             })?
         } else {
             validate_disjoint_writes(slices)?
@@ -637,19 +609,15 @@ impl SliceWriter for SimSliceWriter<'_> {
         Ok(total)
     }
 
-    fn write_fixed_slices(
-        &mut self,
-        pool: &FixedSlabPool,
-        slices: &[FixedSliceWrite],
-    ) -> Result<u64, BulkError> {
+    fn write_fixed_slices(&mut self, pool: &FixedSlabPool, slices: &[FixedSliceWrite]) -> Result<u64, BulkError> {
         let total = if self.io.plant == SimBulkPlant::SkipOverlapCheck {
             let mut sum = 0u64;
             for slice in slices {
                 let slot = pool.slot_slice(slice.slot_index)?;
-                let end = slice.slot_offset.checked_add(slice.len).ok_or(BulkError::InvalidArg {
-                    op: BulkOp::WriteFixed,
-                    what: "slot offset overflow",
-                })?;
+                let end = slice
+                    .slot_offset
+                    .checked_add(slice.len)
+                    .ok_or(BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "slot offset overflow" })?;
                 if end > slot.len() {
                     return Err(BulkError::BufferTooSmall { needed: end, capacity: slot.len() });
                 }
@@ -716,10 +684,7 @@ impl BulkIo for SimBulkIo {
         Ok(writer)
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "BulkIo::open_ro_map is unsafe for OS mmap soundness; SimBulkIo is pure in-memory"
-    )]
+    #[expect(unsafe_code, reason = "BulkIo::open_ro_map is unsafe for OS mmap soundness; SimBulkIo is pure in-memory")]
     unsafe fn open_ro_map(&mut self, path: &[u8]) -> Result<Self::RoMap, BulkError> {
         self.open_sim_ro_map(path)
     }

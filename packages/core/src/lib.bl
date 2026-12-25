@@ -71,13 +71,13 @@ pub const SPAWN_SOURCE: &[&[u8]] = &[
 /// conversions (`blaze_own::pod`): Blaze's safe replacement for `core::mem::transmute`.
 pub use blaze_own::pod;
 // The records in flight: a per-key claim, its waiters, the cycle walk (parallel.md, end state).
+#[cfg(target_os = "linux")]
+pub mod cgroup;
 pub mod claim_table;
 pub mod claim_watch;
 /// The conformance suites (D167 part c): each model held against what it models.
 #[cfg(test)]
 mod conform;
-#[cfg(target_os = "linux")]
-pub mod cgroup;
 pub mod cores;
 pub mod cpu_slots;
 pub mod create_process;
@@ -85,34 +85,34 @@ pub mod decimal;
 mod descriptors;
 pub mod dgram;
 pub mod exit;
-pub mod sockopt;
 #[cfg(target_os = "linux")]
 mod fanotify;
 #[cfg(target_os = "macos")]
 mod footprint;
 pub mod fs;
-pub mod handle;
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code, reason = "the FSEvents driver: CoreFoundation, FSEvents and dispatch calls")]
 mod fsevents;
+pub mod handle;
 mod handoff;
 pub mod home;
 mod host;
-pub mod request;
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "the IOCP driver: Win32 calls and the OVERLAPPEDs the kernel writes")]
 pub mod iocp;
 mod journal;
 #[cfg(target_os = "macos")]
 pub mod kqueue;
+pub mod request;
+pub mod sockopt;
 pub use blaze_lock as lock;
+mod linked_types;
 #[cfg(test)]
 mod lock_tests;
 mod locks;
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "sockets: descriptors owned from raw and the calls std lacks")]
 mod net;
-mod linked_types;
 #[cfg(unix)]
 mod process;
 #[cfg(windows)]
@@ -131,8 +131,8 @@ pub mod linked {
     pub use crate::win_linked::{LinkedChild, Started};
     pub mod channel {
         pub use crate::linked_types::{
-            CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read,
-            WakePipe, Write, whole_messages,
+            CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read, WakePipe, Write,
+            whole_messages,
         };
         pub use crate::win_linked::DeadlinePipe;
     }
@@ -162,22 +162,21 @@ pub mod linked {
 pub mod children {
     pub use crate::process::{State, Unreaped, Waiter, each_child, kill_listed, unreaped};
 }
+#[cfg_attr(unix, expect(unsafe_code, reason = "borrowed wake descriptor and signal handler state"))]
+pub mod interrupt;
+pub mod listing;
+pub mod os;
 #[cfg_attr(unix, expect(unsafe_code, reason = "Unix system calls, raw descriptors and aligned buffers"))]
 mod raw;
 pub mod reaped;
 #[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "the I/O drivers grow a single allocator block in place over reserved pages")]
 mod region_alloc;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[expect(
-    unsafe_code,
-    reason = "a file mapped shared as atomic words; its waits are blaze_core::wait::wait_shared's"
-)]
-pub mod shared;
 pub mod reserve;
 pub mod run_signals;
-#[cfg_attr(unix, expect(unsafe_code, reason = "borrowed wake descriptor and signal handler state"))]
-pub mod interrupt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "a file mapped shared as atomic words; its waits are blaze_core::wait::wait_shared's")]
+pub mod shared;
 pub mod signal;
 pub mod sim;
 pub mod site;
@@ -195,14 +194,12 @@ pub mod trust;
 #[expect(unsafe_code, reason = "the io_uring driver: its mapped rings, buffers and system calls")]
 pub mod uring;
 pub mod utf8;
+pub mod wait;
 #[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "the inotify driver: its system calls and the events it reads")]
 mod watch;
-pub mod wait;
 pub mod wheel;
 pub mod world;
-pub mod listing;
-pub mod os;
 
 use blaze_meter::Call;
 use blaze_own::{Alloc, AllocFailure, DropWith, cap, replace_linear};
@@ -210,20 +207,18 @@ use core::{fmt, time::Duration};
 
 pub use crate::listing::{Kind, Leaf, Listing, ListingBuilder, ListingError};
 
-pub use crate::journal::{
-    Cursor, Journaled, Lost, Names, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, STAMP_MOST, Stamp,
-};
+pub use crate::boot::{Boot, NoBoot};
 pub use crate::descriptors::Opens;
 pub use crate::fs::Advice as MapAdvice;
+pub use crate::journal::{Cursor, Journaled, Lost, Names, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, STAMP_MOST, Stamp};
+pub use crate::lock::{SharedByHash, SharedMap, SharedMapBy, SharedSet, SharedSetBy};
 pub use crate::spans::{DIRECT_ALIGN, Memory, Registered, Span, SpanRegion, Spans};
 pub use crate::tags::Tags;
-pub use crate::lock::{SharedByHash, SharedMap, SharedMapBy, SharedSet, SharedSetBy};
-pub use crate::boot::{Boot, NoBoot};
 // The plant seam (D165), for crates that name blaze-core and not blaze-own: one home, in blaze-own.
-pub use blaze_own::planted;
-pub use crate::os::{Os, native_in, system_wall_ns_in};
 /// `blaze_core::testing::os()`: a test's root of real-OS authority.
 pub use crate::os::testing;
+pub use crate::os::{Os, native_in, system_wall_ns_in};
+pub use blaze_own::planted;
 
 /// Makes the sandbox of a process: given to a driver by whoever owns the platform's sandbox
 /// (`blaze-usercode`), so the driver starts what it says in place of the program. A driver
@@ -338,10 +333,7 @@ impl Answer {
 
     pub fn from_bytes(bytes: [u8; Answer::LEN]) -> Answer {
         let [a, b, c, d, e, f, g, h, i, j, k, l] = bytes;
-        Answer {
-            run: u64::from_le_bytes([a, b, c, d, e, f, g, h]),
-            code: i32::from_le_bytes([i, j, k, l]),
-        }
+        Answer { run: u64::from_le_bytes([a, b, c, d, e, f, g, h]), code: i32::from_le_bytes([i, j, k, l]) }
     }
 }
 
@@ -609,8 +601,12 @@ pub enum JoinError {
 impl fmt::Display for JoinError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            JoinError::Absolute => f.write_str("FileName::join: the rest is absolute (starts with `/`); a name is relative to the driver's root"),
-            JoinError::Parent => f.write_str("FileName::join: a part of the rest is `..`, which would climb out of the name it is joined to"),
+            JoinError::Absolute => f.write_str(
+                "FileName::join: the rest is absolute (starts with `/`); a name is relative to the driver's root",
+            ),
+            JoinError::Parent => f.write_str(
+                "FileName::join: a part of the rest is `..`, which would climb out of the name it is joined to",
+            ),
             JoinError::EmptyPart => f.write_str("FileName::join: a part of the rest is empty or `.`"),
             JoinError::Nul => f.write_str("FileName::join: the rest holds a NUL"),
             #[cfg(windows)]
@@ -782,8 +778,7 @@ pub const PREWARM_MOST: u64 = 256 << 20;
 /// name: a clone is made of a file, never through a link. Every driver says it the same, so an
 /// asker can tell this refusal (the name is something other than the file it made) from a file
 /// system that cannot share blocks.
-pub const CLONE_THROUGH_A_LINK: &str =
-    "is a symbolic link: blaze clones a file, never through a link";
+pub const CLONE_THROUGH_A_LINK: &str = "is a symbolic link: blaze clones a file, never through a link";
 
 /// What a failed [`Effect::Clone`] says after its source's name (and what it is, where known)
 /// when the source is no regular file: a FIFO, a socket or a device, or on Windows a reparse
@@ -1428,11 +1423,15 @@ impl Effect {
             Self::MakeDir { tag, .. } => (EffectKind::MakeDir, tag, Call::Other),
             Self::RemoveDir { tag, .. } => (EffectKind::RemoveDir, tag, Call::Other),
             Self::Ancestors { tag, .. } => (EffectKind::Ancestors, tag, Call::Other),
-            Self::Above { tag, op, .. } => (EffectKind::Above, tag, match op {
+            Self::Above { tag, op, .. } => (
+                EffectKind::Above,
+                tag,
+                match op {
                     AboveOp::Stat => Call::Stat,
                     AboveOp::Read => Call::Read,
                     AboveOp::List => Call::Attributes,
-                }),
+                },
+            ),
             Self::Allocate { tag, .. } => (EffectKind::Allocate, tag, Call::Write),
             Self::Discard { tag, .. } => (EffectKind::Discard, tag, Call::Write),
             Self::ReadAdvise { tag, .. } => (EffectKind::ReadAdvise, tag, Call::Other),
@@ -1904,10 +1903,7 @@ pub enum Address {
     /// fails naming what it is. `fd` stays its passer's, and the socket's file the manager's:
     /// it is never removed. Listened on only: a connect to it fails (connect to
     /// [`Address::Unix`] of `at`).
-    Inherited {
-        fd: i32,
-        at: FileName,
-    },
+    Inherited { fd: i32, at: FileName },
     Tcp(core::net::SocketAddr),
 }
 
@@ -1979,12 +1975,7 @@ struct TraceData {
 
 impl Default for TraceData {
     fn default() -> Self {
-        Self {
-            files: cap::Vec::new(),
-            dirs: cap::Vec::new(),
-            env: cap::Vec::new(),
-            untraceable: cap::Vec::new(),
-        }
+        Self { files: cap::Vec::new(), dirs: cap::Vec::new(), env: cap::Vec::new(), untraceable: cap::Vec::new() }
     }
 }
 
@@ -2324,9 +2315,7 @@ pub enum Done {
     /// its buffer with the bytes received appended.
     Read(Vec<u8>),
     /// Of an [`Effect::ReadInto`]: how many bytes of its span were read, from its first.
-    ReadInto {
-        len: u32,
-    },
+    ReadInto { len: u32 },
     /// Of an [`Effect::ReadMany`]: its parts, each with how it went.
     ReadMany(Vec<ReadPart>),
     Appended,
@@ -2349,13 +2338,9 @@ pub enum Done {
     Cloned,
     /// Of an [`Effect::CopyData`]: the bytes of data the kernel copied, which is the source's
     /// length less its holes.
-    Copied {
-        bytes: u64,
-    },
+    Copied { bytes: u64 },
     /// Of an [`Effect::Prewarm`]: the bytes of the file asked to be read ahead.
-    Prewarmed {
-        bytes: u64,
-    },
+    Prewarmed { bytes: u64 },
     Linked,
     Stat(Option<Meta>),
     Removed,
@@ -2369,10 +2354,7 @@ pub enum Done {
     /// Files under a watched directory changed: each is named once, in no order. `lost` says
     /// the system dropped changes (its queue overflowed), so whoever watches must look at the
     /// whole directory again: the names are not all of them.
-    Changed {
-        files: Vec<FileName>,
-        lost: bool,
-    },
+    Changed { files: Vec<FileName>, lost: bool },
     /// What an [`Effect::Journal`] heard.
     Journaled(Box<Journaled>),
     /// Of an [`Effect::Stamp`]: one per name, in its order.
@@ -2384,9 +2366,7 @@ pub enum Done {
     /// Of an [`Effect::Pressure`]: the system said memory is short, `critical` when it said so
     /// at its highest level (macOS's critical; PSI has one level, said as not critical). One
     /// of many the effect gives: it stays in flight.
-    Pressed {
-        critical: bool,
-    },
+    Pressed { critical: bool },
     /// Of an [`Effect::Flush`]: the watch's changes queued when it was asked are all told.
     Flushed,
     Fired,
@@ -2394,12 +2374,8 @@ pub enum Done {
     /// Of an [`Effect::MapWrite`]: the file's bytes, to write.
     MappedWrite(MappingWrite),
     Exited(Box<Exit>),
-    Accepted {
-        conn: Conn,
-    },
-    Connected {
-        conn: Conn,
-    },
+    Accepted { conn: Conn },
+    Connected { conn: Conn },
     Unlistened,
     /// Of an [`Effect::Send`]: its bytes, cleared, their capacity kept.
     Sent(Vec<u8>),
@@ -2408,10 +2384,7 @@ pub enum Done {
     /// cleared, a receive's as it was given. The one buffer not handed back is a send's that
     /// io_uring's ring still held when the ring itself failed: the kernel may yet read it, so
     /// it stays where it is, abandoned, and `buffer` is empty and new.
-    Broken {
-        buffer: Vec<u8>,
-        error: IoError,
-    },
+    Broken { buffer: Vec<u8>, error: IoError },
     /// Of an [`Effect::Bind`]: the socket, and the address it is bound at (the port the system
     /// picked, where it was asked for port 0).
     Bound {
@@ -2428,10 +2401,7 @@ pub enum Done {
     /// An [`Effect::SendTo`] or [`Effect::RecvFrom`] that failed, and its batch back: a send's
     /// as given, a receive's cleared. The error is boxed so that a completion stays the size
     /// of a [`Done::Broken`].
-    DatagramsFailed {
-        batch: dgram::Batch,
-        error: Box<dgram::DgramError>,
-    },
+    DatagramsFailed { batch: dgram::Batch, error: Box<dgram::DgramError> },
     /// Of an [`Effect::Unbind`].
     Unbound,
     /// Of an [`Effect::Resolve`]: at least one address.
@@ -2460,9 +2430,7 @@ pub enum Done {
     /// Of an [`Effect::Swap`]: the two names were atomically exchanged.
     Swapped,
     /// Of an [`Effect::WriteMany`]: total bytes written across all chunks.
-    WrittenMany {
-        bytes: u64,
-    },
+    WrittenMany { bytes: u64 },
     /// It did not happen. For an append, none of its bytes are durable unless a later sync
     /// says so; for a sync, nothing appended since the last successful one is known durable;
     /// for a write, the file is as it was.

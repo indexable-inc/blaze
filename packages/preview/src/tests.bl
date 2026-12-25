@@ -13,9 +13,7 @@ fn preview(name: &str, bytes: &[u8]) -> LinearGuard<PreviewDoc, fn(PreviewDoc)> 
 }
 
 fn repeated(unit: &str) -> LinearGuard<String, fn(String)> {
-    let mut text = LinearGuard::<String, fn(String)>::new(String::new(), |s| {
-        s.drop_with(heap().alloc())
-    });
+    let mut text = LinearGuard::<String, fn(String)>::new(String::new(), |s| s.drop_with(heap().alloc()));
     with alloc = heap().alloc() {
         for _ in 0..4096 {
             text.try_push_str(unit).expect("fixture allocation");
@@ -58,8 +56,7 @@ fn lockfile_prefix_does_not_invent_workspace_packages() {
     let heap = blaze_own::testing::heap().alloc();
     for first in ["", "[[package]]\nname = \"done\"\nversion = \"1.0.0\"\n"] {
         let mut prefix = FixedString::<128>::new();
-        write!(prefix, "{first}[[package]]\nname = \"remote\"\nsource = \"git+https://")
-            .expect("lockfile prefix fits");
+        write!(prefix, "{first}[[package]]\nname = \"remote\"\nsource = \"git+https://").expect("lockfile prefix fits");
         let size = u64::try_from(prefix.len()).expect("fixture length") + 20;
         let raw = with alloc = heap {
             build_preview("Cargo.lock", prefix.as_bytes(), size, PreviewLimits::SHIPPED)
@@ -87,12 +84,22 @@ fn previews_markdown_as_rendered_blocks_with_inline_formatting() {
     assert!(matches!(blocks[0], MdBlock::Heading { level: 1, .. }));
     assert!(blocks.iter().any(|b| matches!(b, MdBlock::Bullet { .. })));
     assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeFence { .. })));
-    let para = blocks.iter().find_map(|b| match b {
-        MdBlock::Paragraph { spans, .. } => Some(spans),
-        MdBlock::Heading { .. } | MdBlock::Image { .. } | MdBlock::Bullet { .. }
-        | MdBlock::Quote { .. } | MdBlock::Alert { .. } | MdBlock::CodeFence { .. }
-        | MdBlock::Table(_) | MdBlock::Details { .. } | MdBlock::Rule | MdBlock::Blank => None,
-    }).expect("paragraph");
+    let para = blocks
+        .iter()
+        .find_map(|b| match b {
+            MdBlock::Paragraph { spans, .. } => Some(spans),
+            MdBlock::Heading { .. }
+            | MdBlock::Image { .. }
+            | MdBlock::Bullet { .. }
+            | MdBlock::Quote { .. }
+            | MdBlock::Alert { .. }
+            | MdBlock::CodeFence { .. }
+            | MdBlock::Table(_)
+            | MdBlock::Details { .. }
+            | MdBlock::Rule
+            | MdBlock::Blank => None,
+        })
+        .expect("paragraph");
     assert!(para.iter().any(|s| s.style == MdStyle::Bold && s.text.as_str() == "incremental"));
     assert!(para.iter().any(|s| s.style == MdStyle::Code && s.text.as_str() == "zero"));
 }
@@ -166,10 +173,7 @@ fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
         MdBlock::Image { src, width: Some(344), height: Some(184), align: crate::TextAlign::Center, .. }
             if src.as_str() == "images/readme-dark.gif"
     )));
-    assert!(blocks.iter().any(|b| matches!(
-        b,
-        MdBlock::Heading { level: 3, align: crate::TextAlign::Center, .. }
-    )));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Heading { level: 3, align: crate::TextAlign::Center, .. })));
     assert!(blocks.iter().any(|b| matches!(
         b,
         MdBlock::Table(t) if t.headers.len() == 3 && t.rows.len() == 1 && t.alignments.get(2) == Some(&crate::TextAlign::Right)
@@ -286,7 +290,9 @@ fn shell_hash_mid_word_is_not_comment() {
     let lines = LinearGuard::new(raw, |lines| lines.drop_with_alloc_elems(alloc));
     assert_eq!(lines.len(), 1);
     assert!(!lines[0].spans.iter().any(|s| s.kind == TokenKind::Comment && s.text.as_str().contains("#life")));
-    assert!(lines[0].spans.iter().any(|s| s.kind == TokenKind::Comment && s.text.as_str().contains("# actual comment")));
+    assert!(
+        lines[0].spans.iter().any(|s| s.kind == TokenKind::Comment && s.text.as_str().contains("# actual comment"))
+    );
 }
 
 #[test]
@@ -310,7 +316,8 @@ fn fence_allocation_failure_keeps_only_complete_blocks() {
             assert!(matches!(first, MdBlock::CodeFence { lines, .. } if lines.len() == 2));
         }
         outcome
-    }).expect("all fence allocation failures must release partial output");
+    })
+    .expect("all fence allocation failures must release partial output");
 }
 
 #[test]
@@ -327,7 +334,8 @@ fn table_allocation_failures_release_rows_and_cells() {
         let doc = LinearGuard::new(result?, |doc| doc.drop_with(alloc));
         assert!(matches!(&doc.body, PreviewBody::Table(table) if table.rows.len() == 2));
         Ok::<(), blaze_own::AllocFailure>(())
-    }).expect("refused CSV allocation");
+    })
+    .expect("refused CSV allocation");
 }
 
 #[test]
@@ -374,7 +382,12 @@ shared = { workspace = true }
         let doc = preview(name, text.as_bytes());
         let PreviewBody::KeyValues(kv) = &doc.body else { panic!("expected manifest") };
         assert!(kv.pairs.iter().map(|(_, value)| value.as_str()).eq([
-            "app", "2026-10-01", "[2 items]", "-2", "1.5", "false",
+            "app",
+            "2026-10-01",
+            "[2 items]",
+            "-2",
+            "1.5",
+            "false",
         ]));
         let table = kv.table.as_ref().expect("dependencies");
         assert_eq!(table.total_rows, 3);
@@ -389,8 +402,11 @@ fn toml_dependency_cells_bound_retained_capacity() {
     let mut text = LinearGuard::new(String::new(), |s| s.drop_with(heap));
     with alloc = heap {
         for part in [
-            "[dependencies]\na = { path = \"", long.as_str(),
-            "\" }\nb = { version = \"", long.as_str(), "\" }",
+            "[dependencies]\na = { path = \"",
+            long.as_str(),
+            "\" }\nb = { version = \"",
+            long.as_str(),
+            "\" }",
         ] {
             text.try_push_str(part).expect("manifest fixture allocation");
         }

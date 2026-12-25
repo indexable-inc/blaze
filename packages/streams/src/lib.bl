@@ -20,9 +20,6 @@ extern crate alloc;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::fmt;
 
-use blaze_url::Origin;
-use blaze_stop::Stopped;
-use blaze_stop::Unfinished;
 use blaze_runtime::{
     cx::Cx,
     hosted::{self, Refused},
@@ -30,6 +27,9 @@ use blaze_runtime::{
     mem::Bytes,
     narrow::Allowed,
 };
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
+use blaze_url::Origin;
 
 /// What [`Streams::handler`] takes: what was sent on a stream to an origin in, the peer's
 /// reply added to the bytes out.
@@ -115,13 +115,24 @@ impl Streams {
     }
 
     /// Streams whose peer is `handler`: each send is answered by what it adds.
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "Arc::new allocates a fresh Arc for the handler and never mutates ambient state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "Arc::new allocates a fresh Arc for the handler and never mutates ambient state"
+    )]
     #[blaze::limit(block)]
     pub fn handler(
         handler: impl Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync + 'static,
     ) -> Streams {
         // alloc: once per capability, its handler.
-        Streams { provider: Provider::Handler(Arc::new(handler)), allowed: Allowed::Any, plant: blaze_runtime::narrow::Plant::None }
+        Streams {
+            provider: Provider::Handler(Arc::new(handler)),
+            allowed: Allowed::Any,
+            plant: blaze_runtime::narrow::Plant::None,
+        }
     }
 
     /// Only streams to `origin`, if this reaches it already.
@@ -301,9 +312,11 @@ fn streams_from_a_handler_reply_and_from_the_host_record() {
     let cx = blaze_runtime::test::root(&io);
     let url = Url::parse("https://relay.example/session").expect("a URL");
     let origin = url.origin().expect("an origin");
-    let shout = Streams::handler(|_: &blaze_runtime::Cx, _: &blaze_url::Origin, sent: &[u8], reply: &mut blaze_runtime::mem::Bytes<'_>| {
-        reply.try_extend(&sent.to_ascii_uppercase())
-    });
+    let shout = Streams::handler(
+        |_: &blaze_runtime::Cx, _: &blaze_url::Origin, sent: &[u8], reply: &mut blaze_runtime::mem::Bytes<'_>| {
+            reply.try_extend(&sent.to_ascii_uppercase())
+        },
+    );
     let mut heard = cx.bytes();
     // A stream is linear: finished whatever it carried, and checked after.
     let carried = match shout.open(&cx, origin, 1 << 16) {

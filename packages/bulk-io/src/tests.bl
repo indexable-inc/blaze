@@ -7,16 +7,15 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use blaze_sim::{
-    Broken, Config, NoPlant, ObserveMode, Planted, Point, PointId, SimLimits, StorageFault,
-    StorageFaultPoint, StorageFaultState, StorageFaultSwarm, StorageFaultTarget, Tape, controls,
-    kind_test, plants, points, simulate,
+    Broken, Config, NoPlant, ObserveMode, Planted, Point, PointId, SimLimits, StorageFault, StorageFaultPoint,
+    StorageFaultState, StorageFaultSwarm, StorageFaultTarget, Tape, controls, kind_test, plants, points, simulate,
 };
 use blaze_sys::bulk_io::{ReadAction, ReadProgress};
 
 use super::{
-    BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats,
-    DisjointWrite, Errno, FixedSlabPool, FixedSlabPoolOpts, FixedSliceWrite, MAX_SHORT_IO_RETRIES,
-    SimBulkFaults, SimBulkIo, SimBulkPlant, SlabPolicy, SliceWriter,
+    BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, DisjointWrite, Errno,
+    FixedSlabPool, FixedSlabPoolOpts, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SimBulkFaults, SimBulkIo, SimBulkPlant,
+    SlabPolicy, SliceWriter,
 };
 
 /// Number of parallel disjoint slices exercised per DST case.
@@ -194,12 +193,9 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
     // `write_fixed_slices` dispatches and shuffles all 128 slices in ONE parallel batch.
     let slot_bytes = (limits.batch_items.clamp(1, 4) * 64).max(128);
     let slot_count = PARALLEL_SLICES;
-    let mut pool = FixedSlabPool::try_new(FixedSlabPoolOpts {
-        slot_bytes,
-        slot_count,
-        policy: SlabPolicy::StandardAligned,
-    })
-    .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
+    let mut pool =
+        FixedSlabPool::try_new(FixedSlabPoolOpts { slot_bytes, slot_count, policy: SlabPolicy::StandardAligned })
+            .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
     if !pool.is_2mib_aligned() {
         return Err(Broken::Oracle(BulkBroken::UnexpectedError));
     }
@@ -232,8 +228,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
             .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
         let mut fixed_specs = Vec::with_capacity(slices.len());
         for (slot_idx, (off, data)) in slices.iter().enumerate() {
-            pool.write_slot(slot_idx, 0, data)
-                .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
+            pool.write_slot(slot_idx, 0, data).map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
             fixed_specs.push(FixedSliceWrite {
                 file_offset: blaze_int::Cast::<usize, u64>::widen(*off),
                 slot_index: slot_idx,
@@ -241,9 +236,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
                 len: data.len(),
             });
         }
-        writer
-            .write_fixed_slices(&pool, &fixed_specs)
-            .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
+        writer.write_fixed_slices(&pool, &fixed_specs).map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
         writer.sync_full().map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
     }
     let stats_after_write = harness.io.stats();
@@ -261,10 +254,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
     }
 
     // Verify 100% byte-identical committed output against reference model.
-    let actual_durable = harness
-        .io
-        .durable_bytes(out_path)
-        .ok_or(Broken::Oracle(BulkBroken::UnexpectedError))?;
+    let actual_durable = harness.io.durable_bytes(out_path).ok_or(Broken::Oracle(BulkBroken::UnexpectedError))?;
     if actual_durable != expected_image.as_slice() {
         let diff = actual_durable
             .iter()
@@ -273,16 +263,11 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
             .unwrap_or(actual_durable.len().min(expected_image.len()));
         return Err(Broken::Oracle(BulkBroken::WriteOutputMismatch { offset: diff }));
     }
-    harness
-        .prior_durable_snapshots
-        .push((out_path.to_vec(), expected_image.clone()));
+    harness.prior_durable_snapshots.push((out_path.to_vec(), expected_image.clone()));
 
     // 3. Verify `open_sim_ro_map` returns byte-identical view and increments `mmap_ro_maps`.
     {
-        let map = harness
-            .io
-            .open_sim_ro_map(out_path)
-            .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
+        let map = harness.io.open_sim_ro_map(out_path).map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
         if map.as_ref() != expected_image.as_slice() {
             return Err(Broken::Oracle(BulkBroken::RoMapMismatch));
         }
@@ -295,18 +280,13 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
     // 4. Overlapping write offsets MUST be refused upfront with `BulkError::OverlappingWrite`.
     {
         let overlap_path = b"aot/overlap.bin";
-        let mut writer = harness
-            .io
-            .open_writer(overlap_path, 64)
-            .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
+        let mut writer =
+            harness.io.open_writer(overlap_path, 64).map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
         let overlapping = [
             DisjointWrite { file_offset: 8, bytes: &[0xAA; 16] },
             DisjointWrite { file_offset: 16, bytes: &[0xBB; 16] },
         ];
-        if !matches!(
-            writer.write_disjoint_slices(&mut pool, &overlapping),
-            Err(BulkError::OverlappingWrite { .. })
-        ) {
+        if !matches!(writer.write_disjoint_slices(&mut pool, &overlapping), Err(BulkError::OverlappingWrite { .. })) {
             return Err(Broken::Oracle(BulkBroken::OverlapNotRefused));
         }
         tape.reach(BulkPoint::OverlapRefused);
@@ -321,14 +301,9 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
             poison.push(b ^ 0xFF);
         }
         {
-            let mut writer = harness
-                .io
-                .open_writer_existing(out_path)
-                .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
-            let _ = writer.write_disjoint_slices(
-                &mut pool,
-                &[DisjointWrite { file_offset: 0, bytes: &poison }],
-            );
+            let mut writer =
+                harness.io.open_writer_existing(out_path).map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
+            let _ = writer.write_disjoint_slices(&mut pool, &[DisjointWrite { file_offset: 0, bytes: &poison }]);
             // Deliberately drop writer WITHOUT syncing `out_path`.
         }
         // Apply a torn cut & power-cut crash, verify durable bytes are untouched before recovery,
@@ -414,9 +389,7 @@ fn bulk_dst_run(tape: &Tape, plant: impl Planted<BulkDstPlant>) -> Result<(), Br
         let Ok(res) = *outcome else {
             return Err(Broken::Oracle(BulkBroken::ShortReadMismatch { file_idx: i }));
         };
-        let slot = pool
-            .slot_slice(i % slot_count)
-            .map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
+        let slot = pool.slot_slice(i % slot_count).map_err(|_| Broken::Oracle(BulkBroken::UnexpectedError))?;
         if res.truncated
             || res.bytes_read != source_bodies[i].len()
             || &slot[..res.bytes_read] != source_bodies[i].as_slice()
@@ -482,10 +455,7 @@ fn read_one_byte_at_a_time(
     let req = BatchReadReq { path: b"src", slot_index: 0, max_bytes, expected_len };
     io.seed_file(req.path, body);
     let mut outcomes = [Err(BulkError::InvalidPath { index: 0 })];
-    let count = io
-        .reader()
-        .read_batch_into_slab(&[req], &mut pool, &mut outcomes)
-        .expect("batch");
+    let count = io.reader().read_batch_into_slab(&[req], &mut pool, &mut outcomes).expect("batch");
     assert_eq!(count, 1);
     let outcome = outcomes[0].expect("read");
     let slot = pool.slot_slice(0).expect("slot");
@@ -536,10 +506,7 @@ fn partial_read_then_eof_checks_the_minimum_without_charging_a_retry() {
     read.on_read(Ok(3), &mut stats);
     assert_eq!(read.next_action(), ReadAction::Read { offset: 3, len: 5 });
     read.on_read(Ok(0), &mut stats);
-    assert_eq!(
-        read.next_action(),
-        ReadAction::Complete(BatchReadOutcome { bytes_read: 3, truncated: false })
-    );
+    assert_eq!(read.next_action(), ReadAction::Complete(BatchReadOutcome { bytes_read: 3, truncated: false }));
     let mut read = ReadProgress::new(8, Some(4), 8);
     read.on_read(Ok(3), &mut stats);
     read.on_read(Ok(0), &mut stats);
@@ -572,10 +539,7 @@ fn only_partial_windows_followed_by_data_cost_retries() {
     assert_eq!(read.next_action(), ReadAction::ProbeCap { offset: 6 });
     assert_eq!(stats.fixed_reads, 0);
     read.on_probe(Ok(1), &mut stats);
-    assert_eq!(
-        read.next_action(),
-        ReadAction::Complete(BatchReadOutcome { bytes_read: 6, truncated: true })
-    );
+    assert_eq!(read.next_action(), ReadAction::Complete(BatchReadOutcome { bytes_read: 6, truncated: true }));
     assert_eq!(stats.fixed_reads, 1);
 }
 
@@ -612,10 +576,7 @@ fn capacity_probe_shares_the_read_retry_budget_and_reports_its_errno() {
     }
     assert_eq!(read.next_action(), ReadAction::ProbeCap { offset: 1 });
     read.on_probe(Err(Errno::Again), &mut stats);
-    assert_eq!(
-        read.next_action(),
-        ReadAction::Error(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Again })
-    );
+    assert_eq!(read.next_action(), ReadAction::Error(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Again }));
     assert_eq!(stats.short_io_retries, blaze_int::Cast::<usize, u64>::widen(MAX_SHORT_IO_RETRIES));
     assert_eq!(stats.fixed_reads, 0);
 }
@@ -632,10 +593,7 @@ fn storage_fault_swarm_reaches_all_durable_fault_classes() {
                 SimBulkFaults { tear_unsynced_on_crash: true, ..SimBulkFaults::default() },
                 SimBulkPlant::None,
             ),
-            prior_durable_snapshots: vec![
-                (b"seg_0".to_vec(), vec![1u8; 64]),
-                (b"seg_1".to_vec(), vec![2u8; 64]),
-            ],
+            prior_durable_snapshots: vec![(b"seg_0".to_vec(), vec![1u8; 64]), (b"seg_1".to_vec(), vec![2u8; 64])],
             removed_keys: Vec::new(),
         };
         harness.io.seed_file(b"seg_0", &[1u8; 64]);
@@ -648,17 +606,11 @@ fn storage_fault_swarm_reaches_all_durable_fault_classes() {
         .expect("slab pool");
         {
             let mut w = harness.io.open_writer(b"seg_2", 640).expect("writer");
-            let _ = w.write_disjoint_slices(
-                &mut pool,
-                &[DisjointWrite { file_offset: 0, bytes: &[3u8; 640] }],
-            );
+            let _ = w.write_disjoint_slices(&mut pool, &[DisjointWrite { file_offset: 0, bytes: &[3u8; 640] }]);
         }
         {
             let mut w = harness.io.open_writer(b"seg_3", 640).expect("writer");
-            let _ = w.write_disjoint_slices(
-                &mut pool,
-                &[DisjointWrite { file_offset: 0, bytes: &[4u8; 640] }],
-            );
+            let _ = w.write_disjoint_slices(&mut pool, &[DisjointWrite { file_offset: 0, bytes: &[4u8; 640] }]);
         }
         for _ in 0..4 {
             if let Some(fault) = swarm.draw_fault(tape, harness.fault_state()) {

@@ -266,9 +266,7 @@ impl core::fmt::Display for TextError {
             Problem::NotANumber => "not a decimal number or a run `0*n`",
             Problem::TooLarge => "a value above u64::MAX (18446744073709551615)",
             Problem::BadRun => "a run is written `0*n`, with n of 2 or more",
-            Problem::ExtraSpace => {
-                "one space goes between values, and none before the first or after the last"
-            }
+            Problem::ExtraSpace => "one space goes between values, and none before the first or after the last",
             Problem::TooLong => {
                 "more values than a case draws (Tape::MOST_CHOICES, 1048576), a run counting its length"
             }

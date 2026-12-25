@@ -1,34 +1,31 @@
 use crate::grammar::types::type_;
 
 use super::{
-    EXPR_FIRST, Restrictions, arg_list, at_named_arg, at_record_value, expr, expr_block_contents,
-    expr_bp, expr_let, expr_no_struct, labelled_expr, match_arm_expr, path_expr,
-    record_expr_field_list,
-};
-use crate::grammar::{
-    BlockLike, CompletedMarker, Marker, PATH_NAME_REF_KINDS, Parser, Sink, SyntaxKind, TokenSet,
-    attributes, error_block, lifetime, name, name_any_identifier, name_ref_mod_path,
-    name_ref_mod_path_or_index, opt_ret_type, params, paths, patterns, types, verify,
+    EXPR_FIRST, Restrictions, arg_list, at_named_arg, at_record_value, expr, expr_block_contents, expr_bp, expr_let,
+    expr_no_struct, labelled_expr, match_arm_expr, path_expr, record_expr_field_list,
 };
 use crate::SyntaxKind::{
-    AMP, ARRAY_EXPR, ASM_CLOBBER_ABI, ASM_CONST, ASM_DIR_SPEC, ASM_EXPR, ASM_KW, ASM_LABEL,
-    ASM_OPERAND_EXPR, ASM_OPERAND_NAMED, ASM_OPTION, ASM_OPTIONS, ASM_REG_OPERAND, ASM_REG_SPEC,
-    ASM_SYM, ASYNC_KW, ATT_SYNTAX_KW, BANG, BECOME_EXPR, BECOME_KW, BIKESHED_KW, BLOCK_EXPR,
-    BREAK_EXPR, BREAK_KW, BUILTIN_KW, BYTE, BYTE_STRING, CALL_EXPR, CFG_KW, CFG_PRED_EXPR, CHAR,
-    CLOBBER_ABI_KW, CLOSURE_EXPR, COLON, COLON2, COMMA, CONST_KW, CONTINUE_EXPR, CONTINUE_KW,
-    C_STRING, DEFER_EXPR, DEFER_KW, DOT, DOT2, DOT2EQ, DO_KW, ELSE_KW, EOF, EQ, EQ2, ERRDEFER_EXPR,
-    ERRDEFER_KW, ERROR, FALSE_KW, FAT_ARROW, FLOAT_NUMBER, FORMAT_ARGS_ARG, FORMAT_ARGS_EXPR,
-    FORMAT_ARGS_KW, FOR_EXPR, FOR_KW, GEN_KW, GHOST_KW, GLOBAL_ASM_KW, IDENT, IF_EXPR, IF_KW,
-    INCLUDE_BYTES_EXPR, INCLUDE_BYTES_KW, INDEX_EXPR, INLATEOUT_KW, INLINE_KW, INOUT_KW, INT_NUMBER,
-    IN_KW, LABEL, LABEL_KW, LATEOUT_KW, LET_EXPR, LET_KW, LIFETIME_IDENT, LITERAL, LOOP_EXPR,
-    LOOP_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MATCH_ARM, MATCH_ARM_LIST, MATCH_EXPR, MATCH_GUARD,
-    MATCH_KW, MAY_UNWIND_KW, MINUS, MOVE_KW, MUT_KW, NAKED_ASM_KW, NAME_REF, NOMEM_KW, NORETURN_KW,
-    NOSTACK_KW, OFFSET_OF_EXPR, OFFSET_OF_KW, OPTIONS_KW, OUT_KW, PAREN_EXPR, PATH_EXPR, PIPE,
-    POUND, PRESERVES_FLAGS_KW, PROOF_KW, PURE_KW, RAW_KW, READONLY_KW, RECORD_EXPR, REGEX_STRING,
-    RETURN_EXPR, RETURN_KW, R_ANGLE, R_BRACK, R_CURLY, R_PAREN, SEMICOLON, STAR, STATIC_KW,
-    STMT_LIST, STRING, SYM_KW, TRUE_KW, TRY_BLOCK_MODIFIER, TRY_KW, TUPLE_EXPR, UNDERSCORE,
-    UNDERSCORE_EXPR, UNSAFE_BINDER_CAST_EXPR, UNSAFE_KW, UNWRAP_BINDER_KW, WHILE_EXPR, WHILE_KW,
-    WITH_BINDING, WITH_EXPR, WITH_KW, WRAP_BINDER_KW, YEET_EXPR, YEET_KW, YIELD_EXPR, YIELD_KW,
+    AMP, ARRAY_EXPR, ASM_CLOBBER_ABI, ASM_CONST, ASM_DIR_SPEC, ASM_EXPR, ASM_KW, ASM_LABEL, ASM_OPERAND_EXPR,
+    ASM_OPERAND_NAMED, ASM_OPTION, ASM_OPTIONS, ASM_REG_OPERAND, ASM_REG_SPEC, ASM_SYM, ASYNC_KW, ATT_SYNTAX_KW, BANG,
+    BECOME_EXPR, BECOME_KW, BIKESHED_KW, BLOCK_EXPR, BREAK_EXPR, BREAK_KW, BUILTIN_KW, BYTE, BYTE_STRING, C_STRING,
+    CALL_EXPR, CFG_KW, CFG_PRED_EXPR, CHAR, CLOBBER_ABI_KW, CLOSURE_EXPR, COLON, COLON2, COMMA, CONST_KW,
+    CONTINUE_EXPR, CONTINUE_KW, DEFER_EXPR, DEFER_KW, DO_KW, DOT, DOT2, DOT2EQ, ELSE_KW, EOF, EQ, EQ2, ERRDEFER_EXPR,
+    ERRDEFER_KW, ERROR, FALSE_KW, FAT_ARROW, FLOAT_NUMBER, FOR_EXPR, FOR_KW, FORMAT_ARGS_ARG, FORMAT_ARGS_EXPR,
+    FORMAT_ARGS_KW, GEN_KW, GHOST_KW, GLOBAL_ASM_KW, IDENT, IF_EXPR, IF_KW, IN_KW, INCLUDE_BYTES_EXPR,
+    INCLUDE_BYTES_KW, INDEX_EXPR, INLATEOUT_KW, INLINE_KW, INOUT_KW, INT_NUMBER, L_ANGLE, L_BRACK, L_CURLY, L_PAREN,
+    LABEL, LABEL_KW, LATEOUT_KW, LET_EXPR, LET_KW, LIFETIME_IDENT, LITERAL, LOOP_EXPR, LOOP_KW, MATCH_ARM,
+    MATCH_ARM_LIST, MATCH_EXPR, MATCH_GUARD, MATCH_KW, MAY_UNWIND_KW, MINUS, MOVE_KW, MUT_KW, NAKED_ASM_KW, NAME_REF,
+    NOMEM_KW, NORETURN_KW, NOSTACK_KW, OFFSET_OF_EXPR, OFFSET_OF_KW, OPTIONS_KW, OUT_KW, PAREN_EXPR, PATH_EXPR, PIPE,
+    POUND, PRESERVES_FLAGS_KW, PROOF_KW, PURE_KW, R_ANGLE, R_BRACK, R_CURLY, R_PAREN, RAW_KW, READONLY_KW, RECORD_EXPR,
+    REGEX_STRING, RETURN_EXPR, RETURN_KW, SEMICOLON, STAR, STATIC_KW, STMT_LIST, STRING, SYM_KW, TRUE_KW,
+    TRY_BLOCK_MODIFIER, TRY_KW, TUPLE_EXPR, UNDERSCORE, UNDERSCORE_EXPR, UNSAFE_BINDER_CAST_EXPR, UNSAFE_KW,
+    UNWRAP_BINDER_KW, WHILE_EXPR, WHILE_KW, WITH_BINDING, WITH_EXPR, WITH_KW, WRAP_BINDER_KW, YEET_EXPR, YEET_KW,
+    YIELD_EXPR, YIELD_KW,
+};
+use crate::grammar::{
+    BlockLike, CompletedMarker, Marker, PATH_NAME_REF_KINDS, Parser, Sink, SyntaxKind, TokenSet, attributes,
+    error_block, lifetime, name, name_any_identifier, name_ref_mod_path, name_ref_mod_path_or_index, opt_ret_type,
+    params, paths, patterns, types, verify,
 };
 
 // test expr_literals
@@ -46,17 +43,8 @@ use crate::SyntaxKind::{
 //     let _ = c"g";
 //     let _ = cr"h";
 // }
-pub(crate) const LITERAL_FIRST: TokenSet = TokenSet::new(&[
-    TRUE_KW,
-    FALSE_KW,
-    INT_NUMBER,
-    FLOAT_NUMBER,
-    BYTE,
-    CHAR,
-    STRING,
-    BYTE_STRING,
-    C_STRING,
-]);
+pub(crate) const LITERAL_FIRST: TokenSet =
+    TokenSet::new(&[TRUE_KW, FALSE_KW, INT_NUMBER, FLOAT_NUMBER, BYTE, CHAR, STRING, BYTE_STRING, C_STRING]);
 
 pub(crate) fn literal<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
     if !p.at_ts(LITERAL_FIRST) {
@@ -73,41 +61,14 @@ pub(crate) fn literal<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker>
 }
 
 // E.g. for after the break in `if break {}`, this should not match
-pub(super) const ATOM_EXPR_FIRST: TokenSet =
-    LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[
-        L_PAREN,
-        L_CURLY,
-        L_BRACK,
-        PIPE,
-        ASYNC_KW,
-        BREAK_KW,
-        CONST_KW,
-        CONTINUE_KW,
-        DO_KW,
-        GEN_KW,
-        FOR_KW,
-        IF_KW,
-        LET_KW,
-        LOOP_KW,
-        MATCH_KW,
-        MOVE_KW,
-        RETURN_KW,
-        BECOME_KW,
-        STATIC_KW,
-        TRY_KW,
-        UNSAFE_KW,
-        WHILE_KW,
-        YIELD_KW,
-        LIFETIME_IDENT,
-    ]));
+pub(super) const ATOM_EXPR_FIRST: TokenSet = LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[
+    L_PAREN, L_CURLY, L_BRACK, PIPE, ASYNC_KW, BREAK_KW, CONST_KW, CONTINUE_KW, DO_KW, GEN_KW, FOR_KW, IF_KW, LET_KW,
+    LOOP_KW, MATCH_KW, MOVE_KW, RETURN_KW, BECOME_KW, STATIC_KW, TRY_KW, UNSAFE_KW, WHILE_KW, YIELD_KW, LIFETIME_IDENT,
+]));
 
-pub(in crate::grammar) const EXPR_RECOVERY_SET: TokenSet =
-    TokenSet::new(&[R_CURLY, R_PAREN, R_BRACK, COMMA]);
+pub(in crate::grammar) const EXPR_RECOVERY_SET: TokenSet = TokenSet::new(&[R_CURLY, R_PAREN, R_BRACK, COMMA]);
 
-pub(super) fn atom_expr<S: Sink>(
-    p: &mut Parser<'_, S>,
-    r: Restrictions,
-) -> Option<(CompletedMarker, BlockLike)> {
+pub(super) fn atom_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMarker, BlockLike)> {
     if let Some(node) = literal(p) {
         return Some((node, BlockLike::NotBlock));
     }
@@ -288,9 +249,7 @@ pub(super) fn atom_expr<S: Sink>(
         let node = p.start();
         stmt_list(p);
         node.complete(p, BLOCK_EXPR)
-    } else if matches!(kind, CONST_KW | STATIC_KW | ASYNC_KW | MOVE_KW | PIPE)
-        || (kind == FOR_KW && next == L_ANGLE)
-    {
+    } else if matches!(kind, CONST_KW | STATIC_KW | ASYNC_KW | MOVE_KW | PIPE) || (kind == FOR_KW && next == L_ANGLE) {
         closure_expr(p)
     } else if kind == FOR_KW {
         for_expr(p, None)
@@ -298,8 +257,7 @@ pub(super) fn atom_expr<S: Sink>(
         p.err_and_bump("expected expression");
         return None;
     };
-    let blocklike =
-        if BlockLike::is_blocklike(done.kind()) { BlockLike::Block } else { BlockLike::NotBlock };
+    let blocklike = if BlockLike::is_blocklike(done.kind()) { BlockLike::Block } else { BlockLike::NotBlock };
     Some((done, blocklike))
 }
 
@@ -428,10 +386,7 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         }
         p.expect_token(R_PAREN);
         Some(open_node.complete(p, FORMAT_ARGS_EXPR))
-    } else if p.eat_contextual_kw(ASM_KW)
-        || p.eat_contextual_kw(GLOBAL_ASM_KW)
-        || p.eat_contextual_kw(NAKED_ASM_KW)
-    {
+    } else if p.eat_contextual_kw(ASM_KW) || p.eat_contextual_kw(GLOBAL_ASM_KW) || p.eat_contextual_kw(NAKED_ASM_KW) {
         // test asm_kinds
         // fn foo() {
         //     builtin#asm("");
@@ -625,14 +580,7 @@ fn parse_options<S: Sink>(p: &mut Parser<'_, S>) {
 
     while !p.eat(R_PAREN) && !p.at(EOF) && !p.at(R_CURLY) {
         const OPTIONS: &[SyntaxKind] = &[
-            PURE_KW,
-            NOMEM_KW,
-            READONLY_KW,
-            PRESERVES_FLAGS_KW,
-            NORETURN_KW,
-            NOSTACK_KW,
-            MAY_UNWIND_KW,
-            ATT_SYNTAX_KW,
+            PURE_KW, NOMEM_KW, READONLY_KW, PRESERVES_FLAGS_KW, NORETURN_KW, NOSTACK_KW, MAY_UNWIND_KW, ATT_SYNTAX_KW,
             RAW_KW,
         ];
         let m = p.start();
@@ -943,10 +891,7 @@ fn at_errdefer_expr<S: Sink>(p: &Parser<'_, S>, r: Restrictions) -> bool {
         return !r.forbid_structs && !starts_record_literal(p);
     }
     EXPR_FIRST.contains(next)
-        && !matches!(
-            next,
-            L_PAREN | L_BRACK | DOT | AMP | STAR | MINUS | COLON | L_ANGLE | PIPE | BANG
-        )
+        && !matches!(next, L_PAREN | L_BRACK | DOT | AMP | STAR | MINUS | COLON | L_ANGLE | PIPE | BANG)
 }
 
 fn errdefer_expr<S: Sink>(p: &mut Parser<'_, S>) -> (CompletedMarker, BlockLike) {
@@ -964,10 +909,7 @@ fn errdefer_expr<S: Sink>(p: &mut Parser<'_, S>) -> (CompletedMarker, BlockLike)
 }
 
 fn at_with_numeric_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.numeric_enabled()
-        && p.at_contextual_kw(WITH_KW)
-        && p.nth_at(1, IDENT)
-        && p.nth_at(2, L_PAREN)
+    p.numeric_enabled() && p.at_contextual_kw(WITH_KW) && p.nth_at(1, IDENT) && p.nth_at(2, L_PAREN)
 }
 
 /// Lexical numeric contract block under `#![blaze::numeric]`:
@@ -1004,19 +946,10 @@ fn at_with_expr<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         return false;
     }
     let bare_plain = p.nth_at(1, IDENT) && p.nth_at(2, EQ) && !p.nth_at(2, EQ2);
-    let bare_mut = p.nth_at(1, MUT_KW)
-        && p.nth_at(2, IDENT)
-        && p.nth_at(3, EQ)
-        && !p.nth_at(3, EQ2);
-    let paren_plain = p.nth_at(1, L_PAREN)
-        && p.nth_at(2, IDENT)
-        && p.nth_at(3, EQ)
-        && !p.nth_at(3, EQ2);
-    let paren_mut = p.nth_at(1, L_PAREN)
-        && p.nth_at(2, MUT_KW)
-        && p.nth_at(3, IDENT)
-        && p.nth_at(4, EQ)
-        && !p.nth_at(4, EQ2);
+    let bare_mut = p.nth_at(1, MUT_KW) && p.nth_at(2, IDENT) && p.nth_at(3, EQ) && !p.nth_at(3, EQ2);
+    let paren_plain = p.nth_at(1, L_PAREN) && p.nth_at(2, IDENT) && p.nth_at(3, EQ) && !p.nth_at(3, EQ2);
+    let paren_mut =
+        p.nth_at(1, L_PAREN) && p.nth_at(2, MUT_KW) && p.nth_at(3, IDENT) && p.nth_at(4, EQ) && !p.nth_at(4, EQ2);
     bare_plain || bare_mut || ((paren_plain || paren_mut) && p.after_paren(1) == L_CURLY)
 }
 
@@ -1032,10 +965,7 @@ fn with_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         let bm = p.start();
         p.eat(MUT_KW);
         name(p);
-        if p.numeric_enabled()
-            && !p.at(EQ)
-            && (p.at(COMMA) || (paren && p.at(R_PAREN)) || (!paren && p.at(L_CURLY)))
-        {
+        if p.numeric_enabled() && !p.at(EQ) && (p.at(COMMA) || (paren && p.at(R_PAREN)) || (!paren && p.at(L_CURLY))) {
             // Bare numeric contract flag (e.g. `with(acc = f32, reassociate) { ... }`).
         } else {
             p.expect_token(EQ);
@@ -1141,12 +1071,7 @@ fn for_expr<S: Sink>(p: &mut Parser<'_, S>, m: Option<Marker>) -> CompletedMarke
     assert!(p.at(FOR_KW));
     let m = m.unwrap_or_else(|| p.start());
     p.bump(FOR_KW);
-    if p.compute_enabled()
-        && p.at(L_BRACK)
-        && p.nth_at(1, IDENT)
-        && p.nth_at(2, COLON)
-        && !p.nth_at(2, COLON2)
-    {
+    if p.compute_enabled() && p.at(L_BRACK) && p.nth_at(1, IDENT) && p.nth_at(2, COLON) && !p.nth_at(2, COLON2) {
         compute_index_binders(p);
         block_expr(p);
         return m.complete(p, FOR_EXPR);

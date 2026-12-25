@@ -17,8 +17,8 @@
 //! `prepare` runs on the main thread, and a video asked for elsewhere fails naming why. AVFoundation posts status changes
 //! through the main queue, so without a running main run loop (the offscreen shot) the item never becomes ready unless the
 //! caller pumps it ([`super::Media::pump`]).
-use std::collections::{HashMap, HashSet, VecDeque};
 use core::ptr::NonNull;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -32,11 +32,12 @@ use objc2_av_foundation::{
 use objc2_core_foundation::{CFData, CFRetained, CFString};
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_core_video::{
-    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
-    CVPixelBufferGetBytesPerRow, CVPixelBufferGetDataSize, CVPixelBufferGetPixelFormatType, CVPixelBufferIsPlanar,
-    kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferContentLightLevelInfoKey,
-    kCVImageBufferMasteringDisplayColorVolumeKey, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG,
-    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
+    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer, CVPixelBufferGetBytesPerRow,
+    CVPixelBufferGetDataSize, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    CVPixelBufferIsPlanar, kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferColorPrimariesKey,
+    kCVImageBufferContentLightLevelInfoKey, kCVImageBufferMasteringDisplayColorVolumeKey,
+    kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+    kCVImageBufferTransferFunctionKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_64RGBAHalf, kCVReturnSuccess,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
@@ -149,7 +150,8 @@ impl Player {
     /// Open `src` (an absolute path or an http(s) URL), paused at its start.
     fn open(src: &str, mtm: MainThreadMarker) -> Result<Self, String> {
         let url = if src.starts_with("http://") || src.starts_with("https://") {
-            NSURL::URLWithString(&NSString::from_str(src)).ok_or_else(|| format!("{src}: not a URL AVFoundation can read"))?
+            NSURL::URLWithString(&NSString::from_str(src))
+                .ok_or_else(|| format!("{src}: not a URL AVFoundation can read"))?
         } else {
             let meta = std::fs::metadata(src).map_err(|e| format!("{src}: {e}"))?;
             if !meta.is_file() {
@@ -160,18 +162,23 @@ impl Player {
         // The output's buffers: RGBA half floats of the unconverted signal (module doc), IOSurface-backed so CoreVideo can
         // map them into Metal.
         // SAFETY: two CoreVideo string constants, alive for the process.
-        let (format_key, metal_key) = unsafe { (kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferMetalCompatibilityKey) };
+        let (format_key, metal_key) =
+            unsafe { (kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferMetalCompatibilityKey) };
         let format = NSNumber::numberWithUnsignedInt(kCVPixelFormatType_64RGBAHalf);
         let metal = NSNumber::numberWithBool(true);
         let (format, metal): (&AnyObject, &AnyObject) = (&format, &metal);
-        let attrs = NSDictionary::<NSString, AnyObject>::from_slices::<NSString>(&[format_key.as_ref(), metal_key.as_ref()], &[format, metal]);
+        let attrs = NSDictionary::<NSString, AnyObject>::from_slices::<NSString>(
+            &[format_key.as_ref(), metal_key.as_ref()],
+            &[format, metal],
+        );
         // SAFETY: AVFoundation's documented constructors and setters with live arguments; the attributes dictionary holds
         // CoreVideo keys with NSNumber values, the types those keys take. The item, output and player are retained here and
         // released (output first taken off the item) by Drop.
         unsafe {
             let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
             let item = AVPlayerItem::playerItemWithAsset(&asset, mtm);
-            let output = AVPlayerItemVideoOutput::initWithPixelBufferAttributes(AVPlayerItemVideoOutput::alloc(), Some(&attrs));
+            let output =
+                AVPlayerItemVideoOutput::initWithPixelBufferAttributes(AVPlayerItemVideoOutput::alloc(), Some(&attrs));
             item.addOutput(&output);
             let player = AVPlayer::playerWithPlayerItem(Some(&item), mtm);
             // The end is handled here (loop or stop), polled.
@@ -279,10 +286,7 @@ impl Player {
             self.set_playing(spec.play);
             self.play = Some(spec.play);
         }
-        if spec.play
-            && !self.ended
-            && self.duration().is_some_and(|end| self.time() >= end - END_SLACK)
-        {
+        if spec.play && !self.ended && self.duration().is_some_and(|end| self.time() >= end - END_SLACK) {
             if self.looped {
                 self.seek(ZERO);
                 self.set_playing(true);
@@ -306,9 +310,7 @@ impl Player {
         }
         // Trim older mappings after the window passes that sampled them complete.
         // Shader commands have their own CoreVideo retains and need no Rc here.
-        while self.frames.len() > KEEP_FRAMES
-            && self.frames.front().is_some_and(|f| f.sampled.get() <= done)
-        {
+        while self.frames.len() > KEEP_FRAMES && self.frames.front().is_some_and(|f| f.sampled.get() <= done) {
             self.frames.pop_front();
         }
     }
@@ -331,11 +333,16 @@ impl Player {
         // The output attributes request this layout, but validate the actual buffer.
         // GPU-only mapping does not lock or dereference the CPU base address.
         let stride = CVPixelBufferGetBytesPerRow(&buf);
-        if w == 0 || h == 0 || CVPixelBufferIsPlanar(&buf)
+        if w == 0
+            || h == 0
+            || CVPixelBufferIsPlanar(&buf)
             || w.checked_mul(h).map_or(true, |n| n > crate::gpu::MAX_FRAME_PIXELS)
             || CVPixelBufferGetPixelFormatType(&buf) != kCVPixelFormatType_64RGBAHalf
-            || stride % 8 != 0 || w > stride / 8
-            || stride.checked_mul(h).map_or(true, |size| isize::try_from(size).is_err() || size > CVPixelBufferGetDataSize(&buf))
+            || stride % 8 != 0
+            || w > stride / 8
+            || stride
+                .checked_mul(h)
+                .map_or(true, |size| isize::try_from(size).is_err() || size > CVPixelBufferGetDataSize(&buf))
         {
             self.fail(format!("{}: invalid RGBA16Float frame ({w}x{h}, stride {stride})", self.src));
             return;
@@ -378,9 +385,10 @@ impl Player {
         let (control, size) = unsafe { (self.player.timeControlStatus(), self.item.presentationSize()) };
         let natural = (size.width.is_finite() && size.height.is_finite() && size.width >= 1.0 && size.height >= 1.0)
             .then(|| (to_u32(size.width.round()), to_u32(size.height.round())));
-        let mapped = self.frames.back().and_then(|f| {
-            Some((u32::try_from(f.tex.width()).ok()?, u32::try_from(f.tex.height()).ok()?))
-        });
+        let mapped = self
+            .frames
+            .back()
+            .and_then(|f| Some((u32::try_from(f.tex.width()).ok()?, u32::try_from(f.tex.height()).ok()?)));
         VideoState {
             ready: self.ready(),
             time: self.time(),
@@ -557,7 +565,11 @@ fn encoding(buf: &CVPixelBuffer) -> [f32; 4] {
     };
     // SAFETY: CoreVideo's static string constants.
     let (pq, hlg, bt2020) = unsafe {
-        (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVImageBufferColorPrimaries_ITU_R_2020)
+        (
+            kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+            kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+            kCVImageBufferColorPrimaries_ITU_R_2020,
+        )
     };
     let transfer = if is(&transfer, pq) {
         Transfer::Pq
@@ -566,7 +578,9 @@ fn encoding(buf: &CVPixelBuffer) -> [f32; 4] {
     } else {
         return [0.0; 4];
     };
-    let bytes = |v: Option<CFRetained<objc2_core_foundation::CFType>>| v.and_then(|v| v.downcast_ref::<CFData>().map(CFData::to_vec));
+    let bytes = |v: Option<CFRetained<objc2_core_foundation::CFType>>| {
+        v.and_then(|v| v.downcast_ref::<CFData>().map(CFData::to_vec))
+    };
     // MaxCLL: two big-endian u16, MaxCLL then MaxFALL, in cd/m² (CTA-861.3). Mastering display colour volume: six u16
     // primaries, two u16 white point, then max and min luminance as big-endian u32 in 0.0001 cd/m² (SMPTE ST 2086).
     let max_cll = bytes(cll).and_then(|b| {

@@ -71,10 +71,9 @@ fn coords(lat: Option<&Value>, lon: Option<&Value>) -> Option<[f64; 2]> {
 
 /// `[lat, lon]` from `v`, or the problem with it as prop `what`.
 fn point(v: &Value, what: &str) -> Result<[f64; 2], String> {
-    v.as_list()
-        .filter(|a| a.len() == 2)
-        .and_then(|a| coords(a.first(), a.last()))
-        .ok_or_else(|| format!("<Map> {what} is {v:?}, not [lat, lon] (a latitude from -90 to 90, a longitude from -180 to 180)"))
+    v.as_list().filter(|a| a.len() == 2).and_then(|a| coords(a.first(), a.last())).ok_or_else(|| {
+        format!("<Map> {what} is {v:?}, not [lat, lon] (a latitude from -90 to 90, a longitude from -180 to 180)")
+    })
 }
 
 /// The degrees of latitude and longitude a view `w` by `h` points shows at a web map's `zoom` (256-pixel tiles: the
@@ -102,7 +101,14 @@ impl Places {
                         ));
                     };
                     let words = |name: &str| m.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
-                    out.pins.push(Pin { lat, lon, label: words("label"), detail: words("detail"), href: words("href"), place: words("place") });
+                    out.pins.push(Pin {
+                        lat,
+                        lon,
+                        label: words("label"),
+                        detail: words("detail"),
+                        href: words("href"),
+                        place: words("place"),
+                    });
                 }
             }
             Some(v) => {
@@ -123,7 +129,10 @@ impl Places {
             },
         }
         if out.pins.is_empty() && out.here.is_none() && out.center.is_none() {
-            return Err("<Map> has nothing to show: markers={[{lat, lon, label}]}, center={[lat, lon]} or here={[lat, lon]}".into());
+            return Err(
+                "<Map> has nothing to show: markers={[{lat, lon, label}]}, center={[lat, lon]} or here={[lat, lon]}"
+                    .into(),
+            );
         }
         Ok(out)
     }
@@ -164,7 +173,12 @@ impl App {
 
 /// The card of a painted map node `e`, drawn at `rect` (view points, its transition's scale applied) as the draw pass
 /// said of it (`p`) in a window whose appearance is `dark`; None when it carries no places.
-pub(super) fn card(e: EntityView<'_>, p: &harness_native_ui_draw_api::Painted, rect: [f32; 4], dark: bool) -> Option<MapCard> {
+pub(super) fn card(
+    e: EntityView<'_>,
+    p: &harness_native_ui_draw_api::Painted,
+    rect: [f32; 4],
+    dark: bool,
+) -> Option<MapCard> {
     let places = e.try_cloned::<&MapPlaces>()?;
     let seen = if p.clipped {
         let [x, y, width, height] = rect;
@@ -197,11 +211,15 @@ mod tests {
     #[test]
     fn a_fit_holds_every_place() -> Result<(), String> {
         let a = blaze_own::testing::heap().shared();
-        let one = Places::parse(&blaze_data::value!(in a; {"markers": [{"lat": 34.1, "lon": -118.1, "label": "A", "place": "I8EE01663EF4733A0"}]}))?;
+        let one = Places::parse(
+            &blaze_data::value!(in a; {"markers": [{"lat": 34.1, "lon": -118.1, "label": "A", "place": "I8EE01663EF4733A0"}]}),
+        )?;
         let pin = one.pins.first().ok_or("missing pin")?;
         assert_eq!((pin.place.as_str(), pin.href.as_str()), ("I8EE01663EF4733A0", ""));
         assert_eq!(one.region(800.0, 480.0), ([34.1, -118.1], span_of(NEAR_ZOOM, 800.0, 480.0, 34.1)));
-        let two = Places::parse(&blaze_data::value!(in a; {"markers": [{"lat": 34.0, "lon": -118.0}, {"lat": 36.0, "lon": -122.0}], "here": [35.0, -120.0]}))?;
+        let two = Places::parse(
+            &blaze_data::value!(in a; {"markers": [{"lat": 34.0, "lon": -118.0}, {"lat": 36.0, "lon": -122.0}], "here": [35.0, -120.0]}),
+        )?;
         let (c, span) = two.region(800.0, 480.0);
         assert_eq!(c, [35.0, -120.0]);
         assert!(span[0] > 2.0 && span[1] > 4.0, "{span:?}");

@@ -283,11 +283,7 @@ pub(super) fn process(mut events: scratch::Lent<Events>, errors: Vec<Message>) -
 
 /// Resolves `events` and streams them straight into `drive`, skipping the intermediate [`Output`]
 /// `u32` buffer completely.
-pub(super) fn process_into<D: EventDrive>(
-    events: &mut [Event],
-    errors: Vec<Message>,
-    drive: &mut D,
-) {
+pub(super) fn process_into<D: EventDrive>(events: &mut [Event], errors: Vec<Message>, drive: &mut D) {
     scratch::with::<ForwardParents, _>(|forward_parents| {
         drive_with(events, errors, forward_parents, drive);
     });

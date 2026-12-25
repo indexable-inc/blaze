@@ -4,13 +4,11 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 use crate::{
-    ApiError, EntityId, EntityKind, EntityMeta, MAX_MESSAGE_BYTES, OSC_CODE, PROTOCOL_VERSION,
-    PUA_END, PUA_START, ServerMeta, SymbolSource, TermRegistry, encode_osc_7770_json,
-    format_hex_color, parse_hex_color,
+    ApiError, EntityId, EntityKind, EntityMeta, MAX_MESSAGE_BYTES, OSC_CODE, PROTOCOL_VERSION, PUA_END, PUA_START,
+    ServerMeta, SymbolSource, TermRegistry, encode_osc_7770_json, format_hex_color, parse_hex_color,
 };
 
-const TEST_META: ServerMeta<'static> =
-    ServerMeta { pid: 4242, socket_path: "/tmp/blaze-shell-4242.sock" };
+const TEST_META: ServerMeta<'static> = ServerMeta { pid: 4242, socket_path: "/tmp/blaze-shell-4242.sock" };
 
 fn test_alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
@@ -44,12 +42,7 @@ fn pua_auto_assign_explicit_conflict_out_of_range_and_update() {
 
         // Auto-assigns lowest unused PUA codepoint starting at PUA_START.
         let s1 = reg
-            .register_symbol(
-                "flame",
-                None,
-                1,
-                SymbolSource::Text { text: String::from_str("🔥") },
-            )
+            .register_symbol("flame", None, 1, SymbolSource::Text { text: String::from_str("🔥") })
             .expect("register flame");
         assert_eq!(s1.codepoint, PUA_START);
         assert_eq!(s1.width_cells, 1);
@@ -82,47 +75,27 @@ fn pua_auto_assign_explicit_conflict_out_of_range_and_update() {
 
         // Conflict error when another symbol requests an occupied slot.
         let conflict = reg
-            .register_symbol(
-                "other",
-                Some(0xE250),
-                1,
-                SymbolSource::Text { text: String::from_str("x") },
-            )
+            .register_symbol("other", Some(0xE250), 1, SymbolSource::Text { text: String::from_str("x") })
             .unwrap_err();
         assert!(matches!(&conflict, ApiError::CodepointInUse { codepoint: 0xE250, owner } if owner.as_str() == "star"));
         conflict.drop_with(alloc);
 
         // Out-of-range codepoint rejected (both below PUA_START and above PUA_END).
         let low = reg
-            .register_symbol(
-                "low",
-                Some(PUA_START - 1),
-                1,
-                SymbolSource::Text { text: String::from_str("x") },
-            )
+            .register_symbol("low", Some(PUA_START - 1), 1, SymbolSource::Text { text: String::from_str("x") })
             .unwrap_err();
         assert!(matches!(&low, ApiError::CodepointOutOfRange { codepoint } if *codepoint == PUA_START - 1));
         low.drop_with(alloc);
 
         let high = reg
-            .register_symbol(
-                "high",
-                Some(PUA_END + 1),
-                1,
-                SymbolSource::Text { text: String::from_str("x") },
-            )
+            .register_symbol("high", Some(PUA_END + 1), 1, SymbolSource::Text { text: String::from_str("x") })
             .unwrap_err();
         assert!(matches!(&high, ApiError::CodepointOutOfRange { codepoint } if *codepoint == PUA_END + 1));
         high.drop_with(alloc);
 
         // Updating an existing symbol with `requested_cp: None` preserves its codepoint & bumps revision.
         let updated = reg
-            .register_symbol(
-                "star",
-                None,
-                2,
-                SymbolSource::Text { text: String::from_str("🌟") },
-            )
+            .register_symbol("star", None, 2, SymbolSource::Text { text: String::from_str("🌟") })
             .expect("update star");
         assert_eq!(updated.codepoint, 0xE250);
         assert_eq!(updated.width_cells, 2);
@@ -131,12 +104,7 @@ fn pua_auto_assign_explicit_conflict_out_of_range_and_update() {
 
         // Updating an existing symbol with a new free PUA slot moves it cleanly.
         let moved = reg
-            .register_symbol(
-                "star",
-                Some(0xE251),
-                2,
-                SymbolSource::Text { text: String::from_str("🌟") },
-            )
+            .register_symbol("star", Some(0xE251), 2, SymbolSource::Text { text: String::from_str("🌟") })
             .expect("move star");
         assert_eq!(moved.codepoint, 0xE251);
         assert!(reg.symbol_by_codepoint(0xE250).is_none());
@@ -146,26 +114,15 @@ fn pua_auto_assign_explicit_conflict_out_of_range_and_update() {
         assert!(reg.unregister_symbol("flame"));
         assert!(!reg.unregister_symbol("flame"));
         let reused = reg
-            .register_symbol(
-                "spark",
-                None,
-                1,
-                SymbolSource::Text { text: String::from_str("✨") },
-            )
+            .register_symbol("spark", None, 1, SymbolSource::Text { text: String::from_str("✨") })
             .expect("register spark");
         assert_eq!(reused.codepoint, PUA_START);
 
         // Invalid symbol slug names rejected.
         let too_long = [b'a'; crate::MAX_SYMBOL_NAME_BYTES + 1];
         for bad in ["", "has space", "bad/slash", core::str::from_utf8(&too_long).unwrap()] {
-            let err = reg
-                .register_symbol(
-                    bad,
-                    None,
-                    1,
-                    SymbolSource::Text { text: String::from_str("x") },
-                )
-                .unwrap_err();
+            let err =
+                reg.register_symbol(bad, None, 1, SymbolSource::Text { text: String::from_str("x") }).unwrap_err();
             assert_eq!(err.code(), "invalid_field");
             err.drop_with(alloc);
         }
@@ -205,21 +162,10 @@ fn all_four_symbol_sources_and_base64_validation() {
         )
         .expect("font_glyph");
 
-        reg.register_symbol(
-            "badge_png",
-            None,
-            2,
-            SymbolSource::Png { data_b64: String::from_str(png_b64.as_str()) },
-        )
-        .expect("png");
+        reg.register_symbol("badge_png", None, 2, SymbolSource::Png { data_b64: String::from_str(png_b64.as_str()) })
+            .expect("png");
 
-        reg.register_symbol(
-            "emoji-fire",
-            None,
-            2,
-            SymbolSource::Text { text: String::from_str("🔥") },
-        )
-        .expect("text");
+        reg.register_symbol("emoji-fire", None, 2, SymbolSource::Text { text: String::from_str("🔥") }).expect("text");
 
         assert_eq!(reg.symbol_by_name("logo.svg").unwrap().source.kind_str(), "svg");
         assert_eq!(reg.symbol_by_name("nf:rust").unwrap().source.kind_str(), "font_glyph");
@@ -229,12 +175,7 @@ fn all_four_symbol_sources_and_base64_validation() {
         // Invalid base64 rejected for both Png and FontGlyph.
         for bad_b64 in ["", "abc", "!!!!", "AA==AAAA", "AAB="] {
             let err_png = reg
-                .register_symbol(
-                    "bad-png",
-                    None,
-                    1,
-                    SymbolSource::Png { data_b64: String::from_str(bad_b64) },
-                )
+                .register_symbol("bad-png", None, 1, SymbolSource::Png { data_b64: String::from_str(bad_b64) })
                 .unwrap_err();
             assert_eq!(err_png.code(), "invalid_base64", "bad png b64 `{bad_b64}`");
             err_png.drop_with(alloc);
@@ -269,15 +210,24 @@ fn entity_id_file_lookup_compact_parse_and_hex_colors() {
         assert_eq!(file_id.id.as_str(), "16777234:9812345");
         assert_eq!(file_id.parse_file_dev_ino(), Some((16777234, 9812345)));
 
-        let compact_file = LinearGuard::new(EntityId::parse_compact("file:16777234:9812345").unwrap().expect("compact file"), |id| id.drop_with(alloc));
+        let compact_file =
+            LinearGuard::new(EntityId::parse_compact("file:16777234:9812345").unwrap().expect("compact file"), |id| {
+                id.drop_with(alloc)
+            });
         assert_eq!(*compact_file, *file_id);
 
-        let compact_host = LinearGuard::new(EntityId::parse_compact("host:hydra").unwrap().expect("compact host"), |id| id.drop_with(alloc));
+        let compact_host =
+            LinearGuard::new(EntityId::parse_compact("host:hydra").unwrap().expect("compact host"), |id| {
+                id.drop_with(alloc)
+            });
         assert_eq!(compact_host.kind, EntityKind::Host);
         assert_eq!(compact_host.id.as_str(), "hydra");
         assert_eq!(compact_host.parse_file_dev_ino(), None);
 
-        let compact_repo = LinearGuard::new(EntityId::parse_compact("repo:abc123").unwrap().expect("compact repo"), |id| id.drop_with(alloc));
+        let compact_repo =
+            LinearGuard::new(EntityId::parse_compact("repo:abc123").unwrap().expect("compact repo"), |id| {
+                id.drop_with(alloc)
+            });
         assert_eq!(compact_repo.kind, EntityKind::Repo);
         assert_eq!(compact_repo.id.as_str(), "abc123");
 
@@ -364,10 +314,13 @@ fn json_rpc_all_ops_and_error_paths() {
 
         // symbol.register (font_glyph with 0xE201 + base64 font)
         let font_b64 = blaze_base64::STANDARD.encode_in(b"TTF-DATA", alloc);
-        let font_req = blaze_own::text::format(alloc, format_args!(
-            r##"{{"op":"symbol.register","name":"glyph","codepoint":"0xE201","kind":"font_glyph","font_name":"Mono","font_data_b64":"{}","glyph_codepoint":"U+F120","tint":"#aabbcc80"}}"##,
-            font_b64.as_str()
-        ));
+        let font_req = blaze_own::text::format(
+            alloc,
+            format_args!(
+                r##"{{"op":"symbol.register","name":"glyph","codepoint":"0xE201","kind":"font_glyph","font_name":"Mono","font_data_b64":"{}","glyph_codepoint":"U+F120","tint":"#aabbcc80"}}"##,
+                font_b64.as_str()
+            ),
+        );
         let (resp, mutated) = reg.apply_json(font_req.as_bytes(), TEST_META, alloc);
         assert!(mutated);
         let v = parse_response(resp);
@@ -376,50 +329,32 @@ fn json_rpc_all_ops_and_error_paths() {
 
         // symbol.register (png)
         let png_b64 = blaze_base64::STANDARD.encode_in(b"PNG-DATA", alloc);
-        let png_req = blaze_own::text::format(alloc, format_args!(
-            r#"{{"op":"symbol.register","name":"pic","kind":"png","data_b64":"{}"}}"#,
-            png_b64.as_str()
-        ));
+        let png_req = blaze_own::text::format(
+            alloc,
+            format_args!(r#"{{"op":"symbol.register","name":"pic","kind":"png","data_b64":"{}"}}"#, png_b64.as_str()),
+        );
         let (resp, mutated) = reg.apply_json(png_req.as_bytes(), TEST_META, alloc);
         assert!(mutated);
         assert_eq!(parse_response(resp).get("ok").unwrap().as_bool(), Some(true));
 
         // symbol.get by name and by codepoint
-        let (resp, mutated) =
-            reg.apply_json(br#"{"op":"symbol.get","name":"logo"}"#, TEST_META, alloc);
+        let (resp, mutated) = reg.apply_json(br#"{"op":"symbol.get","name":"logo"}"#, TEST_META, alloc);
         assert!(!mutated);
-        assert_eq!(
-            parse_response(resp)
-                .get("symbol")
-                .unwrap()
-                .get("codepoint")
-                .unwrap()
-                .as_u64(),
-            Some(0xE200)
-        );
+        assert_eq!(parse_response(resp).get("symbol").unwrap().get("codepoint").unwrap().as_u64(), Some(0xE200));
 
-        let (resp, mutated) =
-            reg.apply_json(br#"{"op":"symbol.get","codepoint":"U+E200"}"#, TEST_META, alloc);
+        let (resp, mutated) = reg.apply_json(br#"{"op":"symbol.get","codepoint":"U+E200"}"#, TEST_META, alloc);
         assert!(!mutated);
-        assert_eq!(
-            parse_response(resp)
-                .get("symbol")
-                .unwrap()
-                .get("name")
-                .unwrap()
-                .as_str(),
-            Some("logo")
-        );
+        assert_eq!(parse_response(resp).get("symbol").unwrap().get("name").unwrap().as_str(), Some("logo"));
 
         // A name and a codepoint must identify the same symbol in both wire formats.
-        let (resp, mutated) = reg.apply_json(
-            br#"{"op":"symbol.get","name":"logo","codepoint":"U+E200"}"#,
-            TEST_META,
-            alloc,
-        );
+        let (resp, mutated) =
+            reg.apply_json(br#"{"op":"symbol.get","name":"logo","codepoint":"U+E200"}"#, TEST_META, alloc);
         assert!(!mutated);
         assert_eq!(parse_response(resp).get("ok").unwrap().as_bool(), Some(true));
-        let conflict = LinearGuard::new(reg.apply_osc_7770(b"op=symbol.get;name=logo;cp=U+E201", TEST_META, alloc), |o| o.drop_with(alloc));
+        let conflict =
+            LinearGuard::new(reg.apply_osc_7770(b"op=symbol.get;name=logo;cp=U+E201", TEST_META, alloc), |o| {
+                o.drop_with(alloc)
+            });
         assert!(!conflict.mutated);
         let error = parse_json(conflict.response_json.as_str(), alloc);
         assert_eq!(error.get("code").unwrap().as_str(), Some("invalid_field"));
@@ -448,8 +383,7 @@ fn json_rpc_all_ops_and_error_paths() {
 
         // entity.bind (host via id)
         let (resp, mutated) = reg.apply_json(
-            r#"{"op":"entity.bind","kind":"host","id":"hydra","symbol":"🦑","display_name":"Hydra"}"#
-                .as_bytes(),
+            r#"{"op":"entity.bind","kind":"host","id":"hydra","symbol":"🦑","display_name":"Hydra"}"#.as_bytes(),
             TEST_META,
             alloc,
         );
@@ -460,33 +394,18 @@ fn json_rpc_all_ops_and_error_paths() {
         let (resp, mutated) =
             reg.apply_json(br#"{"op":"entity.get","kind":"file","dev":10,"ino":20}"#, TEST_META, alloc);
         assert!(!mutated);
-        assert_eq!(
-            parse_response(resp)
-                .get("entity")
-                .unwrap()
-                .get("display_name")
-                .unwrap()
-                .as_str(),
-            Some("Blaze")
-        );
+        assert_eq!(parse_response(resp).get("entity").unwrap().get("display_name").unwrap().as_str(), Some("Blaze"));
 
         // entity.list (all and filtered)
         let (resp, mutated) = reg.apply_json(br#"{"op":"entity.list"}"#, TEST_META, alloc);
         assert!(!mutated);
-        assert_eq!(
-            parse_response(resp).get("entities").unwrap().as_list().unwrap().len(),
-            2
-        );
+        assert_eq!(parse_response(resp).get("entities").unwrap().as_list().unwrap().len(), 2);
 
-        let (resp, mutated) =
-            reg.apply_json(br#"{"op":"entity.list","kind":"host"}"#, TEST_META, alloc);
+        let (resp, mutated) = reg.apply_json(br#"{"op":"entity.list","kind":"host"}"#, TEST_META, alloc);
         assert!(!mutated);
         let hosts = parse_response(resp);
         assert_eq!(hosts.get("entities").unwrap().as_list().unwrap().len(), 1);
-        assert_eq!(
-            hosts.get("entities").unwrap().at(0).unwrap().get("id").unwrap().as_str(),
-            Some("hydra")
-        );
+        assert_eq!(hosts.get("entities").unwrap().at(0).unwrap().get("id").unwrap().as_str(), Some("hydra"));
 
         // info
         let (resp, mutated) = reg.apply_json(br#"{"op":"info"}"#, TEST_META, alloc);
@@ -500,25 +419,18 @@ fn json_rpc_all_ops_and_error_paths() {
         assert_eq!(info.get("pua_range").unwrap().at(1).unwrap().as_str(), Some("U+EFFF"));
 
         // entity.unbind
-        let (resp, mutated) = reg.apply_json(
-            br#"{"op":"entity.unbind","kind":"file","dev":10,"ino":20}"#,
-            TEST_META,
-            alloc,
-        );
+        let (resp, mutated) =
+            reg.apply_json(br#"{"op":"entity.unbind","kind":"file","dev":10,"ino":20}"#, TEST_META, alloc);
         assert!(mutated);
         assert_eq!(parse_response(resp).get("removed").unwrap().as_bool(), Some(true));
 
-        let (resp, mutated) = reg.apply_json(
-            br#"{"op":"entity.unbind","kind":"file","dev":10,"ino":20}"#,
-            TEST_META,
-            alloc,
-        );
+        let (resp, mutated) =
+            reg.apply_json(br#"{"op":"entity.unbind","kind":"file","dev":10,"ino":20}"#, TEST_META, alloc);
         assert!(!mutated);
         assert_eq!(parse_response(resp).get("removed").unwrap().as_bool(), Some(false));
 
         // symbol.unregister
-        let (resp, mutated) =
-            reg.apply_json(br#"{"op":"symbol.unregister","name":"pic"}"#, TEST_META, alloc);
+        let (resp, mutated) = reg.apply_json(br#"{"op":"symbol.unregister","name":"pic"}"#, TEST_META, alloc);
         assert!(mutated);
         assert_eq!(parse_response(resp).get("removed").unwrap().as_bool(), Some(true));
 
@@ -531,26 +443,18 @@ fn json_rpc_all_ops_and_error_paths() {
         assert!(!mutated);
         assert_eq!(parse_response(resp).get("code").unwrap().as_str(), Some("unknown_op"));
 
-        let (resp, mutated) =
-            reg.apply_json(br#"{"op":"symbol.get","name":"missing"}"#, TEST_META, alloc);
+        let (resp, mutated) = reg.apply_json(br#"{"op":"symbol.get","name":"missing"}"#, TEST_META, alloc);
+        assert!(!mutated);
+        assert_eq!(parse_response(resp).get("code").unwrap().as_str(), Some("not_found"));
+
+        let (resp, mutated) = reg.apply_json(br#"{"op":"entity.get","kind":"host","id":"missing"}"#, TEST_META, alloc);
         assert!(!mutated);
         assert_eq!(parse_response(resp).get("code").unwrap().as_str(), Some("not_found"));
 
         let (resp, mutated) =
-            reg.apply_json(br#"{"op":"entity.get","kind":"host","id":"missing"}"#, TEST_META, alloc);
+            reg.apply_json(br#"{"op":"entity.bind","kind":"file","id":"1:2","dev":1,"ino":3}"#, TEST_META, alloc);
         assert!(!mutated);
-        assert_eq!(parse_response(resp).get("code").unwrap().as_str(), Some("not_found"));
-
-        let (resp, mutated) = reg.apply_json(
-            br#"{"op":"entity.bind","kind":"file","id":"1:2","dev":1,"ino":3}"#,
-            TEST_META,
-            alloc,
-        );
-        assert!(!mutated);
-        assert_eq!(
-            parse_response(resp).get("code").unwrap().as_str(),
-            Some("invalid_field")
-        );
+        assert_eq!(parse_response(resp).get("code").unwrap().as_str(), Some("invalid_field"));
 
         // TooLarge check
         let (resp, mutated) = {
@@ -570,48 +474,51 @@ fn osc_7770_json_and_compact_kv_modes() {
         let mut reg = TermRegistry::new_in(alloc);
 
         // 1. JSON mode without reply
-        let out1 = LinearGuard::new(reg.apply_osc_7770(
-            r#"{"op":"symbol.register","name":"rocket","kind":"text","text":"🚀"}"#.as_bytes(),
-            TEST_META,
-            alloc,
-        ), |o| o.drop_with(alloc));
+        let out1 = LinearGuard::new(
+            reg.apply_osc_7770(
+                r#"{"op":"symbol.register","name":"rocket","kind":"text","text":"🚀"}"#.as_bytes(),
+                TEST_META,
+                alloc,
+            ),
+            |o| o.drop_with(alloc),
+        );
         assert!(out1.mutated);
         assert!(out1.reply_osc.is_none());
         assert_eq!(parse_json(out1.response_json.as_str(), alloc).get("ok").unwrap().as_bool(), Some(true));
 
         // 2. JSON mode with reply: true
-        let out2 = LinearGuard::new(reg.apply_osc_7770(
-            br#"{"op":"ping","reply":true}"#,
-            TEST_META,
-            alloc,
-        ), |o| o.drop_with(alloc));
+        let out2 = LinearGuard::new(reg.apply_osc_7770(br#"{"op":"ping","reply":true}"#, TEST_META, alloc), |o| {
+            o.drop_with(alloc)
+        });
         assert!(!out2.mutated);
-        let expected_reply = LinearGuard::new(
-            encode_osc_7770_json(out2.response_json.as_str()).expect("OSC reply"),
-            |s| s.drop_with(alloc),
-        );
+        let expected_reply =
+            LinearGuard::new(encode_osc_7770_json(out2.response_json.as_str()).expect("OSC reply"), |s| {
+                s.drop_with(alloc)
+            });
         assert_eq!(out2.reply_osc.as_deref(), Some(expected_reply.as_str()));
         let (code, _) = expected_reply.as_str().strip_prefix("\x1b]").unwrap().split_once(';').unwrap();
         assert_eq!(code.parse::<u32>(), Ok(OSC_CODE));
         assert!(expected_reply.as_str().ends_with("\x1b\\"));
 
         // 3. Compact k=v mode: symbol.register with inferred kind=text
-        let out3 = LinearGuard::new(reg.apply_osc_7770(
-            "op=symbol.register;name=flame;text=🔥".as_bytes(),
-            TEST_META,
-            alloc,
-        ), |o| o.drop_with(alloc));
+        let out3 = LinearGuard::new(
+            reg.apply_osc_7770("op=symbol.register;name=flame;text=🔥".as_bytes(), TEST_META, alloc),
+            |o| o.drop_with(alloc),
+        );
         assert!(out3.mutated);
         assert!(out3.reply_osc.is_none());
         assert_eq!(reg.symbol_by_name("flame").unwrap().source.kind_str(), "text");
 
         // 4. Compact k=v mode: entity.bind with dev+ino, name->display_name, color, attr.*, reply=true
-        let out4 = LinearGuard::new(reg.apply_osc_7770(
-            "op=entity.bind;kind=file;dev=1;ino=2;symbol=flame;name=MyDir;color=#33aa99;attr.vcs=git;reply=true"
-                .as_bytes(),
-            TEST_META,
-            alloc,
-        ), |o| o.drop_with(alloc));
+        let out4 = LinearGuard::new(
+            reg.apply_osc_7770(
+                "op=entity.bind;kind=file;dev=1;ino=2;symbol=flame;name=MyDir;color=#33aa99;attr.vcs=git;reply=true"
+                    .as_bytes(),
+                TEST_META,
+                alloc,
+            ),
+            |o| o.drop_with(alloc),
+        );
         assert!(out4.mutated);
         assert!(out4.reply_osc.is_some());
         let ent = reg.entity_file(1, 2).expect("bound file entity via OSC 7770");
@@ -623,13 +530,11 @@ fn osc_7770_json_and_compact_kv_modes() {
         assert_eq!(ent.attrs[0].1.as_str(), "git");
 
         // 5. Compact k=v error handling (missing '=')
-        let bad = LinearGuard::new(reg.apply_osc_7770(b"op=ping;broken_segment", TEST_META, alloc), |o| o.drop_with(alloc));
+        let bad =
+            LinearGuard::new(reg.apply_osc_7770(b"op=ping;broken_segment", TEST_META, alloc), |o| o.drop_with(alloc));
         assert!(!bad.mutated);
         assert!(bad.reply_osc.is_none());
-        assert_eq!(
-            parse_json(bad.response_json.as_str(), alloc).get("code").unwrap().as_str(),
-            Some("invalid_field")
-        );
+        assert_eq!(parse_json(bad.response_json.as_str(), alloc).get("code").unwrap().as_str(), Some("invalid_field"));
     }
 }
 
@@ -647,10 +552,7 @@ fn canonical_snapshot_exact_deterministic_roundtrip() {
             "zeta",
             Some(0xE300),
             2,
-            SymbolSource::Svg {
-                markup: String::from_str("<svg><rect/></svg>"),
-                monochrome: false,
-            },
+            SymbolSource::Svg { markup: String::from_str("<svg><rect/></svg>"), monochrome: false },
         )
         .unwrap();
         reg.register_symbol(
@@ -668,7 +570,8 @@ fn canonical_snapshot_exact_deterministic_roundtrip() {
         reg.register_symbol("mid", None, 1, SymbolSource::Png { data_b64: String::from_str(png_b64.as_str()) })
             .unwrap();
 
-        let mut e_host = LinearGuard::new(EntityMeta::new(EntityId::new(EntityKind::Host, "hydra")), |m| m.drop_with(alloc));
+        let mut e_host =
+            LinearGuard::new(EntityMeta::new(EntityId::new(EntityKind::Host, "hydra")), |m| m.drop_with(alloc));
         e_host.attrs.reserve(2);
         replace_linear(&mut e_host.symbol, Some(String::from_str("alpha"))).drop_with(alloc);
         replace_linear(&mut e_host.display_name, Some(String::from_str("Hydra"))).drop_with(alloc);
@@ -703,11 +606,9 @@ fn canonical_snapshot_exact_deterministic_roundtrip() {
         assert_eq!(v.get("entities").unwrap().at(1).unwrap().get("kind").unwrap().as_str(), Some("host"));
 
         // Invalid snapshot version rejected.
-        let bad_ver = TermRegistry::decode_snapshot(
-            br#"{"version":99,"revision":0,"symbols":[],"entities":[]}"#,
-            alloc,
-        )
-        .unwrap_err();
+        let bad_ver =
+            TermRegistry::decode_snapshot(br#"{"version":99,"revision":0,"symbols":[],"entities":[]}"#, alloc)
+                .unwrap_err();
         assert_eq!(bad_ver.code(), "invalid_field");
         bad_ver.drop_with(alloc);
 
@@ -727,7 +628,8 @@ fn binding_deduplicates_before_replacement_and_snapshot_failure() {
     let alloc = test_alloc();
     with alloc = alloc {
         let mut reg = TermRegistry::new_in(alloc);
-        let mut meta = LinearGuard::new(EntityMeta::new(EntityId::new(EntityKind::Host, "host")), |m| m.drop_with(alloc));
+        let mut meta =
+            LinearGuard::new(EntityMeta::new(EntityId::new(EntityKind::Host, "host")), |m| m.drop_with(alloc));
         meta.attrs.reserve(3);
         for (key, value) in [("b", "old"), ("a", "first"), ("b", "new")] {
             meta.attrs.push((String::from_str(key), String::from_str(value)));
@@ -758,11 +660,13 @@ fn framing_conflicts_and_opaque_ids() {
     let alloc = test_alloc();
     with alloc = alloc {
         let mut reg = TermRegistry::new_in(alloc);
-        let frame = LinearGuard::new(encode_osc_7770_json("\"\u{9c}🔥\x07\x1b\"").expect("OSC frame"), |s| s.drop_with(alloc));
+        let frame =
+            LinearGuard::new(encode_osc_7770_json("\"\u{9c}🔥\x07\x1b\"").expect("OSC frame"), |s| s.drop_with(alloc));
         assert_eq!(frame.as_str(), "\x1b]7770;\"\\u009c\\ud83d\\udd25\\u0007\\u001b\"\x1b\\");
-        let out = LinearGuard::new(reg.apply_osc_7770(
-            b"op=entity.bind;kind=file;id=01:2;name=a;display_name=b", TEST_META, alloc,
-        ), |o| o.drop_with(alloc));
+        let out = LinearGuard::new(
+            reg.apply_osc_7770(b"op=entity.bind;kind=file;id=01:2;name=a;display_name=b", TEST_META, alloc),
+            |o| o.drop_with(alloc),
+        );
         assert!(!out.mutated);
         reg.bind_entity(EntityMeta::new(EntityId::new(EntityKind::File, "01:2"))).unwrap();
         let snap = LinearGuard::new(reg.encode_snapshot(alloc), |s| s.drop_with(alloc));
@@ -786,7 +690,9 @@ fn aggregate_snapshot_limit_is_atomic() {
             half.push('a');
         }
         reg.register_symbol("a", None, 1, SymbolSource::Text { text: String::from_str(half.as_str()) }).unwrap();
-        let err = reg.register_symbol("b", None, 1, SymbolSource::Text { text: String::from_str(half.as_str()) }).unwrap_err();
+        let err = reg
+            .register_symbol("b", None, 1, SymbolSource::Text { text: String::from_str(half.as_str()) })
+            .unwrap_err();
         assert_eq!(err.code(), "too_large");
         err.drop_with(alloc);
         assert_eq!(reg.revision(), 1);

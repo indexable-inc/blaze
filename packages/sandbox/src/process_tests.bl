@@ -23,7 +23,10 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_roots::{Digest, Mount, RelPath, Root, RootId, RootKind, Roots, Seen};
 use core::time::Duration;
 
-use blaze_sandbox_plan::{Budget, Capture, ClockSpec, Fault, HermeticOpts, HermeticSpec, HermeticStreams, Level, Plan, PlanOpts, Program, ReportSpec, RootFiles};
+use blaze_sandbox_plan::{
+    Budget, Capture, ClockSpec, Fault, HermeticOpts, HermeticSpec, HermeticStreams, Level, Plan, PlanOpts, Program,
+    ReportSpec, RootFiles,
+};
 
 const ATTEMPT: &str = "BLAZE_D177_READ";
 
@@ -35,7 +38,11 @@ fn heap() -> Alloc<'static> {
 struct NoPackages;
 
 impl RootFiles for NoPackages {
-    fn package_files(&self, _: RootId, _: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault> {
+    fn package_files(
+        &self,
+        _: RootId,
+        _: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
         Ok(())
     }
     fn seen(&self, _: RootId, _: RelPath<'_>) -> Result<Seen, Fault> {
@@ -127,12 +134,21 @@ fn this_binary() -> String {
 const CHILD_ARGS: [&str; 4] = ["--exact", "process_tests::hostile_child", "--nocapture", "--test-threads=1"];
 
 /// The plan of a spec over `folder`, as the backend makes it, with `system` the backend's set.
-fn with_plan<R>(folder: &Folder, exe: &str, system: &[&str], body: impl FnOnce(&HermeticSpec<'_, super::VerifiedExec>, &Plan) -> R) -> R {
+fn with_plan<R>(
+    folder: &Folder,
+    exe: &str,
+    system: &[&str],
+    body: impl FnOnce(&HermeticSpec<'_, super::VerifiedExec>, &Plan) -> R,
+) -> R {
     let inside = folder.path("inside");
     let out = folder.path("out");
-    let list = [Root { name: "inside", kind: RootKind::Tree { tree: Digest([4; 32]) } }, Root { name: "out", kind: RootKind::Output }];
+    let list = [
+        Root { name: "inside", kind: RootKind::Tree { tree: Digest([4; 32]) } },
+        Root { name: "out", kind: RootKind::Output },
+    ];
     let roots = Roots::new(&list).unwrap();
-    let mounts = [Mount { spelling: inside.as_bytes(), root: RootId(0) }, Mount { spelling: out.as_bytes(), root: RootId(1) }];
+    let mounts =
+        [Mount { spelling: inside.as_bytes(), root: RootId(0) }, Mount { spelling: out.as_bytes(), root: RootId(1) }];
     let spec = HermeticSpec::<super::VerifiedExec>::new(HermeticOpts {
         program: Program::Stored { name: "hostile child", digest: Digest([5; 32]), path: exe },
         args: &CHILD_ARGS,
@@ -152,7 +168,9 @@ fn with_plan<R>(folder: &Folder, exe: &str, system: &[&str], body: impl FnOnce(&
         report: ReportSpec::WholeRoots,
     })
     .unwrap();
-    let plan = Plan::new(PlanOpts { spec: &spec, system, files: &NoPackages, alloc: heap() }, blaze_own::planted::NoPlant).unwrap();
+    let plan =
+        Plan::new(PlanOpts { spec: &spec, system, files: &NoPackages, alloc: heap() }, blaze_own::planted::NoPlant)
+            .unwrap();
     let plan = LinearGuard::new(plan, |p| p.drop_with(heap()));
     body(&spec, &plan)
 }
@@ -181,16 +199,19 @@ fn said(output: &std::process::Output, confinement: &str) -> String {
 /// Native world helper shared by macOS process tests (no duplicated `std` / `Vec` sites).
 #[cfg(target_os = "macos")]
 fn native_io(out: &str) -> blaze_runtime::io::Io {
-    blaze_runtime::io::Io::native_in(blaze_core::testing::os(), blaze_runtime::io::NativeWorld {
-        root: Path::new(out),
-        threads: 1,
-        env: blaze_env::Vars::given(StdVec::new()),
-        args: blaze_args::ArgList::given(StdVec::new()),
-        host_name: std::sync::Arc::from(""),
-        seed: Some(0),
-        above: 0,
-        limits: blaze_runtime::io::Limits::USUAL,
-    })
+    blaze_runtime::io::Io::native_in(
+        blaze_core::testing::os(),
+        blaze_runtime::io::NativeWorld {
+            root: Path::new(out),
+            threads: 1,
+            env: blaze_env::Vars::given(StdVec::new()),
+            args: blaze_args::ArgList::given(StdVec::new()),
+            host_name: std::sync::Arc::from(""),
+            seed: Some(0),
+            above: 0,
+            limits: blaze_runtime::io::Limits::USUAL,
+        },
+    )
     .expect("a native world over the test's folder")
 }
 
@@ -200,7 +221,14 @@ fn native_io(out: &str) -> blaze_runtime::io::Io {
 /// standard output when it exits 0, else a panic naming how it ended (or the refusal), both
 /// streams and the confinement it ran under ([`blaze_sandbox_plan::confinement`]).
 #[cfg(target_os = "macos")]
-fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str)], helpers: &[&str], reads: &[&str]) -> String {
+fn run_shipped(
+    folder: &Folder,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    helpers: &[&str],
+    reads: &[&str],
+) -> String {
     let out = folder.path("out");
     let mut list = StdVec::new();
     for _ in reads {
@@ -208,7 +236,11 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     }
     list.push(Root { name: "out", kind: RootKind::Output });
     let roots = Roots::new(&list).unwrap();
-    let mut mounts: StdVec<Mount<'_>> = reads.iter().enumerate().map(|(at, path)| Mount { spelling: path.as_bytes(), root: RootId::from_index(at).unwrap() }).collect();
+    let mut mounts: StdVec<Mount<'_>> = reads
+        .iter()
+        .enumerate()
+        .map(|(at, path)| Mount { spelling: path.as_bytes(), root: RootId::from_index(at).unwrap() })
+        .collect();
     mounts.push(Mount { spelling: out.as_bytes(), root: RootId::from_index(reads.len()).unwrap() });
     let io = native_io(&out);
     let spawner = blaze_process::Spawner::need(&io).expect("a native world's spawner");
@@ -243,7 +275,12 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     };
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
-    assert_eq!(ran.exit, blaze_process::Exit::Exited(0), "{program}: ended {:?}; stdout {stdout:?}; stderr {stderr:?}; it ran under:\n{confinement}", ran.exit);
+    assert_eq!(
+        ran.exit,
+        blaze_process::Exit::Exited(0),
+        "{program}: ended {:?}; stdout {stdout:?}; stderr {stderr:?}; it ran under:\n{confinement}",
+        ran.exit
+    );
     stdout
 }
 

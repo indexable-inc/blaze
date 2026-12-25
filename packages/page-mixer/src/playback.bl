@@ -20,10 +20,7 @@ pub const GRAPH: &str = r#"{
 }"#;
 
 #[derive(Default)]
-pub(super) type Clock(
-    next: f64, step: u32, last: f64, pending: [(i32, f64); 2],
-    pub(super) head: i32,
-)
+pub(super) type Clock(next: f64, step: u32, last: f64, pending: [(i32, f64); 2], pub(super) head: i32)
 
 impl Clock {
     fn advance(mut self, now: f64) -> f64 {
@@ -32,7 +29,9 @@ impl Clock {
             self.next = now + 0.045;
         } else {
             elapsed = (now - self.last).max(0.0);
-            if self.next < now { self.next = now + 0.025; }
+            if self.next < now {
+                self.next = now + 0.025;
+            }
         }
         self.last = now;
         for slot in &mut self.pending {
@@ -41,38 +40,61 @@ impl Clock {
                 *slot = (0, 0.0);
             }
         }
-        if self.pending[0].0 == 0 { self.pending.swap(0, 1); }
+        if self.pending[0].0 == 0 {
+            self.pending.swap(0, 1);
+        }
         elapsed
     }
 }
 
 impl Mixer {
-    pub fn active(self) -> bool { self.running[0] || self.running[1] }
+    pub fn active(self) -> bool {
+        self.running[0] || self.running[1]
+    }
 
     fn demo(self, side: usize) -> bool {
-        if side >= 2 { return false; }
+        if side >= 2 {
+            return false;
+        }
         self.running[side] && !self.files[side].loaded()
     }
 
     fn channel(self, mut out: impl core::fmt::Write, side: usize) -> core::fmt::Result {
-        if side >= 2 { return Err(core::fmt::Error); }
+        if side >= 2 {
+            return Err(core::fmt::Error);
+        }
         let [sweep, high, low] = self.eq[side];
         let weight = if side == 0 { 100 - self.cross } else { self.cross };
-        let gain = math::sin(weight as f64 * core::f64::consts::FRAC_PI_2 / 100.0) *
-            math::pow(self.level[side] as f64 / 100.0, 1.5);
+        let gain = math::sin(weight as f64 * core::f64::consts::FRAC_PI_2 / 100.0)
+            * math::pow(self.level[side] as f64 / 100.0, 1.5);
         let shelf = if side == 1 && !self.files[side].loaded() { 750 } else { 5000 };
         let hp = if sweep > 0 { cutoff(sweep) } else { 24.0 };
         let lp = if sweep < 0 { cutoff(sweep) } else { 19000.0 };
-        write!(out, r#"{{"drive":{},"gate":{},"fade":{},"low":[125,{}],"high":[{},{}],"hp":{},"lp":{}}}"#,
-            side == 1, self.demo(side) as u32, gain, low as f64 * 0.12, shelf, high as f64 * 0.12, hp, lp)
+        write!(
+            out,
+            r#"{{"drive":{},"gate":{},"fade":{},"low":[125,{}],"high":[{},{}],"hp":{},"lp":{}}}"#,
+            side == 1,
+            self.demo(side) as u32,
+            gain,
+            low as f64 * 0.12,
+            shelf,
+            high as f64 * 0.12,
+            hp,
+            lp
+        )
     }
 
     /// Ask for a plan after each control and on the scheduler timer. Wait for
     /// the host to attach the worklets before reserving any time on their clock.
     pub fn plan(mut self, mut out: impl core::fmt::Write, now: f64, ready: bool) -> core::fmt::Result {
         let active = self.active();
-        write!(out, r#"{{"active":{active},"reset":{},"files":[{},{}],"channels":["#, self.restart,
-            self.files[0].config(self.running[0]), self.files[1].config(self.running[1]))?;
+        write!(
+            out,
+            r#"{{"active":{active},"reset":{},"files":[{},{}],"channels":["#,
+            self.restart,
+            self.files[0].config(self.running[0]),
+            self.files[1].config(self.running[1])
+        )?;
         self.channel(mut out, 0)?;
         out.write_str(",")?;
         self.channel(mut out, 1)?;
@@ -81,7 +103,9 @@ impl Mixer {
             self.restart = false;
             let elapsed = self.clock.advance(now);
             for i in 0..2 {
-                if self.demo(i) { self.angle[i] = (self.angle[i] + elapsed * 200.0) % 360.0; }
+                if self.demo(i) {
+                    self.angle[i] = (self.angle[i] + elapsed * 200.0) % 360.0;
+                }
             }
             self.schedule(mut out, now)?;
         }
@@ -96,13 +120,19 @@ impl Mixer {
         // At the fastest tempo two steps take 150 ms, longer than the
         // 95 ms lookahead plus swing. Only two pending slots are needed.
         for slot in 0..2 {
-            if self.clock.next >= now + 0.095 { break; }
-            if self.clock.pending[slot].0 != 0 { continue; }
+            if self.clock.next >= now + 0.095 {
+                break;
+            }
+            if self.clock.pending[slot].0 != 0 {
+                continue;
+            }
             let k = self.clock.step;
             let when = self.clock.next + if k % 2 == 1 { length * 0.12 } else { 0.0 };
             for (r, (bits, base)) in self.pads.iter().zip(LEVEL).enumerate() {
                 let side = (r >= 4) as usize;
-                if !self.demo(side) || *bits & (1 << k) == 0 || self.muted & (1 << r) != 0 { continue; }
+                if !self.demo(side) || *bits & (1 << k) == 0 || self.muted & (1 << r) != 0 {
+                    continue;
+                }
                 if r == 0 && self.demo(1) {
                     let amount = self.level[0] as f64 / 100.0 * (1.0 - self.cross as f64 / 100.0);
                     let duck = 1.0 - (amount * 1.75).min(0.85);
@@ -110,7 +140,11 @@ impl Mixer {
                     comma = ",";
                 }
                 let level = if r == 2 && k % 4 != 2 { base * (2.0 / 3.0) } else { base };
-                let hz = match r { 4 => 55.0, 5 => 82.4, _ => 0.0 };
+                let hz = match r {
+                    4 => 55.0,
+                    5 => 82.4,
+                    _ => 0.0,
+                };
                 write!(out, r#"{comma}{{"channel":{side},"drum":[{},{when},{level},{hz}]}}"#, r.min(4))?;
                 comma = ",";
             }
@@ -125,7 +159,9 @@ impl Mixer {
 pub type Scope(samples: [f32; 1024], peaks: [f32; 2])
 
 impl Default for Scope {
-    fn default() -> Self { Self { samples: [0.0; 1024], peaks: [0.0; 2] } }
+    fn default() -> Self {
+        Self { samples: [0.0; 1024], peaks: [0.0; 2] }
+    }
 }
 
 impl Scope {
@@ -136,15 +172,23 @@ impl Scope {
                 dest.copy_from_slice(&values);
             }
         } else if let Some(peak) = self.peaks.get_mut(plane - 1) {
-            if offset == 0 { *peak = 0.0; }
-            for x in values { *peak = peak.max(x.abs()); }
+            if offset == 0 {
+                *peak = 0.0;
+            }
+            for x in values {
+                *peak = peak.max(x.abs());
+            }
         }
     }
 
     pub(super) fn meter(self, side: usize) -> u32 {
-        if side >= 2 { return 0; }
+        if side >= 2 {
+            return 0;
+        }
         let peak = self.peaks[side] as f64;
-        if peak <= 0.0 { return 0; }
+        if peak <= 0.0 {
+            return 0;
+        }
         let scale = 1.0 + math::ln(peak) * core::f64::consts::LOG10_E * 0.55;
         math::round(scale.clamp(0.0, 1.0) * 100.0) as u32
     }

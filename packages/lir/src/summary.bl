@@ -8,8 +8,9 @@ use core::convert::Infallible;
 use blaze_own::{Erased, cap::Vec};
 
 use crate::{
-    Block, Flags, Op, Ty, View, guard_vec, index,
+    Block, Flags, Op, Ty, View,
     func::{FnAttrs, Inline, RefId, RefKind},
+    guard_vec, index,
     op::{Field, Layout, WalkError, Word, walk},
     simplify::SimplifyError,
 };
@@ -66,10 +67,7 @@ pub struct FnSummary {
 pub(crate) fn carried(view: View<'_>, reference: RefId) -> bool {
     let Some(rec) = view.try_reference(reference) else { return false };
     rec.kind == RefKind::Data.to_word()
-        && view
-            .datas
-            .get(index(rec.place))
-            .is_some_and(|data| data.relocs_len == 0 && data.positions_len == 0)
+        && view.datas.get(index(rec.place)).is_some_and(|data| data.relocs_len == 0 && data.positions_len == 0)
 }
 
 /// Operations that cannot move into a different call frame.
@@ -121,10 +119,7 @@ impl FnSummary {
     }
 
     /// Checked variant for callers that refuse malformed unverified callees by error.
-    pub(crate) fn try_compute<A: Allocator>(
-        view: View<'_>,
-        alloc: &A,
-    ) -> Result<FnSummary, SimplifyError> {
+    pub(crate) fn try_compute<A: Allocator>(view: View<'_>, alloc: &A) -> Result<FnSummary, SimplifyError> {
         // Structure checks the indexed tables, but edge arity is semantic. Escape
         // propagation requires every argument to have a destination parameter.
         let verified = crate::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
@@ -175,9 +170,7 @@ impl FnSummary {
 #[inline]
 fn is_int_const(view: &View<'_>, v: u32) -> bool {
     let at = index(v);
-    at < view.len()
-        && view.flags(at) == Flags::NONE
-        && matches!(view.op(at), Op::Iconst | Op::IconstWide)
+    at < view.len() && view.flags(at) == Flags::NONE && matches!(view.op(at), Op::Iconst | Op::IconstWide)
 }
 
 #[inline]
@@ -238,10 +231,7 @@ fn propagates_const_dep(op: Op) -> bool {
     )
 }
 
-fn compute_impl<A: Allocator>(
-    view: View<'_>,
-    alloc: &A,
-) -> Result<FnSummary, SimplifyError> {
+fn compute_impl<A: Allocator>(view: View<'_>, alloc: &A) -> Result<FnSummary, SimplifyError> {
     let len = view.len();
     let blocks = view.blocks();
     let Ok(insts) = u32::try_from(len) else {
@@ -290,8 +280,7 @@ fn compute_impl<A: Allocator>(
         for i in 0..tracked_params {
             let p = entry_params.start + i;
             if (ptr_candidate & (1u64 << i)) != 0 {
-                *v.get_mut(p).ok_or(SimplifyError::Refused { inst: p, what: "invalid pointer parameter" })? =
-                    1u64 << i;
+                *v.get_mut(p).ok_or(SimplifyError::Refused { inst: p, what: "invalid pointer parameter" })? = 1u64 << i;
             }
         }
         v
@@ -323,42 +312,40 @@ fn compute_impl<A: Allocator>(
             let mut second_val = 0u32;
 
             let mut invalid_operand = false;
-            let mut visit_word = |word: Word| {
-                match word {
-                    Word::Of(Field::Ref, r) => {
-                        if !carried(view, RefId(r)) {
-                            is_closed = false;
-                        }
+            let mut visit_word = |word: Word| match word {
+                Word::Of(Field::Ref, r) => {
+                    if !carried(view, RefId(r)) {
+                        is_closed = false;
                     }
-                    Word::Block(to) => {
-                        if index(to) >= blocks {
-                            invalid_operand = true;
-                        }
-                        if to <= b {
-                            saw_back_or_self_edge = true;
-                        }
-                    }
-                    Word::Value(v) => {
-                        if op_val_idx == 0 {
-                            first_val = v;
-                        } else if op_val_idx == 1 {
-                            second_val = v;
-                        }
-                        op_val_idx = op_val_idx.saturating_add(1);
-                        let vs = index(v);
-                        invalid_operand |= vs >= len;
-                        if vs >= at && tracked_params > 0 {
-                            saw_forward_val_ref = true;
-                        }
-                        if tracked_params > 0 {
-                            match const_dep.get(vs) {
-                                Some(&dep) => dep_union |= dep,
-                                None => invalid_operand = true,
-                            }
-                        }
-                    }
-                    Word::Of(..) => {}
                 }
+                Word::Block(to) => {
+                    if index(to) >= blocks {
+                        invalid_operand = true;
+                    }
+                    if to <= b {
+                        saw_back_or_self_edge = true;
+                    }
+                }
+                Word::Value(v) => {
+                    if op_val_idx == 0 {
+                        first_val = v;
+                    } else if op_val_idx == 1 {
+                        second_val = v;
+                    }
+                    op_val_idx = op_val_idx.saturating_add(1);
+                    let vs = index(v);
+                    invalid_operand |= vs >= len;
+                    if vs >= at && tracked_params > 0 {
+                        saw_forward_val_ref = true;
+                    }
+                    if tracked_params > 0 {
+                        match const_dep.get(vs) {
+                            Some(&dep) => dep_union |= dep,
+                            None => invalid_operand = true,
+                        }
+                    }
+                }
+                Word::Of(..) => {}
             };
 
             let invalid = SimplifyError::Refused { inst: at, what: "invalid instruction column or operand" };
@@ -375,18 +362,21 @@ fn compute_impl<A: Allocator>(
                     visit_word(Word::Block(data));
                 }
                 Layout::Data(
-                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
-                    | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm | Field::Target
-                    | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Sig
+                    | Field::Slot | Field::Intrinsic | Field::Asm | Field::Target | Field::Values | Field::Blocks
+                    | Field::Mask | Field::Const | Field::Cases,
                 ) => {}
                 Layout::Extra(fields) => {
-                    let words = view.extra.get(index(data)..)
+                    let words = view
+                        .extra
+                        .get(index(data)..)
                         .ok_or(SimplifyError::Refused { inst: at, what: "invalid operand offset" })?;
                     let ty = Ty(*view.tys.get(at).ok_or(invalid)?);
                     walk(words, fields, ty, view.tys, &mut |word| {
                         visit_word(word);
                         Ok::<(), Infallible>(())
-                    }).map_err(|error| SimplifyError::Refused {
+                    })
+                    .map_err(|error| SimplifyError::Refused {
                         inst: at,
                         what: match error {
                             WalkError::Short => "operands that run past their words",
@@ -545,11 +535,7 @@ fn compute_impl<A: Allocator>(
     }
 
     // Exact cycle check: fast-path zero allocations when all edges go forward (`to > from`).
-    let has_loops = if !saw_back_or_self_edge {
-        false
-    } else {
-        !is_acyclic_kahn(view, block_count, alloc)?
-    };
+    let has_loops = if !saw_back_or_self_edge { false } else { !is_acyclic_kahn(view, block_count, alloc)? };
 
     let sroa_ptr_param_mask = (ptr_candidate & ptr_used) & !ptr_escaped;
     let escape_mask = if entry_params.len() > 64 {
@@ -591,18 +577,15 @@ fn mark_escaped_values(
     let mut origins = Some(0u64);
     view.try_each_value(at, |v| {
         origins = origins.and_then(|mask| ptr_origin.get(index(v)).map(|&origin| mask | origin));
-    }).ok_or(invalid)?;
+    })
+    .ok_or(invalid)?;
     *ptr_escaped |= origins.ok_or(invalid)?;
     Ok(())
 }
 
 /// Kahn's topological order over the verified block graph. Revisit terminators
 /// instead of allocating a second copy of every edge.
-fn is_acyclic_kahn<A: Allocator>(
-    view: View<'_>,
-    block_count: u32,
-    alloc: &A,
-) -> Result<bool, SimplifyError> {
+fn is_acyclic_kahn<A: Allocator>(view: View<'_>, block_count: u32, alloc: &A) -> Result<bool, SimplifyError> {
     let blocks = view.blocks();
     let scratch = Erased::new(alloc);
     let grant = scratch.handle();
@@ -696,10 +679,7 @@ mod tests {
         assert_eq!(refined.escape_mask, 1);
         assert!(!refined.param_non_escaping(0));
         assert!(!refined.all_params_non_escaping());
-        assert_ne!(
-            refined.summary_hash, sum.summary_hash,
-            "escape_mask must participate in FnSummary::summary_hash"
-        );
+        assert_ne!(refined.summary_hash, sum.summary_hash, "escape_mask must participate in FnSummary::summary_hash");
 
         // Escaping pointer consumer: fn(p: ptr, out: ptr) { store p into out; }
         let mut b2 = Builder::<TestHeap, Full>::new_in(32, TestHeap);

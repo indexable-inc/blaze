@@ -10,7 +10,9 @@ impl super::Kind for Arity {
 
     fn find(self, code: &super::Code, place: usize) -> Option<u32> {
         let node = code.node(place);
-        if !matches!(node.kind, blaze_rows::code::Kind::Call(_)) { return None; }
+        if !matches!(node.kind, blaze_rows::code::Kind::Call(_)) {
+            return None;
+        }
         let mut n = 0;
         let mut child = node.first;
         while child != blaze_rows::code::NONE {

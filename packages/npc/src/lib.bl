@@ -23,18 +23,26 @@ impl Decision {
         let mut best: [Option<Choice>; N] = [None; N];
         for (task, action) in actions.iter().enumerate() {
             let keep = self.current == Some(task);
-            if (!action.open && !keep) || action.priority <= 0.0 { continue; }
+            if (!action.open && !keep) || action.priority <= 0.0 {
+                continue;
+            }
             let bonus = if keep { self.stay } else { -action.cost };
             let utility = action.priority + action.preference + bonus;
-            if !utility.is_finite() || utility <= 0.0 || !(self.ceiling > 0.0) { continue; }
+            if !utility.is_finite() || utility <= 0.0 || !(self.ceiling > 0.0) {
+                continue;
+            }
             let score = utility.min(self.ceiling);
             let mut pending = Some(Choice { task, score });
             let mut shifting = false;
             for slot in best.iter_mut() {
-                if !shifting && slot.is_some_and(|prior| prior.score >= score) { continue; }
+                if !shifting && slot.is_some_and(|prior| prior.score >= score) {
+                    continue;
+                }
                 shifting = true;
                 core::mem::swap(mut *slot, mut pending);
-                if pending.is_none() { break; }
+                if pending.is_none() {
+                    break;
+                }
             }
         }
         best

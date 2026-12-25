@@ -28,14 +28,17 @@
 //! - The attribute, [`crate::test!`]: a `macro_rules!` attribute rule (`macro_attr`), no proc
 //!   macro. A whole `Io` is refused at the attribute, naming what to write instead.
 
+/// The drawn half's runner: a case is a world seed and a tape (D109).
+pub(crate) mod drawn;
 /// `#[blaze_sim_test::test]` with grants (D109): the test entry, its setup and its report.
 pub(crate) mod granted;
 /// What makes one parameter of a test: a capability or a drawn value (D109).
 pub(crate) mod param;
-/// The drawn half's runner: a case is a world seed and a tape (D109).
-pub(crate) mod drawn;
 
-use blaze_runtime::{rt::BUDGET, test::{Outcome, listed}};
+use blaze_runtime::{
+    rt::BUDGET,
+    test::{Outcome, listed},
+};
 
 /// The attribute of a simulation test (D109; [`granted`]'s doc): `#[blaze_sim_test::test]` on a function
 /// that names what it takes after `cx`, as `main` does, returning `()` or a `Result`:

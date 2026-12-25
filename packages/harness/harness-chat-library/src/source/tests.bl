@@ -43,7 +43,12 @@ fn claude_records_normalize_without_api_snapshot_duplicates() {
         r#"{"type":"custom-title","sessionId":"claude-1","customTitle":"Fix task allocator"}"#,
     ];
     let parsed = expect_ok(parse(&source(Provider::Claude), jsonl(&rows).as_slice(), H));
-    let got = (parsed.session.key.as_str(), parsed.session.title.as_str(), parsed.session.cwd.as_str(), parsed.session.effort.as_str());
+    let got = (
+        parsed.session.key.as_str(),
+        parsed.session.title.as_str(),
+        parsed.session.cwd.as_str(),
+        parsed.session.effort.as_str(),
+    );
     assert!(got == ("claude:claude-1", "Fix task allocator", "/project", "high"));
     assert!(parsed.events.iter().filter(|e| matches!(e.body, Body::User { .. })).count() == 1);
     assert!(parsed.events.iter().any(|e| matches!(&e.body, Body::ToolCall { block, name, .. } if block.as_str() == "tool-1" && name.as_str() == "Read")));
@@ -71,7 +76,9 @@ fn a_timestamp_before_epoch_keeps_the_signed_milliseconds() {
 /// A Claude subagent shares its parent's sessionId but must remain a separate selectable conversation.
 #[test]
 fn claude_subagents_do_not_collapse_into_the_parent() {
-    let rows = jsonl(&[r#"{"type":"user","sessionId":"parent","agentId":"worker-a","isSidechain":true,"message":{"content":"Review this file"}}"#]);
+    let rows = jsonl(&[
+        r#"{"type":"user","sessionId":"parent","agentId":"worker-a","isSidechain":true,"message":{"content":"Review this file"}}"#,
+    ]);
     let parsed = expect_ok(parse(&source(Provider::Claude), rows.as_slice(), H));
     assert!(parsed.session.key.as_str() == "claude:parent/agent:worker-a");
 }
@@ -90,7 +97,12 @@ fn active_jsonl_appends_keep_only_complete_records() {
     }
     let mut bytes = bytes(first.as_slice());
     bytes.extend_from_slice(next);
-    assert!(expect_ok(parse(&source(Provider::Codex), bytes.as_slice(), H)).events.iter().any(|e| matches!(e.body, Body::Block { .. })));
+    assert!(
+        expect_ok(parse(&source(Provider::Codex), bytes.as_slice(), H))
+            .events
+            .iter()
+            .any(|e| matches!(e.body, Body::Block { .. }))
+    );
     bytes.extend_from_slice(b"\n{bad}\n");
     let error = expect_err(parse(&source(Provider::Codex), bytes.as_slice(), H));
     assert!(matches!((error.at, &error.why), (Place::Line(3), ParseWhy::Json(_))));
@@ -113,7 +125,12 @@ fn codex_rollouts_keep_conversation_and_tool_identity() {
         r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#,
     ]);
     let parsed = expect_ok(parse(&source(Provider::Codex), rows.as_slice(), H));
-    let got = (parsed.session.key.as_str(), parsed.session.title.as_str(), parsed.session.model.as_str(), parsed.session.effort.as_str());
+    let got = (
+        parsed.session.key.as_str(),
+        parsed.session.title.as_str(),
+        parsed.session.model.as_str(),
+        parsed.session.effort.as_str(),
+    );
     assert!(got == ("codex:thread-1", "Debug page admission", "gpt-6.1-sol", "high"));
     assert!(parsed.text.contains("page.rs") && parsed.text.contains("Admission fixed"));
     let busy = parsed.events.iter().filter_map(|e| if let Body::Busy { busy } = &e.body { Some(*busy) } else { None });
@@ -126,7 +143,15 @@ fn codex_rollouts_keep_conversation_and_tool_identity() {
 /// The provider's conversation id survives Harness's own session number, allowing the index to deduplicate it.
 #[test]
 fn harness_cbor_keeps_provider_identity_and_tolerates_a_torn_tail() {
-    let first = Event { ts: 10, body: Body::Session { agent: s("claude"), model: s("claude-fable-5-2"), session_id: Some(s("provider-1")), effort: Some(s("medium")) } };
+    let first = Event {
+        ts: 10,
+        body: Body::Session {
+            agent: s("claude"),
+            model: s("claude-fable-5-2"),
+            session_id: Some(s("provider-1")),
+            effort: Some(s("medium")),
+        },
+    };
     let second = Event { ts: 11, body: Body::User { text: s("Fix the store"), images: OwnedVec::new_in(H) } };
     let mut bytes = bytes(MAGIC);
     bytes.extend_from_slice(expect_ok(first.frame(H)).as_slice());
@@ -143,10 +168,19 @@ fn harness_cbor_keeps_provider_identity_and_tolerates_a_torn_tail() {
     let parsed = expect_ok(parse(&source, bytes.as_slice(), H));
     assert!(matches!(parsed.events.as_slice(), [a, b] if a == &first && b == &second));
     let s = &parsed.session;
-    assert!((s.key.as_str(), s.agent.as_str(), s.chat_id.as_str(), s.harness_id) == ("harness:s42", "claude", "provider-1", Some(42)));
-    let resumed = Event { ts: 12, body: Body::Session {
-        agent: self::s("claude"), model: self::s("claude-fable-5-2"), session_id: Some(self::s("")), effort: None,
-    } };
+    assert!(
+        (s.key.as_str(), s.agent.as_str(), s.chat_id.as_str(), s.harness_id)
+            == ("harness:s42", "claude", "provider-1", Some(42))
+    );
+    let resumed = Event {
+        ts: 12,
+        body: Body::Session {
+            agent: self::s("claude"),
+            model: self::s("claude-fable-5-2"),
+            session_id: Some(self::s("")),
+            effort: None,
+        },
+    };
     bytes.extend_from_slice(expect_ok(resumed.frame(H)).as_slice());
     let resumed = expect_ok(parse(&source, bytes.as_slice(), H));
     assert!(resumed.session.chat_id.as_str() == "provider-1" && resumed.session.effort.is_empty());
@@ -172,7 +206,11 @@ fn streaming_records_equal_snapshots_across_buffer_boundaries_and_partial_append
             let mut bytes = bytes(rows.as_slice());
             bytes.extend_from_slice(suffix);
             let snapshot = expect_ok(parse(&source, bytes.as_slice(), H));
-            let streamed = expect_ok(read_jsonl(&source, &mut BufReader::with_capacity(capacity, Cursor::new(bytes.as_slice())), H));
+            let streamed = expect_ok(read_jsonl(
+                &source,
+                &mut BufReader::with_capacity(capacity, Cursor::new(bytes.as_slice())),
+                H,
+            ));
             assert!(streamed.session == snapshot.session, "buffer capacity {capacity}");
             assert!(streamed.events == snapshot.events, "buffer capacity {capacity}");
             assert!(streamed.text == snapshot.text, "buffer capacity {capacity}");
@@ -216,27 +254,9 @@ fn fixture_session() -> Session<TestHeap> {
 /// The session record the index stores, byte for byte as the serde/ciborium encoding wrote it: a canonical map of the
 /// ten fields by name (shorter keys first), the path as text, a missing Harness id as null.
 const SESSION_CBOR: &[&[u8]] = &[
-    b"\xaa",
-    b"\x63cwd",
-    b"\x61/",
-    b"\x63key",
-    b"\x63c:1",
-    b"\x64path",
-    b"\x62/p",
-    b"\x65agent",
-    b"\x61c",
-    b"\x65model",
-    b"\x61m",
-    b"\x65title",
-    b"\x61t",
-    b"\x66effort",
-    b"\x61e",
-    b"\x67chat_id",
-    b"\x611",
-    b"\x6aharness_id",
-    b"\xf6",
-    b"\x6aupdated_ms",
-    b"\x05",
+    b"\xaa", b"\x63cwd", b"\x61/", b"\x63key", b"\x63c:1", b"\x64path", b"\x62/p", b"\x65agent", b"\x61c",
+    b"\x65model", b"\x61m", b"\x65title", b"\x61t", b"\x66effort", b"\x61e", b"\x67chat_id", b"\x611",
+    b"\x6aharness_id", b"\xf6", b"\x6aupdated_ms", b"\x05",
 ];
 
 fn joined(pieces: &[&[u8]]) -> Scratch<'static, u8> {
@@ -263,7 +283,8 @@ fn session_records_keep_their_wire_shape() {
     // A Harness id round-trips as its number.
     let mut numbered = fixture_session();
     numbered.harness_id = Some(7);
-    let read: Session<TestHeap> = expect_ok(harness_proto::cbor::decode(harness_proto::cbor::encode(&numbered, H).as_slice(), H));
+    let read: Session<TestHeap> =
+        expect_ok(harness_proto::cbor::decode(harness_proto::cbor::encode(&numbered, H).as_slice(), H));
     assert!(read == numbered);
 }
 
@@ -272,7 +293,9 @@ fn session_records_keep_their_wire_shape() {
 fn roots_name_each_home_and_refuse_no_home() {
     let vars = RootVars { home: Some("/u"), claude_config_dir: None, codex_home: Some("/c"), harness_home: None };
     let roots = expect_ok(Roots::new(vars, H));
-    assert!((roots.claude.as_str(), roots.codex.as_str(), roots.harness.as_str()) == ("/u/.claude", "/c", "/u/.harness"));
+    assert!(
+        (roots.claude.as_str(), roots.codex.as_str(), roots.harness.as_str()) == ("/u/.claude", "/c", "/u/.harness")
+    );
     let none = RootVars { home: None, claude_config_dir: None, codex_home: None, harness_home: None };
     assert!(matches!(Roots::new(none, H), Err(RootsError::NoHome)));
 }
@@ -353,7 +376,8 @@ fn read_rejects_symlinks_and_parent_traversal() {
         let link = dir.0.join("link.jsonl");
         expect_ok(std::os::unix::fs::symlink(&real, &link));
         let link_str = expect_ok(link.to_str().ok_or("non-utf8 path"));
-        let link_src = Source { path: s(link_str), provider: Provider::Claude, modified_ms: 1, len: 0, harness_id: None };
+        let link_src =
+            Source { path: s(link_str), provider: Provider::Claude, modified_ms: 1, len: 0, harness_id: None };
         let err = expect_err(read(&link_src, H));
         assert!(matches!(err.why, SourceWhy::Open(Os::Errno(Errno::Loop))));
     }

@@ -17,8 +17,7 @@ use core::ptr::{NonNull, addr_of, addr_of_mut};
 
 use crate::Errno;
 use crate::hv_pure::{
-    HV_PAGE_SIZE_16K, HvAarch64Regs, HvExit, HvMapRangeError, HvMemoryAccess, HvStepControl,
-    hv_validate_gpa_mapping,
+    HV_PAGE_SIZE_16K, HvAarch64Regs, HvExit, HvMapRangeError, HvMemoryAccess, HvStepControl, hv_validate_gpa_mapping,
 };
 use crate::posix::io::{MapFlags, Prot, mmap, munmap};
 use crate::power::Image;
@@ -176,19 +175,43 @@ impl HvApi {
         // keeps the image loaded through the final VM call.
         Ok(unsafe {
             HvApi {
-                vm_create: transmute::<*mut c_void, FnVmCreate>(resolve(const { crate::cstr_from_nul(b"hv_vm_create\0") })?),
-                vm_destroy: transmute::<*mut c_void, FnVmDestroy>(resolve(const { crate::cstr_from_nul(b"hv_vm_destroy\0") })?),
+                vm_create: transmute::<*mut c_void, FnVmCreate>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vm_create\0") },
+                )?),
+                vm_destroy: transmute::<*mut c_void, FnVmDestroy>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vm_destroy\0") },
+                )?),
                 vm_map: transmute::<*mut c_void, FnVmMap>(resolve(const { crate::cstr_from_nul(b"hv_vm_map\0") })?),
-                vm_unmap: transmute::<*mut c_void, FnVmUnmap>(resolve(const { crate::cstr_from_nul(b"hv_vm_unmap\0") })?),
-                vm_protect: transmute::<*mut c_void, FnVmProtect>(resolve(const { crate::cstr_from_nul(b"hv_vm_protect\0") })?),
-                vcpu_create: transmute::<*mut c_void, FnVcpuCreate>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_create\0") })?),
-                vcpu_destroy: transmute::<*mut c_void, FnVcpuDestroy>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_destroy\0") })?),
-                vcpu_run: transmute::<*mut c_void, FnVcpuRun>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_run\0") })?),
-                vcpu_get_reg: transmute::<*mut c_void, FnVcpuGetReg>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_get_reg\0") })?),
-                vcpu_set_reg: transmute::<*mut c_void, FnVcpuSetReg>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_set_reg\0") })?),
-                vcpu_get_sys_reg: transmute::<*mut c_void, FnVcpuGetSysReg>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_get_sys_reg\0") })?),
-                vcpu_set_sys_reg: transmute::<*mut c_void, FnVcpuSetSysReg>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_set_sys_reg\0") })?),
-                vcpu_set_vtimer_mask: transmute::<*mut c_void, FnVcpuSetVtimerMask>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_set_vtimer_mask\0") })?),
+                vm_unmap: transmute::<*mut c_void, FnVmUnmap>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vm_unmap\0") },
+                )?),
+                vm_protect: transmute::<*mut c_void, FnVmProtect>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vm_protect\0") },
+                )?),
+                vcpu_create: transmute::<*mut c_void, FnVcpuCreate>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vcpu_create\0") },
+                )?),
+                vcpu_destroy: transmute::<*mut c_void, FnVcpuDestroy>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vcpu_destroy\0") },
+                )?),
+                vcpu_run: transmute::<*mut c_void, FnVcpuRun>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vcpu_run\0") },
+                )?),
+                vcpu_get_reg: transmute::<*mut c_void, FnVcpuGetReg>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vcpu_get_reg\0") },
+                )?),
+                vcpu_set_reg: transmute::<*mut c_void, FnVcpuSetReg>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vcpu_set_reg\0") },
+                )?),
+                vcpu_get_sys_reg: transmute::<*mut c_void, FnVcpuGetSysReg>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vcpu_get_sys_reg\0") },
+                )?),
+                vcpu_set_sys_reg: transmute::<*mut c_void, FnVcpuSetSysReg>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vcpu_set_sys_reg\0") },
+                )?),
+                vcpu_set_vtimer_mask: transmute::<*mut c_void, FnVcpuSetVtimerMask>(resolve(
+                    const { crate::cstr_from_nul(b"hv_vcpu_set_vtimer_mask\0") },
+                )?),
                 _framework: framework,
             }
         })
@@ -268,12 +291,7 @@ impl HvVm {
 
     /// Updates stage-2 permissions on `[guest_ipa .. guest_ipa + size_in_bytes)` (e.g., W^X JIT).
     #[blaze::limit(panic, alloc, trusted = "Hypervisor.framework hv_vm_protect C fn pointer")]
-    pub fn protect_ipa(
-        &self,
-        guest_ipa: u64,
-        size_in_bytes: u64,
-        access: HvMemoryAccess,
-    ) -> Result<(), HvMacosError> {
+    pub fn protect_ipa(&self, guest_ipa: u64, size_in_bytes: u64, access: HvMemoryAccess) -> Result<(), HvMacosError> {
         let mask = HV_PAGE_SIZE_16K - 1;
         if size_in_bytes == 0 || (guest_ipa & mask) != 0 || (size_in_bytes & mask) != 0 {
             return Err(HvMacosError::Range(HvMapRangeError::Unaligned));
@@ -292,9 +310,7 @@ impl HvVm {
         let mut id: HvVcpuId = 0;
         let mut exit_ptr: *mut HvVcpuExit = core::ptr::null_mut();
         // SAFETY: `id` and `exit_ptr` are live output slots; `NULL` config selects defaults.
-        check_hv(unsafe {
-            (self.api.vcpu_create)(addr_of_mut!(id), addr_of_mut!(exit_ptr), core::ptr::null_mut())
-        })?;
+        check_hv(unsafe { (self.api.vcpu_create)(addr_of_mut!(id), addr_of_mut!(exit_ptr), core::ptr::null_mut()) })?;
         let Some(exit) = NonNull::new(exit_ptr) else {
             // SAFETY: Clean up the created vCPU if the framework returned a null exit pointer.
             check_hv(unsafe { (self.api.vcpu_destroy)(id) })?;
@@ -430,11 +446,7 @@ impl HvVcpu<'_> {
     }
 
     /// Bounded vCPU execution loop driving any sans-IO `LinuxSentry::step` callback.
-    pub fn drive_loop<F>(
-        &mut self,
-        max_exits: u64,
-        mut on_exit: F,
-    ) -> Result<i32, HvMacosError>
+    pub fn drive_loop<F>(&mut self, max_exits: u64, mut on_exit: F) -> Result<i32, HvMacosError>
     where
         F: FnMut(HvExit, &mut HvAarch64Regs) -> HvStepControl,
     {

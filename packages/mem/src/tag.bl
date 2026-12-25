@@ -486,9 +486,7 @@ pub(crate) struct Gathered {
 
 impl Gathered {
     fn fold_tags(&self) {
-        for (tag, (allocated, freed)) in
-            Tag::ALL.into_iter().zip(self.allocated.iter().zip(&self.freed))
-        {
+        for (tag, (allocated, freed)) in Tag::ALL.into_iter().zip(self.allocated.iter().zip(&self.freed)) {
             let bytes = allocated.replace(0);
             if bytes != 0 {
                 line(tag).allocated.fetch_add(bytes, Ordering::Relaxed);
@@ -836,9 +834,7 @@ impl Snapshot {
 /// Sums every source of purged committed bytes: cached cold chunks, cold free blocks, and
 /// explicitly tracked purged extents (clamped at 0).
 fn total_purged(chunks_cold: u64, blocks_cold: usize, explicit_purged: i64) -> u64 {
-    chunks_cold
-        .saturating_add(as_u64(blocks_cold))
-        .saturating_add(u64::try_from(explicit_purged).unwrap_or(0))
+    chunks_cold.saturating_add(as_u64(blocks_cold)).saturating_add(u64::try_from(explicit_purged).unwrap_or(0))
 }
 
 /// The counters now. Another thread's tasks' bytes reach `allocated` up to [`FOLD_AT`] per tag
@@ -880,11 +876,7 @@ pub fn snapshot() -> Snapshot {
         heap_outside_allocated: HEAP_OUTSIDE.allocated.load(Ordering::Relaxed),
         heap_outside_freed: HEAP_OUTSIDE.freed.load(Ordering::Relaxed),
         heap_by_tag: HEAP_BY_TAG.load(Ordering::Relaxed),
-        purged: total_purged(
-            crate::chunks::cached().cold,
-            blocks_cold,
-            PURGED.now.load(Ordering::Relaxed),
-        ),
+        purged: total_purged(crate::chunks::cached().cold, blocks_cold, PURGED.now.load(Ordering::Relaxed)),
         heap_committed: HEAP_COMMITTED.get().map(|committed| committed()),
     }
 }

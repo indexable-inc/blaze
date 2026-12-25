@@ -54,12 +54,20 @@ pub(crate) fn diff<T: Eq + Hash, A: Allocator + Copy>(
         let all = left.len().saturating_add(right.len());
         let effort = Effort {
             most: all.isqrt().max(LEAST_EFFORT),
-            anchors: match algorithm { Algorithm::Myers => Anchors::WhenHard, Algorithm::Patience => Anchors::First },
+            anchors: match algorithm {
+                Algorithm::Myers => Anchors::WhenHard,
+                Algorithm::Patience => Anchors::First,
+            },
         };
         let whole = Range { old_start: 0, old_end: left.len(), new_start: 0, new_end: right.len() };
         let mut once = Once::new(numbers.count, alloc)?;
         search(
-            left, right, whole, effort, &mut Steps::of(budget), alloc,
+            left,
+            right,
+            whole,
+            effort,
+            &mut Steps::of(budget),
+            alloc,
             |a, b, pairs| once.anchors(a, b, pairs),
             |op| match op {
                 Op::Equal { old_start, new_start, len } => {
@@ -69,7 +77,7 @@ pub(crate) fn diff<T: Eq + Hash, A: Allocator + Copy>(
                         script.same(head + x as usize, head + y as usize, 1)?;
                     }
                     Ok(())
-                },
+                }
                 // What lies between two elements that stay is changed, with what was taken out.
                 Op::Delete { .. } | Op::Insert { .. } => Ok(()),
             },
@@ -92,34 +100,52 @@ trait Sequence: Copy {
 
 impl<'a, T: Eq + Hash> Sequence for &'a [T] {
     type Item = &'a T;
-    fn length(self) -> usize { self.len() }
-    fn range(self, start: usize, end: usize) -> Option<Self> { self.get(start..end) }
+    fn length(self) -> usize {
+        self.len()
+    }
+    fn range(self, start: usize, end: usize) -> Option<Self> {
+        self.get(start..end)
+    }
     fn pop(self) -> (Option<Self::Item>, Self) {
         self.split_first().map_or((None, self), |(x, rest)| (Some(x), rest))
     }
-    fn last_item(self) -> Option<Self::Item> { self.last() }
-    fn matched(self, other: Self) -> usize { common_prefix_len(self, other) }
+    fn last_item(self) -> Option<Self::Item> {
+        self.last()
+    }
+    fn matched(self, other: Self) -> usize {
+        common_prefix_len(self, other)
+    }
 }
 
 impl<'a> Sequence for &'a str {
     type Item = &'a str;
-    fn length(self) -> usize { self.len() }
-    fn range(self, start: usize, end: usize) -> Option<Self> { self.get(start..end) }
+    fn length(self) -> usize {
+        self.len()
+    }
+    fn range(self, start: usize, end: usize) -> Option<Self> {
+        self.get(start..end)
+    }
     fn pop(self) -> (Option<Self::Item>, Self) {
         let mut lines = super::tokenize::Lines(self);
         (lines.next(), lines.0)
     }
-    fn last_item(self) -> Option<Self::Item> { super::tokenize::Lines(self).next_back() }
+    fn last_item(self) -> Option<Self::Item> {
+        super::tokenize::Lines(self).next_back()
+    }
     fn matched(self, other: Self) -> usize {
         // Most bytes lie inside unchanged runs. Ask where a block differs only
         // after finding the first unequal one.
         let (mut left, mut right) = (self.as_bytes(), other.as_bytes());
         while let (Some((x, xs)), Some((y, ys))) = (left.split_at_checked(256), right.split_at_checked(256)) {
-            if x != y { break; }
+            if x != y {
+                break;
+            }
             (left, right) = (xs, ys);
         }
         let bytes = self.len() - left.len() + blaze_memchr::simd::common_prefix_len(left, right);
-        if bytes == self.len() && bytes == other.len() { return bytes; }
+        if bytes == self.len() && bytes == other.len() {
+            return bytes;
+        }
         // A differing character may share leading bytes. Only through the last LF is a match.
         let prefix = self.as_bytes().get(..bytes).unwrap_or(&[]);
         blaze_memchr::memrchr(b'\n', prefix).map_or(0, |at| at + 1)
@@ -133,9 +159,13 @@ pub(crate) fn line_count(text: &str) -> usize {
 /// Prove the same script as for line slices, without collecting a slice per line.
 /// The returned coordinates are byte offsets on line boundaries.
 pub(crate) fn sparse_text<A: Allocator + Copy>(
-    old: &str, new: &str, alloc: A,
+    old: &str,
+    new: &str,
+    alloc: A,
 ) -> Result<Option<Vec<Op, A>>, DiffError> {
-    if old.len().min(new.len()) <= FEW { return Ok(None); }
+    if old.len().min(new.len()) <= FEW {
+        return Ok(None);
+    }
     let head = old.matched(new);
     let a = old.get(head..).unwrap_or("");
     let b = new.get(head..).unwrap_or("");
@@ -150,14 +180,22 @@ pub(crate) fn sparse_text<A: Allocator + Copy>(
     let a = a.get(..a.len() - tail).unwrap_or("");
     let b = b.get(..b.len() - tail).unwrap_or("");
     let (left, right) = (line_count(a), line_count(b));
-    if left.saturating_add(right) <= FEW { return Ok(None); }
+    if left.saturating_add(right) <= FEW {
+        return Ok(None);
+    }
     sparse(a, b, head, tail, left, right, alloc)
 }
 
 /// Try nearby changes before numbering the entire middle. Accept only a script proved
 /// to be the unique shortest one, even when unchanged elements repeat.
 fn sparse<S: Sequence, A: Allocator + Copy>(
-    old: S, new: S, head: usize, tail: usize, left_count: usize, right_count: usize, alloc: A,
+    old: S,
+    new: S,
+    head: usize,
+    tail: usize,
+    left_count: usize,
+    right_count: usize,
+    alloc: A,
 ) -> Result<Option<Vec<Op, A>>, DiffError> {
     // Bound the extra storage and work on a failed guess.
     let limit = left_count.min(right_count) / 8;
@@ -264,7 +302,8 @@ struct Numbers<A: Allocator> {
 
 impl<A: Allocator + Copy> Numbers<A> {
     fn of<T: Eq + Hash>(old: &[T], new: &[T], alloc: A) -> Result<Numbers<A>, DiffError> {
-        let too_many = |len: usize| DiffError::Alloc(AllocFailure::CapacityOverflow { what: "blaze_diff", len, additional: 0 });
+        let too_many =
+            |len: usize| DiffError::Alloc(AllocFailure::CapacityOverflow { what: "blaze_diff", len, additional: 0 });
         if old.len().max(new.len()) >= NONE as usize {
             return Err(too_many(old.len().max(new.len())));
         }
@@ -288,7 +327,7 @@ impl<A: Allocator + Copy> Numbers<A> {
                     }
                     push(&mut firsts, at as u32)?;
                     next
-                },
+                }
             };
             push(&mut old_ids, id)?;
         }
@@ -342,7 +381,9 @@ fn find<T: Eq + Hash>(slots: &[u64], item: &T, old: &[T], firsts: &[u32]) -> (Sl
     let hash = FixedState.hash_one(item);
     let (last, tag) = (slots.len() - 1, hash & !u64::from(NONE));
     let mut at = hash as usize & last;
-    while let Some(&slot) = slots.get(at) && slot != 0 {
+    while let Some(&slot) = slots.get(at)
+        && slot != 0
+    {
         if slot & !u64::from(NONE) == tag {
             let id = slot as u32 - 1;
             if firsts.get(id as usize).and_then(|first| old.get(*first as usize)) == Some(item) {
@@ -380,10 +421,14 @@ impl<A: Allocator + Copy> Once<A> {
                 }
             }
         }
-        let place = |places: &Vec<u32, A>, id: u32| places.as_slice().get(id as usize).copied().filter(|at| *at != 0 && *at != NONE);
+        let place = |places: &Vec<u32, A>, id: u32| {
+            places.as_slice().get(id as usize).copied().filter(|at| *at != 0 && *at != NONE)
+        };
         let mut all = Vec::new_in(self.alloc);
         for (x, &id) in a.iter().enumerate() {
-            if place(&self.old, id).is_some() && let Some(y) = place(&self.new, id) {
+            if place(&self.old, id).is_some()
+                && let Some(y) = place(&self.new, id)
+            {
                 push(&mut all, (x, y as usize - 1))?;
             }
         }
@@ -399,7 +444,11 @@ impl<A: Allocator + Copy> Once<A> {
 }
 
 /// The longest part of `all`, which rises on the old side, that rises on the new side too.
-fn longest_rising<A: Allocator + Copy>(all: &[(usize, usize)], out: &mut Vec<(usize, usize), A>, alloc: A) -> Result<(), DiffError> {
+fn longest_rising<A: Allocator + Copy>(
+    all: &[(usize, usize)],
+    out: &mut Vec<(usize, usize), A>,
+    alloc: A,
+) -> Result<(), DiffError> {
     const START: usize = usize::MAX;
     // For each length the run that ends lowest, by its last pair. For each pair the one before it in its run.
     let mut ends: Vec<usize, A> = Vec::new_in(alloc);

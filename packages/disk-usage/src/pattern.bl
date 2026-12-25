@@ -11,7 +11,11 @@ impl Pattern {
 
     /// Whether the end of the path matches, from the start of any name in it: `target` finds `a/target`.
     pub fn finds(self, path: &[u8]) -> bool {
-        let starts = path.windows(2).enumerate().filter(|(_, pair)| pair.first() == Some(&b'/') && pair.last() != Some(&b'/')).map(|(at, _)| at + 1);
+        let starts = path
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair.first() == Some(&b'/') && pair.last() != Some(&b'/'))
+            .map(|(at, _)| at + 1);
         std::iter::once(0).chain(move starts).any(|at| path.get(at..).is_some_and(|end| self.matches(end)))
     }
 
@@ -34,10 +38,12 @@ impl Pattern {
                         (pattern, rest) = (next, after);
                         continue;
                     }
-                },
+                }
             }
             // Without a star nothing can take more.
-            let Some((after, left)) = star.and_then(|(after, taken)| Some((after, taken.get(1..)?))) else { return false };
+            let Some((after, left)) = star.and_then(|(after, taken)| Some((after, taken.get(1..)?))) else {
+                return false
+            };
             star = Some((after, left));
             (pattern, rest) = (after, left);
         }
@@ -73,11 +79,11 @@ fn among<'a>(set: &'a [u8], byte: u8) -> Option<(bool, &'a [u8])> {
             [low, b'-', high, rest @ ..] if high != b']' => {
                 found |= (low..=high).contains(&byte);
                 &rest
-            },
+            }
             [only, rest @ ..] => {
                 found |= only == byte;
                 &rest
-            },
+            }
             [] => return None,
         };
         first = false;

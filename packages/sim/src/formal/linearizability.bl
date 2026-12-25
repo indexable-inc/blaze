@@ -257,10 +257,7 @@ enum SolveResult {
 fn parse_history<Arg: Copy, Ret: Copy>(
     history: &[HistoryEvent<Arg, Ret>],
 ) -> Result<(CompactVec<OpRecord<Arg, Ret>>, OpMask), HistoryError> using alloc: Alloc<'_> {
-    let mut ops = LinearGuard::new(
-        CompactVec::new(),
-        move |v: CompactVec<OpRecord<Arg, Ret>>| v.drop_with(alloc),
-    );
+    let mut ops = LinearGuard::new(CompactVec::new(), move |v: CompactVec<OpRecord<Arg, Ret>>| v.drop_with(alloc));
     let mut completed = OpMask::EMPTY;
 
     for (pos, &event) in history.iter().enumerate() {
@@ -271,31 +268,17 @@ fn parse_history<Arg: Copy, Ret: Copy>(
                         return Err(HistoryError::DuplicateInvoke { op_id });
                     }
                     if existing.thread == thread && existing.return_pos.is_none() {
-                        return Err(HistoryError::ThreadBusy {
-                            thread,
-                            active_op: existing.op_id,
-                            new_op: op_id,
-                        });
+                        return Err(HistoryError::ThreadBusy { thread, active_op: existing.op_id, new_op: op_id });
                     }
                 }
                 if ops.len() >= MAX_OPS {
                     return Err(HistoryError::TooManyOps { count: ops.len() + 1, max: MAX_OPS });
                 }
-                ops.try_push(
-                    OpRecord {
-                        op_id,
-                        thread,
-                        arg,
-                        invoke_pos: pos,
-                        return_pos: None,
-                        ret: None,
-                    },
-                )
-                .map_err(|_| HistoryError::AllocFailure)?;
+                ops.try_push(OpRecord { op_id, thread, arg, invoke_pos: pos, return_pos: None, ret: None })
+                    .map_err(|_| HistoryError::AllocFailure)?;
             }
             HistoryEvent::Return { op_id, result } => {
-                let Some((idx, op)) = ops.as_mut_slice().iter_mut().enumerate()
-                    .find(|(_, op)| op.op_id == op_id)
+                let Some((idx, op)) = ops.as_mut_slice().iter_mut().enumerate().find(|(_, op)| op.op_id == op_id)
                 else {
                     return Err(HistoryError::ReturnWithoutInvoke { op_id });
                 };
@@ -312,11 +295,7 @@ fn parse_history<Arg: Copy, Ret: Copy>(
     Ok((LinearGuard::dismiss(ops), completed))
 }
 
-fn compute_min_unlinearized_return<Arg, Ret>(
-    ops: &[OpRecord<Arg, Ret>],
-    active: OpMask,
-    linearized: OpMask,
-) -> usize {
+fn compute_min_unlinearized_return<Arg, Ret>(ops: &[OpRecord<Arg, Ret>], active: OpMask, linearized: OpMask) -> usize {
     let mut min_ret = usize::MAX;
     for (i, op) in ops.iter().enumerate() {
         if active.contains(i) && !linearized.contains(i) {
@@ -343,27 +322,19 @@ fn solve_wing_gong<S: SequentialSpec>(
         return Ok(SolveResult::Found { order: CompactVec::new(), steps: 0 });
     }
 
-    let mut stack = LinearGuard::new(
-        CompactVec::new(),
-        move |v: CompactVec<SearchFrame<S::State>>| v.drop_with(alloc),
-    );
-    let mut visited = LinearGuard::new(
-        CompactVec::new(),
-        move |v: CompactVec<(OpMask, S::State)>| v.drop_with(alloc),
-    );
+    let mut stack = LinearGuard::new(CompactVec::new(), move |v: CompactVec<SearchFrame<S::State>>| v.drop_with(alloc));
+    let mut visited = LinearGuard::new(CompactVec::new(), move |v: CompactVec<(OpMask, S::State)>| v.drop_with(alloc));
 
     let init_state = spec.initial_state();
     let init_min_ret = compute_min_unlinearized_return(ops, active, OpMask::EMPTY);
     stack
-        .try_push(
-            SearchFrame {
-                state: init_state,
-                linearized: OpMask::EMPTY,
-                min_ret: init_min_ret,
-                next_idx: 0,
-                chosen_op: None,
-            },
-        )
+        .try_push(SearchFrame {
+            state: init_state,
+            linearized: OpMask::EMPTY,
+            min_ret: init_min_ret,
+            next_idx: 0,
+            chosen_op: None,
+        })
         .map_err(|_| HistoryError::AllocFailure)?;
 
     let mut steps = 0u64;
@@ -402,8 +373,7 @@ fn solve_wing_gong<S: SequentialSpec>(
             if next_linearized.contains_all(target_completed) {
                 // Reconstruct witness linearization order from the explicit stack.
                 let mut order = LinearGuard::new(
-                    CompactVec::try_with_capacity(stack.len())
-                        .map_err(|_| HistoryError::AllocFailure)?,
+                    CompactVec::try_with_capacity(stack.len()).map_err(|_| HistoryError::AllocFailure)?,
                     move |v: CompactVec<OpId>| v.drop_with(alloc),
                 );
                 for ancestor in stack.as_slice() {
@@ -411,9 +381,7 @@ fn solve_wing_gong<S: SequentialSpec>(
                         order.try_push(id).map_err(|_| HistoryError::AllocFailure)?;
                     }
                 }
-                order
-                    .try_push(op.op_id)
-                    .map_err(|_| HistoryError::AllocFailure)?;
+                order.try_push(op.op_id).map_err(|_| HistoryError::AllocFailure)?;
                 // Keep the order guarded while user-defined state destructors run.
                 drop(next_state);
                 drop(visited);
@@ -422,29 +390,23 @@ fn solve_wing_gong<S: SequentialSpec>(
             }
 
             // Memoize `(next_linearized, next_state)` to collapse redundant diamonds.
-            if visited.as_slice().iter().any(|entry| {
-                entry.0 == next_linearized && entry.1 == next_state
-            }) {
+            if visited.as_slice().iter().any(|entry| entry.0 == next_linearized && entry.1 == next_state) {
                 continue;
             }
             if visited.len() < max_visited {
-                visited
-                    .try_push((next_linearized, next_state.clone()))
-                    .map_err(|_| HistoryError::AllocFailure)?;
+                visited.try_push((next_linearized, next_state.clone())).map_err(|_| HistoryError::AllocFailure)?;
             }
 
             let next_min_ret = compute_min_unlinearized_return(ops, active, next_linearized);
             frame.next_idx = cur_idx + 1;
             stack
-                .try_push(
-                    SearchFrame {
-                        state: next_state,
-                        linearized: next_linearized,
-                        min_ret: next_min_ret,
-                        next_idx: 0,
-                        chosen_op: Some(op.op_id),
-                    },
-                )
+                .try_push(SearchFrame {
+                    state: next_state,
+                    linearized: next_linearized,
+                    min_ret: next_min_ret,
+                    next_idx: 0,
+                    chosen_op: Some(op.op_id),
+                })
                 .map_err(|_| HistoryError::AllocFailure)?;
             pushed_child = true;
             break;
@@ -465,10 +427,7 @@ pub fn check_linearizability<S: SequentialSpec>(
     config: LinearizabilityConfig,
 ) -> Result<LinearizabilityOutcome, HistoryError> using alloc: Alloc<'_> {
     let (ops_raw, completed) = parse_history(history)?;
-    let ops = LinearGuard::new(
-        ops_raw,
-        move |v: CompactVec<OpRecord<S::Arg, S::Ret>>| v.drop_with(alloc),
-    );
+    let ops = LinearGuard::new(ops_raw, move |v: CompactVec<OpRecord<S::Arg, S::Ret>>| v.drop_with(alloc));
 
     let mut all_active = OpMask::EMPTY;
     let mut i = 0usize;
@@ -477,20 +436,11 @@ pub fn check_linearizability<S: SequentialSpec>(
         i += 1;
     }
 
-    match solve_wing_gong(
-        spec,
-        ops.as_slice(),
-        all_active,
-        completed,
-        config.max_steps,
-        config.max_visited,
-    )? {
+    match solve_wing_gong(spec, ops.as_slice(), all_active, completed, config.max_steps, config.max_visited)? {
         SolveResult::Found { order, steps } => {
             Ok(LinearizabilityOutcome::Linearizable(LinearizableProof { order, steps }))
         }
-        SolveResult::BudgetExceeded { steps } => {
-            Ok(LinearizabilityOutcome::BoundExceeded { steps })
-        }
+        SolveResult::BudgetExceeded { steps } => Ok(LinearizabilityOutcome::BoundExceeded { steps }),
         SolveResult::Unsat { mut steps } => {
             let mut minimal = all_active;
             if config.minimize_witness {
@@ -544,10 +494,7 @@ pub fn check_linearizability<S: SequentialSpec>(
                 }
             }
 
-            Ok(LinearizabilityOutcome::NonLinearizable(NonLinearizableWitness {
-                minimal_ops,
-                steps,
-            }))
+            Ok(LinearizabilityOutcome::NonLinearizable(NonLinearizableWitness { minimal_ops, steps }))
         }
     }
 }
@@ -560,22 +507,16 @@ pub fn verify_linearization_proof<S: SequentialSpec>(
     history: &[HistoryEvent<S::Arg, S::Ret>],
     order: &[OpId],
 ) -> Result<(), ProofCheckError> using alloc: Alloc<'_> {
-    let (ops_raw, completed) =
-        parse_history(history).map_err(ProofCheckError::InvalidHistory)?;
-    let ops = LinearGuard::new(
-        ops_raw,
-        move |v: CompactVec<OpRecord<S::Arg, S::Ret>>| v.drop_with(alloc),
-    );
+    let (ops_raw, completed) = parse_history(history).map_err(ProofCheckError::InvalidHistory)?;
+    let ops = LinearGuard::new(ops_raw, move |v: CompactVec<OpRecord<S::Arg, S::Ret>>| v.drop_with(alloc));
 
     let mut seen = OpMask::EMPTY;
     let mut state = spec.initial_state();
     let mut order_pos = [usize::MAX; MAX_OPS];
 
     for (step, &op_id) in order.iter().enumerate() {
-        let Some((idx, (op, position))) = ops.as_slice().iter()
-            .zip(order_pos.iter_mut())
-            .enumerate()
-            .find(|(_, (op, _))| op.op_id == op_id)
+        let Some((idx, (op, position))) =
+            ops.as_slice().iter().zip(order_pos.iter_mut()).enumerate().find(|(_, (op, _))| op.op_id == op_id)
         else {
             return Err(ProofCheckError::UnknownOp { op_id });
         };
@@ -607,10 +548,7 @@ pub fn verify_linearization_proof<S: SequentialSpec>(
         if let Some(ret_a) = a.return_pos {
             for (i, (b, &pos_b)) in ops.as_slice().iter().zip(order_pos.iter()).enumerate() {
                 if seen.contains(i) && ret_a < b.invoke_pos && pos_a >= pos_b {
-                    return Err(ProofCheckError::RealTimeOrderViolated {
-                        earlier: a.op_id,
-                        later: b.op_id,
-                    });
+                    return Err(ProofCheckError::RealTimeOrderViolated { earlier: a.op_id, later: b.op_id });
                 }
             }
         }

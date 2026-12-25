@@ -12,14 +12,12 @@ use crate::span::{BytePos, Ident, Pos, Span, symbol};
 use blaze_trace::debug;
 
 use crate::attr::{filter_inline_attrs, get_attrs_from_stmt, get_span_without_attrs};
-use crate::comment::{
-    CodeCharKind, CommentCodeSlices, contains_comment, recover_comment_removed, rewrite_comment,
-};
+use crate::comment::{CodeCharKind, CommentCodeSlices, contains_comment, recover_comment_removed, rewrite_comment};
 use crate::config::{BraceStyle, Config, MacroSelector, StyleEdition};
 use crate::coverage::transform_missing_snippet;
 use crate::items::{
-    FnBraceStyle, FnSig, ItemVisitorKind, StaticParts, StructParts, format_impl, format_trait,
-    format_trait_alias, is_mod_decl, is_use_item, rewrite_extern_crate, rewrite_type_alias,
+    FnBraceStyle, FnSig, ItemVisitorKind, StaticParts, StructParts, format_impl, format_trait, format_trait_alias,
+    is_mod_decl, is_use_item, rewrite_extern_crate, rewrite_type_alias,
 };
 use crate::macros::{MacroPosition, macro_style, rewrite_macro, rewrite_macro_def};
 use crate::modules::Module;
@@ -31,8 +29,8 @@ use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::stmt::Stmt;
 use crate::utils::{
-    self, contains_skip, count_newlines, depr_skip_annotation, format_safety, inner_attributes,
-    last_line_width, mk_sp, ptr_vec_to_ref_vec, rewrite_ident, starts_with_newline,
+    self, contains_skip, count_newlines, depr_skip_annotation, format_safety, inner_attributes, last_line_width, mk_sp,
+    ptr_vec_to_ref_vec, rewrite_ident, starts_with_newline,
 };
 use crate::{Edition, ErrorKind, FormatReport, FormattingError};
 
@@ -56,11 +54,7 @@ impl SnippetProvider {
     pub(crate) fn new(start_pos: BytePos, end_pos: BytePos, big_snippet: Arc<String>) -> Self {
         let start_pos = start_pos.to_usize();
         let end_pos = end_pos.to_usize();
-        SnippetProvider {
-            big_snippet,
-            start_pos,
-            end_pos,
-        }
+        SnippetProvider { big_snippet, start_pos, end_pos }
     }
 
     pub(crate) fn entire_snippet(&self) -> &str {
@@ -175,11 +169,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             ast::StmtKind::Let(..) | ast::StmtKind::Expr(..) | ast::StmtKind::Semi(..) => {
                 let attrs = get_attrs_from_stmt(stmt.as_ast_node());
                 if contains_skip(attrs) {
-                    self.push_skipped_with_span(
-                        attrs,
-                        stmt.span(),
-                        get_span_without_attrs(stmt.as_ast_node()),
-                    );
+                    self.push_skipped_with_span(attrs, stmt.span(), get_span_without_attrs(stmt.as_ast_node()));
                 } else {
                     let shape = self.shape();
                     let rewrite = self.with_context(|ctx| stmt.rewrite(ctx, shape));
@@ -204,11 +194,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
 
     /// Remove spaces between the opening brace and the first statement or the inner attribute
     /// of the block.
-    fn trim_spaces_after_opening_brace(
-        &mut self,
-        b: &ast::Block,
-        inner_attrs: Option<&[ast::Attribute]>,
-    ) {
+    fn trim_spaces_after_opening_brace(&mut self, b: &ast::Block, inner_attrs: Option<&[ast::Attribute]>) {
         if let Some(first_stmt) = b.stmts.first() {
             let hi = inner_attrs
                 .and_then(|attrs| inner_attributes(attrs).first().map(|attr| attr.span.lo()))
@@ -217,25 +203,14 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             let snippet = self.snippet(missing_span);
             let len = CommentCodeSlices::new(snippet)
                 .next()
-                .and_then(|(kind, _, s)| {
-                    if kind == CodeCharKind::Normal {
-                        s.rfind('\n')
-                    } else {
-                        None
-                    }
-                });
+                .and_then(|(kind, _, s)| if kind == CodeCharKind::Normal { s.rfind('\n') } else { None });
             if let Some(len) = len {
                 self.last_pos = self.last_pos + BytePos::from_usize(len);
             }
         }
     }
 
-    pub(crate) fn visit_block(
-        &mut self,
-        b: &ast::Block,
-        inner_attrs: Option<&[ast::Attribute]>,
-        has_braces: bool,
-    ) {
+    pub(crate) fn visit_block(&mut self, b: &ast::Block, inner_attrs: Option<&[ast::Attribute]>, has_braces: bool) {
         debug!("visit_block: {}", self.psess.span_to_debug_info(b.span));
 
         // Check if this block has braces.
@@ -288,8 +263,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
 
         let align_to_right = if unindent_comment && contains_comment(comment_snippet) {
             let first_lines = comment_snippet.splitn(2, '/').next().unwrap_or("");
-            last_line_width(first_lines, config.tab_spaces())
-                > last_line_width(comment_snippet, config.tab_spaces())
+            last_line_width(first_lines, config.tab_spaces()) > last_line_width(comment_snippet, config.tab_spaces())
         } else {
             false
         };
@@ -312,11 +286,8 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     let snippet_in_between = self.snippet(span_in_between);
                     let mut comment_on_same_line = !snippet_in_between.contains('\n');
 
-                    let mut comment_shape =
-                        Shape::indented(self.block_indent, config).comment(config);
-                    if self.config.style_edition() >= StyleEdition::Edition2024
-                        && comment_on_same_line
-                    {
+                    let mut comment_shape = Shape::indented(self.block_indent, config).comment(config);
+                    if self.config.style_edition() >= StyleEdition::Edition2024 && comment_on_same_line {
                         self.push_str(" ");
                         // put the first line of the comment on the same line as the
                         // block's last line
@@ -330,8 +301,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                                 self.push_str(&self.block_indent.to_string_with_newline(config));
 
                                 // put the other lines below it, shaping it as needed
-                                let comment_str =
-                                    rewrite_comment(other_lines, false, comment_shape, config);
+                                let comment_str = rewrite_comment(other_lines, false, comment_shape, config);
                                 match comment_str {
                                     Ok(ref s) => self.push_str(s),
                                     Err(_) => self.push_str(other_lines),
@@ -344,10 +314,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                             let offset_len = last_line_width(&self.buffer, config.tab_spaces())
                                 .saturating_sub(self.block_indent.width())
                                 .saturating_add(1);
-                            match comment_shape
-                                .visual_indent(offset_len)
-                                .sub_width_opt(offset_len)
-                            {
+                            match comment_shape.visual_indent(offset_len).sub_width_opt(offset_len) {
                                 Some(shp) => comment_shape = shp,
                                 None => comment_on_same_line = false,
                             }
@@ -441,9 +408,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             self.push_str(&fn_str);
             match fn_brace_style {
                 FnBraceStyle::SameLine => self.push_str(" "),
-                FnBraceStyle::NextLine => {
-                    self.push_str(&self.block_indent.to_string_with_newline(self.config))
-                }
+                FnBraceStyle::NextLine => self.push_str(&self.block_indent.to_string_with_newline(self.config)),
                 FnBraceStyle::None => (),
             }
             self.last_pos = block.span.lo();
@@ -526,21 +491,17 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 }
                 ast::ItemKind::Trait(ref trait_kind) => {
                     let block_indent = self.block_indent;
-                    let rw =
-                        self.with_context(|ctx| format_trait(ctx, item, trait_kind, block_indent));
+                    let rw = self.with_context(|ctx| format_trait(ctx, item, trait_kind, block_indent));
                     self.push_rewrite(item.span, rw.ok());
                 }
                 ast::ItemKind::TraitAlias(ref ta) => {
                     let shape = Shape::indented(self.block_indent, self.config);
-                    let rw =
-                        format_trait_alias(&self.get_context(), ta, &item.vis, item.span, shape);
+                    let rw = format_trait_alias(&self.get_context(), ta, &item.vis, item.span, shape);
                     self.push_rewrite(item.span, rw.ok());
                 }
                 ast::ItemKind::ExternCrate(..) => {
                     let rw = rewrite_extern_crate(&self.get_context(), item, self.shape());
-                    let span = attrs.first().map_or(item.span, |attr| {
-                        mk_sp(attr.span.lo(), item.span.hi())
-                    });
+                    let span = attrs.first().map_or(item.span, |attr| mk_sp(attr.span.lo(), item.span.hi()));
                     self.push_rewrite(span, rw.ok());
                 }
                 ast::ItemKind::Struct(ident, ref generics, ref def, keyword) => {
@@ -575,44 +536,23 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 ast::ItemKind::Const(ref c) => {
                     self.visit_static(&StaticParts::from_const(item, c));
                 }
-                ast::ItemKind::ConstBlock(ast::ConstBlockItem {
-                    id: _,
-                    span,
-                    ref block,
-                }) => {
+                ast::ItemKind::ConstBlock(ast::ConstBlockItem { id: _, span, ref block }) => {
                     let context = &self.get_context();
                     let offset = self.block_indent;
                     self.push_rewrite(
                         item.span,
                         block
-                            .rewrite(
-                                context,
-                                Shape::legacy(
-                                    context.budget(offset.block_indent),
-                                    offset.block_only(),
-                                ),
-                            )
-                            .map(|rhs| {
-                                recover_comment_removed(format!("const {rhs}"), span, context)
-                            }),
+                            .rewrite(context, Shape::legacy(context.budget(offset.block_indent), offset.block_only()))
+                            .map(|rhs| recover_comment_removed(format!("const {rhs}"), span, context)),
                     );
                 }
                 ast::ItemKind::Fn(ref fn_kind) => {
-                    let ast::Fn {
-                        defaultness,
-                        ref sig,
-                        ident,
-                        ref generics,
-                        ref body,
-                        ..
-                    } = **fn_kind;
+                    let ast::Fn { defaultness, ref sig, ident, ref generics, ref body, .. } = **fn_kind;
                     if body.is_some() {
                         let inner_attrs = inner_attributes(&item.attrs);
                         let fn_ctxt = match sig.header.ext {
                             ast::Extern::None => visit::FnCtxt::Free,
-                            ast::Extern::Implicit(..) | ast::Extern::Explicit(..) => {
-                                visit::FnCtxt::Foreign
-                            }
+                            ast::Extern::Implicit(..) | ast::Extern::Explicit(..) => visit::FnCtxt::Foreign,
                         };
                         self.visit_fn(
                             ident,
@@ -625,15 +565,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     } else {
                         let indent = self.block_indent;
                         let rewrite = self
-                            .rewrite_required_fn(
-                                indent,
-                                ident,
-                                sig,
-                                &item.vis,
-                                generics,
-                                defaultness,
-                                item.span,
-                            )
+                            .rewrite_required_fn(indent, ident, sig, &item.vis, generics, defaultness, item.span)
                             .ok();
                         self.push_rewrite(item.span, rewrite);
                     }
@@ -677,15 +609,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         visitor_kind: ItemVisitorKind,
         span: Span,
     ) {
-        let rewrite = rewrite_type_alias(
-            ty_kind,
-            vis,
-            &self.get_context(),
-            self.block_indent,
-            visitor_kind,
-            span,
-        )
-        .ok();
+        let rewrite = rewrite_type_alias(ty_kind, vis, &self.get_context(), self.block_indent, visitor_kind, span).ok();
         self.push_rewrite(span, rewrite);
     }
 
@@ -712,14 +636,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         match &ai.kind {
             ast::AssocItemKind::Const(c) => self.visit_static(&StaticParts::from_const(ai, c)),
             ast::AssocItemKind::Fn(fn_kind) => {
-                let ast::Fn {
-                    defaultness,
-                    ref sig,
-                    ident,
-                    ref generics,
-                    ref body,
-                    ..
-                } = **fn_kind;
+                let ast::Fn { defaultness, ref sig, ident, ref generics, ref body, .. } = **fn_kind;
                 if body.is_some() {
                     let inner_attrs = inner_attributes(&ai.attrs);
                     let fn_ctxt = visit::FnCtxt::Assoc(assoc_ctxt);
@@ -734,15 +651,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 } else {
                     let indent = self.block_indent;
                     let rewrite = self
-                        .rewrite_required_fn(
-                            indent,
-                            fn_kind.ident,
-                            sig,
-                            &ai.vis,
-                            generics,
-                            defaultness,
-                            ai.span,
-                        )
+                        .rewrite_required_fn(indent, fn_kind.ident, sig, &ai.vis, generics, defaultness, ai.span)
                         .ok();
                     self.push_rewrite(ai.span, rewrite);
                 }
@@ -788,19 +697,12 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     return self.push_rewrite(mac.span(), None);
                 };
                 let target_span = mk_sp(mac.span().lo(), hi + BytePos(1));
-                let rewrite = rewrite.map(|rw| {
-                    if !rw.ends_with(';') {
-                        format!("{};", rw)
-                    } else {
-                        rw
-                    }
-                });
+                let rewrite = rewrite.map(|rw| if !rw.ends_with(';') { format!("{};", rw) } else { rw });
                 (target_span, rewrite)
             }
-            Delimiter::Brace
-            | Delimiter::Invisible(..)
-            | Delimiter::Bracket
-            | Delimiter::Parenthesis => (mac.span(), rewrite),
+            Delimiter::Brace | Delimiter::Invisible(..) | Delimiter::Bracket | Delimiter::Parenthesis => {
+                (mac.span(), rewrite)
+            }
         };
 
         self.push_rewrite(span, rewrite);
@@ -826,19 +728,10 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         self.push_rewrite_inner(span, rewrite);
     }
 
-    pub(crate) fn push_skipped_with_span(
-        &mut self,
-        attrs: &[ast::Attribute],
-        item_span: Span,
-        main_span: Span,
-    ) {
+    pub(crate) fn push_skipped_with_span(&mut self, attrs: &[ast::Attribute], item_span: Span, main_span: Span) {
         self.format_missing_with_indent(item_span.lo());
         // do not take into account the lines with attributes as part of the skipped range
-        let attrs_end = attrs
-            .iter()
-            .map(|attr| self.psess.line_of_byte_pos(attr.span.hi()))
-            .max()
-            .unwrap_or(1);
+        let attrs_end = attrs.iter().map(|attr| self.psess.line_of_byte_pos(attr.span.hi())).max().unwrap_or(1);
         let first_line = self.psess.line_of_byte_pos(main_span.lo());
         // Statement can start after some newlines and/or spaces
         // or it can be on the same line as the last attribute.
@@ -850,12 +743,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     pub(crate) fn from_context(ctx: &'a RewriteContext<'_>) -> FmtVisitor<'a> {
-        let mut visitor = FmtVisitor::from_psess(
-            ctx.psess,
-            ctx.config,
-            ctx.snippet_provider,
-            ctx.report.local_share(),
-        );
+        let mut visitor = FmtVisitor::from_psess(ctx.psess, ctx.config, ctx.snippet_provider, ctx.report.local_share());
         visitor.skip_context.update(ctx.skip_context.clone());
         visitor.set_parent_context(ctx);
         visitor
@@ -913,30 +801,18 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 let file_name = self.psess.span_to_filename(attr.span);
                 self.report.append(
                     file_name,
-                    vec![FormattingError::from_span(
-                        attr.span,
-                        self.psess,
-                        ErrorKind::DeprecatedAttr,
-                    )],
+                    vec![FormattingError::from_span(attr.span, self.psess, ErrorKind::DeprecatedAttr)],
                 );
             } else {
                 match &attr.kind {
-                    ast::AttrKind::Normal(normal)
-                        if self.is_unknown_rustfmt_attr(&normal.item.path.segments) =>
-                    {
+                    ast::AttrKind::Normal(normal) if self.is_unknown_rustfmt_attr(&normal.item.path.segments) => {
                         let file_name = self.psess.span_to_filename(attr.span);
                         self.report.append(
                             file_name,
-                            vec![FormattingError::from_span(
-                                attr.span,
-                                self.psess,
-                                ErrorKind::BadAttr,
-                            )],
+                            vec![FormattingError::from_span(attr.span, self.psess, ErrorKind::BadAttr)],
                         );
                     }
-                    ast::AttrKind::Normal(_)
-                    | ast::AttrKind::Synthetic(_)
-                    | ast::AttrKind::DocComment(..) => (),
+                    ast::AttrKind::Normal(_) | ast::AttrKind::Synthetic(_) | ast::AttrKind::DocComment(..) => (),
                 }
             }
         }
@@ -977,10 +853,8 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     fn walk_stmts(&mut self, mut stmts: &[Stmt<'_>]) {
         let mut include_empty_semi = false;
         while let Some((stmt, rest)) = stmts.split_first() {
-            let items: Vec<_> = stmts
-                .iter()
-                .map_while(|stmt| stmt.to_item().filter(|item| is_use_item(item)))
-                .collect();
+            let items: Vec<_> =
+                stmts.iter().map_while(|stmt| stmt.to_item().filter(|item| is_use_item(item))).collect();
             if items.is_empty() {
                 self.visit_stmt(stmt, include_empty_semi);
                 // Preserve the legacy redundant semicolon immediately following an item.
@@ -1016,10 +890,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         self.push_str(&ident_str);
 
         if let ast::ModKind::Loaded(items, ast::Inline::Yes, spans) = mod_kind {
-            let ast::ModSpans {
-                inner_span,
-                inject_use_span: _,
-            } = *spans;
+            let ast::ModSpans { inner_span, inject_use_span: _ } = *spans;
             match self.config.brace_style() {
                 BraceStyle::AlwaysNextLine => {
                     let indent_str = self.block_indent.to_string_with_newline(self.config);
@@ -1030,8 +901,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             }
             // Hackery to account for the closing }.
             let mod_lo = self.snippet_provider.span_after(s, "{");
-            let body_snippet =
-                self.snippet(mk_sp(mod_lo, inner_span.hi() - BytePos(1)));
+            let body_snippet = self.snippet(mk_sp(mod_lo, inner_span.hi() - BytePos(1)));
             let body_snippet = body_snippet.trim();
             if body_snippet.is_empty() {
                 self.push_str("}");
@@ -1062,10 +932,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     pub(crate) fn skip_empty_lines(&mut self, end_pos: BytePos) {
-        while let Some(pos) = self
-            .snippet_provider
-            .opt_span_after(self.next_span(end_pos), "\n")
-        {
+        while let Some(pos) = self.snippet_provider.opt_span_after(self.next_span(end_pos), "\n") {
             let span = self.next_span(pos);
             if let Some(snippet) = self.opt_snippet(self.next_span(pos)) {
                 if !snippet.trim().is_empty() {
@@ -1131,15 +998,47 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             | ast::ExprKind::If(..)
             | ast::ExprKind::Match(..) => false,
 
-            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
-            | E::Type(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
-            | E::Use(..) | E::PrefixedBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
-            | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
-            | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
-            | E::Repeat(..) | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..)
-            | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
-            | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
+            E::Array(..)
+            | E::ConstBlock(..)
+            | E::Call(..)
+            | E::MethodCall(..)
+            | E::Tup(..)
+            | E::Binary(..)
+            | E::Unary(..)
+            | E::Move(..)
+            | E::Lit(..)
+            | E::Cast(..)
+            | E::Type(..)
+            | E::Closure(..)
+            | E::Block(..)
+            | E::Gen(..)
+            | E::Await(..)
+            | E::Use(..)
+            | E::PrefixedBlock(..)
+            | E::Assign(..)
+            | E::AssignOp(..)
+            | E::Field(..)
+            | E::Index(..)
+            | E::Range(..)
+            | E::Underscore
+            | E::Path(..)
+            | E::AddrOf(..)
+            | E::InlineAsm(..)
+            | E::OffsetOf(..)
+            | E::MacCall(..)
+            | E::Struct(..)
+            | E::Repeat(..)
+            | E::Paren(..)
+            | E::Try(..)
+            | E::Yield(..)
+            | E::Yeet(..)
+            | E::Become(..)
+            | E::IncludedBytes(..)
+            | E::FormatArgs(..)
+            | E::UnsafeBinderCast(..)
+            | E::GcaMacro(..)
+            | E::Err(..)
+            | E::Dummy => {
                 // Checking the edition as before 2024 the lack of a
                 // semicolon could impact temporary lifetimes[1].
                 //

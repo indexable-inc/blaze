@@ -18,8 +18,8 @@ use core::fmt;
 use core::iter;
 
 use crate::ast::{
-    self, CallArgs, CaseArm, ChainLink, ChainOp, CompareOp, Expr, ExprKind, JoinKind, Name,
-    ResultColumn, Span, Statement, TableRef, UnaryOp,
+    self, CallArgs, CaseArm, ChainLink, ChainOp, CompareOp, Expr, ExprKind, JoinKind, Name, ResultColumn, Span,
+    Statement, TableRef, UnaryOp,
 };
 use crate::desc::{Description, Param, ResultCol, Returns, Storage, Ty};
 use crate::funcs::{self, Args, Function, Gives};
@@ -330,11 +330,7 @@ impl fmt::Display for Expected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Expected::One(
-                storage @ (Storage::Boolean
-                | Storage::Integer
-                | Storage::Real
-                | Storage::Text
-                | Storage::Blob),
+                storage @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
             ) => f.write_str(storage_with_article(*storage)),
             Expected::Number => f.write_str("an integer or a real"),
             Expected::NotBoolean => f.write_str("anything but a boolean"),
@@ -785,9 +781,7 @@ impl<'s, V: Copy, A: Allocator> NameIndex<'s, V, A> {
 
     pub(crate) fn insert(&mut self, key: &'s str, fold: bool, value: V) -> Option<V> {
         if self.nodes.is_empty() {
-            self.nodes.push(NameNode {
-                key: "", fold: false, end: 0, child: 0, sibling: 0, value: None,
-            });
+            self.nodes.push(NameNode { key: "", fold: false, end: 0, child: 0, sibling: 0, value: None });
         }
         let (index, at) = self.locate(key, fold)?;
         let node = *self.nodes.get(index)?;
@@ -803,9 +797,7 @@ impl<'s, V: Copy, A: Allocator> NameIndex<'s, V, A> {
         }
         let sibling = parent.child;
         parent.child = child;
-        self.nodes.push(NameNode {
-            key, fold, end: key.len(), child: 0, sibling, value: Some(value),
-        });
+        self.nodes.push(NameNode { key, fold, end: key.len(), child: 0, sibling, value: Some(value) });
         None
     }
 }
@@ -885,11 +877,7 @@ fn is_number(storage: Storage) -> bool {
 /// type.
 fn is_literal<X: Allocator>(e: &Expr<'_, X>) -> bool {
     match &e.kind {
-        ExprKind::Boolean(_)
-        | ExprKind::Integer(_)
-        | ExprKind::Real(_)
-        | ExprKind::Text(_)
-        | ExprKind::Blob(_) => true,
+        ExprKind::Boolean(_) | ExprKind::Integer(_) | ExprKind::Real(_) | ExprKind::Text(_) | ExprKind::Blob(_) => true,
         ExprKind::Unary { op: UnaryOp::Neg, operand } => {
             matches!(operand.kind, ExprKind::Integer(_) | ExprKind::Real(_))
         }
@@ -1152,9 +1140,7 @@ impl<'e, 's, X: Allocator, A: Allocator + Copy> Coverage<'e, 's, X, A> {
     }
 
     fn covers(&self, index: usize, column: &'s Column<'s>) -> bool {
-        self.columns.get(index).is_some_and(|(star, names)| {
-            *star || names.get(column.name, false).is_some()
-        })
+        self.columns.get(index).is_some_and(|(star, names)| *star || names.get(column.name, false).is_some())
     }
 
     fn contains(&self, cx: &Cx<'s, A>, expr: &Expr<'s, X>) -> Result<bool, TypeError<'s>> {
@@ -1163,7 +1149,8 @@ impl<'e, 's, X: Allocator, A: Allocator + Copy> Coverage<'e, 's, X, A> {
             Ok(self.covers(resolved.entry, resolved.column))
         } else {
             // Only a complete comparison establishes equality.
-            Ok(self.expressions
+            Ok(self
+                .expressions
                 .binary_search_by(|candidate| compare_expr(*candidate, expr))
                 .is_ok_and(|i| self.expressions.get(i).is_some_and(|e| same_expr(*e, expr))))
         }
@@ -1240,10 +1227,12 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     #[blaze::limit(alloc, block)]
     pub(crate) fn table(&self, name: &Name<'s>) -> Result<&'s Table<'s>, TypeError<'s>> {
         match self.tables.lookup(name) {
-            Some(Some(i)) => self.schema.tables.get(i).copied().ok_or(TypeError {
-                kind: TypeErrorKind::NoSuchTable { table: name.text },
-                span: name.span,
-            }),
+            Some(Some(i)) => self
+                .schema
+                .tables
+                .get(i)
+                .copied()
+                .ok_or(TypeError { kind: TypeErrorKind::NoSuchTable { table: name.text }, span: name.span }),
             Some(None) => err(TypeErrorKind::TableTwice { name: name.text }, name.span),
             None => err(TypeErrorKind::NoSuchTable { table: name.text }, name.span),
         }
@@ -1261,9 +1250,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         let Some((cache, _)) = self.columns.get(i) else {
             return err(TypeErrorKind::NoSuchTable { table: table.name }, name.span);
         };
-        let columns = cache.get_or_init(|| {
-            SchemaNames::new(self.alloc, table.columns.iter().map(|column| column.name))
-        });
+        let columns =
+            cache.get_or_init(|| SchemaNames::new(self.alloc, table.columns.iter().map(|column| column.name)));
         match columns.lookup(name) {
             Some(Some(i)) => Ok(table.columns.get(i)),
             Some(None) => err(TypeErrorKind::ColumnTwice { column: name.text }, name.span),
@@ -1305,10 +1293,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
 
     /// Puts the tables of `from` in scope, typing each join's `on` as it comes.
     #[blaze::limit(alloc, block)]
-    pub(crate) fn enter_from<X: Allocator>(
-        &mut self,
-        from: &ast::From<'s, X>,
-    ) -> Result<(), TypeError<'s>> {
+    pub(crate) fn enter_from<X: Allocator>(&mut self, from: &ast::From<'s, X>) -> Result<(), TypeError<'s>> {
         let first = self.table_entry(&from.first)?;
         self.push_entry(first)?;
         for join in from.joins.iter() {
@@ -1348,16 +1333,9 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
 
     /// Resolves `table.column` or `column` in scope.
     #[blaze::limit(alloc, block)]
-    pub(crate) fn resolve(
-        &self,
-        table: Option<&Name<'s>>,
-        column: &Name<'s>,
-    ) -> Result<Resolved<'s>, TypeError<'s>> {
+    pub(crate) fn resolve(&self, table: Option<&Name<'s>>, column: &Name<'s>) -> Result<Resolved<'s>, TypeError<'s>> {
         if let Some(place) = self.columns_refused {
-            return err(
-                TypeErrorKind::ColumnNotAllowed { column: column.text, place },
-                column.span,
-            );
+            return err(TypeErrorKind::ColumnNotAllowed { column: column.text, place }, column.span);
         }
         match table {
             Some(table) => {
@@ -1366,13 +1344,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     return err(TypeErrorKind::NotInScope { table: table.text }, table.span);
                 };
                 match self.column_of(entry.table, column)? {
-                    Some(found) => {
-                        Ok(Resolved { entry: index, column: found, ty: column_ty(found, entry) })
-                    }
-                    None => err(
-                        TypeErrorKind::NoSuchColumn { table: table.text, column: column.text },
-                        column.span,
-                    ),
+                    Some(found) => Ok(Resolved { entry: index, column: found, ty: column_ty(found, entry) }),
+                    None => err(TypeErrorKind::NoSuchColumn { table: table.text, column: column.text }, column.span),
                 }
             }
             None => {
@@ -1381,16 +1354,16 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 } else {
                     self.folded_columns.get(column.text, true)
                 };
-                let entry = |index: usize| self.entry(index).ok_or(TypeError {
-                    kind: TypeErrorKind::UnknownColumn { column: column.text },
-                    span: column.span,
-                });
+                let entry = |index: usize| {
+                    self.entry(index).ok_or(TypeError {
+                        kind: TypeErrorKind::UnknownColumn { column: column.text },
+                        span: column.span,
+                    })
+                };
                 match hit {
-                    Some(Visible::One(index, field)) => Ok(Resolved {
-                        entry: index,
-                        column: field,
-                        ty: column_ty(field, entry(index)?),
-                    }),
+                    Some(Visible::One(index, field)) => {
+                        Ok(Resolved { entry: index, column: field, ty: column_ty(field, entry(index)?) })
+                    }
                     Some(Visible::Ambiguous(first, second)) => err(
                         TypeErrorKind::AmbiguousColumn {
                             column: column.text,
@@ -1399,9 +1372,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                         },
                         column.span,
                     ),
-                    Some(Visible::Duplicate) => {
-                        err(TypeErrorKind::ColumnTwice { column: column.text }, column.span)
-                    }
+                    Some(Visible::Duplicate) => err(TypeErrorKind::ColumnTwice { column: column.text }, column.span),
                     None => err(TypeErrorKind::UnknownColumn { column: column.text }, column.span),
                 }
             }
@@ -1433,10 +1404,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
 
     /// Types `e`, leaving a bare parameter or `null` for its position to type.
     #[blaze::limit(alloc, block)]
-    pub(crate) fn synth<X: Allocator>(
-        &mut self,
-        e: &Expr<'s, X>,
-    ) -> Result<Shape<'s>, TypeError<'s>> {
+    pub(crate) fn synth<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<Shape<'s>, TypeError<'s>> {
         #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.depth >= MAX_DEPTH {
@@ -1450,30 +1418,19 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
 
     /// Types `e`, which must have a type of its own here.
     #[blaze::limit(alloc, block)]
-    pub(crate) fn typed<X: Allocator>(
-        &mut self,
-        e: &Expr<'s, X>,
-        place: Place,
-    ) -> Result<Ty<'s>, TypeError<'s>> {
+    pub(crate) fn typed<X: Allocator>(&mut self, e: &Expr<'s, X>, place: Place) -> Result<Ty<'s>, TypeError<'s>> {
         #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         match self.synth(e)? {
             Shape::Typed(ty) => Ok(ty),
-            Shape::Param(name) => {
-                err(TypeErrorKind::NeedsCast { what: What::Param(name.text), place }, e.span)
-            }
+            Shape::Param(name) => err(TypeErrorKind::NeedsCast { what: What::Param(name.text), place }, e.span),
             Shape::Null => err(TypeErrorKind::NeedsCast { what: What::Null, place }, e.span),
         }
     }
 
     /// Types `e` at a position of one storage: a parameter takes it with the plain Rust type,
     /// non-null. Gives whether `e` is nullable.
-    fn fixed<X: Allocator>(
-        &mut self,
-        e: &Expr<'s, X>,
-        storage: Storage,
-        place: Place,
-    ) -> Result<bool, TypeError<'s>> {
+    fn fixed<X: Allocator>(&mut self, e: &Expr<'s, X>, storage: Storage, place: Place) -> Result<bool, TypeError<'s>> {
         #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let shape = self.synth(e)?;
@@ -1497,32 +1454,19 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             Shape::Null => Ok(true),
             Shape::Typed(ty) if ty.storage == storage => Ok(ty.nullable),
             Shape::Typed(ty) => err(
-                TypeErrorKind::WrongStorage {
-                    what,
-                    place,
-                    expected: Expected::One(storage),
-                    found: ty.storage,
-                },
+                TypeErrorKind::WrongStorage { what, place, expected: Expected::One(storage), found: ty.storage },
                 at,
             ),
         }
     }
 
-    fn boolean<X: Allocator>(
-        &mut self,
-        e: &Expr<'s, X>,
-        place: Place,
-    ) -> Result<bool, TypeError<'s>> {
+    fn boolean<X: Allocator>(&mut self, e: &Expr<'s, X>, place: Place) -> Result<bool, TypeError<'s>> {
         #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         self.fixed(e, Storage::Boolean, place)
     }
 
-    fn number<X: Allocator>(
-        ty: &Ty<'s>,
-        e: &Expr<'s, X>,
-        place: Place,
-    ) -> Result<(), TypeError<'s>> {
+    fn number<X: Allocator>(ty: &Ty<'s>, e: &Expr<'s, X>, place: Place) -> Result<(), TypeError<'s>> {
         Self::number_at(ty, what(e), e.span, place)
     }
 
@@ -1531,15 +1475,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         if is_number(ty.storage) {
             Ok(())
         } else {
-            err(
-                TypeErrorKind::WrongStorage {
-                    what,
-                    place,
-                    expected: Expected::Number,
-                    found: ty.storage,
-                },
-                at,
-            )
+            err(TypeErrorKind::WrongStorage { what, place, expected: Expected::Number, found: ty.storage }, at)
         }
     }
 
@@ -1601,12 +1537,9 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 let place = Place::Operand(compare_text(*op));
                 let cmp = match op {
                     CompareOp::Is | CompareOp::IsNot => Cmp::Is,
-                    CompareOp::Eq
-                    | CompareOp::Ne
-                    | CompareOp::Lt
-                    | CompareOp::Le
-                    | CompareOp::Gt
-                    | CompareOp::Ge => Cmp::Plain,
+                    CompareOp::Eq | CompareOp::Ne | CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
+                        Cmp::Plain
+                    }
                 };
                 let nullable = self.compare(left, iter::once(&**right), place, cmp, e.span)?;
                 Ty { nullable, ..plain(Storage::Boolean) }
@@ -1615,10 +1548,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 let place = Place::Operand(if *negated { "is not null" } else { "is null" });
                 // A literal NULL needs no storage type here. A binding still does.
                 if let Shape::Param(name) = self.synth(operand)? {
-                    return err(
-                        TypeErrorKind::NeedsCast { what: What::Param(name.text), place },
-                        operand.span,
-                    );
+                    return err(TypeErrorKind::NeedsCast { what: What::Param(name.text), place }, operand.span);
                 }
                 plain(Storage::Boolean)
             }
@@ -1635,13 +1565,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             }
             ExprKind::Between { operand, low, high, .. } => {
                 let bounds = [&**low, &**high];
-                let nullable = self.compare(
-                    operand,
-                    bounds.into_iter(),
-                    Place::Operand(keyword::BETWEEN),
-                    Cmp::Plain,
-                    e.span,
-                )?;
+                let nullable =
+                    self.compare(operand, bounds.into_iter(), Place::Operand(keyword::BETWEEN), Cmp::Plain, e.span)?;
                 Ty { nullable, ..plain(Storage::Boolean) }
             }
             ExprKind::Like { operand, pattern, .. } => {
@@ -1655,25 +1580,15 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             }
             ExprKind::Cast {
                 operand,
-                to:
-                    to @ (Storage::Boolean
-                    | Storage::Integer
-                    | Storage::Real
-                    | Storage::Text
-                    | Storage::Blob),
+                to: to @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
             } => {
                 let storage = *to;
                 match self.synth(operand)? {
                     // SQLite has no boolean to cast to (`cast(5 as integer)` is 5, not a 0 or 1)
                     // and Postgres refuses `cast(bigint as boolean)`. Bare NULL has no source
                     // storage and takes the nullable target type on both engines.
-                    Shape::Typed(ty)
-                        if storage == Storage::Boolean && ty.storage != Storage::Boolean =>
-                    {
-                        return err(
-                            TypeErrorKind::CastToBoolean { what: what(operand), found: ty.storage },
-                            e.span,
-                        );
+                    Shape::Typed(ty) if storage == Storage::Boolean && ty.storage != Storage::Boolean => {
+                        return err(TypeErrorKind::CastToBoolean { what: what(operand), found: ty.storage }, e.span);
                     }
                     Shape::Typed(ty) => Ty { nullable: ty.nullable, ..plain(storage) },
                     Shape::Param(name) => {
@@ -1727,16 +1642,13 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         let place = Place::Operand(chain_text(op));
         Ok(match op {
             ChainOp::Or | ChainOp::And => {
-                let l =
-                    self.fixed_shape(left.0, left.1.what, left.1.span, Storage::Boolean, place)?;
-                let r =
-                    self.fixed_shape(right.0, right.1.what, right.1.span, Storage::Boolean, place)?;
+                let l = self.fixed_shape(left.0, left.1.what, left.1.span, Storage::Boolean, place)?;
+                let r = self.fixed_shape(right.0, right.1.what, right.1.span, Storage::Boolean, place)?;
                 Ty { nullable: l || r, ..plain(Storage::Boolean) }
             }
             ChainOp::Concat => {
                 let l = self.fixed_shape(left.0, left.1.what, left.1.span, Storage::Text, place)?;
-                let r =
-                    self.fixed_shape(right.0, right.1.what, right.1.span, Storage::Text, place)?;
+                let r = self.fixed_shape(right.0, right.1.what, right.1.span, Storage::Text, place)?;
                 Ty { nullable: l || r, ..plain(Storage::Text) }
             }
             ChainOp::Add | ChainOp::Sub | ChainOp::Mul | ChainOp::Div | ChainOp::Rem => {
@@ -1760,10 +1672,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             (Shape::Typed(ty), Shape::Typed(_) | Shape::Param(_) | Shape::Null)
             | (Shape::Param(_) | Shape::Null, Shape::Typed(ty)) => ty,
             (Shape::Param(l), Shape::Param(r)) => {
-                return err(
-                    TypeErrorKind::ParamsBothSides { place, left: l.text, right: r.text },
-                    at,
-                );
+                return err(TypeErrorKind::ParamsBothSides { place, left: l.text, right: r.text }, at);
             }
             (Shape::Param(name), Shape::Null) | (Shape::Null, Shape::Param(name)) => {
                 return err(TypeErrorKind::NeedsCast { what: What::Param(name.text), place }, at);
@@ -1780,11 +1689,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     Self::number_at(&ty, side.what, side.span, place)?;
                     if ty.storage != anchor.storage {
                         return err(
-                            TypeErrorKind::MixedArithmetic {
-                                op: symbol,
-                                left: anchor.storage,
-                                right: ty.storage,
-                            },
+                            TypeErrorKind::MixedArithmetic { op: symbol, left: anchor.storage, right: ty.storage },
                             at,
                         );
                     }
@@ -1860,27 +1765,12 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         })
     }
 
-    fn comparable(
-        first: Ty<'s>,
-        other: Ty<'s>,
-        place: Place,
-        at: Span,
-    ) -> Result<(), TypeError<'s>> {
+    fn comparable(first: Ty<'s>, other: Ty<'s>, place: Place, at: Span) -> Result<(), TypeError<'s>> {
         if first.storage != other.storage {
-            return err(
-                TypeErrorKind::CompareStorage { place, left: first.storage, right: other.storage },
-                at,
-            );
+            return err(TypeErrorKind::CompareStorage { place, left: first.storage, right: other.storage }, at);
         }
         if !is_plain(&first) && !is_plain(&other) && first.rust != other.rust {
-            return err(
-                TypeErrorKind::CompareTypes {
-                    place,
-                    left: first.rust.name,
-                    right: other.rust.name,
-                },
-                at,
-            );
+            return err(TypeErrorKind::CompareTypes { place, left: first.rust.name, right: other.rust.name }, at);
         }
         Ok(())
     }
@@ -1935,10 +1825,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 self.bind(*name, param, Form::Scalar)?;
             }
         }
-        Ok(Unified {
-            ty: Ty { storage: anchor.storage, rust: anchor.rust, nullable: any_nullable },
-            all_nullable,
-        })
+        Ok(Unified { ty: Ty { storage: anchor.storage, rust: anchor.rust, nullable: any_nullable }, all_nullable })
     }
 
     fn case<X: Allocator>(
@@ -1952,13 +1839,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         crate::tests::stack::touch();
         match operand {
             Some(operand) => {
-                self.compare(
-                    operand,
-                    arms.iter().map(|arm| &arm.when),
-                    Place::Operand(keyword::CASE),
-                    Cmp::Plain,
-                    at,
-                )?;
+                self.compare(operand, arms.iter().map(|arm| &arm.when), Place::Operand(keyword::CASE), Cmp::Plain, at)?;
             }
             None => {
                 for arm in arms {
@@ -1988,10 +1869,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         };
         if function.aggregate {
             if let Some(place) = self.aggregates_refused {
-                return err(
-                    TypeErrorKind::AggregateNotAllowed { function: function.name, place },
-                    at,
-                );
+                return err(TypeErrorKind::AggregateNotAllowed { function: function.name, place }, at);
             }
             self.saw_aggregate = true;
         }
@@ -2000,26 +1878,16 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             CallArgs::Star => err(TypeErrorKind::StarNotCount { function: function.name }, at),
             CallArgs::List { distinct, args } => {
                 if *distinct && !function.aggregate {
-                    return err(
-                        TypeErrorKind::DistinctNotAggregate { function: function.name },
-                        at,
-                    );
+                    return err(TypeErrorKind::DistinctNotAggregate { function: function.name }, at);
                 }
                 if !function.arity.admits(args.len()) {
                     return err(
-                        TypeErrorKind::Arity {
-                            function: function.name,
-                            arity: function.arity,
-                            found: args.len(),
-                        },
+                        TypeErrorKind::Arity { function: function.name, arity: function.arity, found: args.len() },
                         at,
                     );
                 }
-                let aggregates = if function.aggregate {
-                    Some(Place::InsideAggregate)
-                } else {
-                    self.aggregates_refused
-                };
+                let aggregates =
+                    if function.aggregate { Some(Place::InsideAggregate) } else { self.aggregates_refused };
                 let columns = self.columns_refused;
                 self.within(aggregates, columns, |cx| cx.call_args(function, args, at))
             }
@@ -2037,10 +1905,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         let place = Place::Argument(function.name);
         let Some(first) = args.first() else {
             let found = 0;
-            return err(
-                TypeErrorKind::Arity { function: function.name, arity: function.arity, found },
-                at,
-            );
+            return err(TypeErrorKind::Arity { function: function.name, arity: function.arity, found }, at);
         };
         let (arg, all_nullable) = match function.args {
             Args::Any => {
@@ -2081,9 +1946,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             Gives::StorageNullable => Ty { nullable: true, ..plain(arg.storage) },
             Gives::ArgumentNullable => Ty { storage: arg.storage, rust: arg.rust, nullable: true },
             Gives::RealNullable => Ty { nullable: true, ..plain(Storage::Real) },
-            Gives::FirstNonNull => {
-                Ty { storage: arg.storage, rust: arg.rust, nullable: all_nullable }
-            }
+            Gives::FirstNonNull => Ty { storage: arg.storage, rust: arg.rust, nullable: all_nullable },
             Gives::Text => Ty { nullable: arg.nullable, ..plain(Storage::Text) },
             Gives::Integer => Ty { nullable: arg.nullable, ..plain(Storage::Integer) },
             Gives::Storage => Ty { nullable: arg.nullable, ..plain(arg.storage) },
@@ -2092,10 +1955,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
 
     /// The storage of `e`, which has a type of its own; for rendering a `sum`.
     #[blaze::limit(alloc, block)]
-    pub(crate) fn storage_of<X: Allocator>(
-        &mut self,
-        e: &Expr<'s, X>,
-    ) -> Result<Storage, TypeError<'s>> {
+    pub(crate) fn storage_of<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<Storage, TypeError<'s>> {
         let place = Place::Argument("sum");
         let aggregates = Some(Place::InsideAggregate);
         let columns = self.columns_refused;
@@ -2103,14 +1963,9 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// `e` where an Integer that is never null goes (`limit`, `offset`); it sees no columns.
-    fn count_clause<X: Allocator>(
-        &mut self,
-        e: &Expr<'s, X>,
-        clause: &'static str,
-    ) -> Result<(), TypeError<'s>> {
+    fn count_clause<X: Allocator>(&mut self, e: &Expr<'s, X>, clause: &'static str) -> Result<(), TypeError<'s>> {
         let place = Place::Clause(clause);
-        let nullable =
-            self.within(Some(place), Some(place), |cx| cx.fixed(e, Storage::Integer, place))?;
+        let nullable = self.within(Some(place), Some(place), |cx| cx.fixed(e, Storage::Integer, place))?;
         if nullable {
             return err(TypeErrorKind::NullableNotAllowed { what: what(e), place }, e.span);
         }
@@ -2122,11 +1977,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     /// literal) of the column's storage goes into it whatever its Rust type, as a comparison
     /// takes it; any other value has the column's storage and Rust type, and is non-null unless
     /// the column is nullable.
-    fn assign<X: Allocator>(
-        &mut self,
-        e: &Expr<'s, X>,
-        column: &'s Column<'s>,
-    ) -> Result<(), TypeError<'s>> {
+    fn assign<X: Allocator>(&mut self, e: &Expr<'s, X>, column: &'s Column<'s>) -> Result<(), TypeError<'s>> {
         let target = Ty { storage: column.storage, rust: column.rust, nullable: column.nullable };
         match self.synth(e)? {
             Shape::Param(name) => self.bind(name, target, Form::Scalar),
@@ -2145,10 +1996,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     );
                 }
                 if ty.nullable && !column.nullable {
-                    return err(
-                        TypeErrorKind::NullableIntoNonNull { column: column.name, what: what(e) },
-                        e.span,
-                    );
+                    return err(TypeErrorKind::NullableIntoNonNull { column: column.name, what: what(e) }, e.span);
                 }
                 Ok(())
             }
@@ -2190,9 +2038,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     let name = match alias {
                         Some(alias) => alias.text,
                         None => match &expr.kind {
-                            ExprKind::Column { table, column } => {
-                                self.resolve(table.as_ref(), column)?.column.name
-                            }
+                            ExprKind::Column { table, column } => self.resolve(table.as_ref(), column)?.column.name,
                             ExprKind::Null
                             | ExprKind::Boolean(_)
                             | ExprKind::Integer(_)
@@ -2223,17 +2069,12 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         Ok(())
     }
 
-    fn returning<X: Allocator>(
-        &mut self,
-        columns: &[ResultColumn<'s, X>],
-    ) -> Result<Returns<'s, A>, TypeError<'s>> {
+    fn returning<X: Allocator>(&mut self, columns: &[ResultColumn<'s, X>]) -> Result<Returns<'s, A>, TypeError<'s>> {
         if columns.is_empty() {
             return Ok(Returns::Count);
         }
         let mut out = Vec::with_capacity_in(columns.len().min(128), self.alloc);
-        self.within(Some(Place::Clause(keyword::RETURNING)), None, |cx| {
-            cx.result_columns(columns, &mut out)
-        })?;
+        self.within(Some(Place::Clause(keyword::RETURNING)), None, |cx| cx.result_columns(columns, &mut out))?;
         Ok(Returns::Rows(out))
     }
 
@@ -2260,11 +2101,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             let place = Place::Clause(keyword::HAVING);
             self.within(None, None, |cx| cx.boolean(having, place))?;
         }
-        let aliases = (!select.order_by.is_empty())
-            .then(|| aliases(&select.columns, self.alloc));
-        let is_alias = |expr: &Expr<'s, X>| {
-            aliases.as_ref().is_some_and(|names| names.order_alias(expr).is_some())
-        };
+        let aliases = (!select.order_by.is_empty()).then(|| aliases(&select.columns, self.alloc));
+        let is_alias = |expr: &Expr<'s, X>| aliases.as_ref().is_some_and(|names| names.order_alias(expr).is_some());
         for term in select.order_by.iter() {
             positional(&term.expr, "order by")?;
             if is_alias(&term.expr) {
@@ -2334,10 +2172,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             let results = results.finish();
             for term in select.order_by.iter() {
                 if !is_alias(&term.expr) && !results.contains(self, &term.expr)? {
-                    return err(
-                        TypeErrorKind::NotInDistinct { what: what(&term.expr) },
-                        term.expr.span,
-                    );
+                    return err(TypeErrorKind::NotInDistinct { what: what(&term.expr) }, term.expr.span);
                 }
             }
         }
@@ -2382,11 +2217,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 let resolved = self.resolve(table.as_ref(), column)?;
                 err(TypeErrorKind::NotGrouped { column: resolved.column.name }, e.span)
             }
-            ExprKind::Call { function, .. }
-                if funcs::lookup(function).is_some_and(|f| f.aggregate) =>
-            {
-                Ok(())
-            }
+            ExprKind::Call { function, .. } if funcs::lookup(function).is_some_and(|f| f.aggregate) => Ok(()),
             ExprKind::Null
             | ExprKind::Boolean(_)
             | ExprKind::Integer(_)
@@ -2405,9 +2236,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             | ExprKind::Case { .. }
             | ExprKind::Cast { .. }
             | ExprKind::Call { .. }
-            | ExprKind::Analytic(_) => {
-                for_each_child(e, &mut |child| self.grouped(child, group_by, depth + 1))
-            }
+            | ExprKind::Analytic(_) => for_each_child(e, &mut |child| self.grouped(child, group_by, depth + 1)),
         }
     }
 
@@ -2417,15 +2246,11 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         insert: &ast::Insert<'s, X>,
     ) -> Result<Returns<'s, A>, TypeError<'s>> {
         let table = self.table(&insert.table)?;
-        let mut listed: Vec<&'s Column<'s>, A> =
-            Vec::with_capacity_in(insert.columns.len().min(128), self.alloc);
+        let mut listed: Vec<&'s Column<'s>, A> = Vec::with_capacity_in(insert.columns.len().min(128), self.alloc);
         let mut given = NameIndex::new(self.alloc);
         for name in insert.columns.iter() {
             let Some(column) = self.column_of(table, name)? else {
-                return err(
-                    TypeErrorKind::NoSuchColumn { table: insert.table.text, column: name.text },
-                    name.span,
-                );
+                return err(TypeErrorKind::NoSuchColumn { table: insert.table.text, column: name.text }, name.span);
             };
             if given.insert(column.name, false, ()).is_some() {
                 return err(TypeErrorKind::ColumnTwice { column: name.text }, name.span);
@@ -2437,27 +2262,18 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             let given = given.get(column.name, false).is_some();
             let assigned = key.is_some_and(|key| core::ptr::eq(key, column));
             if !column.nullable && !given && !assigned {
-                return err(
-                    TypeErrorKind::MissingColumn { table: table.name, column: column.name },
-                    insert.table.span,
-                );
+                return err(TypeErrorKind::MissingColumn { table: table.name, column: column.name }, insert.table.span);
             }
         }
         let place = Place::Clause(keyword::VALUES);
         for (index, row) in insert.rows.iter().enumerate() {
             if row.len() != listed.len() {
                 let span = match (row.first(), row.last()) {
-                    (Some(first), Some(last)) => {
-                        Span { start: first.span.start, end: last.span.end }
-                    }
+                    (Some(first), Some(last)) => Span { start: first.span.start, end: last.span.end },
                     (None, _) | (Some(_), None) => insert.table.span,
                 };
                 return err(
-                    TypeErrorKind::RowWidth {
-                        row: index.saturating_add(1),
-                        columns: listed.len(),
-                        values: row.len(),
-                    },
+                    TypeErrorKind::RowWidth { row: index.saturating_add(1), columns: listed.len(), values: row.len() },
                     span,
                 );
             }
@@ -2481,18 +2297,12 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         for assignment in update.sets.iter() {
             let Some(column) = self.column_of(table, &assignment.column)? else {
                 return err(
-                    TypeErrorKind::NoSuchColumn {
-                        table: update.table.text,
-                        column: assignment.column.text,
-                    },
+                    TypeErrorKind::NoSuchColumn { table: update.table.text, column: assignment.column.text },
                     assignment.column.span,
                 );
             };
             if set.insert(column.name, false, ()).is_some() {
-                return err(
-                    TypeErrorKind::ColumnTwice { column: assignment.column.text },
-                    assignment.column.span,
-                );
+                return err(TypeErrorKind::ColumnTwice { column: assignment.column.text }, assignment.column.span);
             }
             self.within(Some(place), None, |cx| cx.assign(&assignment.value, column))?;
         }
@@ -2544,10 +2354,7 @@ fn push_result<'s, A: Allocator>(
 
 /// Refuses an integer literal as a `group by` or `order by` term: positional on the engines,
 /// and not in the subset.
-fn positional<'s, X: Allocator>(
-    e: &Expr<'s, X>,
-    clause: &'static str,
-) -> Result<(), TypeError<'s>> {
+fn positional<'s, X: Allocator>(e: &Expr<'s, X>, clause: &'static str) -> Result<(), TypeError<'s>> {
     match e.kind {
         ExprKind::Integer(position) => err(TypeErrorKind::Positional { clause, position }, e.span),
         ExprKind::Null

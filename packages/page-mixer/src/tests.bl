@@ -14,7 +14,9 @@ fn the_scope_starts_with_the_same_buttons_pressed_as_the_document() {
         for col in 0..16 {
             let down = *bits & (1 << col) != 0;
             let id = 240 + n;
-            let data = std::format!(r#"aria-pressed="{down}" data-row="{row}" data-col="{col}" data-control="{id}" data-default="{down}""#);
+            let data = std::format!(
+                r#"aria-pressed="{down}" data-row="{row}" data-col="{col}" data-control="{id}" data-default="{down}""#
+            );
             assert!(page::html().contains(&data));
             n += 1;
         }
@@ -60,8 +62,12 @@ fn changing_speed_updates_the_right_deck() {
 fn dials_report_filter_frequencies_and_tenths_of_a_decibel() {
     let mut panel = Mixer::default();
     for (id, value, label) in [
-        (212, 0, "Open"), (212, 50, "HP 322 Hz"), (222, -50, "LP 1416 Hz"),
-        (213, 5, "0.6 dB"), (224, -1, "-0.1 dB"), (223, 100, "12.0 dB"),
+        (212, 0, "Open"),
+        (212, 50, "HP 322 Hz"),
+        (222, -50, "LP 1416 Hz"),
+        (213, 5, "0.6 dB"),
+        (224, -1, "-0.1 dB"),
+        (223, 100, "12.0 dB"),
     ] {
         let mut out = std::string::String::new();
         panel.update(mut out, id, value as f32, 1.0).unwrap();
@@ -171,7 +177,9 @@ fn a_painted_row_uses_one_gesture_and_reset_restores_levels_and_clock() {
     let mut out = std::string::String::new();
     panel.update(mut out, 241, 1.0, 1.0).unwrap();
     assert!(panel.active());
-    for _ in 0..2 { panel.update(mut out, 242, 2.0, 1.0).unwrap(); }
+    for _ in 0..2 {
+        panel.update(mut out, 242, 2.0, 1.0).unwrap();
+    }
     assert_eq!(panel.pads[0] & 7, 7);
     panel.update(mut out, 222, -50.0, 1.0).unwrap();
     panel.update(mut out, 211, 23.0, 1.0).unwrap();

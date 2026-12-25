@@ -50,16 +50,22 @@ impl SealedRoMap {
                 Handle, OwnedHandle,
                 foundation::GENERIC_READ,
                 fs::{FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, OPEN_EXISTING, get_file_size},
-                memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY, create_file_mapping_read_only, map_view_read_only},
+                memory::{
+                    PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY, create_file_mapping_read_only, map_view_read_only,
+                },
             };
 
             let mut buffer = [0; 1024];
             let path = super::windows::wide_path(path, &mut buffer, 0)?;
             // `CreateFileMappingW(PAGE_READONLY)` requires `GENERIC_READ`.
             let file = OwnedHandle::create_file(
-                path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-            ).map_err(|error| BulkError::Os { op: BulkOp::Open, errno: error.to_errno() })?;
+                path,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+            )
+            .map_err(|error| BulkError::Os { op: BulkOp::Open, errno: error.to_errno() })?;
             let size = get_file_size(file.handle())
                 .map_err(|error| BulkError::Os { op: BulkOp::Stat, errno: error.to_errno() })?;
             let len = checked_len(size)?;
@@ -72,10 +78,7 @@ impl SealedRoMap {
             let section = unsafe { OwnedHandle::from_raw(raw) };
             let base = map_view_read_only(section.handle(), 0, len)
                 .map_err(|error| BulkError::Os { op: BulkOp::RoMap, errno: error.to_errno() })?;
-            let range = WIN32_MEMORY_RANGE_ENTRY {
-                VirtualAddress: base.as_ptr(),
-                NumberOfBytes: len,
-            };
+            let range = WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: base.as_ptr(), NumberOfBytes: len };
             // SAFETY: INVALID is the current-process pseudo-handle and range describes our view.
             if !unsafe { PrefetchVirtualMemory(Handle::INVALID, 1, &range, 0) }.is_true() {
                 // Demand paging still supplies the bytes if Windows declines prefetch.
@@ -106,7 +109,8 @@ impl SealedRoMap {
             all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
         ))]
         {
-            let file = crate::posix::io::PrivateOpen::Follow(OpenFlags::READ).open_at(dir, path, 0)
+            let file = crate::posix::io::PrivateOpen::Follow(OpenFlags::READ)
+                .open_at(dir, path, 0)
                 .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
             let len = checked_len(file_size(file.fd())?)?;
             // SAFETY: caller upholds the immutable backing-file contract.
@@ -141,10 +145,7 @@ impl SealedRoMap {
                 .ok_or(BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" })?
                 .get();
             if crate::usize_to_u64(len) > file_size(fd)? {
-                return Err(BulkError::InvalidArg {
-                    op: BulkOp::RoMap,
-                    what: "mapping length exceeds file size",
-                });
+                return Err(BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping length exceeds file size" });
             }
             // SAFETY: mmap chooses a fresh range and the caller guarantees stable backing bytes.
             let base = unsafe { mmap(None, len, Prot::READ, MapFlags::PRIVATE, Some(fd), 0) }
@@ -211,10 +212,7 @@ fn checked_len(size: u64) -> Result<usize, BulkError> {
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 fn file_size(fd: Fd) -> Result<u64, BulkError> {
     let size = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?.st_size;
     if size < 0 {

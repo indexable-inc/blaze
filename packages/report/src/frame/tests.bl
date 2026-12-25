@@ -76,7 +76,12 @@ fn cases() -> Vec<Case> {
     question.item = Some(0);
     let mut second = question;
     second.primary = mark(HELLO, "?", 1, label);
-    cases.push(Case { name: "question", path: "src/main.rs", text: HELLO.as_bytes(), findings: vec![question, second] });
+    cases.push(Case {
+        name: "question",
+        path: "src/main.rs",
+        text: HELLO.as_bytes(),
+        findings: vec![question, second],
+    });
 
     // The owner's manifest: the dependency blaze cannot read yet.
     let mut headline = Buffer::new(blaze_own::testing::heap().alloc());
@@ -87,40 +92,79 @@ fn cases() -> Vec<Case> {
     let dependency = finding(Severity::Error, name, headline, mark(MANIFEST, "ints", 0, label));
     cases.push(Case { name: "manifest", path: "Cargo.toml", text: MANIFEST.as_bytes(), findings: vec![dependency] });
 
-    let token = source("fn total(items: &[u32]) -> u32 {\n    let sum = items.iter().sum::<u32>();\n    sum + undefined_name\n}\n");
-    let mut one = finding(Severity::Error, "resolve:unknown", "cannot find `undefined_name` here", mark(token, "undefined_name", 0, "not in scope"));
+    let token = source(
+        "fn total(items: &[u32]) -> u32 {\n    let sum = items.iter().sum::<u32>();\n    sum + undefined_name\n}\n",
+    );
+    let mut one = finding(
+        Severity::Error,
+        "resolve:unknown",
+        "cannot find `undefined_name` here",
+        mark(token, "undefined_name", 0, "not in scope"),
+    );
     one.item = Some(0);
     cases.push(Case { name: "token", path: "src/total.rs", text: token.as_bytes(), findings: vec![one] });
 
-    let eol = source("fn main() {\n    let answer = compute(1, 2) // and the rest of this line\n    println!(\"{answer}\");\n}\n");
+    let eol = source(
+        "fn main() {\n    let answer = compute(1, 2) // and the rest of this line\n    println!(\"{answer}\");\n}\n",
+    );
     let start = at(eol, "// and", 0);
     let end = at(eol, "\n    println", 0);
-    let mut to_eol = finding(Severity::Warning, "syntax:semicolon", "a `;` is missing after this statement", Mark { start: at(eol, "compute", 0), end, label: "add `;` here" });
+    let mut to_eol = finding(
+        Severity::Warning,
+        "syntax:semicolon",
+        "a `;` is missing after this statement",
+        Mark { start: at(eol, "compute", 0), end, label: "add `;` here" },
+    );
     to_eol.primary.start = start.min(to_eol.primary.start);
     to_eol.item = Some(0);
     cases.push(Case { name: "to-eol", path: "src/main.rs", text: eol.as_bytes(), findings: vec![to_eol] });
 
-    let multi = source("fn run() {\n    let task = spawn(async {\n        let a = fetch().await;\n        let b = parse(a);\n        let c = check(b);\n        let d = store(c);\n        d\n    });\n    task.wait();\n}\n");
+    let multi = source(
+        "fn run() {\n    let task = spawn(async {\n        let a = fetch().await;\n        let b = parse(a);\n        let c = check(b);\n        let d = store(c);\n        d\n    });\n    task.wait();\n}\n",
+    );
     let start = at(multi, "async {", 0);
     let end = at(multi, "    })", 0) + 5;
-    let mut many = finding(Severity::Error, "ladder:async", "an `async` block is not supported by this build of blaze yet", Mark { start, end, label: "this block" });
+    let mut many = finding(
+        Severity::Error,
+        "ladder:async",
+        "an `async` block is not supported by this build of blaze yet",
+        Mark { start, end, label: "this block" },
+    );
     many.item = Some(0);
     cases.push(Case { name: "multiline", path: "src/run.rs", text: multi.as_bytes(), findings: vec![many] });
 
-    let two = source("fn pick(v: Vec<u8>) -> u8 {\n    let first = v[0] as u32 + v.len() as u32;\n    first as u8\n}\n");
-    let mut cast = finding(Severity::Warning, "lint:casts", "a bare `as` cast to an integer", mark(two, "v[0] as u32", 0, "use `u32::from`"));
+    let two =
+        source("fn pick(v: Vec<u8>) -> u8 {\n    let first = v[0] as u32 + v.len() as u32;\n    first as u8\n}\n");
+    let mut cast = finding(
+        Severity::Warning,
+        "lint:casts",
+        "a bare `as` cast to an integer",
+        mark(two, "v[0] as u32", 0, "use `u32::from`"),
+    );
     cast.item = Some(0);
-    let mut len = finding(Severity::Error, "lint:truncate", "`v.len() as u32` can lose bits", mark(two, "v.len() as u32", 0, "truncates past 4 GiB"));
+    let mut len = finding(
+        Severity::Error,
+        "lint:truncate",
+        "`v.len() as u32` can lose bits",
+        mark(two, "v.len() as u32", 0, "truncates past 4 GiB"),
+    );
     len.item = Some(0);
     cases.push(Case { name: "two-on-line", path: "src/pick.rs", text: two.as_bytes(), findings: vec![cast, len] });
 
-    let mut long_fn = String::from("/// Folds the rows.\npub fn fold(rows: &[Row]) -> Total {\n    let mut total = Total::default();\n");
+    let mut long_fn = String::from(
+        "/// Folds the rows.\npub fn fold(rows: &[Row]) -> Total {\n    let mut total = Total::default();\n",
+    );
     for i in 0..30 {
         long_fn.push_str(&format!("    total.add(rows[{i}].value);\n"));
     }
     long_fn.push_str("    total.finish(rows.len() as u64)\n}\n");
     let long_fn = source(&long_fn);
-    let mut deep = finding(Severity::Error, "lint:casts", "a bare `as` cast to an integer", mark(long_fn, "rows.len() as u64", 0, "use `u64::try_from`"));
+    let mut deep = finding(
+        Severity::Error,
+        "lint:casts",
+        "a bare `as` cast to an integer",
+        mark(long_fn, "rows.len() as u64", 0, "use `u64::try_from`"),
+    );
     deep.item = Some(0);
     cases.push(Case { name: "deep", path: "src/fold.rs", text: long_fn.as_bytes(), findings: vec![deep] });
 
@@ -130,29 +174,54 @@ fn cases() -> Vec<Case> {
     }
     wide_line.push_str("oops, 7];\n");
     let wide_line = source(&wide_line);
-    let windowed = finding(Severity::Error, "resolve:unknown", "cannot find `oops` here", mark(wide_line, "oops", 0, "not a number"));
+    let windowed = finding(
+        Severity::Error,
+        "resolve:unknown",
+        "cannot find `oops` here",
+        mark(wide_line, "oops", 0, "not a number"),
+    );
     cases.push(Case { name: "long-line", path: "src/table.rs", text: wide_line.as_bytes(), findings: vec![windowed] });
 
     let wide = source("fn greet() {\n\tlet 名前 = \"世界🌍\";\tlet n = 名前.len() as u8;\n}\n");
-    let mut tabs = finding(Severity::Warning, "lint:casts", "a bare `as` cast to an integer", mark(wide, "名前.len() as u8", 0, "truncates"));
+    let mut tabs = finding(
+        Severity::Warning,
+        "lint:casts",
+        "a bare `as` cast to an integer",
+        mark(wide, "名前.len() as u8", 0, "truncates"),
+    );
     tabs.item = Some(0);
     cases.push(Case { name: "wide", path: "src/greet.rs", text: wide.as_bytes(), findings: vec![tabs] });
 
     let fixed = source("fn copy(names: &Vec<String>) -> usize {\n    let names = names.clone();\n    names.len()\n}\n");
     let clone_at = at(fixed, ".clone()", 0);
-    let edits = leak(vec![Edit { start: clone_at, end: clone_at + 8, insert: "" }, ]);
-    let mut fix = finding(Severity::Warning, "lint:clones", "this `.clone()` copies a vector only read", Mark { start: clone_at, end: clone_at + 8, label: "not needed" });
+    let edits = leak(vec![Edit { start: clone_at, end: clone_at + 8, insert: "" }]);
+    let mut fix = finding(
+        Severity::Warning,
+        "lint:clones",
+        "this `.clone()` copies a vector only read",
+        Mark { start: clone_at, end: clone_at + 8, label: "not needed" },
+    );
     fix.item = Some(0);
     fix.fix = edits;
     let vec_at = at(fixed, "&Vec<String>", 0);
     let edits = leak(vec![Edit { start: vec_at, end: vec_at + 12, insert: "&[String]" }]);
-    let mut slice = finding(Severity::Note, "lint:slices", "take a slice: `&[String]`", Mark { start: vec_at, end: vec_at + 12, label: "" });
+    let mut slice = finding(
+        Severity::Note,
+        "lint:slices",
+        "take a slice: `&[String]`",
+        Mark { start: vec_at, end: vec_at + 12, label: "" },
+    );
     slice.item = Some(0);
     slice.fix = edits;
     cases.push(Case { name: "fix", path: "src/copy.rs", text: fixed.as_bytes(), findings: vec![fix, slice] });
 
     let borrow = source("fn last(mut v: Vec<u8>) -> u8 {\n    let first = &v[0];\n    v.push(1);\n    *first\n}\n");
-    let mut moved = finding(Severity::Error, "borrow:mut-while-shared", "`v` is changed while `first` still borrows it", mark(borrow, "v.push(1)", 0, "changed here"));
+    let mut moved = finding(
+        Severity::Error,
+        "borrow:mut-while-shared",
+        "`v` is changed while `first` still borrows it",
+        mark(borrow, "v.push(1)", 0, "changed here"),
+    );
     moved.item = Some(0);
     moved.secondary = leak(vec![mark(borrow, "&v[0]", 0, "borrowed here"), mark(borrow, "*first", 0, "and used here")]);
     cases.push(Case { name: "secondary", path: "src/last.rs", text: borrow.as_bytes(), findings: vec![moved] });
@@ -163,7 +232,10 @@ fn cases() -> Vec<Case> {
     hostile.extend_from_slice("\u{202e}desrever\n    let u = b\"".as_bytes());
     hostile.extend_from_slice(b"\xff\xfe\";\n}\n");
     let hostile = Vec::leak(hostile);
-    let link_at = super::frame_size(must_some(hostile.windows(4).position(|w| w == b"\x1b]8;"), "the link is in the hostile file"));
+    let link_at = super::frame_size(must_some(
+        hostile.windows(4).position(|w| w == b"\x1b]8;"),
+        "the link is in the hostile file",
+    ));
     let mut bad = finding(
         Severity::Error,
         "evil\x1b[31m",
@@ -186,7 +258,8 @@ fn levels() -> [(&'static str, Caps); 4] {
 }
 
 fn draw(case: &Case, caps: Caps, plant: Plant) -> String {
-    let sources = [Source { shown: case.path, absolute: "/work/hello world/src/main.rs", text: case.text, first_line: 0 }];
+    let sources =
+        [Source { shown: case.path, absolute: "/work/hello world/src/main.rs", text: case.text, first_line: 0 }];
     // The goldens draw the day `--fix` exists; the spec tests draw both states.
     let input = Input { findings: &case.findings, sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &[] };
     let alloc = blaze_own::testing::heap().alloc();
@@ -220,8 +293,10 @@ fn overlapping_and_unsorted_edits_fail_before_output() {
         let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &[] };
         for caps in [Caps::LINES, Caps::RICH] {
             let mut out = Buffer::new(alloc);
-            assert_eq!(render(&mut out, &input, caps, alloc),
-                Err(super::FrameError::OutOfRange { finding: 1, start: 3, end: start, len: 4 }));
+            assert_eq!(
+                render(&mut out, &input, caps, alloc),
+                Err(super::FrameError::OutOfRange { finding: 1, start: 3, end: start, len: 4 })
+            );
             assert!(out.as_str().is_empty());
         }
     }
@@ -232,10 +307,15 @@ fn locations_count_bad_bytes_and_encode_unicode_link_templates() {
     let alloc = blaze_own::testing::heap().alloc();
     let text = b"\x80\xc3\xa9\xed\xa0\x80x";
     let sources = [Source { shown: "a", absolute: "/a", text, first_line: u32::MAX }];
-    let findings = [6, 3, 2].map(|start| {
-        finding(Severity::Error, "bad", "message", Mark { start, end: start, label: "" })
-    });
-    let input = Input { findings: &findings, sources: &sources, link: "file://é{path}:{line}:{col}", fixes: Fixes::ByHand, ids: &[] };
+    let findings =
+        [6, 3, 2].map(|start| finding(Severity::Error, "bad", "message", Mark { start, end: start, label: "" }));
+    let input = Input {
+        findings: &findings,
+        sources: &sources,
+        link: "file://é{path}:{line}:{col}",
+        fixes: Fixes::ByHand,
+        ids: &[],
+    };
     let mut out = Buffer::new(alloc);
     must_ok(render(&mut out, &input, Caps::LINES, alloc), "lines");
     assert_eq!(out.as_str().matches("a:4294967295:3: ").count(), 2);
@@ -318,10 +398,14 @@ fn rendering_releases_scratch_and_output_on_success_and_error() {
 fn golden(name: &str, got: &str) {
     let path = format!("{}/src/frame/golden/{name}.txt", env!("CARGO_MANIFEST_DIR"));
     if std::env::var_os("BLAZE_BLESS").is_some() {
-        must_ok(std::fs::create_dir_all(format!("{}/src/frame/golden", env!("CARGO_MANIFEST_DIR"))), "the golden directory is made");
+        must_ok(
+            std::fs::create_dir_all(format!("{}/src/frame/golden", env!("CARGO_MANIFEST_DIR"))),
+            "the golden directory is made",
+        );
         use std::io::Write;
         let temp = format!("{path}.{}.tmp", std::process::id());
-        let mut file = must_ok(std::fs::OpenOptions::new().write(true).create_new(true).open(&temp), "create golden staging file");
+        let mut file =
+            must_ok(std::fs::OpenOptions::new().write(true).create_new(true).open(&temp), "create golden staging file");
         let written = file.write_all(got.as_bytes()).and_then(|()| file.sync_all());
         drop(file);
         if let Err(error) = written.and_then(|()| std::fs::rename(&temp, &path)) {
@@ -332,8 +416,12 @@ fn golden(name: &str, got: &str) {
         }
         return;
     }
-    let want = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error} (BLAZE_BLESS=1 writes it)"));
-    assert!(want == got, "{name}: the frame differs from {path} (BLAZE_BLESS=1 rewrites it):\n--- want\n{want}\n--- got\n{got}");
+    let want =
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error} (BLAZE_BLESS=1 writes it)"));
+    assert!(
+        want == got,
+        "{name}: the frame differs from {path} (BLAZE_BLESS=1 rewrites it):\n--- want\n{want}\n--- got\n{got}"
+    );
 }
 
 #[test]
@@ -350,8 +438,24 @@ fn goldens() {
     }
     golden("lines", &lines);
     let mut ends = String::new();
-    let failed = Closing { counts: Counts { errors: 1, files: 1, ..Counts::default() }, checked: 1, nanos: 1_090_000, changed: None, fixes: Fixes::ByHand, coverage: None, fix_with: "" };
-    let clean = Closing { counts: Counts::default(), checked: 14, nanos: 480_000, changed: Some(0), fixes: Fixes::ByHand, coverage: None, fix_with: "" };
+    let failed = Closing {
+        counts: Counts { errors: 1, files: 1, ..Counts::default() },
+        checked: 1,
+        nanos: 1_090_000,
+        changed: None,
+        fixes: Fixes::ByHand,
+        coverage: None,
+        fix_with: "",
+    };
+    let clean = Closing {
+        counts: Counts::default(),
+        checked: 14,
+        nanos: 480_000,
+        changed: Some(0),
+        fixes: Fixes::ByHand,
+        coverage: None,
+        fix_with: "",
+    };
     let mixed = Closing {
         coverage: None,
         counts: Counts { failures: 0, errors: 2, warnings: 3, notes: 0, files: 2, fixable: 1 },
@@ -436,8 +540,13 @@ fn hostile_text_never_reaches_the_terminal() {
             assert!(byte >= 0x20 || byte == b'\n' || byte == 0x1b, "{level}: control byte {byte:#x} at {i}");
             if byte == 0x1b {
                 let rest = &out[i + 1..];
-                let ours = rest.starts_with("[0") && rest[1..].find('m').is_some_and(|m| rest[1..1 + m].bytes().all(|b| b.is_ascii_digit() || b == b';' || b == b':'))
-                    || rest.starts_with("]8;;file:///work/hello%20world/") || rest.starts_with("]8;;\x1b\\") || rest.starts_with('\\');
+                let ours = rest.starts_with("[0")
+                    && rest[1..]
+                        .find('m')
+                        .is_some_and(|m| rest[1..1 + m].bytes().all(|b| b.is_ascii_digit() || b == b';' || b == b':'))
+                    || rest.starts_with("]8;;file:///work/hello%20world/")
+                    || rest.starts_with("]8;;\x1b\\")
+                    || rest.starts_with('\\');
                 assert!(ours, "{level}: an escape not the renderer's own at {i}: {:?}", &rest[..rest.len().min(20)]);
             }
         }
@@ -500,11 +609,8 @@ fn draw_case(tape: &Tape, with_fix: bool) -> Drawn {
         let (start, end) = (a.min(b), a.max(b));
         let severity = *tape.one_of(&[Severity::Error, Severity::Warning, Severity::Note], "severity");
         let label = *tape.one_of(&["", "x", "a longer label with `code`", "label \u{1b}[2J"], "label");
-        let fix: &'static [Edit<'static>] = if with_fix && tape.coin("fix") {
-            leak(vec![Edit { start, end, insert: "fixed" }])
-        } else {
-            &[]
-        };
+        let fix: &'static [Edit<'static>] =
+            if with_fix && tape.coin("fix") { leak(vec![Edit { start, end, insert: "fixed" }]) } else { &[] };
         let secondary: &'static [Mark<'static>] = if tape.coin("secondary") {
             let a = boundary(tape, "secondary");
             leak(vec![Mark { start: a, end: a, label: "other" }])
@@ -512,7 +618,16 @@ fn draw_case(tape: &Tape, with_fix: bool) -> Drawn {
             &[]
         };
         let item = tape.coin("item").then_some(0);
-        findings.push(Finding { severity, rule: "test:any", message: "words and `code` and more words to wrap", file: 0, item, primary: Mark { start, end, label }, secondary, fix });
+        findings.push(Finding {
+            severity,
+            rule: "test:any",
+            message: "words and `code` and more words to wrap",
+            file: 0,
+            item,
+            primary: Mark { start, end, label },
+            secondary,
+            fix,
+        });
     }
     let colour = *tape.one_of(&[Colour::None, Colour::Ansi16, Colour::Ansi256, Colour::True], "colour");
     let curly = colour != Colour::None && tape.coin("curly");
@@ -545,7 +660,11 @@ fn properties(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             return Err(Broke::Oracle(format!("a line {w} columns wide in {width}: {line:?}")));
         }
     }
-    let plain = render_drawn(&drawn, Caps { colour: Colour::None, curly: false, underline_colour: false, hyperlinks: false, ..drawn.caps }, plant);
+    let plain = render_drawn(
+        &drawn,
+        Caps { colour: Colour::None, curly: false, underline_colour: false, hyperlinks: false, ..drawn.caps },
+        plant,
+    );
     if let Some(at) = plain.bytes().position(|b| b < 0x20 && b != b'\n') {
         return Err(Broke::Oracle(format!("a control byte with colour off at {at}")));
     }
@@ -561,7 +680,11 @@ fn properties(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         }
     }
     // The `^` under `QQ` starts where `QQ` does on the screen.
-    let carets = render_drawn(&drawn, Caps { colour: Colour::None, curly: false, underline_colour: false, hyperlinks: false, ..drawn.caps }, plant);
+    let carets = render_drawn(
+        &drawn,
+        Caps { colour: Colour::None, curly: false, underline_colour: false, hyperlinks: false, ..drawn.caps },
+        plant,
+    );
     let lines: Vec<&str> = carets.lines().collect();
     for pair in lines.windows(2) {
         let (code, under) = (pair[0], pair[1]);
@@ -685,7 +808,9 @@ fn emphasis(out: &str, caps: Caps) -> Result<(), Broke> {
                 continue;
             }
             let in_word = at < word;
-            let say = |what: &str| Broke::Oracle(format!("emphasis: {what} at {c:?} (column {col}) of row {index}: {text:?}"));
+            let say = |what: &str| {
+                Broke::Oracle(format!("emphasis: {what} at {c:?} (column {col}) of row {index}: {text:?}"))
+            };
             if severe(look.fg) && !(in_word || under) {
                 return Err(say("the severity's colour off its three places"));
             }
@@ -748,7 +873,10 @@ fn the_owners_case_says_why_b_and_draws_the_line_before_and_after() {
     must_ok(help_words(&mut words, HelpKind::NeverUsed, &["b", "u32"]), "two arguments");
     let fix = Edit { start: hole, end: hole + 1, insert: &text[b..b + 1] };
     let mut out = Buffer::new(blaze_own::testing::heap().alloc());
-    must_ok(help(&mut out, words.as_str(), text.as_bytes(), Some(fix), Caps { width: 80, ..Caps::FRAMES }), "the fix is on one line");
+    must_ok(
+        help(&mut out, words.as_str(), text.as_bytes(), Some(fix), Caps { width: 80, ..Caps::FRAMES }),
+        "the fix is on one line",
+    );
     let want = "help: `b` is in scope, is a `u32`, and is never used\n\
                 1 - fn add(a: u32, b: u32) -> u32 { a + c }\n\
                 1 + fn add(a: u32, b: u32) -> u32 { a + b }\n";
@@ -762,12 +890,13 @@ fn help_checks_both_sides_of_a_single_line_edit_before_writing() {
     let text = "a\r\né\r\n".as_bytes();
     for (start, end, insert) in [(3, 5, "x\ny"), (5, 6, ""), (6, 6, "x")] {
         let edit = Edit { start, end, insert };
-        assert_eq!(help_into(&mut out, "edit", text, Some(edit), Caps::FRAMES),
-            Err(HelpError::NotOneLine { start, end, len: text.len() }));
+        assert_eq!(
+            help_into(&mut out, "edit", text, Some(edit), Caps::FRAMES),
+            Err(HelpError::NotOneLine { start, end, len: text.len() })
+        );
     }
     let split = Edit { start: 4, end: 4, insert: "x" };
-    assert_eq!(help_into(&mut out, "edit", text, Some(split), Caps::FRAMES),
-        Err(HelpError::NotText { line: 2 }));
+    assert_eq!(help_into(&mut out, "edit", text, Some(split), Caps::FRAMES), Err(HelpError::NotText { line: 2 }));
     assert!(out.as_str().is_empty());
     let edit = Edit { start: 3, end: 5, insert: "x" };
     must_ok(help_into(&mut out, "edit", text, Some(edit), Caps::FRAMES), "one line");
@@ -780,12 +909,8 @@ fn source_first_line_offsets_gutter_and_location() {
     let snippet = "pub fn begin(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}";
     let start = at(snippet, "unsafe", 0);
     let end = start + 6;
-    let sources = [Source {
-        shown: "syn v2.0.100 · src/buffer.rs",
-        absolute: "",
-        text: snippet.as_bytes(),
-        first_line: 140,
-    }];
+    let sources =
+        [Source { shown: "syn v2.0.100 · src/buffer.rs", absolute: "", text: snippet.as_bytes(), first_line: 140 }];
     let findings = [Finding {
         severity: Severity::Error,
         rule: "unsafe-code",
@@ -796,13 +921,7 @@ fn source_first_line_offsets_gutter_and_location() {
         secondary: &[],
         fix: &[],
     }];
-    let input = Input {
-        findings: &findings,
-        sources: &sources,
-        link: LINK_FILE,
-        fixes: Fixes::ByHand,
-        ids: &[],
-    };
+    let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
     let mut frames_out = Buffer::new(alloc);
     must_ok(render(&mut frames_out, &input, Caps { width: 100, ..Caps::FRAMES }, alloc), "render frames");
     let text = frames_out.as_str();
@@ -824,23 +943,10 @@ fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
     use super::{FixBox, FixOption};
 
     let alloc = blaze_own::testing::heap().alloc();
-    let toml_lines = [
-        "[workspace.metadata.blaze.grants]",
-        "fs_ro = [\"./fixtures\"]",
-    ];
+    let toml_lines = ["[workspace.metadata.blaze.grants]", "fs_ro = [\"./fixtures\"]"];
     let options = [
-        FixOption {
-            label: "Run once",
-            file_hint: "",
-            command: "blaze check --allow-unsafe",
-            code_lines: &[],
-        },
-        FixOption {
-            label: "Allow in workspace",
-            file_hint: "Cargo.toml",
-            command: "",
-            code_lines: &toml_lines,
-        },
+        FixOption { label: "Run once", file_hint: "", command: "blaze check --allow-unsafe", code_lines: &[] },
+        FixOption { label: "Allow in workspace", file_hint: "Cargo.toml", command: "", code_lines: &toml_lines },
     ];
     let box_ = FixBox { title: "fix", options: &options };
 
@@ -906,7 +1012,13 @@ fn message_colours_the_level_dims_details_and_stays_pure_in_lines() {
     let details = ["github-release: no attested release", "`blaze run` runs only attested prebuilts"];
 
     let mut rich = Buffer::new(alloc);
-    message(&mut rich, Severity::Warning, "no attested prebuilt of `ripgrep`", &details, Caps { width: 100, ..Caps::RICH });
+    message(
+        &mut rich,
+        Severity::Warning,
+        "no attested prebuilt of `ripgrep`",
+        &details,
+        Caps { width: 100, ..Caps::RICH },
+    );
     let r = rich.as_str();
     // The level word is bold yellow (SGR 1 + 33), and the details are dim (SGR 2).
     assert!(r.contains(";1;33mwarning"), "{r:?}");
@@ -1039,8 +1151,10 @@ fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pur
     let alloc = blaze_own::testing::heap().alloc();
 
     // 1. `collect-then-iter` FixBox (rich TTY, ASCII fallback, Form::Lines, Agent, JSON).
-    let collect_src = b"fn f(xs: &[u32]) { let tmp: Vec<_> = xs.iter().copied().collect(); for x in tmp { emit(x); } }\n";
-    let collect_sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: collect_src, first_line: 0 }];
+    let collect_src =
+        b"fn f(xs: &[u32]) { let tmp: Vec<_> = xs.iter().copied().collect(); for x in tmp { emit(x); } }\n";
+    let collect_sources =
+        [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: collect_src, first_line: 0 }];
     let collect_msg = "`let tmp: Vec<_> = xs.iter().copied().collect();`: `.collect()` materializes a temporary `Vec` whose only use is linear iteration";
     let collect_finding = Finding {
         severity: Severity::Warning,
@@ -1072,7 +1186,10 @@ fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pur
     assert!(!fix_part.contains('`'), "colored FixBox must not emit raw backticks:\n{fix_part}");
 
     let mut ascii = Buffer::new(alloc);
-    must_ok(render(&mut ascii, &collect_input, Caps { width: 110, unicode: false, ..Caps::FRAMES }, alloc), "collect ascii");
+    must_ok(
+        render(&mut ascii, &collect_input, Caps { width: 110, unicode: false, ..Caps::FRAMES }, alloc),
+        "collect ascii",
+    );
     let a = ascii.as_str();
     assert!(!a.contains('\x1b') && !a.contains('╭') && !a.contains('│'), "\n{a}");
     assert!(a.contains("+- fix -"), "\n{a}");
@@ -1176,10 +1293,7 @@ fn edition_gate_remedies_render_in_every_view() {
                 "build = false",
             ],
         ),
-        (
-            "external-crate-dep",
-            &["use blaze_json;", "use blaze_mem::Frame;", "my-crate.workspace = true"],
-        ),
+        ("external-crate-dep", &["use blaze_json;", "use blaze_mem::Frame;", "my-crate.workspace = true"]),
     ];
     for &(rule, fragments) in cases {
         let spot = mark(src, "probe", 0, "replace `this` construct");
@@ -1258,12 +1372,15 @@ fn edition_gate_remedies_render_in_every_view() {
                 let parsed = must_ok(blaze_json::read_in(out.as_bytes(), blaze_json::Limits::DEFAULT, alloc), "JSON");
                 let options = must_some(parsed.get("guidance").and_then(|it| it.as_list()), "remedy options");
                 for &fragment in fragments {
-                    assert!(options.iter().any(|option| {
-                        option.get("label").and_then(|it| it.as_str()).is_some_and(|label| label.contains(fragment))
-                            || option.get("code_lines").and_then(|it| it.as_list()).is_some_and(|lines| {
-                                lines.iter().any(|line| line.as_str().is_some_and(|text| text.contains(fragment)))
-                            })
-                    }), "{rule}: missing {fragment} in {out}");
+                    assert!(
+                        options.iter().any(|option| {
+                            option.get("label").and_then(|it| it.as_str()).is_some_and(|label| label.contains(fragment))
+                                || option.get("code_lines").and_then(|it| it.as_list()).is_some_and(|lines| {
+                                    lines.iter().any(|line| line.as_str().is_some_and(|text| text.contains(fragment)))
+                                })
+                        }),
+                        "{rule}: missing {fragment} in {out}"
+                    );
                 }
             }
         }
@@ -1426,11 +1543,8 @@ fn fix_keeps_whole_words_and_reopens_colour_inside_each_rail() {
     let mut out = Buffer::new(alloc);
     fix_box(&mut out, &FixBox { title: "fix", options: &options }, Caps { width: 20, ..Caps::RICH });
     let plain = strip(out.as_str());
-    let body: Vec<_> = plain
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix('│')?.strip_suffix('│'))
-        .map(str::trim)
-        .collect();
+    let body: Vec<_> =
+        plain.lines().filter_map(|line| line.trim().strip_prefix('│')?.strip_suffix('│')).map(str::trim).collect();
     assert_eq!(body, ["Run once", "with fs-read", "enabled", "0123456789abcdef"]);
     for row in looks(out.as_str()).iter().skip(1).take(3) {
         for &(glyph, look, _) in row {
@@ -1469,7 +1583,13 @@ fn command_messages_wrap_rich_spans_but_machine_lines_stay_whole() {
     message(&mut out, Severity::Error, "run `0123456789abcdef`", &[], Caps { width: 20, ..Caps::ANSI });
     assert_eq!(strip(out.as_str()), "error: run\n    0123456789abcdef\n");
     out.clear();
-    message(&mut out, Severity::Error, "`0123456789abcdef`", &["0123456789abcdefghij"], Caps { width: 20, ..Caps::ANSI });
+    message(
+        &mut out,
+        Severity::Error,
+        "`0123456789abcdef`",
+        &["0123456789abcdefghij"],
+        Caps { width: 20, ..Caps::ANSI },
+    );
     assert_eq!(strip(out.as_str()), "error:\n    0123456789abcdef\n0123456789abcdefghij\n");
     out.clear();
     code(&mut out, "rg \"ends up underfull\"", Caps::RICH);

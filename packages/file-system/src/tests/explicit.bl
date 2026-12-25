@@ -11,13 +11,10 @@
 
 use std::num::NonZero;
 
-use blaze_sim::{Broken, Context};
 use super::{path, root, world, write_synced};
-use crate::{
-    Plant,
-    Content, Dir, Durable, File, FsKind, FsOp, How, Placed, Pushed, ReadWrite, Unsynced,
-};
+use crate::{Content, Dir, Durable, File, FsKind, FsOp, How, Placed, Plant, Pushed, ReadWrite, Unsynced};
 use blaze_runtime::{io::Io, trace::RecordKind};
+use blaze_sim::{Broken, Context};
 
 fn data(io: &Io) -> (blaze_runtime::Cx, Dir<ReadWrite>) {
     let cx = root(io);
@@ -113,7 +110,11 @@ fn no_unsynced_call_waits_for_the_device_and_each_synced_one_does() {
     assert_eq!(held(&cx, &dir, "log").as_deref(), Some(&b"01xx45"[..]));
     dir.remove_unsynced(&cx, &path("b"), Unsynced::No).expect("a remove");
     let counts = io.disk().expect("a simulated disk");
-    assert_eq!((counts.device_waits, counts.flushes, counts.name_syncs), (0, 0, 0), "an _unsynced call asked the device");
+    assert_eq!(
+        (counts.device_waits, counts.flushes, counts.name_syncs),
+        (0, 0, 0),
+        "an _unsynced call asked the device"
+    );
     // Each synced form waits: a flush is one wait, a publish two (its bytes, then its name).
     written.flush(&cx).expect("a flush");
     assert_eq!(waits(&io), 1);
@@ -137,7 +138,10 @@ fn started_begins_the_writeback_and_waits_for_nothing() {
     assert!(matches!(published.file, Placed::Written(_)), "Started gives no Flushed: {:?}", published.file);
     assert_eq!(held(&cx, &dir, "f").as_deref(), Some(&b"new"[..]));
     let after = io.disk().expect("a simulated disk");
-    assert_eq!((after.writebacks - before.writebacks, after.flushes, after.device_waits), (1, before.flushes, before.device_waits));
+    assert_eq!(
+        (after.writebacks - before.writebacks, after.flushes, after.device_waits),
+        (1, before.flushes, before.device_waits)
+    );
     // A file whose write-back has ended is clean: flushed then, its clone forces nothing.
     let file = match dir.open(&cx, &path("f")) {
         Ok(file) => file,
@@ -189,7 +193,8 @@ fn a_clone_of_a_flushed_file_forces_nothing_and_one_of_unflushed_bytes_is_charge
     // its clone is refused before anything is made, naming the file.
     dir.publish_unsynced(&cx, &path("base"), Content::bytes(&[8; 60]), Unsynced::No).expect("a publish");
     assert!(flushed.is_stale());
-    let refused = flushed.clone_to(&cx, &dir, &path("stale")).expect_err("a clone of a file changed behind its Flushed");
+    let refused =
+        flushed.clone_to(&cx, &dir, &path("stale")).expect_err("a clone of a file changed behind its Flushed");
     assert!(matches!(refused.kind, FsKind::Stale { .. }), "{refused}");
     assert_eq!(refused.op, FsOp::CloneTo);
     assert!(refused.to_string().contains("data/base") && refused.to_string().contains("flush it again"), "{refused}");
@@ -207,7 +212,8 @@ fn a_clone_of_a_flushed_file_forces_nothing_and_one_of_unflushed_bytes_is_charge
     dir.publish_unsynced(&cx, &path("base"), Content::bytes(&[9; 40]), Unsynced::No).expect("a publish");
     let chunk = NonZero::new(16).expect("a chunk");
     let unflushed = dir.open_read(&cx, &path("base")).expect("the file");
-    let copied = dir.publish_unsynced(&cx, &path("copy"), Content::copy_of(&unflushed, chunk), Unsynced::No).expect("a copy");
+    let copied =
+        dir.publish_unsynced(&cx, &path("copy"), Content::copy_of(&unflushed, chunk), Unsynced::No).expect("a copy");
     assert_eq!(copied.how, How::Copied);
     assert_eq!(io.disk().expect("a simulated disk").forced_writeback, 0);
     assert_eq!(held(&cx, &dir, "copy").as_deref(), Some(&[9u8; 40][..]));
@@ -243,7 +249,8 @@ fn a_flushed_file_written_behind_is_not_cloned() {
 
 #[test]
 fn the_oracle_catches_a_stale_flushed_cloned() {
-    let why = stale_clone_forces_nothing(Plant::StaleFlushedCloned).expect_err("a stale Flushed was cloned and nothing noticed");
+    let why = stale_clone_forces_nothing(Plant::StaleFlushedCloned)
+        .expect_err("a stale Flushed was cloned and nothing noticed");
     assert!(matches!(why, Broken::Oracle((60 | 120, _, _))), "{why:?}");
 }
 

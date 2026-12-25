@@ -72,10 +72,7 @@ const _: () = assert!(
     EXTENSIONS_SHIFT + EXTENSIONS_MASK.count_ones() <= 32,
     "the syntax extensions fit inside the u32 token word"
 );
-const _: () = assert!(
-    Extensions::BITS <= EXTENSIONS_MASK.count_ones(),
-    "the syntax extensions fit in a word's 7 bits"
-);
+const _: () = assert!(Extensions::BITS <= EXTENSIONS_MASK.count_ones(), "the syntax extensions fit in a word's 7 bits");
 
 /// The extensions a word is marked with, if all its bits are known.
 #[inline]
@@ -88,12 +85,9 @@ fn extensions_of(word: u32) -> Option<Extensions> {
 #[inline]
 #[blaze::max_complexity(O(N))]
 fn validate_words(words: &[u32]) -> Result<Extensions, WordRefused> {
-    let (kinds, editions, all) = words.iter().fold(
-        (true, true, 0u32),
-        |(kinds, editions, all), &word| {
-            (kinds & has_valid_kinds(word), editions & has_valid_edition(word), all | word)
-        },
-    );
+    let (kinds, editions, all) = words.iter().fold((true, true, 0u32), |(kinds, editions, all), &word| {
+        (kinds & has_valid_kinds(word), editions & has_valid_edition(word), all | word)
+    });
     if !kinds {
         return Err(WordRefused::Kind);
     }
@@ -107,9 +101,7 @@ fn validate_words(words: &[u32]) -> Result<Extensions, WordRefused> {
 /// fragment's start.
 #[inline]
 pub const fn word(kind: SyntaxKind, contextual_kind: SyntaxKind, edition: Edition) -> u32 {
-    kind.bits()
-        | contextual_kind.bits() << CONTEXTUAL_SHIFT
-        | edition_bits(edition) << EDITION_SHIFT
+    kind.bits() | contextual_kind.bits() << CONTEXTUAL_SHIFT | edition_bits(edition) << EDITION_SHIFT
 }
 
 /// The kind of the token `word` is the word of ([`word`]). Panics on a word whose kind field is
@@ -357,10 +349,7 @@ impl<'t> Tokens<'t> {
         let Some(tokens) = words.len().checked_sub(PAD) else {
             panic!("the parser's words end in 4 EOF words");
         };
-        assert!(
-            words[tokens..].iter().all(|&word| word == EOF_WORD),
-            "the parser's words end in 4 EOF words"
-        );
+        assert!(words[tokens..].iter().all(|&word| word == EOF_WORD), "the parser's words end in 4 EOF words");
         // The 4 pad words above are already verified equal to `EOF_WORD` (valid kinds, 0 extensions).
         let extensions = Extensions::NONE;
         let marked = match validate_words(&words[..tokens]) {
@@ -445,13 +434,7 @@ impl<'t> Tokens<'t> {
     /// Token `i` as the parser sees it: its kind, contextual kind, edition, whether it is
     /// joint and whether it starts a fragment. For comparing inputs made two ways.
     pub fn token(self, i: usize) -> (SyntaxKind, SyntaxKind, Edition, bool, bool) {
-        (
-            self.kind(i),
-            self.contextual_kind(i),
-            self.edition(i),
-            self.is_joint(i),
-            self.is_fragment_start(i),
-        )
+        (self.kind(i), self.contextual_kind(i), self.edition(i), self.is_joint(i), self.is_fragment_start(i))
     }
 
     /// The kind of token `idx`: `EOF` up to [`Tokens::PAD`] tokens past the last, a panic
@@ -511,8 +494,8 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTEXTUAL_SHIFT, EDITION_MASK, EDITION_SHIFT, EOF_WORD, FRAGMENT, Input, JOINT, KIND_MASK,
-        MissingToken, PAD, Tokens, WordRefused, edition_bits, token_word, word,
+        CONTEXTUAL_SHIFT, EDITION_MASK, EDITION_SHIFT, EOF_WORD, FRAGMENT, Input, JOINT, KIND_MASK, MissingToken, PAD,
+        Tokens, WordRefused, edition_bits, token_word, word,
     };
     use crate::{Edition, Extensions, SyntaxKind, VerificationEnabled};
 
@@ -686,19 +669,11 @@ mod tests {
                 assert_eq!(input.tokens().len(), len);
                 for i in 0..len + PAD {
                     assert_eq!(input.kind(i), unpadded.kind(i), "kind {i} of {len}");
-                    assert_eq!(
-                        input.contextual_kind(i),
-                        unpadded.contextual_kind(i),
-                        "contextual kind {i} of {len}"
-                    );
+                    assert_eq!(input.contextual_kind(i), unpadded.contextual_kind(i), "contextual kind {i} of {len}");
                     assert_eq!(input.is_joint(i), unpadded.is_joint(i), "joint {i} of {len}");
                 }
                 for i in 0..len + 2 * PAD {
-                    assert_eq!(
-                        input.is_fragment_start(i),
-                        unpadded.is_fragment_start(i),
-                        "fragment {i} of {len}"
-                    );
+                    assert_eq!(input.is_fragment_start(i), unpadded.is_fragment_start(i), "fragment {i} of {len}");
                 }
             }
         }
@@ -731,8 +706,7 @@ mod tests {
 
     #[test]
     fn copied_words_refuse_invalid_editions() {
-        let invalid = word(SyntaxKind::IDENT, SyntaxKind::IDENT, Edition::CURRENT)
-            | (EDITION_MASK << EDITION_SHIFT);
+        let invalid = word(SyntaxKind::IDENT, SyntaxKind::IDENT, Edition::CURRENT) | (EDITION_MASK << EDITION_SHIFT);
         assert_eq!(token_word(invalid), Err(WordRefused::Edition));
         assert_eq!(Input::with_capacity(0).extend_from_words(&[invalid]), Err(WordRefused::Edition));
     }
@@ -751,9 +725,7 @@ mod tests {
         let text = "fn f(a: u32) -> u32 { a + 1 }\n".repeat(100);
         let lexed = crate::LexedStr::new(Edition::CURRENT, &text);
         drop(lexed.to_input(Edition::CURRENT));
-        blaze_alloc_count::assert_at_most(0, "a warm input of a lexed text", || {
-            drop(lexed.to_input(Edition::CURRENT))
-        });
+        blaze_alloc_count::assert_at_most(0, "a warm input of a lexed text", || drop(lexed.to_input(Edition::CURRENT)));
     }
 
     /// Refilling a cleared input as long as before allocates nothing.

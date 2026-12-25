@@ -21,9 +21,9 @@
 
 use blaze_int::Int;
 
+use super::EncError;
 use super::bits::{self, BLOCK};
 use super::plant::{self, Plant};
-use super::EncError;
 
 /// What `get(i)` costs a scheme, the chooser's bound (ordered: cheaper first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -176,7 +176,10 @@ impl Plan {
             Scheme::Linear => {
                 let slope = linear_slope(values);
                 let (base, w) = signed_frame(
-                    values.iter().enumerate().map(move |(j, &v)| v.wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>()))),
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(move |(j, &v)| v.wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>()))),
                 );
                 Plan::Linear { w, base, slope }
             }
@@ -185,7 +188,12 @@ impl Plan {
                 let last_start = values.windows(2).rposition(|p| p[0] != p[1]).map_or(0, |at| at + 1);
                 let vmin = values.iter().copied().min().unwrap_or(0);
                 let vmax = values.iter().copied().max().unwrap_or(0);
-                Plan::Rle { ws: bits::width_of(last_start.widen_to::<u64>()), wv: bits::width_of(vmax - vmin), runs, vmin }
+                Plan::Rle {
+                    ws: bits::width_of(last_start.widen_to::<u64>()),
+                    wv: bits::width_of(vmax - vmin),
+                    runs,
+                    vmin,
+                }
             }
             Scheme::Delta => {
                 let first = values.first().copied().unwrap_or(0);
@@ -260,13 +268,21 @@ impl Plan {
         let pairs = values.iter().zip(values.iter().skip(1));
         match *self {
             Plan::For { w, min } => bits::pack_into(n, w, out, values.iter().map(|&v| v - min)),
-            Plan::Linear { w, base, slope } => bits::pack_into(n, w, out, values.iter().enumerate().map(|(j, &v)| {
-                v.wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>())).wrapping_sub(base)
-            })),
+            Plan::Linear { w, base, slope } => bits::pack_into(
+                n,
+                w,
+                out,
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| v.wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>())).wrapping_sub(base)),
+            ),
             Plan::Rle { ws, wv, runs, vmin } => {
-                let starts = values.first().map(|&v| (0usize, v)).into_iter().chain(
-                    pairs.enumerate().filter_map(|(j, (&a, &b))| (a != b).then_some((j + 1, b))),
-                );
+                let starts = values
+                    .first()
+                    .map(|&v| (0usize, v))
+                    .into_iter()
+                    .chain(pairs.enumerate().filter_map(|(j, (&a, &b))| (a != b).then_some((j + 1, b))));
                 let (positions, out) = out.split_at_mut(bits::packed_len(runs, ws));
                 bits::pack_into(runs, ws, positions, starts.clone().map(|(j, _)| j.widen_to::<u64>()))?;
                 bits::pack_into(runs, wv, out, starts.map(|(_, v)| v - vmin))
@@ -278,9 +294,9 @@ impl Plan {
             Plan::Delta2 { w, least, .. } => {
                 let (prefix, out) = out.split_at_mut(8);
                 prefix.copy_from_slice(&least.to_le_bytes());
-                let deltas = pairs.zip(values.iter().skip(2)).map(|((&a, &b), &c)| {
-                    c.wrapping_sub(b).wrapping_sub(b.wrapping_sub(a)).wrapping_sub(least)
-                });
+                let deltas = pairs
+                    .zip(values.iter().skip(2))
+                    .map(|((&a, &b), &c)| c.wrapping_sub(b).wrapping_sub(b.wrapping_sub(a)).wrapping_sub(least));
                 bits::pack_into(n.saturating_sub(2), w, out, deltas)
             }
         }

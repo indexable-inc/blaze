@@ -20,16 +20,24 @@ impl Show for WatchError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::InvalidPid { pid } => out.str("HARNESS_DAEMON_PID must be positive, got ").int(*pid),
-            Self::PidWidth { pid, error } => out.str("daemon pid ").int(*pid).str(" cannot fit kevent.ident: ").put_display(error),
-            Self::Kqueue { pid, error } => out.str("kqueue() for watching the daemon (pid ").int(*pid).str("): ").put_display(error),
-            Self::CloseOnExec { pid, error } => out.str("fcntl(FD_CLOEXEC) on daemon watch (pid ").int(*pid).str("): ").put_display(error),
+            Self::PidWidth { pid, error } => {
+                out.str("daemon pid ").int(*pid).str(" cannot fit kevent.ident: ").put_display(error)
+            }
+            Self::Kqueue { pid, error } => {
+                out.str("kqueue() for watching the daemon (pid ").int(*pid).str("): ").put_display(error)
+            }
+            Self::CloseOnExec { pid, error } => {
+                out.str("fcntl(FD_CLOEXEC) on daemon watch (pid ").int(*pid).str("): ").put_display(error)
+            }
             Self::Register { pid, error } => out
                 .str("watching the daemon HARNESS_DAEMON_PID=")
                 .int(*pid)
                 .str(" (kevent EVFILT_PROC NOTE_EXIT): ")
                 .put_display(error)
                 .str(" (ESRCH: that process is gone)"),
-            Self::Spawn { pid, error } => out.str("spawning the thread that watches the daemon (pid ").int(*pid).str("): ").put_display(error),
+            Self::Spawn { pid, error } => {
+                out.str("spawning the thread that watches the daemon (pid ").int(*pid).str("): ").put_display(error)
+            }
         };
     }
 }
@@ -57,8 +65,7 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
         return Err(WatchError::InvalidPid { pid });
     }
     let kq = retry_interrupted(io::kqueue).map_err(|error| WatchError::Kqueue { pid, error })?;
-    retry_interrupted(|| io::set_close_on_exec(kq.fd(), true))
-        .map_err(|error| WatchError::CloseOnExec { pid, error })?;
+    retry_interrupted(|| io::set_close_on_exec(kq.fd(), true)).map_err(|error| WatchError::CloseOnExec { pid, error })?;
     let change = Kevent {
         ident: usize::try_from(pid).map_err(|error| WatchError::PidWidth { pid, error })?,
         filter: Filter::PROC,
@@ -86,7 +93,9 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
                     o.str("daemon watch (pid ").int(pid).str(") reported EV_ERROR: ").put_display(&error)
                 }
                 Ok(1) => o.str("the daemon (pid ").int(pid).str(") exited"),
-                Ok(n) => o.str("waiting on the daemon (pid ").int(pid).str(") returned an unexpected event count: ").int(n),
+                Ok(n) => {
+                    o.str("waiting on the daemon (pid ").int(pid).str(") returned an unexpected event count: ").int(n)
+                }
                 Err(error) => o.str("waiting on the daemon (pid ").int(pid).str(") failed: ").put_display(&error),
             });
             eprintln!("harness-browser: quitting: {}", why.as_str());

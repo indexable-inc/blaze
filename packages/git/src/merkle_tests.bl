@@ -5,7 +5,10 @@
 //! 3. `BGWL` v1 WAL + `BGOB` v2 / `BGIX` v2 compaction + `BGWS` v1 crash-recovery tearing unsynced bytes
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, oid_of};
-use blaze_hash::{BuildKeyHasher, cap::{Map, Set}};
+use blaze_hash::{
+    BuildKeyHasher,
+    cap::{Map, Set},
+};
 use blaze_own::{
     Alloc,
     cap::{String as CapString, Vec as CapVec},
@@ -19,25 +22,24 @@ use crate::{
     guarded::{Guarded, Scratch, guard},
     merge::{MergeOpts, copy_bytes},
     merkle::{
-        B3Id, DualAsGitStore, DualId, DualObjectStore, FILE_DOMAIN, SimDualStore, empty_tree_b3,
-        empty_tree_dual, encode_git_tree_from_b3, file_b3,
+        B3Id, DualAsGitStore, DualId, DualObjectStore, FILE_DOMAIN, SimDualStore, empty_tree_b3, empty_tree_dual,
+        encode_git_tree_from_b3, file_b3,
     },
     merkle_vfs::{MerkleDiffKind, MerkleVfs, VfsTx},
     objects::TreeIter,
     pack_write::{
-        PackWriteOpts, export_pack_from_dual_store, unpack_pack_into_dual_store_planted,
-        unpack_pack_into_store, write_pack_from_store_planted,
+        PackWriteOpts, export_pack_from_dual_store, unpack_pack_into_dual_store_planted, unpack_pack_into_store,
+        write_pack_from_store_planted,
     },
     plant::GitEnginePlant,
     slab::{SlabCompression, SlabPayload},
     ssh_sign::{Ed25519SigningKey, SshKeyError, verify_git_commit_ssh},
     storage::{
-        MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into,
-        git_tree_name_cmp,
+        MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into, git_tree_name_cmp,
     },
     wal::{
-        DualIndex, SlabV2Reader, WAL_HEADER_LEN, WalEntry, WalReader, WorkspaceSuperblock,
-        compact_wal_to_slab_v2, encode_record_v2, wal_header,
+        DualIndex, SlabV2Reader, WAL_HEADER_LEN, WalEntry, WalReader, WorkspaceSuperblock, compact_wal_to_slab_v2,
+        encode_record_v2, wal_header,
     },
 };
 
@@ -51,7 +53,10 @@ fn test_sig(ts: i64) -> Signature<'static> {
 
 #[test]
 fn nfs_write_requires_an_exact_record_before_mutation() {
-    use crate::{nfs3::handle_rpc_call, vfs::{LazyVfs, ROOT_INO, VfsOpts}};
+    use crate::{
+        nfs3::handle_rpc_call,
+        vfs::{LazyVfs, ROOT_INO, VfsOpts},
+    };
 
     let alloc = test_alloc();
     let store = MemStore::new(alloc);
@@ -162,7 +167,9 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             .expect("encode sub tree");
         }
         let sub_tree_oid = git_src.write_object(ObjectKind::Tree, &sub_tree_buf).expect("sub tree");
-        with alloc = alloc { all_src_oids.push(sub_tree_oid); }
+        with alloc = alloc {
+            all_src_oids.push(sub_tree_oid);
+        }
 
         let submod_oid = Oid([0x42u8; 20]);
         let mut root_tree_buf = Scratch::new_in(alloc);
@@ -179,15 +186,26 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             .expect("encode root tree");
         }
         let root_tree_oid = git_src.write_object(ObjectKind::Tree, &root_tree_buf).expect("root tree");
-        with alloc = alloc { all_src_oids.push(root_tree_oid); }
+        with alloc = alloc {
+            all_src_oids.push(root_tree_oid);
+        }
 
         // Commit 1 (initial) + Commit 2 (extra headers: encoding + gpgsig) + Commit 3 (merge).
         let mut c1_buf = Scratch::new_in(alloc);
         with alloc = alloc {
-            encode_commit_into(root_tree_oid, &[], test_sig(1_700_000_001), test_sig(1_700_000_001), "init\n", &mut c1_buf);
+            encode_commit_into(
+                root_tree_oid,
+                &[],
+                test_sig(1_700_000_001),
+                test_sig(1_700_000_001),
+                "init\n",
+                &mut c1_buf,
+            );
         }
         let c1_oid = git_src.write_object(ObjectKind::Commit, &c1_buf).expect("c1");
-        with alloc = alloc { all_src_oids.push(c1_oid); }
+        with alloc = alloc {
+            all_src_oids.push(c1_oid);
+        }
 
         // Commit 2 with extra headers (`encoding` + multiline `gpgsig`).
         let mut c2_buf = Scratch::new_in(alloc);
@@ -199,11 +217,14 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             c2_buf.extend_from_slice(b"\nauthor Blaze <vfs@ix.dev> 1700000002 +0000\n");
             c2_buf.extend_from_slice(b"committer Blaze <vfs@ix.dev> 1700000002 +0000\n");
             c2_buf.extend_from_slice(b"encoding ISO-8859-1\n");
-            c2_buf.extend_from_slice(b"gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n");
+            c2_buf
+                .extend_from_slice(b"gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n");
             c2_buf.extend_from_slice(b"\nsigned commit\n");
         }
         let c2_oid = git_src.write_object(ObjectKind::Commit, &c2_buf).expect("c2");
-        with alloc = alloc { all_src_oids.push(c2_oid); }
+        with alloc = alloc {
+            all_src_oids.push(c2_oid);
+        }
 
         // Merge commit (2 parents: c2 and c1).
         let mut c3_buf = Scratch::new_in(alloc);
@@ -218,17 +239,22 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             );
         }
         let c3_oid = git_src.write_object(ObjectKind::Commit, &c3_buf).expect("c3");
-        with alloc = alloc { all_src_oids.push(c3_oid); }
+        with alloc = alloc {
+            all_src_oids.push(c3_oid);
+        }
 
         // Annotated tag pointing to c3.
         let mut tag_buf = Scratch::new_in(alloc);
         with alloc = alloc {
             tag_buf.extend_from_slice(b"object ");
             tag_buf.extend_from_slice(&c3_oid.hex());
-            tag_buf.extend_from_slice(b"\ntype commit\ntag v1.0\ntagger Blaze <vfs@ix.dev> 1700000004 +0000\n\nrelease\n");
+            tag_buf
+                .extend_from_slice(b"\ntype commit\ntag v1.0\ntagger Blaze <vfs@ix.dev> 1700000004 +0000\n\nrelease\n");
         }
         let tag_oid = git_src.write_object(ObjectKind::Tag, &tag_buf).expect("tag");
-        with alloc = alloc { all_src_oids.push(tag_oid); }
+        with alloc = alloc {
+            all_src_oids.push(tag_oid);
+        }
 
         // Emit Git PACK v2 in reverse order (tag -> commits -> trees -> blobs) to stress 2-pass ingest!
         all_src_oids.reverse();
@@ -238,14 +264,8 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
 
         // 2-pass streaming ingest into DualObjectStore!
         let mut dual_store = SimDualStore::new(alloc);
-        let stats = unpack_pack_into_dual_store_planted(
-            &pack_in,
-            &mut dual_store,
-            PackLimits::SHIPPED,
-            alloc,
-            plant,
-        )
-        .expect("dual unpack");
+        let stats = unpack_pack_into_dual_store_planted(&pack_in, &mut dual_store, PackLimits::SHIPPED, alloc, plant)
+            .expect("dual unpack");
         assert!(stats.blobs_unpacked >= 1);
         assert!(stats.trees_unpacked >= 2);
         assert_eq!(stats.commits_unpacked, 3);
@@ -261,8 +281,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         // Verify c2 verbatim extra headers survived!
         let c2_b3 = dual_store.sha1_to_b3(&c2_oid).expect("c2 present");
         let mut c2_roundtrip = Scratch::new_in(alloc);
-        let k = with alloc = alloc { dual_store.read_git_body_by_b3(&c2_b3, &mut c2_roundtrip) }
-            .expect("read c2");
+        let k = with alloc = alloc { dual_store.read_git_body_by_b3(&c2_b3, &mut c2_roundtrip) }.expect("read c2");
         assert_eq!(k, Some(ObjectKind::Commit));
         assert_eq!(c2_roundtrip.as_slice(), c2_buf.as_slice(), "commit extra headers must survive verbatim");
 
@@ -286,16 +305,14 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             let view = with alloc = alloc { dual_store.read_tree_b3_into(&edited_root.b3, &mut tree_buf) }
                 .expect("read edited tree")
                 .expect("present");
-            with alloc = alloc { encode_git_tree_from_b3(&view, &mut edited_git_tree) }
-                .expect("encode git tree");
+            with alloc = alloc { encode_git_tree_from_b3(&view, &mut edited_git_tree) }.expect("encode git tree");
             // Check canonical Git tree sort order invariant!
             let mut iter = TreeIter::new(edited_root.sha1, &edited_git_tree);
             let mut prev: Option<(&[u8], bool)> = None;
             while let Some(e) = iter.next_entry().expect("tree iter") {
                 if let Some((pn, pd)) = prev {
                     assert!(
-                        git_tree_name_cmp(pn, pd, e.name, e.is_dir())
-                            == core::cmp::Ordering::Less,
+                        git_tree_name_cmp(pn, pd, e.name, e.is_dir()) == core::cmp::Ordering::Less,
                         "tree entries violated git_tree_name_cmp order"
                     );
                 }
@@ -315,14 +332,8 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         }
         let signing_key = Ed25519SigningKey::from_seed(seed);
         let c3_b3 = dual_store.sha1_to_b3(&c3_oid).expect("c3 b3");
-        let mut tx = VfsTx::begin(
-            DualId { b3: c3_b3, sha1: c3_oid },
-            edited_root,
-            "refs/heads/main",
-            alloc,
-        );
-        tx.put_file(&mut dual_store, "notes/readme.md", 0o100644, b"# virtual-first\n", alloc)
-            .expect("tx put");
+        let mut tx = VfsTx::begin(DualId { b3: c3_b3, sha1: c3_oid }, edited_root, "refs/heads/main", alloc);
+        tx.put_file(&mut dual_store, "notes/readme.md", 0o100644, b"# virtual-first\n", alloc).expect("tx put");
         let committed = tx
             .commit(
                 &mut dual_store,
@@ -339,10 +350,11 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         let mut signed_commit_bytes = Scratch::new_in(alloc);
         let kind = with alloc = alloc {
             dual_store.read_git_body_by_b3(&committed.commit.b3, &mut signed_commit_bytes)
-        }.expect("read signed commit");
+        }
+        .expect("read signed commit");
         assert_eq!(kind, Some(ObjectKind::Commit));
-        let verified_pk = verify_git_commit_ssh(&signed_commit_bytes, alloc)
-            .expect("Ed25519 SSHSIG must verify via blaze-ed25519");
+        let verified_pk =
+            verify_git_commit_ssh(&signed_commit_bytes, alloc).expect("Ed25519 SSHSIG must verify via blaze-ed25519");
         assert_eq!(&verified_pk, signing_key.public_key());
 
         // Export ALL objects from DualObjectStore via zero-rehash PACK v2 and unpack into fresh MemStore!
@@ -365,10 +377,10 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         let mut body_check = Scratch::new_in(alloc);
         let mut orig_check = Scratch::new_in(alloc);
         for &oid in all_src_oids.iter() {
-            let k1 = with alloc = alloc { git_src.read_object_into(&oid, &mut orig_check) }
-                .expect("src").expect("present");
-            let k2 = with alloc = alloc { git_dst.read_object_into(&oid, &mut body_check) }
-                .expect("dst").expect("present");
+            let k1 =
+                with alloc = alloc { git_src.read_object_into(&oid, &mut orig_check) }.expect("src").expect("present");
+            let k2 =
+                with alloc = alloc { git_dst.read_object_into(&oid, &mut body_check) }.expect("dst").expect("present");
             assert_eq!(k1, k2);
             assert_eq!(orig_check.as_slice(), body_check.as_slice());
             assert_eq!(oid_of(k2, &body_check), oid);
@@ -468,12 +480,8 @@ fn openssh_private_key_roundtrip_and_refuses_encrypted_or_hardware_keys() {
 /// The reference model: flattens a `B3Tree` completely into sorted `(path, mode, b3)` rows.
 struct FlatRow<'a>(Guarded<'a, CapString>, u32, B3Id);
 
-fn naive_flatten_b3_tree<'a>(
-    store: &SimDualStore<'a>,
-    root: B3Id,
-    prefix: &str,
-    out: &mut CapVec<FlatRow<'a>>,
-) using alloc: Alloc<'a> {
+fn naive_flatten_b3_tree<'a>(store: &SimDualStore<'a>, root: B3Id, prefix: &str, out: &mut CapVec<FlatRow<'a>>)
+using alloc: Alloc<'a> {
     if root == empty_tree_b3() {
         return;
     }
@@ -498,17 +506,8 @@ fn naive_flatten_b3_tree<'a>(
     }
 }
 
-const PATHS: [&str; 9] = [
-    "a",
-    "a-b",
-    "a/x.rs",
-    "a/y.rs",
-    "dir/sub/f1.txt",
-    "dir/sub/f2.txt",
-    "dir/other.sh",
-    "root.toml",
-    "sym",
-];
+const PATHS: [&str; 9] =
+    ["a", "a-b", "a/x.rs", "a/y.rs", "dir/sub/f1.txt", "dir/sub/f2.txt", "dir/other.sh", "root.toml", "sym"];
 
 /// The refinement: `MerkleVfs::diff_trees(A, B)` equals the naive full-tree flatten diff over
 /// arbitrary random edits, mode flips, deletes, renames, and file<->dir swaps.
@@ -584,85 +583,84 @@ fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
         // Run fast MerkleVfs::diff_trees_planted.
         let fast_diff = with alloc = alloc {
             let mut fast_diff = Scratch::new();
-            MerkleVfs::diff_trees_planted(&store, root_a.b3, root_b.b3, &mut fast_diff, plant)
-                .expect("diff_trees");
+            MerkleVfs::diff_trees_planted(&store, root_a.b3, root_b.b3, &mut fast_diff, plant).expect("diff_trees");
             fast_diff
         };
 
         // Compute naive full-tree flatten reference diff!
         with alloc = alloc {
-        let mut flat_a = Scratch::new();
-        let mut flat_b = Scratch::new();
-        naive_flatten_b3_tree(&store, root_a.b3, "", &mut flat_a);
-        naive_flatten_b3_tree(&store, root_b.b3, "", &mut flat_b);
-        flat_a.sort_unstable_by(|x, y| x.0.0.as_str().cmp(y.0.0.as_str()));
-        flat_b.sort_unstable_by(|x, y| x.0.0.as_str().cmp(y.0.0.as_str()));
+            let mut flat_a = Scratch::new();
+            let mut flat_b = Scratch::new();
+            naive_flatten_b3_tree(&store, root_a.b3, "", &mut flat_a);
+            naive_flatten_b3_tree(&store, root_b.b3, "", &mut flat_b);
+            flat_a.sort_unstable_by(|x, y| x.0.0.as_str().cmp(y.0.0.as_str()));
+            flat_b.sort_unstable_by(|x, y| x.0.0.as_str().cmp(y.0.0.as_str()));
 
-        let mut expected = Scratch::new();
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < flat_a.len() || j < flat_b.len() {
-            let ord = match (i < flat_a.len(), j < flat_b.len()) {
-                (true, true) => flat_a[i].0.0.as_str().cmp(flat_b[j].0.0.as_str()),
-                (true, false) => core::cmp::Ordering::Less,
-                (false, true) => core::cmp::Ordering::Greater,
-                (false, false) => break,
-            };
-            match ord {
-                core::cmp::Ordering::Less => {
-                    expected.push((
-                        flat_a[i].0.0.as_str(),
-                        MerkleDiffKind::Removed,
-                        flat_a[i].1,
-                        0,
-                        Some(flat_a[i].2),
-                        None,
-                    ));
-                    i += 1;
-                }
-                core::cmp::Ordering::Greater => {
-                    expected.push((
-                        flat_b[j].0.0.as_str(),
-                        MerkleDiffKind::Added,
-                        0,
-                        flat_b[j].1,
-                        None,
-                        Some(flat_b[j].2),
-                    ));
-                    j += 1;
-                }
-                core::cmp::Ordering::Equal => {
-                    if flat_a[i].2 != flat_b[j].2 || flat_a[i].1 != flat_b[j].1 {
-                        let kind = if (flat_a[i].1 & 0o170000) != (flat_b[j].1 & 0o170000) {
-                            MerkleDiffKind::TypeChanged
-                        } else if flat_a[i].2 == flat_b[j].2 {
-                            MerkleDiffKind::ModeChanged
-                        } else {
-                            MerkleDiffKind::Modified
-                        };
+            let mut expected = Scratch::new();
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < flat_a.len() || j < flat_b.len() {
+                let ord = match (i < flat_a.len(), j < flat_b.len()) {
+                    (true, true) => flat_a[i].0.0.as_str().cmp(flat_b[j].0.0.as_str()),
+                    (true, false) => core::cmp::Ordering::Less,
+                    (false, true) => core::cmp::Ordering::Greater,
+                    (false, false) => break,
+                };
+                match ord {
+                    core::cmp::Ordering::Less => {
                         expected.push((
                             flat_a[i].0.0.as_str(),
-                            kind,
+                            MerkleDiffKind::Removed,
                             flat_a[i].1,
-                            flat_b[j].1,
+                            0,
                             Some(flat_a[i].2),
+                            None,
+                        ));
+                        i += 1;
+                    }
+                    core::cmp::Ordering::Greater => {
+                        expected.push((
+                            flat_b[j].0.0.as_str(),
+                            MerkleDiffKind::Added,
+                            0,
+                            flat_b[j].1,
+                            None,
                             Some(flat_b[j].2),
                         ));
+                        j += 1;
                     }
-                    i += 1;
-                    j += 1;
+                    core::cmp::Ordering::Equal => {
+                        if flat_a[i].2 != flat_b[j].2 || flat_a[i].1 != flat_b[j].1 {
+                            let kind = if (flat_a[i].1 & 0o170000) != (flat_b[j].1 & 0o170000) {
+                                MerkleDiffKind::TypeChanged
+                            } else if flat_a[i].2 == flat_b[j].2 {
+                                MerkleDiffKind::ModeChanged
+                            } else {
+                                MerkleDiffKind::Modified
+                            };
+                            expected.push((
+                                flat_a[i].0.0.as_str(),
+                                kind,
+                                flat_a[i].1,
+                                flat_b[j].1,
+                                Some(flat_a[i].2),
+                                Some(flat_b[j].2),
+                            ));
+                        }
+                        i += 1;
+                        j += 1;
+                    }
                 }
             }
-        }
 
-        assert_eq!(fast_diff.len(), expected.len(), "diff entry count mismatch");
-        for (got, want) in fast_diff.iter().zip(expected.iter()) {
-            assert_eq!(got.path.as_str(), want.0);
-            assert_eq!(got.kind, want.1);
-            assert_eq!(got.old_mode, want.2);
-            assert_eq!(got.new_mode, want.3);
-            assert_eq!(got.old_b3, want.4);
-            assert_eq!(got.new_b3, want.5);
-        }
+            assert_eq!(fast_diff.len(), expected.len(), "diff entry count mismatch");
+            for (got, want) in fast_diff.iter().zip(expected.iter()) {
+                assert_eq!(got.path.as_str(), want.0);
+                assert_eq!(got.kind, want.1);
+                assert_eq!(got.old_mode, want.2);
+                assert_eq!(got.new_mode, want.3);
+                assert_eq!(got.old_b3, want.4);
+                assert_eq!(got.new_b3, want.5);
+            }
         }
     });
 }
@@ -680,19 +678,27 @@ fn the_oracle_catches_skip_diff_when_mode_changed() {
 
 #[test]
 fn merkle_tree_requires_unique_names_exact_layout_and_representable_totals() {
-    use crate::merkle::{B3TreeBuildEntry, B3TreeView, B3_TREE_HEADER_LEN, blob_dual_id, encode_b3_tree};
+    use crate::merkle::{B3_TREE_HEADER_LEN, B3TreeBuildEntry, B3TreeView, blob_dual_id, encode_b3_tree};
     let alloc = test_alloc();
     with alloc = alloc {
         let mut buf = Scratch::new();
         let id = blob_dual_id(b"x");
         let file = B3TreeBuildEntry {
-            mode: 0o100644, name: b"a", child_b3: id.b3, child_sha1: id.sha1,
-            subtree_files: 1, subtree_bytes: 1,
+            mode: 0o100644,
+            name: b"a",
+            child_b3: id.b3,
+            child_sha1: id.sha1,
+            subtree_files: 1,
+            subtree_bytes: 1,
         };
         let sibling = B3TreeBuildEntry { name: b"a-b", ..file };
         let dir = B3TreeBuildEntry {
-            mode: 0o040000, name: b"a", child_b3: empty_tree_b3(), child_sha1: empty_tree_dual().sha1,
-            subtree_files: 0, subtree_bytes: 0,
+            mode: 0o040000,
+            name: b"a",
+            child_b3: empty_tree_b3(),
+            child_sha1: empty_tree_dual().sha1,
+            subtree_files: 0,
+            subtree_bytes: 0,
         };
         assert!(encode_b3_tree(&[file, sibling, dir], &mut buf).is_err());
         let large = B3TreeBuildEntry { subtree_bytes: u64::MAX, ..sibling };
@@ -750,14 +756,18 @@ fn a_tree_takes_any_link_target_and_an_archive_only_those_inside() {
         let merged = MerkleVfs::merge_trees(&mut store, empty, root.b3, file.b3, MergeOpts::DEFAULT, alloc).unwrap();
         assert!(MerkleVfs::lookup(&store, merged.tree.b3, "link", alloc).unwrap().is_some());
         let mut tar = Scratch::new_in(alloc);
-        with alloc = alloc { assert!(MerkleVfs::export_tar(&store, merged.tree.b3, &mut tar).is_err()); }
+        with alloc = alloc {
+            assert!(MerkleVfs::export_tar(&store, merged.tree.b3, &mut tar).is_err());
+        }
     }
     // A step up is fine as long as it ends inside.
     let nested = MerkleVfs::put_file(&mut store, empty, "dir/link", 0o120000, b"../README", alloc).unwrap();
     let root = MerkleVfs::rename_path(&mut store, nested.b3, "dir/link", "link", alloc).unwrap();
     for (tree, inside) in [(nested, true), (root, false)] {
         let mut tar = Scratch::new_in(alloc);
-        with alloc = alloc { assert_eq!(MerkleVfs::export_tar(&store, tree.b3, &mut tar).is_ok(), inside); }
+        with alloc = alloc {
+            assert_eq!(MerkleVfs::export_tar(&store, tree.b3, &mut tar).is_ok(), inside);
+        }
     }
 }
 
@@ -809,14 +819,11 @@ fn merkle_merge_refuses_a_missing_blob() {
 fn merkle_merge_groups_directory_and_file_before_dotted_sibling() {
     let alloc = test_alloc();
     let mut store = SimDualStore::new(alloc);
-    let base = MerkleVfs::put_file(&mut store, empty_tree_b3(), "a.txt", 0o100644, b"base", alloc)
-        .expect("base");
-    let ours = MerkleVfs::put_file(&mut store, base.b3, "a/x", 0o100644, b"child", alloc)
-        .expect("directory");
-    let theirs = MerkleVfs::put_file(&mut store, base.b3, "a", 0o100644, b"file", alloc)
-        .expect("file");
-    let merged = MerkleVfs::merge_trees(&mut store, base.b3, ours.b3, theirs.b3, MergeOpts::DEFAULT, alloc)
-        .expect("merge");
+    let base = MerkleVfs::put_file(&mut store, empty_tree_b3(), "a.txt", 0o100644, b"base", alloc).expect("base");
+    let ours = MerkleVfs::put_file(&mut store, base.b3, "a/x", 0o100644, b"child", alloc).expect("directory");
+    let theirs = MerkleVfs::put_file(&mut store, base.b3, "a", 0o100644, b"file", alloc).expect("file");
+    let merged =
+        MerkleVfs::merge_trees(&mut store, base.b3, ours.b3, theirs.b3, MergeOpts::DEFAULT, alloc).expect("merge");
     assert_eq!(merged.conflicts.len(), 1);
     assert_eq!(merged.conflicts[0].path(), "a");
     assert_eq!(merged.tree.b3, ours.b3);
@@ -826,14 +833,12 @@ fn merkle_merge_groups_directory_and_file_before_dotted_sibling() {
 fn merkle_merge_and_ustar_tar_export_work() {
     let alloc = test_alloc();
     let mut store = SimDualStore::new(alloc);
-    let base = MerkleVfs::put_file(&mut store, empty_tree_b3(), "src/lib.rs", 0o100644, b"a\nb\nc\n", alloc)
-        .expect("base");
-    let base = MerkleVfs::put_file(&mut store, base.b3, "unchanged/big.txt", 0o100644, b"keep\n", alloc)
-        .expect("base2");
-    let ours = MerkleVfs::put_file(&mut store, base.b3, "src/lib.rs", 0o100644, b"A\nb\nc\n", alloc)
-        .expect("ours");
-    let theirs = MerkleVfs::put_file(&mut store, base.b3, "src/lib.rs", 0o100644, b"a\nb\nC\n", alloc)
-        .expect("theirs");
+    let base =
+        MerkleVfs::put_file(&mut store, empty_tree_b3(), "src/lib.rs", 0o100644, b"a\nb\nc\n", alloc).expect("base");
+    let base =
+        MerkleVfs::put_file(&mut store, base.b3, "unchanged/big.txt", 0o100644, b"keep\n", alloc).expect("base2");
+    let ours = MerkleVfs::put_file(&mut store, base.b3, "src/lib.rs", 0o100644, b"A\nb\nc\n", alloc).expect("ours");
+    let theirs = MerkleVfs::put_file(&mut store, base.b3, "src/lib.rs", 0o100644, b"a\nb\nC\n", alloc).expect("theirs");
 
     let merged = MerkleVfs::merge_trees(&mut store, base.b3, ours.b3, theirs.b3, MergeOpts::DEFAULT, alloc)
         .expect("merge_trees");
@@ -897,7 +902,9 @@ impl<'a> SimCrashDisk<'a> {
 
     fn sync_wal(&mut self) {
         self.durable_wal.clear();
-        with alloc = self.alloc { self.durable_wal.extend_from_slice(&self.live_wal); }
+        with alloc = self.alloc {
+            self.durable_wal.extend_from_slice(&self.live_wal);
+        }
     }
 
     fn commit_bgws_atomic(&mut self, bytes: &[u8]) {
@@ -923,9 +930,7 @@ impl<'a> SimCrashDisk<'a> {
         let alloc = self.alloc;
         with alloc = alloc {
             self.live_bgws.extend_from_slice(&self.durable_bgws);
-            self.live_index = self.durable_index.as_ref().map(|di| {
-                with alloc = alloc { copy_bytes(di) }
-            });
+            self.live_index = self.durable_index.as_ref().map(|di| with alloc = alloc { copy_bytes(di) });
         }
     }
 }
@@ -941,7 +946,11 @@ struct RecoveredCrashStore<'d, 'a, P: Planted<GitEnginePlant>> {
 }
 
 impl<'d, 'a, P: Planted<GitEnginePlant>> RecoveredCrashStore<'d, 'a, P> {
-    fn open(disk: &'d SimCrashDisk<'a>, alloc: Alloc<'a>, plant: P) -> Result<(WorkspaceSuperblock<'a>, RecoveredCrashStore<'d, 'a, P>), crate::GitError> {
+    fn open(
+        disk: &'d SimCrashDisk<'a>,
+        alloc: Alloc<'a>,
+        plant: P,
+    ) -> Result<(WorkspaceSuperblock<'a>, RecoveredCrashStore<'d, 'a, P>), crate::GitError> {
         let ws = WorkspaceSuperblock::decode(&disk.live_bgws, alloc)?;
         let wal = WalReader::parse(&disk.live_wal, ws.wal_valid_len)?;
         let (wal_by_b3, wal_by_sha1) = with alloc = alloc {
@@ -956,9 +965,7 @@ impl<'d, 'a, P: Planted<GitEnginePlant>> RecoveredCrashStore<'d, 'a, P> {
             (by_b3, by_sha1)
         };
         let wal_valid_len = ws.wal_valid_len;
-        let index = disk.live_index.as_ref()
-            .map(|bytes| DualIndex::parse(bytes.as_slice(), 1_000_000))
-            .transpose()?;
+        let index = disk.live_index.as_ref().map(|bytes| DualIndex::parse(bytes.as_slice(), 1_000_000)).transpose()?;
         Ok((ws, RecoveredCrashStore { disk, index, wal_valid_len, wal_by_b3, wal_by_sha1, plant }))
     }
 }
@@ -997,12 +1004,20 @@ impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore
             return Ok(Some((rec.kind, rec.payload)));
         }
         if let Some(row) = self.index.and_then(|idx| idx.lookup_b3(id)) {
-            let (_, slab_bytes) = self.disk.durable_slabs.iter().find(|(sid, _)| *sid == row.slab_id)
+            let (_, slab_bytes) = self
+                .disk
+                .durable_slabs
+                .iter()
+                .find(|(sid, _)| *sid == row.slab_id)
                 .ok_or(crate::GitError { file: crate::GitFile::Slab, at: row.offset, kind: ErrorKind::Missing })?;
             let reader = SlabV2Reader::parse(slab_bytes.as_slice())?;
             let rec = reader.read_at(row.offset, 16 << 20, alloc, out)?;
             if rec.id != row.id || rec.raw_len != row.raw_len {
-                return Err(crate::GitError { file: crate::GitFile::Slab, at: row.offset, kind: ErrorKind::ChecksumMismatch });
+                return Err(crate::GitError {
+                    file: crate::GitFile::Slab,
+                    at: row.offset,
+                    kind: ErrorKind::ChecksumMismatch,
+                });
             }
             return Ok(Some((rec.kind, rec.payload)));
         }
@@ -1016,7 +1031,12 @@ impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore
         self.index.and_then(|idx| idx.lookup_b3(id)).map(|r| u64::from(r.raw_len))
     }
 
-    fn write_raw_dual(&mut self, _id: DualId, _kind: ObjectKind, _canonical_body: &[u8]) -> Result<(), crate::GitError> {
+    fn write_raw_dual(
+        &mut self,
+        _id: DualId,
+        _kind: ObjectKind,
+        _canonical_body: &[u8],
+    ) -> Result<(), crate::GitError> {
         Err(crate::GitError { file: crate::GitFile::Wal, at: 0, kind: ErrorKind::UnexpectedReply })
     }
 
@@ -1106,9 +1126,8 @@ fn wal_replay_verifies_identity_and_rolls_back_partial_results() {
         let mut wal = copy_bytes(&wal_header(0));
         let id = crate::merkle::blob_dual_id(b"blob");
         for _ in 0..2 {
-            encode_record_v2(
-                id, ObjectKind::Blob, b"blob", SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal,
-            ).expect("append blob");
+            encode_record_v2(id, ObjectKind::Blob, b"blob", SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal)
+                .expect("append blob");
         }
         let end = wal.len();
         let second = end - crate::wal::RECORD_V2_HEADER_LEN - 4;
@@ -1134,9 +1153,14 @@ fn dual_index_rejects_rebound_proofs_and_invalid_row_numbers() {
     with alloc = alloc {
         let mut wal = copy_bytes(&wal_header(0));
         encode_record_v2(
-            crate::merkle::blob_dual_id(b"a"), ObjectKind::Blob, b"a",
-            SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal,
-        ).expect("append blob");
+            crate::merkle::blob_dual_id(b"a"),
+            ObjectKind::Blob,
+            b"a",
+            SlabCompression::RawOnly,
+            crate::GitFile::Wal,
+            &mut wal,
+        )
+        .expect("append blob");
         let reader = WalReader::parse(&wal, crate::offset(wal.len())).expect("WAL");
         let mut bytes = compact_wal_to_slab_v2(None, reader, 1, alloc).expect("compact").index_bytes;
         let proof = DualIndex::parse(&bytes, 1).expect("index").proof();
@@ -1157,17 +1181,27 @@ fn wal_compaction_rejects_reuse_of_last_indexed_slab() {
     with alloc = alloc {
         let mut wal = copy_bytes(&wal_header(0));
         encode_record_v2(
-            crate::merkle::blob_dual_id(b"first"), ObjectKind::Blob, b"first",
-            SlabCompression::RawOnly, crate::GitFile::Wal, &mut wal,
-        ).expect("append first blob");
+            crate::merkle::blob_dual_id(b"first"),
+            ObjectKind::Blob,
+            b"first",
+            SlabCompression::RawOnly,
+            crate::GitFile::Wal,
+            &mut wal,
+        )
+        .expect("append first blob");
         let reader = WalReader::parse(&wal, crate::offset(wal.len())).expect("first WAL");
         let first = compact_wal_to_slab_v2(None, reader, u16::MAX, alloc).expect("last free slab");
         let index = DualIndex::parse(&first.index_bytes, 1).expect("first index");
         let mut next = first.fresh_wal_bytes;
         encode_record_v2(
-            crate::merkle::blob_dual_id(b"second"), ObjectKind::Blob, b"second",
-            SlabCompression::RawOnly, crate::GitFile::Wal, &mut next,
-        ).expect("append second blob");
+            crate::merkle::blob_dual_id(b"second"),
+            ObjectKind::Blob,
+            b"second",
+            SlabCompression::RawOnly,
+            crate::GitFile::Wal,
+            &mut next,
+        )
+        .expect("append second blob");
         let reader = WalReader::parse(&next, crate::offset(next.len())).expect("second WAL");
         let result = compact_wal_to_slab_v2(Some(index), reader, u16::MAX, alloc);
         assert!(matches!(result, Err(e) if e.kind == ErrorKind::CasMismatch));
@@ -1211,18 +1245,14 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                 set
             };
 
-            let new_root = MerkleVfs::put_file(&mut mem, committed_root.b3, path, mode, &body, alloc)
-                .expect("put_file");
+            let new_root =
+                MerkleVfs::put_file(&mut mem, committed_root.b3, path, mode, &body, alloc).expect("put_file");
 
             // Append every newly created object to `live_wal` (unsynced yet!).
             let mut after_ids = Scratch::new_in(alloc);
             with alloc = alloc { mem.list_dual_ids(&mut after_ids) }.expect("after");
             let mut obj_buf = with alloc = alloc { Scratch::new() };
-            let comp = if tape.coin("zstd") {
-                SlabCompression::AutoZstd
-            } else {
-                SlabCompression::RawOnly
-            };
+            let comp = if tape.coin("zstd") { SlabCompression::AutoZstd } else { SlabCompression::RawOnly };
             for d in &after_ids {
                 if before_set.0.contains(&d.b3) {
                     continue;
@@ -1249,8 +1279,8 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                 if crash_before_sync {
                     let tear = tape.index(32, "tear");
                     disk.crash_and_tear(tear, true);
-                    let (rec_ws, rec_store) = RecoveredCrashStore::open(&disk, alloc, plant)
-                        .expect("recovery must not fail after crash");
+                    let (rec_ws, rec_store) =
+                        RecoveredCrashStore::open(&disk, alloc, plant).expect("recovery must not fail after crash");
                     verify_reachable_tree(&rec_store, rec_ws.work_tree.b3, alloc);
                     continue;
                 }
@@ -1261,8 +1291,8 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
                 // Proper order: WAL not synced yet -> BGWS NOT updated yet! Power cuts mid-append!
                 let tear = tape.index(64, "tear");
                 disk.crash_and_tear(tear, true);
-                let (rec_ws, rec_store) = RecoveredCrashStore::open(&disk, alloc, plant)
-                    .expect("recovery after pre-sync crash must succeed");
+                let (rec_ws, rec_store) =
+                    RecoveredCrashStore::open(&disk, alloc, plant).expect("recovery after pre-sync crash must succeed");
                 assert_eq!(rec_ws.work_tree, committed_root);
                 assert_eq!(rec_ws.generation, committed_gen);
                 verify_reachable_tree(&rec_store, rec_ws.work_tree.b3, alloc);
@@ -1287,13 +1317,10 @@ fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
             // Periodically compact WAL -> BGOB v2 + BGIX v2 + fresh WAL!
             if tape.coin("compact") {
                 let ws_cur = WorkspaceSuperblock::decode(&disk.durable_bgws, alloc).expect("bgws");
-                let existing_idx = disk
-                    .durable_index
-                    .as_ref()
-                    .map(|b| DualIndex::parse(b.as_slice(), 1_000_000).expect("parse idx"));
+                let existing_idx =
+                    disk.durable_index.as_ref().map(|b| DualIndex::parse(b.as_slice(), 1_000_000).expect("parse idx"));
                 let wal_reader = WalReader::parse(&disk.durable_wal, ws_cur.wal_valid_len).expect("wal");
-                let compacted = compact_wal_to_slab_v2(existing_idx, wal_reader, next_slab_id, alloc)
-                    .expect("compact");
+                let compacted = compact_wal_to_slab_v2(existing_idx, wal_reader, next_slab_id, alloc).expect("compact");
                 with alloc = alloc {
                     disk.durable_slabs.push((next_slab_id, copy_bytes(&compacted.slab_bytes)));
                     disk.live_index = Some(copy_bytes(&compacted.index_bytes));

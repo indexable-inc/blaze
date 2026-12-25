@@ -3,8 +3,8 @@
 //! closing lines.
 
 use super::plain::{
-    Plain, PlainClosing, View, agent_into as agent, agent_closing_into as agent_closing, json_into as json,
-    json_closing_into as json_closing, view,
+    Plain, PlainClosing, View, agent_closing_into as agent_closing, agent_into as agent,
+    json_closing_into as json_closing, json_into as json, view,
 };
 use super::{Buffer, Counts, Coverage, Edit};
 use crate::Severity;
@@ -30,7 +30,10 @@ fn owners() -> Plain<'static> {
         start: c,
         end: c + 1,
         message: "cannot find value `c` in this scope",
-        fix: Some((Edit { start: c, end: c + 1, insert: &OWNERS[b..b + 1] }, "`b` is in scope, is a `u32`, and is never used")),
+        fix: Some((
+            Edit { start: c, end: c + 1, insert: &OWNERS[b..b + 1] },
+            "`b` is in scope, is a `u32`, and is never used",
+        )),
     }
 }
 
@@ -78,7 +81,8 @@ fn json_of(plain: &Plain<'_>) -> String {
 
 fn closing_of(errors: u32, fixes: &[&str], coverage: Option<Coverage<'_>>, as_json: bool) -> String {
     let mut out = Buffer::new(blaze_own::testing::heap().alloc());
-    let closing = PlainClosing { counts: Counts { errors, ..Counts::default() }, fixes, coverage, command: "blaze check" };
+    let closing =
+        PlainClosing { counts: Counts { errors, ..Counts::default() }, fixes, coverage, command: "blaze check" };
     match as_json {
         false => agent_closing(&mut out, &closing),
         true => json_closing(&mut out, &closing),
@@ -107,8 +111,14 @@ fn the_agent_view_of_a_finding_without_a_fix_is_one_line() {
 #[test]
 fn the_agent_closing_names_what_was_not_checked() {
     let coverage = Coverage { ran: &["manifests", "names"], not: &["types", "borrows"] };
-    assert_eq!(closing_of(0, &[], Some(coverage), false), "incomplete: NOT checked: types, borrows\n0 errors: blaze check\n");
-    assert_eq!(closing_of(2, &["s3ta8"], Some(coverage), false), "incomplete: NOT checked: types, borrows\n2 errors, 1 fix: blaze check --fix s3ta8\n");
+    assert_eq!(
+        closing_of(0, &[], Some(coverage), false),
+        "incomplete: NOT checked: types, borrows\n0 errors: blaze check\n"
+    );
+    assert_eq!(
+        closing_of(2, &["s3ta8"], Some(coverage), false),
+        "incomplete: NOT checked: types, borrows\n2 errors, 1 fix: blaze check --fix s3ta8\n"
+    );
     assert_eq!(closing_of(3, &["s3ta8", "e7k2q"], None, false), "3 errors, 2 fixes: blaze check --fix all\n");
 }
 
@@ -207,12 +217,7 @@ fn insertions_must_not_split_a_scalar() {
 #[test]
 fn closing_commands_and_ids_stay_in_one_record() {
     let mut out = Buffer::new(blaze_own::testing::heap().alloc());
-    let closing = PlainClosing {
-        counts: Counts::default(),
-        fixes: &["bad\n\"id"],
-        coverage: None,
-        command: "a\"b\\c",
-    };
+    let closing = PlainClosing { counts: Counts::default(), fixes: &["bad\n\"id"], coverage: None, command: "a\"b\\c" };
     json_closing(&mut out, &closing);
     assert_eq!(
         out.as_str(),
@@ -257,22 +262,20 @@ fn evidence_and_patches_follow_the_finding_in_both_views() {
     let hostile = WitnessStep::note("line\nbreak", Some("file\x1bname"));
     let plain = owners();
     let patch = PatchRef { start: 3, end: 6, with: "sum", reason: "rename" };
-    let report = PlainReport {
-        plain,
-        witness: &[effect.as_ref(), model.as_ref(), hostile.as_ref()],
-        patches: &[patch],
-    };
+    let report =
+        PlainReport { plain, witness: &[effect.as_ref(), model.as_ref(), hostile.as_ref()], patches: &[patch] };
     with alloc = blaze_own::testing::heap().alloc() {
         let mut lines = blaze_own::cap::String::new();
         assert_eq!(agent_report(&mut lines, &report), Ok(()));
         assert_eq!(
             lines.as_str(),
-            agent_of(&plain) + concat!(
-                "       witness[effect_call]: callee adds / {state} via Foo::bar:42\n",
-                "       witness[counterexample]: SMT counterexample: idx=0, len=0\n",
-                "       witness[note]: line break via file name\n",
-                "       patch: replace `add` with `sum` (1:4-1:7): rename\n",
-            )
+            agent_of(&plain)
+                + concat!(
+                    "       witness[effect_call]: callee adds / {state} via Foo::bar:42\n",
+                    "       witness[counterexample]: SMT counterexample: idx=0, len=0\n",
+                    "       witness[note]: line break via file name\n",
+                    "       patch: replace `add` with `sum` (1:4-1:7): rename\n",
+                )
         );
         lines.free();
 
@@ -288,7 +291,8 @@ fn evidence_and_patches_follow_the_finding_in_both_views() {
         assert!(object.contains(r#"{"at":"file\u001bname","kind":"note","detail":"line\nbreak"}"#));
         assert!(object.ends_with(concat!(
             r#""patches":[{"start_line":1,"start_col":4,"end_line":1,"end_col":7,"#,
-            r#""replace":"add","with":"sum","reason":"rename"}]}"#, "\n",
+            r#""replace":"add","with":"sum","reason":"rename"}]}"#,
+            "\n",
         )));
         data.free();
     }
@@ -364,13 +368,16 @@ fn out_of_order_patches_keep_their_order_and_character_columns() {
     with alloc = blaze_own::testing::heap().alloc() {
         let mut lines = blaze_own::cap::String::new();
         assert_eq!(agent_report(&mut lines, &report), Ok(()));
-        assert_eq!(lines.as_str(), concat!(
-            "4hx9m  error[syntax]  src/lib.rs:1:2  expected expression\n",
-            "       fix: replace `bc` with `x` (2:1-2:3): middle\n",
-            "       patch: replace `d` with `z` (3:1-3:2): last\n",
-            "       patch: replace `éa` with `y` (1:1-1:3): first\n",
-            "       patch: insert `w` (2:1-2:1): boundary\n",
-        ));
+        assert_eq!(
+            lines.as_str(),
+            concat!(
+                "4hx9m  error[syntax]  src/lib.rs:1:2  expected expression\n",
+                "       fix: replace `bc` with `x` (2:1-2:3): middle\n",
+                "       patch: replace `d` with `z` (3:1-3:2): last\n",
+                "       patch: replace `éa` with `y` (1:1-1:3): first\n",
+                "       patch: insert `w` (2:1-2:1): boundary\n",
+            )
+        );
         lines.free();
 
         let mut data = blaze_own::cap::String::new();
@@ -405,11 +412,12 @@ fn agent_patches_distinguish_newlines_from_spaces_and_literal_escapes() {
         assert_eq!(agent_report(&mut lines, &report), Ok(()));
         assert_eq!(
             lines.as_str(),
-            agent_of(&plain) + concat!(
-                "       patch: insert `\\n` (1:1-1:1): newline\n",
-                "       patch: insert ` ` (1:2-1:2): space\n",
-                "       patch: insert `\\t\\r\\u{1b}\\\\n` (1:3-1:3): escapes\n",
-            )
+            agent_of(&plain)
+                + concat!(
+                    "       patch: insert `\\n` (1:1-1:1): newline\n",
+                    "       patch: insert ` ` (1:2-1:2): space\n",
+                    "       patch: insert `\\t\\r\\u{1b}\\\\n` (1:3-1:3): escapes\n",
+                )
         );
         lines.free();
     }

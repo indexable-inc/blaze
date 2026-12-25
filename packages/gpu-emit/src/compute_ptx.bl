@@ -18,9 +18,7 @@ use core::fmt::{self, Write};
 use crate::gpu::{BoundaryMode, ComputeGraph, ComputeOp, ElemOp, MonoidOp, NumericPolicy};
 use blaze_hw_probe::SynthesizedSchedule;
 
-use crate::compute_gpu::{
-    count_live_inputs, input_slot_of, policy_comment, reduction_stride, verify_direct_output,
-};
+use crate::compute_gpu::{count_live_inputs, input_slot_of, policy_comment, reduction_stride, verify_direct_output};
 use crate::lower_ptx::{MAX_STATIC_SMEM_BYTES, PtxTarget};
 
 /// IEEE-754 `f32` bits of `log2(e) = 1.44269504...` for `exp(x) = ex2(x * log2(e))`.
@@ -155,10 +153,7 @@ fn emit_root_pointer_preamble<W: Write>(out: &mut W, num_inputs: usize) -> fmt::
     writeln!(out, "    .reg .u64 %rd_out0;")?;
     writeln!(out, "    .reg .u32 %r_dim0, %r_dim1, %r_dim2;")?;
     writeln!(out)?;
-    writeln!(
-        out,
-        "    // Aaltonen single-root-pointer struct load (matches emit_compute_msl #[repr(C)] Root)"
-    )?;
+    writeln!(out, "    // Aaltonen single-root-pointer struct load (matches emit_compute_msl #[repr(C)] Root)")?;
     writeln!(out, "    ld.param.u64    %rd_root, [root_ptr];")?;
     for slot in 0..num_inputs {
         let offset = slot.checked_mul(8).ok_or(fmt::Error)?;
@@ -196,14 +191,16 @@ pub fn emit_compute_ptx<W: Write>(
     let arch = opts.target.sm_arch();
 
     let out_node = verify_direct_output(graph, None)?;
-    if out_node.policy.fast_exp_ulp == 0 && matches!(
-        out_node.op,
-        ComputeOp::Map { kind: ElemOp::Exp, .. }
-            | ComputeOp::FusedMapReduce { map_op: ElemOp::Exp, .. }
-            | ComputeOp::FusedMapStencil { map_op: ElemOp::Exp, .. }
-            | ComputeOp::Softmax { .. }
-            | ComputeOp::FusedFlashAttention { .. }
-    ) {
+    if out_node.policy.fast_exp_ulp == 0
+        && matches!(
+            out_node.op,
+            ComputeOp::Map { kind: ElemOp::Exp, .. }
+                | ComputeOp::FusedMapReduce { map_op: ElemOp::Exp, .. }
+                | ComputeOp::FusedMapStencil { map_op: ElemOp::Exp, .. }
+                | ComputeOp::Softmax { .. }
+                | ComputeOp::FusedFlashAttention { .. }
+        )
+    {
         return Err(fmt::Error);
     }
     if matches!(out_node.op, ComputeOp::Fft2d { .. }) {
@@ -238,30 +235,9 @@ pub fn emit_compute_ptx<W: Write>(
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
             let lhs_slot = input_slot_of(graph, lhs)?;
             let rhs_slot = input_slot_of(graph, rhs)?;
-            emit_ptx_matmul(
-                out,
-                num_inputs,
-                lhs_slot,
-                rhs_slot,
-                m,
-                n,
-                k,
-                transpose_rhs,
-                tile,
-                out_node.policy,
-                opts,
-            )?;
+            emit_ptx_matmul(out, num_inputs, lhs_slot, rhs_slot, m, n, k, transpose_rhs, tile, out_node.policy, opts)?;
         }
-        ComputeOp::FusedFlashAttention {
-            q,
-            k,
-            v,
-            seq_len,
-            head_dim,
-            causal,
-            tile_k: op_tile_k,
-            scale_bits,
-        } => {
+        ComputeOp::FusedFlashAttention { q, k, v, seq_len, head_dim, causal, tile_k: op_tile_k, scale_bits } => {
             let q_slot = input_slot_of(graph, q)?;
             let k_slot = input_slot_of(graph, k)?;
             let v_slot = input_slot_of(graph, v)?;
@@ -270,27 +246,12 @@ pub fn emit_compute_ptx<W: Write>(
             let raw_tk = if tile.has_schedule { tile.tile_k } else { op_tile_k };
             let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
             emit_ptx_flash_attention(
-                out,
-                num_inputs,
-                q_slot,
-                k_slot,
-                v_slot,
-                seq_len,
-                head_dim,
-                causal,
-                eff_tk,
-                scale_bits,
-                out_node.policy,
-                opts,
+                out, num_inputs, q_slot, k_slot, v_slot, seq_len, head_dim, causal, eff_tk, scale_bits,
+                out_node.policy, opts,
             )?;
         }
-        ComputeOp::FusedMapReduce { input, reduce_op, axis, .. }
-        | ComputeOp::Reduce { input, op: reduce_op, axis } => {
-            let map_op = if let ComputeOp::FusedMapReduce { map_op, .. } = out_node.op {
-                map_op
-            } else {
-                ElemOp::Cast
-            };
+        ComputeOp::FusedMapReduce { input, reduce_op, axis, .. } | ComputeOp::Reduce { input, op: reduce_op, axis } => {
+            let map_op = if let ComputeOp::FusedMapReduce { map_op, .. } = out_node.op { map_op } else { ElemOp::Cast };
             let in_slot = input_slot_of(graph, input)?;
             let shape = graph.node(input).ok_or(fmt::Error)?.shape;
             emit_ptx_fused_map_reduce(
@@ -328,29 +289,11 @@ pub fn emit_compute_ptx<W: Write>(
         ComputeOp::Fft2d { .. } => return Err(fmt::Error),
         ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
             let s = input_slot_of(graph, input)?;
-            emit_ptx_stencil2d(
-                out,
-                num_inputs,
-                s,
-                width,
-                height,
-                radius,
-                boundary,
-                None,
-            )?;
+            emit_ptx_stencil2d(out, num_inputs, s, width, height, radius, boundary, None)?;
         }
         ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
             let s = input_slot_of(graph, input)?;
-            emit_ptx_stencil2d(
-                out,
-                num_inputs,
-                s,
-                width,
-                height,
-                radius,
-                boundary,
-                Some(map_op),
-            )?;
+            emit_ptx_stencil2d(out, num_inputs, s, width, height, radius, boundary, Some(map_op))?;
         }
     }
 
@@ -362,9 +305,7 @@ fn cap_matmul_tiles(tile: PtxTileConfig) -> (u32, u32, u32) {
     let mut tm = tile.tile_m.clamp(1, 64);
     let mut tn = tile.tile_n.clamp(1, 64);
     let mut tk = tile.tile_k.clamp(1, 32);
-    while tm.saturating_mul(tk).saturating_add(tk.saturating_mul(tn)).saturating_mul(4)
-        > MAX_STATIC_SMEM_BYTES
-    {
+    while tm.saturating_mul(tk).saturating_add(tk.saturating_mul(tn)).saturating_mul(4) > MAX_STATIC_SMEM_BYTES {
         if tk > 1 && tk >= tm && tk >= tn {
             tk /= 2;
         } else if tm >= tn && tm > 1 {
@@ -418,10 +359,7 @@ fn emit_ptx_matmul<W: Write>(
     writeln!(out, "    .reg .u32 %r_tid_x, %r_tid_y, %r_row, %r_col;")?;
     writeln!(out, "    .reg .u32 %r_kb, %r_tk, %r_k_idx, %r_k_rem, %r_k_len;")?;
     writeln!(out, "    .reg .u32 %r_g_idx, %r_s_idx;")?;
-    writeln!(
-        out,
-        "    .reg .u64 %rd_smem_a, %rd_smem_b, %rd_sa, %rd_sb, %rd_ga, %rd_gb, %rd_off, %rd_dst;"
-    )?;
+    writeln!(out, "    .reg .u64 %rd_smem_a, %rd_smem_b, %rd_sa, %rd_sb, %rd_ga, %rd_gb, %rd_off, %rd_dst;")?;
     writeln!(out, "    .reg .f32 %f_acc, %f_av, %f_bv, %f_prod;")?;
     writeln!(out, "    .reg .pred %p_kdone, %p_in_m, %p_in_n;")?;
     writeln!(out, "    .reg .pred %p_tm_ok, %p_tn_ok, %p_tk_done, %p_inner_done, %p_out_ok;")?;
@@ -593,14 +531,8 @@ fn emit_ptx_flash_attention<W: Write>(
 
     emit_root_pointer_preamble(out, num_inputs)?;
 
-    writeln!(
-        out,
-        "    .reg .u32 %r_ctaid_x, %r_ntid_x, %r_tid_x, %r_warp_id, %r_lane_id, %r_warps_per_cta;"
-    )?;
-    writeln!(
-        out,
-        "    .reg .u32 %r_row, %r_kb, %r_k_rem, %r_tile_len, %r_tj, %r_k_row, %r_d, %r_col;"
-    )?;
+    writeln!(out, "    .reg .u32 %r_ctaid_x, %r_ntid_x, %r_tid_x, %r_warp_id, %r_lane_id, %r_warps_per_cta;")?;
+    writeln!(out, "    .reg .u32 %r_row, %r_kb, %r_k_rem, %r_tile_len, %r_tj, %r_k_row, %r_d, %r_col;")?;
     writeln!(out, "    .reg .u32 %r_s_idx, %r_g_idx;")?;
     writeln!(
         out,
@@ -759,24 +691,12 @@ fn emit_ptx_flash_attention<W: Write>(
     writeln!(out, "    mul.rn.f32      %f_score, %f_dot, {};", PtxF32::from_bits(scale_bits))?;
     writeln!(out, "    max.f32         %f_m_new, %f_m, %f_score;")?;
     writeln!(out, "    sub.rn.f32      %f_dm, %f_m, %f_m_new;")?;
-    writeln!(
-        out,
-        "    mul.rn.f32      %f_dm_log2, %f_dm, {};",
-        PtxF32::from_bits(LOG2_E_F32_BITS)
-    )?;
+    writeln!(out, "    mul.rn.f32      %f_dm_log2, %f_dm, {};", PtxF32::from_bits(LOG2_E_F32_BITS))?;
     writeln!(out, "    ex2.approx.f32 %f_alpha, %f_dm_log2;")?;
     writeln!(out, "    setp.gt.f32     %p_has_l, %f_l, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
-    writeln!(
-        out,
-        "    selp.f32        %f_alpha, %f_alpha, {}, %p_has_l;",
-        PtxF32::from_bits(ZERO_F32_BITS)
-    )?;
+    writeln!(out, "    selp.f32        %f_alpha, %f_alpha, {}, %p_has_l;", PtxF32::from_bits(ZERO_F32_BITS))?;
     writeln!(out, "    sub.rn.f32      %f_ds, %f_score, %f_m_new;")?;
-    writeln!(
-        out,
-        "    mul.rn.f32      %f_ds_log2, %f_ds, {};",
-        PtxF32::from_bits(LOG2_E_F32_BITS)
-    )?;
+    writeln!(out, "    mul.rn.f32      %f_ds_log2, %f_ds, {};", PtxF32::from_bits(LOG2_E_F32_BITS))?;
     writeln!(out, "    ex2.approx.f32 %f_p, %f_ds_log2;")?;
     if policy.contract_fma {
         writeln!(out, "    fma.rn.f32      %f_l, %f_l, %f_alpha, %f_p;")?;
@@ -888,31 +808,18 @@ fn emit_ptx_elem_op<W: Write>(
             writeln!(out, "    mul.rn.f32      {dst}, {a}, {};", PtxF32::from_bits(bits))
         }
         ElemOp::Exp => {
-            writeln!(
-                out,
-                "    mul.rn.f32      {tmp_f}, {a}, {};",
-                PtxF32::from_bits(LOG2_E_F32_BITS)
-            )?;
+            writeln!(out, "    mul.rn.f32      {tmp_f}, {a}, {};", PtxF32::from_bits(LOG2_E_F32_BITS))?;
             writeln!(out, "    ex2.approx.f32 {dst}, {tmp_f};")
         }
         ElemOp::NegInfMask => {
             writeln!(out, "    setp.gt.u32     {mask_pred}, {col_reg}, {row_reg};")?;
-            writeln!(
-                out,
-                "    selp.f32        {dst}, {}, {a}, {mask_pred};",
-                PtxF32::from_bits(NEG_INF_F32_BITS)
-            )
+            writeln!(out, "    selp.f32        {dst}, {}, {a}, {mask_pred};", PtxF32::from_bits(NEG_INF_F32_BITS))
         }
         ElemOp::Cast => writeln!(out, "    mov.f32         {dst}, {a};"),
     }
 }
 
-fn emit_ptx_monoid_update<W: Write>(
-    out: &mut W,
-    op: MonoidOp,
-    acc: &str,
-    val: &str,
-) -> fmt::Result {
+fn emit_ptx_monoid_update<W: Write>(out: &mut W, op: MonoidOp, acc: &str, val: &str) -> fmt::Result {
     match op {
         MonoidOp::Add => writeln!(out, "    add.rn.f32      {acc}, {acc}, {val};"),
         MonoidOp::Mul => writeln!(out, "    mul.rn.f32      {acc}, {acc}, {val};"),
@@ -939,10 +846,7 @@ fn emit_ptx_fused_map_reduce<W: Write>(
     map_op: ElemOp,
     reduce_op: MonoidOp,
 ) -> fmt::Result {
-    writeln!(
-        out,
-        "    // Fused Map-Reduce (rows={rows}, cols={cols}, zero intermediate global buffer)"
-    )?;
+    writeln!(out, "    // Fused Map-Reduce (rows={rows}, cols={cols}, zero intermediate global buffer)")?;
     emit_root_pointer_preamble(out, num_inputs)?;
 
     writeln!(out, "    .reg .u32 %r_ctaid_x, %r_ntid_x, %r_tid_x, %r_row, %r_col, %r_idx;")?;
@@ -980,17 +884,7 @@ fn emit_ptx_fused_map_reduce<W: Write>(
     writeln!(out, "    mul.wide.u32    %rd_off, %r_idx, 4;")?;
     writeln!(out, "    add.u64         %rd_src, %rd_in{in_slot}, %rd_off;")?;
     writeln!(out, "    ld.global.f32   %f_x, [%rd_src];")?;
-    emit_ptx_elem_op(
-        out,
-        map_op,
-        "%f_mapped",
-        "%f_x",
-        "%f_x",
-        "%r_mask_row",
-        "%r_mask_col",
-        "%f_tmp",
-        "%p_mask",
-    )?;
+    emit_ptx_elem_op(out, map_op, "%f_mapped", "%f_x", "%f_x", "%r_mask_row", "%r_mask_col", "%f_tmp", "%p_mask")?;
     emit_ptx_monoid_update(out, reduce_op, "%f_acc", "%f_mapped")?;
     writeln!(out, "    add.u32         %r_col, %r_col, 1;")?;
     writeln!(out, "    bra             MR_COL_LOOP;")?;
@@ -1010,11 +904,8 @@ fn emit_ptx_softmax<W: Write>(
     cols: u32,
     columnwise: bool,
 ) -> fmt::Result {
-    let (slice_count, slice_len, outer, inner) = if columnwise {
-        (cols, rows, "%r_col", "%r_row")
-    } else {
-        (rows, cols, "%r_row", "%r_col")
-    };
+    let (slice_count, slice_len, outer, inner) =
+        if columnwise { (cols, rows, "%r_col", "%r_row") } else { (rows, cols, "%r_row", "%r_col") };
     writeln!(out, "    // Numerically stable Softmax (rows={rows}, cols={cols})")?;
     emit_root_pointer_preamble(out, num_inputs)?;
 
@@ -1119,13 +1010,9 @@ fn emit_ptx_map<W: Write>(
     if let Some(bs) = b_slot {
         writeln!(out, "    add.u64         %rd_src_b, %rd_in{bs}, %rd_off;")?;
         writeln!(out, "    ld.global.f32   %f_b, [%rd_src_b];")?;
-        emit_ptx_elem_op(
-            out, kind, "%f_res", "%f_a", "%f_b", "%r_row", "%r_col", "%f_tmp", "%p_mask",
-        )?;
+        emit_ptx_elem_op(out, kind, "%f_res", "%f_a", "%f_b", "%r_row", "%r_col", "%f_tmp", "%p_mask")?;
     } else {
-        emit_ptx_elem_op(
-            out, kind, "%f_res", "%f_a", "%f_a", "%r_row", "%r_col", "%f_tmp", "%p_mask",
-        )?;
+        emit_ptx_elem_op(out, kind, "%f_res", "%f_a", "%f_a", "%r_row", "%r_col", "%f_tmp", "%p_mask")?;
     }
     writeln!(out, "    add.u64         %rd_dst, %rd_out0, %rd_off;")?;
     writeln!(out, "    st.global.f32   [%rd_dst], %f_res;")?;
@@ -1181,18 +1068,12 @@ fn emit_ptx_stencil2d<W: Write>(
     writeln!(out)?;
     emit_root_pointer_preamble(out, num_inputs)?;
 
-    writeln!(
-        out,
-        "    .reg .u32 %r_ctaid_x, %r_ctaid_y, %r_ntid_x, %r_ntid_y, %r_tid_x, %r_tid_y;"
-    )?;
+    writeln!(out, "    .reg .u32 %r_ctaid_x, %r_ctaid_y, %r_ntid_x, %r_ntid_y, %r_tid_x, %r_tid_y;")?;
     writeln!(out, "    .reg .u32 %r_x, %r_y, %r_dy, %r_dx, %r_sy, %r_sx, %r_idx;")?;
     writeln!(out, "    .reg .s64 %s_coord, %s_mod;")?;
     writeln!(out, "    .reg .u64 %rd_off, %rd_src, %rd_dst;")?;
     writeln!(out, "    .reg .f32 %f_acc, %f_raw, %f_val, %f_tmp;")?;
-    writeln!(
-        out,
-        "    .reg .pred %p_in_x, %p_in_y, %p_ok, %p_dy_done, %p_dx_done, %p_mask, %p_neg;"
-    )?;
+    writeln!(out, "    .reg .pred %p_in_x, %p_in_y, %p_ok, %p_dy_done, %p_dx_done, %p_mask, %p_neg;")?;
     writeln!(out)?;
 
     writeln!(out, "    mov.u32         %r_ctaid_x, %ctaid.x;")?;
@@ -1223,9 +1104,7 @@ fn emit_ptx_stencil2d<W: Write>(
     writeln!(out, "    add.u64         %rd_src, %rd_in{slot}, %rd_off;")?;
     writeln!(out, "    ld.global.f32   %f_raw, [%rd_src];")?;
     if let Some(op) = fused_map {
-        emit_ptx_elem_op(
-            out, op, "%f_val", "%f_raw", "%f_raw", "%r_sy", "%r_sx", "%f_tmp", "%p_mask",
-        )?;
+        emit_ptx_elem_op(out, op, "%f_val", "%f_raw", "%f_raw", "%r_sy", "%r_sx", "%f_tmp", "%p_mask")?;
     } else {
         writeln!(out, "    mov.f32         %f_val, %f_raw;")?;
     }
@@ -1291,7 +1170,11 @@ mod tests {
     use super::*;
     use crate::gpu::{ComputeNode, ScalarTy, Shape};
     use crate::tests::Sink;
-    use blaze_own::{Erased, cap::String, testing::{Counting, TestHeap}};
+    use blaze_own::{
+        Erased,
+        cap::String,
+        testing::{Counting, TestHeap},
+    };
 
     #[test]
     fn ptx_reduces_strided_slices_and_masks_input_coordinates() {
@@ -1303,20 +1186,22 @@ mod tests {
             let policy = NumericPolicy::STRICT;
             let input = graph.input(0, Shape::d2(3, 5), ScalarTy::F32, policy);
             let out = graph.push_node(ComputeNode {
-                op: ComputeOp::FusedMapReduce {
-                    input, map_op: ElemOp::NegInfMask, reduce_op: MonoidOp::Max, axis: 0,
-                },
+                op: ComputeOp::FusedMapReduce { input, map_op: ElemOp::NegInfMask, reduce_op: MonoidOp::Max, axis: 0 },
                 shape: Shape::d1(5),
                 ty: ScalarTy::F32,
                 policy,
             });
             graph.set_output(out);
             let mut src = String::new();
-            assert!(emit_compute_ptx(
-                &graph, None, "bad\n.entry", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
-            ).is_err());
+            assert!(
+                emit_compute_ptx(&graph, None, "bad\n.entry", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),)
+                    .is_err()
+            );
             assert!(src.as_str().is_empty());
-            assert_eq!(emit_compute_ptx(&graph, None, "masked", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)), Ok(()));
+            assert_eq!(
+                emit_compute_ptx(&graph, None, "masked", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)),
+                Ok(())
+            );
             assert!(src.as_str().contains("%p_oob, %r_row, 5;"));
             assert!(src.as_str().contains("cvt.sat.u32.u64 %r_row, %rd_off;"));
             assert!(src.as_str().contains("%r_idx, %r_outer, 3, %r_col;"));
@@ -1328,7 +1213,10 @@ mod tests {
             let tensor = graph.input(1, Shape::d3(2, 3, 4), ScalarTy::F32, policy);
             let reduced = graph.reduce(tensor, MonoidOp::Min, 1, policy);
             graph.set_output(reduced);
-            assert_eq!(emit_compute_ptx(&graph, None, "minimum", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)), Ok(()));
+            assert_eq!(
+                emit_compute_ptx(&graph, None, "minimum", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)),
+                Ok(())
+            );
             assert!(src.as_str().contains("%p_oob, %r_row, 8;"));
             assert!(src.as_str().contains("%r_idx, %r_idx, 4, %r_inner;"));
             assert!(src.as_str().contains("setp.lt.f32     %p_mask, %f_acc, %f_mapped;"));
@@ -1352,9 +1240,8 @@ mod tests {
             for policy in [NumericPolicy::STRICT, NumericPolicy::RELAXED] {
                 let softmax = graph.softmax(input, 1, policy);
                 graph.set_output(softmax);
-                let result = emit_compute_ptx(
-                    &graph, None, "softmax", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
-                );
+                let result =
+                    emit_compute_ptx(&graph, None, "softmax", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc));
                 if policy.fast_exp_ulp == 0 {
                     assert!(result.is_err());
                     assert!(src.as_str().is_empty());
@@ -1394,9 +1281,10 @@ mod tests {
             ] {
                 graph.set_output(node);
                 src.clear();
-                assert_eq!(emit_compute_ptx(
-                    &graph, None, "wide", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
-                ), Ok(()));
+                assert_eq!(
+                    emit_compute_ptx(&graph, None, "wide", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),),
+                    Ok(())
+                );
                 assert!(src.as_str().contains("mad.wide.u32    %rd_off, %r_ctaid_x, %r_ntid_x"));
                 assert!(src.as_str().contains(conversion));
             }
@@ -1421,7 +1309,10 @@ mod tests {
             let product = graph.matmul(a, b, true, policy);
             graph.set_output(product);
             let mut src = String::new();
-            assert_eq!(emit_compute_ptx(&graph, None, "mm", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)), Ok(()));
+            assert_eq!(
+                emit_compute_ptx(&graph, None, "mm", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)),
+                Ok(())
+            );
             assert!(src.as_str().contains("@%p_out_ok bra  MM_SHARED;"));
             assert!(src.as_str().contains("cvt.sat.u32.u64 %r_row, %rd_off;"));
             assert_eq!(src.as_str().matches("%p_tk_done, %r_tk, %r_k_len;").count(), 2);
@@ -1434,8 +1325,14 @@ mod tests {
             let q = graph.input(3, shape, ScalarTy::F32, NumericPolicy::FLASH_F32);
             let attention = graph.push_node(ComputeNode {
                 op: ComputeOp::FusedFlashAttention {
-                    q, k: q, v: q, seq_len: 1, head_dim: 6145, causal: false,
-                    tile_k: 1, scale_bits: ONE_F32_BITS,
+                    q,
+                    k: q,
+                    v: q,
+                    seq_len: 1,
+                    head_dim: 6145,
+                    causal: false,
+                    tile_k: 1,
+                    scale_bits: ONE_F32_BITS,
                 },
                 shape,
                 ty: ScalarTy::F32,
@@ -1447,9 +1344,9 @@ mod tests {
             for output in [cast, huge, attention, exp, packed, widen] {
                 graph.set_output(output);
                 assert!(graph.verify().is_ok());
-                assert!(emit_compute_ptx(
-                    &graph, None, "bad", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
-                ).is_err());
+                assert!(
+                    emit_compute_ptx(&graph, None, "bad", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),).is_err()
+                );
                 assert!(src.as_str().is_empty());
             }
             src.free();

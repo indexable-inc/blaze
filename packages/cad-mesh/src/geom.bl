@@ -257,7 +257,9 @@ impl Aabb {
     /// Every coordinate reaches its extrema at an endpoint. For a curved
     /// trajectory (e.g. a hinge), include the intermediate extrema too.
     pub fn swept<const N: usize>(start: &[[f32; N]], end: &[[f32; N]]) -> Option<Aabb3> {
-        if start.len() != end.len() { return None; }
+        if start.len() != end.len() {
+            return None;
+        }
         Some(Self::vertices(start)?.union(&Self::vertices(end)?))
     }
 

@@ -32,7 +32,9 @@
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 
-use blaze_own::{Alloc, AllocFailure, Box, DropWith, FixedVec, LinearGuard, OsStr, blaze_int::idx, cap::Vec, take_option};
+use blaze_own::{
+    Alloc, AllocFailure, Box, DropWith, FixedVec, LinearGuard, OsStr, blaze_int::idx, cap::Vec, take_option,
+};
 use blaze_text::{Put, Show, Writes};
 
 pub mod codec;
@@ -81,8 +83,22 @@ unsafe extern "C" {
     fn mach_port_insert_right(task: MachPort, name: MachPort, poly: MachPort, poly_type: u32) -> KernReturn;
     fn mach_port_deallocate(task: MachPort, name: MachPort) -> KernReturn;
     fn mach_port_mod_refs(task: MachPort, name: MachPort, right: c_int, delta: c_int) -> KernReturn;
-    fn mach_port_set_attributes(task: MachPort, name: MachPort, flavor: c_int, info: *mut c_int, count: u32) -> KernReturn;
-    fn mach_msg(msg: *mut c_void, option: c_int, send_size: u32, rcv_size: u32, rcv_name: MachPort, timeout: u32, notify: MachPort) -> KernReturn;
+    fn mach_port_set_attributes(
+        task: MachPort,
+        name: MachPort,
+        flavor: c_int,
+        info: *mut c_int,
+        count: u32,
+    ) -> KernReturn;
+    fn mach_msg(
+        msg: *mut c_void,
+        option: c_int,
+        send_size: u32,
+        rcv_size: u32,
+        rcv_name: MachPort,
+        timeout: u32,
+        notify: MachPort,
+    ) -> KernReturn;
     fn mach_msg_destroy(msg: *mut c_void);
     fn pthread_main_np() -> c_int;
     // servers/bootstrap.h: undocumented for names launchd does not know (see the module doc).
@@ -163,11 +179,19 @@ impl Show for Error {
             Self::NameNul { at } => _ = out.str("the bootstrap service name has a NUL at byte ").int(at),
             Self::InvalidBootstrapPort { name } => _ = out.str("bootstrap returned invalid port name ").int(name),
             Self::NameTooLong { len } => {
-                out.str("the bootstrap service name is ").int(len).str(" bytes, past bootstrap's ").int(BOOTSTRAP_MAX_NAME_LEN - 1);
+                out.str("the bootstrap service name is ")
+                    .int(len)
+                    .str(" bytes, past bootstrap's ")
+                    .int(BOOTSTRAP_MAX_NAME_LEN - 1);
             }
             Self::Allocate { kr } => _ = out.str("mach_port_allocate(receive): ").show(&kr),
             Self::QueueLimit { port, kr } => {
-                out.str("mach_port_set_attributes(qlimit ").int(QUEUE_LIMIT).str(") on port ").int(port).str(": ").show(&kr);
+                out.str("mach_port_set_attributes(qlimit ")
+                    .int(QUEUE_LIMIT)
+                    .str(") on port ")
+                    .int(port)
+                    .str(": ")
+                    .show(&kr);
             }
             Self::CheckInActive => {
                 out.str("the bootstrap service is already served by another process (another harness browser host for this HARNESS_HOME is running)");
@@ -180,16 +204,24 @@ impl Show for Error {
                 out.str("the bootstrap service is not served (the harness browser host is not running, or runs in another bootstrap namespace)");
             }
             Self::LookUp { kr } => _ = out.str("bootstrap_look_up: ").show(&kr),
-            Self::MakeSend { port, kr } => _ = out.str("mach_port_insert_right(make send) on port ").int(port).str(": ").show(&kr),
+            Self::MakeSend { port, kr } => {
+                _ = out.str("mach_port_insert_right(make send) on port ").int(port).str(": ").show(&kr)
+            }
             Self::Receive { port, kr } => _ = out.str("mach_msg(receive) on port ").int(port).str(": ").show(&kr),
             Self::Message { port, why } => _ = out.str("a message on port ").int(port).str(": ").show(&why),
             Self::NoMemory { port, why } => {
                 out.str("a receive on port ").int(port).str(" had no memory: ").str(why.what()).str(" refused");
             }
-            Self::DispatchSource { port } => _ = out.str("dispatch_source_create(mach recv) for port ").int(port).str(" returned NULL"),
-            Self::OffMainThread { port } => _ = out.str("a dispatch source for port ").int(port).str(" must be created on the main thread"),
+            Self::DispatchSource { port } => {
+                _ = out.str("dispatch_source_create(mach recv) for port ").int(port).str(" returned NULL")
+            }
+            Self::OffMainThread { port } => {
+                _ = out.str("a dispatch source for port ").int(port).str(" must be created on the main thread")
+            }
             Self::SurfacePort => _ = out.str("IOSurfaceCreateMachPort returned an invalid port name"),
-            Self::SurfaceLookup { port } => _ = out.str("IOSurfaceLookupFromMachPort(port ").int(port).str(") found no surface with u32 dimensions"),
+            Self::SurfaceLookup { port } => {
+                _ = out.str("IOSurfaceLookupFromMachPort(port ").int(port).str(") found no surface with u32 dimensions")
+            }
         }
     }
 }
@@ -244,7 +276,9 @@ impl Show for SendError {
                     .int(MAX_PORTS)
                     .str(" ports)");
             }
-            Self::NoMemory { why } => _ = out.str("no memory to lay out a Mach message: ").str(why.what()).str(" refused"),
+            Self::NoMemory { why } => {
+                _ = out.str("no memory to lay out a Mach message: ").str(why.what()).str(" refused")
+            }
             Self::Kernel { port, kr } => _ = out.str("mach_msg(send) to port ").int(port).str(": ").show(&kr),
         }
     }
@@ -362,10 +396,12 @@ impl RecvPort {
         let buf = codec::RecvBuf::new().map_err(|why| Error::NoMemory { port: self.0, why })?;
         let mut buf = LinearGuard::new(buf, move |buf: codec::RecvBuf| buf.drop_with(alloc));
         self.recv_with(&mut buf, timeout_ms).and_then(|message| {
-            message.map(|Msg { body, ports }| {
-                let body = Vec::try_from_slice(body).map_err(|why| Error::NoMemory { port: self.0, why })?;
-                Ok(Msg { body, ports })
-            }).transpose()
+            message
+                .map(|Msg { body, ports }| {
+                    let body = Vec::try_from_slice(body).map_err(|why| Error::NoMemory { port: self.0, why })?;
+                    Ok(Msg { body, ports })
+                })
+                .transpose()
         })
     }
 
@@ -374,7 +410,8 @@ impl RecvPort {
         let raw = buf.as_mut_ptr();
         let capacity = u32::try_from(codec::RecvBuf::LEN).unwrap_or(u32::MAX);
         // SAFETY: buf is RecvBuf::LEN bytes, 8-aligned, and the kernel writes at most that (it refuses a larger message).
-        let kr = unsafe { mach_msg(raw, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, capacity, self.0, timeout_ms, MACH_PORT_NULL) };
+        let kr =
+            unsafe { mach_msg(raw, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, capacity, self.0, timeout_ms, MACH_PORT_NULL) };
         match kr {
             KERN_SUCCESS => {}
             MACH_RCV_TIMED_OUT => return Ok(None),
@@ -452,7 +489,17 @@ impl SendRight {
         let (buf, size) = with alloc = alloc { codec::encode_for_send(self.0, &names, body) }?;
         let mut buf = LinearGuard::new(buf, move |buf: Vec<u32>| buf.drop_with(alloc));
         // SAFETY: encode_for_send returns a whole 4-aligned message and its exact size in bytes.
-        let kr = unsafe { mach_msg(buf.as_mut_ptr().cast(), MACH_SEND_MSG | MACH_SEND_TIMEOUT, size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) };
+        let kr = unsafe {
+            mach_msg(
+                buf.as_mut_ptr().cast(),
+                MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                size,
+                0,
+                MACH_PORT_NULL,
+                0,
+                MACH_PORT_NULL,
+            )
+        };
         match kr {
             KERN_SUCCESS => Ok(()),
             MACH_SEND_TIMED_OUT => Err(SendError::Full),
@@ -571,7 +618,9 @@ impl Source {
         let ctx = Ctx { port, buf: Some(buf), handler, alloc };
         let ctx = Box::try_new_in(ctx, alloc).map_err(|refused| Error::NoMemory { port: raw, why: refused.why })?;
         // SAFETY: dispatch's mach-receive source type and main queue are libdispatch statics; `raw` is our receive right.
-        let src = unsafe { dispatch_source_create(&raw const DISPATCH_SOURCE_TYPE_MACH_RECV, handle, 0, &raw const DISPATCH_MAIN_Q) };
+        let src = unsafe {
+            dispatch_source_create(&raw const DISPATCH_SOURCE_TYPE_MACH_RECV, handle, 0, &raw const DISPATCH_MAIN_Q)
+        };
         if src.is_null() {
             return Err(Error::DispatchSource { port: raw });
         }

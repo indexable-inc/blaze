@@ -11,12 +11,7 @@ pub trait Program {
 fn blaze_code_run<F, P: Program, A, R>(f: &F, move args: A) -> R;
 
 #[derive(Clone, Copy)]
-pub type Field {
-    Entry(usize) |
-    Path |
-    Size |
-    Row
-}
+pub type Field { Entry(usize) | Path | Size | Row }
 
 pub const ENTRY: u8 = 0;
 pub const SIZE: u8 = 1;
@@ -25,30 +20,14 @@ const ALLOC: u16 = 2;
 const QUIET: u16 = ALLOC | 1 | (1 << 3) | (1 << 7);
 
 #[derive(Clone, Copy)]
-pub type History(
-    latest: u8,
-    barrier: u16,
-    pub prune: bool,
-    pub path: bool,
-)
+pub type History(latest: u8, barrier: u16, pub prune: bool, pub path: bool)
 pub const START: History = History { latest: ENTRY, barrier: 0, prune: true, path: false };
 
 #[derive(Clone, Copy)]
-type Part(
-    id: usize,
-    stage: u8,
-    effects: u16,
-    reason: u16,
-    path: bool,
-)
+type Part(id: usize, stage: u8, effects: u16, reason: u16, path: bool)
 const EMPTY: Part = Part { id: NONE, stage: ENTRY, effects: 0, reason: 0, path: false };
 
-type Plan(
-    parts: [Part; LIMIT],
-    count: usize,
-    history: History,
-    original: bool,
-)
+type Plan(parts: [Part; LIMIT], count: usize, history: History, original: bool)
 
 const fn column(c: &Code, id: usize) -> Option<usize> {
     let n = c.node(id);
@@ -175,10 +154,7 @@ impl Plan {
     }
 }
 
-type Text(
-    bytes: [u8; 16384],
-    len: usize,
-)
+type Text(bytes: [u8; 16384], len: usize)
 impl Text {
     const fn byte(mut self, b: u8) {
         assert!(self.len < self.bytes.len(), "rows_program_too_long");
@@ -271,11 +247,7 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
                 out.push_str(" after size")
             }
             if p.reason != 0 {
-                out.push_str(if p.effects & p.reason == 0 {
-                    ": an earlier check may "
-                } else {
-                    ": it may "
-                });
+                out.push_str(if p.effects & p.reason == 0 { ": an earlier check may " } else { ": it may " });
                 if p.reason & 16 != 0 {
                     out.push_str("do io")
                 } else {
@@ -321,11 +293,7 @@ impl<F> Key<F> {
         let n = c.node(c.root);
         if let Kind::Call(path) = move n.kind {
             // `column` takes only our own fields, so this is the clone of a type that we know.
-            if eq(path, "core::clone::Clone::clone") {
-                column(c, n.first)
-            } else {
-                None
-            }
+            if eq(path, "core::clone::Clone::clone") { column(c, n.first) } else { None }
         } else {
             column(c, c.root)
         }
@@ -334,9 +302,7 @@ impl<F> Key<F> {
         let c = &Self::CODE;
         let n = c.node(c.root);
         if let Kind::Call(path) = move n.kind {
-            if (eq(path, "core::ops::arith::Neg::neg") || eq(path, "core::ops::Neg::neg"))
-                && n.effects & !ALLOC == 0
-            {
+            if (eq(path, "core::ops::arith::Neg::neg") || eq(path, "core::ops::Neg::neg")) && n.effects & !ALLOC == 0 {
                 column(c, n.first)
             } else {
                 None
@@ -361,12 +327,8 @@ mod tests {
         const P: Plan = Plan::make(&C, FIELDS, START);
         const EARLY: Text = P.emit(&C, FIELDS, ENTRY);
         const LATE: Text = P.emit(&C, FIELDS, SIZE);
-        assert!(
-            EARLY.text().contains(r#"(call 1 "check" (alloc) (arg 1) (field (arg 0) "is_dir" 1))"#)
-        );
-        assert!(
-            LATE.text().contains(r#"(call 0 "larger" (panic) (arg 2) (capture 0 8 ref "u64"))"#)
-        );
+        assert!(EARLY.text().contains(r#"(call 1 "check" (alloc) (arg 1) (field (arg 0) "is_dir" 1))"#));
+        assert!(LATE.text().contains(r#"(call 0 "larger" (panic) (arg 2) (capture 0 8 ref "u64"))"#));
         assert!(P.history.path && P.history.prune);
     }
 
@@ -378,8 +340,7 @@ mod tests {
         }
         for before in move effects {
             for after in move effects {
-                let mut p =
-                    Plan { parts: [EMPTY; LIMIT], count: 0, history: START, original: false };
+                let mut p = Plan { parts: [EMPTY; LIMIT], count: 0, history: START, original: false };
                 p.place(Part { stage: SIZE, effects: before, ..EMPTY });
                 p.place(Part { stage: ENTRY, effects: after, ..EMPTY });
                 let moves = matches!(before, 0 | 1 | 2 | 8 | 128) && matches!(after, 0 | 2);

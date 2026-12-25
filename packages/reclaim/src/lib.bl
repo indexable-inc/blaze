@@ -74,11 +74,7 @@ struct Slot {
 
 impl Slot {
     const fn new() -> Slot {
-        Slot {
-            since: AtomicU64::new(OUT),
-            taken: AtomicBool::new(false),
-            parked: AtomicUsize::new(0),
-        }
+        Slot { since: AtomicU64::new(OUT), taken: AtomicBool::new(false), parked: AtomicUsize::new(0) }
     }
 }
 
@@ -110,10 +106,7 @@ fn claim() -> &'static Slot {
     loop {
         for slot in &block.slots {
             if !slot.taken.load(Ordering::Relaxed)
-                && slot
-                    .taken
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
+                && slot.taken.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
             {
                 return slot;
             }
@@ -122,20 +115,16 @@ fn claim() -> &'static Slot {
             Some(next) => next,
             None => {
                 let new = Box::into_raw(Box::new(Block::new()));
-                let linked = match block.next.compare_exchange(
-                    ptr::null_mut(),
-                    new,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => new,
-                    Err(other) => {
-                        // SAFETY: this exact Box::into_raw pointer lost the CAS, so it
-                        // never escaped and we still own the initialized Block alone.
-                        drop(unsafe { Box::from_raw(new) });
-                        other
-                    }
-                };
+                let linked =
+                    match block.next.compare_exchange(ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => new,
+                        Err(other) => {
+                            // SAFETY: this exact Box::into_raw pointer lost the CAS, so it
+                            // never escaped and we still own the initialized Block alone.
+                            drop(unsafe { Box::from_raw(new) });
+                            other
+                        }
+                    };
                 // SAFETY: either we published our Block or the failed strong CAS
                 // acquired the winner's non-null Box pointer. Both live forever
                 // once linked and all subsequent writes are atomic.
@@ -231,10 +220,10 @@ fn with_local<R>(f: impl Fn(&Local) -> R) -> R {
     })
 }
 
-#[cfg(blaze_check)]
-use sync::with_local;
 #[cfg(all(test, blaze_check))]
 use sync::LOCAL;
+#[cfg(blaze_check)]
+use sync::with_local;
 
 /// How many times this thread has scanned every thread's slot (each [`Grace::passed`],
 /// [`Horizon::now`] and [`Limbo::collect`] that held anything): a scan reads a line per thread

@@ -10,8 +10,8 @@
 use blaze_base64::DecodeError;
 use blaze_own::{Alloc, AllocFailure};
 
-use super::{Payload, Wire};
 use super::num::{IntError, parse_i32, parse_u32};
+use super::{Payload, Wire};
 
 /// The most bytes a key or a value may have before it is skipped (`kv_temp: [11]u8`).
 const KV_TEMP: usize = 11;
@@ -245,15 +245,15 @@ impl<'a> Parser<'a> {
             Some(_) => return Err(CommandError::InvalidFormat),
         };
         // simdutf's loose `base64_to_binary`, as ghostty reads the payload.
-        let len = blaze_base64::STANDARD_FORGIVING
-            .decode_in_place(self.data.storage.bytes.as_mut_slice())
-            .map_err(|error| match error {
+        let len = blaze_base64::STANDARD_FORGIVING.decode_in_place(self.data.storage.bytes.as_mut_slice()).map_err(
+            |error| match error {
                 DecodeError::NotASymbol { .. }
                 | DecodeError::Length { .. }
                 | DecodeError::Padding { .. }
                 | DecodeError::TrailingBits { .. }
                 | DecodeError::OutputTooSmall(_) => CommandError::InvalidData,
-            })?;
+            },
+        )?;
         self.data.storage.bytes.truncate(len);
         Ok(Command { control, quiet, data: self.data })
     }
@@ -899,9 +899,7 @@ impl Response {
         }
         w.put(b"\x1b_G");
         let mut prior = false;
-        for (key, value) in
-            [(b"i=", self.id), (b"I=", self.image_number), (b"p=", self.placement_id)]
-        {
+        for (key, value) in [(b"i=", self.id), (b"I=", self.image_number), (b"p=", self.placement_id)] {
             if value == 0 {
                 continue;
             }
@@ -1038,10 +1036,7 @@ mod tests {
     // ghostty graphics_command.zig:1133 "delete command"
     #[test]
     fn delete_command() {
-        assert_eq!(
-            delete(b"a=d,d=p,x=3,y=4"),
-            Ok(Delete::IntersectCell { free: FreeImages::No, x: 3, y: 4 })
-        );
+        assert_eq!(delete(b"a=d,d=p,x=3,y=4"), Ok(Delete::IntersectCell { free: FreeImages::No, x: 3, y: 4 }));
     }
 
     // ghostty graphics_command.zig:1153 "no control data"
@@ -1157,19 +1152,13 @@ mod tests {
     // ghostty graphics_command.zig:1333 "delete range command 1"
     #[test]
     fn delete_range_command_1() {
-        assert_eq!(
-            delete(b"a=d,d=r,x=3,y=4"),
-            Ok(Delete::Range { free: FreeImages::No, first: 3, last: 4 })
-        );
+        assert_eq!(delete(b"a=d,d=r,x=3,y=4"), Ok(Delete::Range { free: FreeImages::No, first: 3, last: 4 }));
     }
 
     // ghostty graphics_command.zig:1353 "delete range command 2"
     #[test]
     fn delete_range_command_2() {
-        assert_eq!(
-            delete(b"a=d,d=R,x=5,y=11"),
-            Ok(Delete::Range { free: FreeImages::Yes, first: 5, last: 11 })
-        );
+        assert_eq!(delete(b"a=d,d=R,x=5,y=11"), Ok(Delete::Range { free: FreeImages::Yes, first: 5, last: 11 }));
     }
 
     // ghostty graphics_command.zig:1373 "delete range command 3"
@@ -1206,10 +1195,7 @@ mod tests {
         ));
         assert!(matches!(
             control(b"a=c,C=1"),
-            Control::ComposeAnimation(AnimationFrameComposition {
-                composition_mode: CompositionMode::Overwrite,
-                ..
-            })
+            Control::ComposeAnimation(AnimationFrameComposition { composition_mode: CompositionMode::Overwrite, .. })
         ));
         assert_eq!(parse(b"a=x").unwrap_err(), CommandError::InvalidFormat);
         assert_eq!(parse(b"a=a,s=4").unwrap_err(), CommandError::InvalidFormat);
@@ -1226,16 +1212,10 @@ mod tests {
         assert_eq!(d(b"a=d,d=a"), Delete::All(No));
         assert_eq!(d(b"a=d,d=A"), Delete::All(Yes));
         assert_eq!(d(b"a=d,d=I,i=3,p=4"), Delete::Id { free: Yes, image_id: 3, placement_id: 4 });
-        assert_eq!(
-            d(b"a=d,d=n,I=3"),
-            Delete::Newest { free: No, image_number: 3, placement_id: 0 }
-        );
+        assert_eq!(d(b"a=d,d=n,I=3"), Delete::Newest { free: No, image_number: 3, placement_id: 0 });
         assert_eq!(d(b"a=d,d=C"), Delete::IntersectCursor(Yes));
         assert_eq!(d(b"a=d,d=f"), Delete::AnimationFrames(No));
-        assert_eq!(
-            d(b"a=d,d=Q,x=1,y=2,z=-3"),
-            Delete::IntersectCellZ { free: Yes, x: 1, y: 2, z: -3 }
-        );
+        assert_eq!(d(b"a=d,d=Q,x=1,y=2,z=-3"), Delete::IntersectCellZ { free: Yes, x: 1, y: 2, z: -3 });
         assert_eq!(d(b"a=d,d=x,x=7"), Delete::Column { free: No, x: 7 });
         assert_eq!(d(b"a=d,d=Y,y=7"), Delete::Row { free: Yes, y: 7 });
         assert_eq!(d(b"a=d,d=z,z=-1"), Delete::Z { free: No, z: -1 });

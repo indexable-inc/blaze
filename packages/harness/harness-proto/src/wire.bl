@@ -13,9 +13,9 @@
 
 use core::alloc::Allocator;
 
+use crate::OwnedVec;
 use blaze_data::{Cursor, Fields, FromValue, Map, Shape, ShapeError, Sink, Tell, Value};
 use blaze_own::{DefaultIn, String};
-use crate::OwnedVec;
 
 /// Limit speculative allocation for incoming collections. Grow as entries are decoded.
 pub(crate) const INITIAL_ENTRIES: usize = 256;
@@ -37,11 +37,7 @@ pub(crate) fn try_text<A: Allocator>(s: &str, alloc: A) -> Result<String<A>, bla
 /// (`String::new_in` performs zero allocations), so persistent allocator exhaustion
 /// returns a typed error instead of panicking while formatting the diagnostic.
 pub(crate) fn alloc_error<A: Allocator + Clone>(alloc: A, ty: &'static str) -> ShapeError<A> {
-    ShapeError {
-        path: String::new_in(alloc.clone()),
-        shape: Shape::Invalid { ty },
-        note: String::new_in(alloc),
-    }
+    ShapeError { path: String::new_in(alloc.clone()), shape: Shape::Invalid { ty }, note: String::new_in(alloc) }
 }
 
 /// Copy optional protocol text into `alloc`.
@@ -159,7 +155,10 @@ pub(crate) fn or_default<T: FromValue<A> + DefaultIn<A>, A: Allocator + Clone>(
 }
 
 /// The field `key` as an open record, null when missing (`#[serde(default)] value: Value`).
-pub(crate) fn value_or_null<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<Value<A>, ShapeError<A>> {
+pub(crate) fn value_or_null<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+) -> Result<Value<A>, ShapeError<A>> {
     Ok(f.take_opt::<Value<A>>(key)?.unwrap_or(Value::Null))
 }
 
@@ -177,7 +176,10 @@ fn finite_value<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<f64, Shap
 }
 
 /// A float field that may be missing or null.
-pub(crate) fn float_opt<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<Option<f64>, ShapeError<A>> {
+pub(crate) fn float_opt<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+) -> Result<Option<f64>, ShapeError<A>> {
     match f.cursor_opt(key)? {
         Some(c) if !c.is_null() => finite_value(&c).map(Some),
         Some(_) | None => Ok(None),
@@ -185,7 +187,10 @@ pub(crate) fn float_opt<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'
 }
 
 /// A float field, 0 when missing or null (`#[serde(default)] x: f32`).
-pub(crate) fn single_or_zero<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f32, ShapeError<A>> {
+pub(crate) fn single_or_zero<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+) -> Result<f32, ShapeError<A>> {
     match f.cursor_opt(key)? {
         Some(c) if !c.is_null() => single_value(&c),
         Some(_) | None => Ok(0.0),
@@ -211,12 +216,18 @@ pub(crate) fn pair<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<[u32; 
 }
 
 /// A `[u32; 2]` field, which must be there.
-pub(crate) fn pair_field<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<[u32; 2], ShapeError<A>> {
+pub(crate) fn pair_field<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+) -> Result<[u32; 2], ShapeError<A>> {
     pair(&f.cursor(key)?)
 }
 
 /// A `[u32; 2]` field that may be missing or null.
-pub(crate) fn pair_opt<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<Option<[u32; 2]>, ShapeError<A>> {
+pub(crate) fn pair_opt<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+) -> Result<Option<[u32; 2]>, ShapeError<A>> {
     match f.cursor_opt(key)? {
         Some(c) if !c.is_null() => pair(&c).map(Some),
         Some(_) | None => Ok(None),
@@ -224,12 +235,19 @@ pub(crate) fn pair_opt<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'s
 }
 
 /// The text of tag `key`, which must be there.
-pub(crate) fn tag<'v, A: Allocator + Clone>(c: &Cursor<'v, '_, A>, key: &'static str) -> Result<&'v str, ShapeError<A>> {
+pub(crate) fn tag<'v, A: Allocator + Clone>(
+    c: &Cursor<'v, '_, A>,
+    key: &'static str,
+) -> Result<&'v str, ShapeError<A>> {
     c.field(key)?.text()
 }
 
 /// The refusal of tag `key` naming no variant of `known`: the name, the closest, and the known ones.
-pub(crate) fn unknown_tag<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, key: &'static str, known: &[&str]) -> ShapeError<A> {
+pub(crate) fn unknown_tag<A: Allocator + Clone>(
+    c: &Cursor<'_, '_, A>,
+    key: &'static str,
+    known: &[&str],
+) -> ShapeError<A> {
     match c.field(key) {
         Ok(t) => match t.one_of(known) {
             Err(e) => e,

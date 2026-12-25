@@ -59,10 +59,9 @@ pub enum MlKemError {
 impl fmt::Display for MlKemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            MlKemError::InvalidLength { expected, got } => write!(
-                f,
-                "blaze-pqc::ml_kem: invalid byte length (expected {expected}, got {got})"
-            ),
+            MlKemError::InvalidLength { expected, got } => {
+                write!(f, "blaze-pqc::ml_kem: invalid byte length (expected {expected}, got {got})")
+            }
             MlKemError::InvalidEncapsulationKey => {
                 f.write_str("blaze-pqc::ml_kem: encapsulation key coefficient >= 3329")
             }
@@ -401,10 +400,7 @@ fn byte_decode_lt12(bytes: &[u8], d: u32) -> Poly {
 /// FIPS 203 Algorithm 6: two little-endian 12-bit coefficients per three bytes.
 #[inline]
 fn decode_pair([b0, b1, b2]: [u8; 3]) -> [u16; 2] {
-    [
-        u16::from(b0) | (u16::from(b1 & 0x0f) << 8),
-        u16::from(b1 >> 4) | (u16::from(b2) << 4),
-    ]
+    [u16::from(b0) | (u16::from(b1 & 0x0f) << 8), u16::from(b1 >> 4) | (u16::from(b2) << 4)]
 }
 
 fn decoded_pairs(mut bytes: &[u8]) -> impl Iterator<Item = [u16; 2]> + '_ {
@@ -544,9 +540,7 @@ fn validate_dk<const K: usize>(dk: &[u8]) -> Result<(), MlKemError> {
         return Err(MlKemError::InvalidLength { expected, got: dk.len() });
     }
     let ek = dk.get(dk_pke_len..dk_pke_len + ek_len).ok_or(MlKemError::InvalidDecapsulationKey)?;
-    let h_stored = dk
-        .get(dk_pke_len + ek_len..dk_pke_len + ek_len + 32)
-        .ok_or(MlKemError::InvalidDecapsulationKey)?;
+    let h_stored = dk.get(dk_pke_len + ek_len..dk_pke_len + ek_len + 32).ok_or(MlKemError::InvalidDecapsulationKey)?;
     validate_ek::<K>(ek).map_err(|_| MlKemError::InvalidDecapsulationKey)?;
     let h_computed = sha3_256(ek);
     // Additionally require a canonical encoding of the private NTT coefficients.
@@ -735,10 +729,7 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
 }
 
 /// FIPS 203 Algorithm 15 (`K-PKE.Decrypt`).
-fn kpke_decrypt<const K: usize, const DU: u32, const DV: u32>(
-    dk_pke: &[u8],
-    ct: &[u8],
-) -> [u8; 32] {
+fn kpke_decrypt<const K: usize, const DU: u32, const DV: u32>(dk_pke: &[u8], ct: &[u8]) -> [u8; 32] {
     let u_poly_bytes = usize::try_from(32 * DU).unwrap_or(0);
     let c1_len = K * u_poly_bytes;
     let c2_len = usize::try_from(32 * DV).unwrap_or(0);
@@ -754,10 +745,7 @@ fn kpke_decrypt<const K: usize, const DU: u32, const DV: u32>(
         }
         u_i.ntt();
 
-        let mut s_i = dk_pke
-            .get(i * 384..(i + 1) * 384)
-            .map(byte_decode_12)
-            .unwrap_or(Poly::ZERO);
+        let mut s_i = dk_pke.get(i * 384..(i + 1) * 384).map(byte_decode_12).unwrap_or(Poly::ZERO);
         let mut prod = multiply_ntts(&s_i, &u_i);
         inner.add_assign(&prod);
         prod.zeroize();
@@ -765,10 +753,7 @@ fn kpke_decrypt<const K: usize, const DU: u32, const DV: u32>(
     }
     inner.inv_ntt();
 
-    let mut v = ct
-        .get(c1_len..c1_len + c2_len)
-        .map(|chunk| byte_decode_lt12(chunk, DV))
-        .unwrap_or(Poly::ZERO);
+    let mut v = ct.get(c1_len..c1_len + c2_len).map(|chunk| byte_decode_lt12(chunk, DV)).unwrap_or(Poly::ZERO);
     for c in v.0.iter_mut() {
         *c = decompress_d(*c, DV);
     }
@@ -939,9 +924,7 @@ impl PartialEq for MlKem768Ciphertext {
 impl MlKem768Ciphertext {
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            MlKemError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| MlKemError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -993,10 +976,7 @@ impl MlKem768KeyPair {
 
 impl core::fmt::Debug for MlKem768KeyPair {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MlKem768KeyPair")
-            .field("ek", &self.ek)
-            .field("dk", &"[REDACTED]")
-            .finish()
+        f.debug_struct("MlKem768KeyPair").field("ek", &self.ek).field("dk", &"[REDACTED]").finish()
     }
 }
 
@@ -1093,9 +1073,7 @@ impl PartialEq for MlKem1024Ciphertext {
 impl MlKem1024Ciphertext {
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            MlKemError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| MlKemError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -1147,20 +1125,14 @@ impl MlKem1024KeyPair {
 
 impl core::fmt::Debug for MlKem1024KeyPair {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MlKem1024KeyPair")
-            .field("ek", &self.ek)
-            .field("dk", &"[REDACTED]")
-            .finish()
+        f.debug_struct("MlKem1024KeyPair").field("ek", &self.ek).field("dk", &"[REDACTED]").finish()
     }
 }
 
 /// Crate-internal ML-KEM-768 encapsulation over an already-validated 1184-byte `ek` slice
 /// (used by [`crate::hybrid::XWingPublicKey`] to uphold verify-once).
 #[inline]
-pub(crate) fn encapsulate_768_prevalidated(
-    ek_bytes: &[u8],
-    m: &mut [u8; 32],
-) -> (MlKem768Ciphertext, SharedSecret) {
+pub(crate) fn encapsulate_768_prevalidated(ek_bytes: &[u8], m: &mut [u8; 32]) -> (MlKem768Ciphertext, SharedSecret) {
     let (ct, ss) = mlkem_encaps::<3, 10, 4, MLKEM768_CT_LEN>(ek_bytes, m);
     (MlKem768Ciphertext { bytes: ct }, ss)
 }
@@ -1168,12 +1140,11 @@ pub(crate) fn encapsulate_768_prevalidated(
 #[cfg(test)]
 mod tests {
     use super::{
-        MLKEM1024_CT_LEN, MLKEM1024_DK_LEN, MLKEM1024_EK_LEN, MLKEM768_CT_LEN, MLKEM768_DK_LEN,
-        MLKEM768_EK_LEN, MlKem1024Ciphertext, MlKem1024DecapKey, MlKem1024EncapKey,
-        MlKem1024KeyPair, MlKem768Ciphertext, MlKem768DecapKey, MlKem768EncapKey, MlKem768KeyPair,
-        MlKemError, N, Poly, Q, SHARED_SECRET_LEN, Sha3_512, SharedSecret, add_mod, compress_d,
-        encapsulate_768_prevalidated, hash_j, mlkem_decaps, mlkem_keygen, mul_mod, multiply_ntts,
-        sha3_256, sub_mod,
+        MLKEM768_CT_LEN, MLKEM768_DK_LEN, MLKEM768_EK_LEN, MLKEM1024_CT_LEN, MLKEM1024_DK_LEN, MLKEM1024_EK_LEN,
+        MlKem768Ciphertext, MlKem768DecapKey, MlKem768EncapKey, MlKem768KeyPair, MlKem1024Ciphertext,
+        MlKem1024DecapKey, MlKem1024EncapKey, MlKem1024KeyPair, MlKemError, N, Poly, Q, SHARED_SECRET_LEN, Sha3_512,
+        SharedSecret, add_mod, compress_d, encapsulate_768_prevalidated, hash_j, mlkem_decaps, mlkem_keygen, mul_mod,
+        multiply_ntts, sha3_256, sub_mod,
     };
 
     #[test]
@@ -1271,8 +1242,7 @@ mod tests {
         assert_eq!(ss_rej.as_bytes(), &expected_rej);
 
         // Planted-bug control: skipping implicit rejection fails to match J(z || ct_bad).
-        let ss_planted =
-            mlkem_decaps::<3, 10, 4, MLKEM768_CT_LEN, true>(dk.as_bytes(), &bad_ct_bytes);
+        let ss_planted = mlkem_decaps::<3, 10, 4, MLKEM768_CT_LEN, true>(dk.as_bytes(), &bad_ct_bytes);
         assert_ne!(ss_planted.as_bytes(), &expected_rej);
     }
 
@@ -1327,18 +1297,12 @@ mod tests {
         let mut bad_ek = *kp.encap_key().as_bytes();
         bad_ek[0] = 0x01;
         bad_ek[1] = (bad_ek[1] & 0xf0) | 0x0d;
-        assert_eq!(
-            MlKem768EncapKey::from_bytes(&bad_ek),
-            Err(MlKemError::InvalidEncapsulationKey)
-        );
+        assert_eq!(MlKem768EncapKey::from_bytes(&bad_ek), Err(MlKemError::InvalidEncapsulationKey));
 
         // Set first 12-bit coefficient to 4095 (0x0FFF) -> must be rejected.
         bad_ek[0] = 0xff;
         bad_ek[1] |= 0x0f;
-        assert_eq!(
-            MlKem768EncapKey::from_bytes(&bad_ek),
-            Err(MlKemError::InvalidEncapsulationKey)
-        );
+        assert_eq!(MlKem768EncapKey::from_bytes(&bad_ek), Err(MlKemError::InvalidEncapsulationKey));
 
         // Wrong length -> InvalidLength.
         assert_eq!(
@@ -1350,18 +1314,12 @@ mod tests {
         let mut noncanonical = *kp.decap_key().as_bytes();
         noncanonical[1150] = (noncanonical[1150] & 0x0f) | 0x10;
         noncanonical[1151] = 0xd0;
-        assert_eq!(
-            MlKem768DecapKey::from_bytes(&noncanonical).err(),
-            Some(MlKemError::InvalidDecapsulationKey)
-        );
+        assert_eq!(MlKem768DecapKey::from_bytes(&noncanonical).err(), Some(MlKemError::InvalidDecapsulationKey));
 
         // Corrupt H(ek) inside dk -> InvalidDecapsulationKey.
         let mut bad_dk = *kp.decap_key().as_bytes();
         bad_dk[2336] ^= 0x01;
-        assert_eq!(
-            MlKem768DecapKey::from_bytes(&bad_dk).err(),
-            Some(MlKemError::InvalidDecapsulationKey)
-        );
+        assert_eq!(MlKem768DecapKey::from_bytes(&bad_dk).err(), Some(MlKemError::InvalidDecapsulationKey));
 
         // Corrupt embedded ek coefficient >= 3329 AND update H(ek) -> still rejected by modulus check.
         let mut bad_dk2 = *kp.decap_key().as_bytes();
@@ -1369,10 +1327,7 @@ mod tests {
         bad_dk2[1153] |= 0x0f;
         let new_h = sha3_256(&bad_dk2[1152..2336]);
         bad_dk2[2336..2368].copy_from_slice(&new_h);
-        assert_eq!(
-            MlKem768DecapKey::from_bytes(&bad_dk2).err(),
-            Some(MlKemError::InvalidDecapsulationKey)
-        );
+        assert_eq!(MlKem768DecapKey::from_bytes(&bad_dk2).err(), Some(MlKemError::InvalidDecapsulationKey));
     }
 
     #[test]

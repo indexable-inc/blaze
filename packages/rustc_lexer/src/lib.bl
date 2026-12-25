@@ -63,26 +63,18 @@ impl Token {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
     /// A line comment, e.g. `// comment`.
-    LineComment {
-        doc_style: Option<DocStyle>,
-    },
+    LineComment { doc_style: Option<DocStyle> },
 
     /// A block comment, e.g. `/* block comment */`.
     ///
     /// Block comments can be recursive, so a sequence like `/* /* */`
     /// will not be considered terminated and will result in a parsing error.
-    BlockComment {
-        doc_style: Option<DocStyle>,
-        terminated: bool,
-    },
+    BlockComment { doc_style: Option<DocStyle>, terminated: bool },
 
     /// Any whitespace character sequence.
     Whitespace,
 
-    Frontmatter {
-        has_invalid_preceding_whitespace: bool,
-        invalid_infostring: bool,
-    },
+    Frontmatter { has_invalid_preceding_whitespace: bool, invalid_infostring: bool },
 
     /// An identifier or keyword, e.g. `ident` or `continue`.
     Ident,
@@ -128,15 +120,10 @@ pub enum TokenKind {
     /// this type will need to check for and reject that case.
     ///
     /// See [LiteralKind] for more details.
-    Literal {
-        kind: LiteralKind,
-        suffix_start: u32,
-    },
+    Literal { kind: LiteralKind, suffix_start: u32 },
 
     /// A lifetime, e.g. `'a`.
-    Lifetime {
-        starts_with_number: bool,
-    },
+    Lifetime { starts_with_number: bool },
 
     /// `;`
     Semi,
@@ -283,15 +270,14 @@ pub fn strip_shebang(input: &str) -> Option<usize> {
     if let Some(input_tail) = input.strip_prefix("#!") {
         // Ok, this is a shebang but if the next non-whitespace token is `[`,
         // then it may be valid Rust code, so consider it Rust code.
-        let next_non_whitespace_token =
-            tokenize(input_tail, FrontmatterAllowed::No).map(|tok| tok.kind).find(|tok| {
-                !matches!(
-                    tok,
-                    TokenKind::Whitespace
-                        | TokenKind::LineComment { doc_style: None }
-                        | TokenKind::BlockComment { doc_style: None, .. }
-                )
-            });
+        let next_non_whitespace_token = tokenize(input_tail, FrontmatterAllowed::No).map(|tok| tok.kind).find(|tok| {
+            !matches!(
+                tok,
+                TokenKind::Whitespace
+                    | TokenKind::LineComment { doc_style: None }
+                    | TokenKind::BlockComment { doc_style: None, .. }
+            )
+        });
         if next_non_whitespace_token != Some(TokenKind::OpenBracket) {
             // No other choice than to consider this a shebang.
             return Some(2 + input_tail.lines().next().unwrap_or_default().len());
@@ -329,10 +315,7 @@ pub fn validate_raw_str(input: &str, prefix_len: u32) -> Result<(), RawStrError>
 /// first [`strip_shebang`] and then allow frontmatters with [`FrontmatterAllowed::Yes`].
 ///
 /// When tokenizing a slice of a document, be sure to disallow frontmatters with [`FrontmatterAllowed::No`]
-pub fn tokenize(
-    input: &str,
-    frontmatter_allowed: FrontmatterAllowed,
-) -> impl Iterator<Item = Token> {
+pub fn tokenize(input: &str, frontmatter_allowed: FrontmatterAllowed) -> impl Iterator<Item = Token> {
     let mut cursor = Cursor::new(input, frontmatter_allowed);
     core::iter::from_fn(move || {
         let token = cursor.advance_token();
@@ -421,11 +404,7 @@ pub fn is_id_continue(c: char) -> bool {
 /// The passed string is lexically an identifier.
 pub fn is_ident(string: &str) -> bool {
     let mut chars = string.chars();
-    if let Some(start) = chars.next() {
-        is_id_start(start) && chars.all(is_id_continue)
-    } else {
-        false
-    }
+    if let Some(start) = chars.next() { is_id_start(start) && chars.all(is_id_continue) } else { false }
 }
 
 pub enum FrontmatterAllowed {
@@ -450,12 +429,7 @@ const EOF_CHAR: char = '\0';
 
 impl<'a> Cursor<'a> {
     pub fn new(input: &'a str, frontmatter_allowed: FrontmatterAllowed) -> Cursor<'a> {
-        Cursor {
-            len_remaining: input.len(),
-            chars: input.chars(),
-            frontmatter_allowed,
-            oversized: 0,
-        }
+        Cursor { len_remaining: input.len(), chars: input.chars(), frontmatter_allowed, oversized: 0 }
     }
 
     pub fn as_str(&self) -> &'a str {
@@ -544,9 +518,7 @@ impl<'a> Cursor<'a> {
         };
 
         let token_kind = match first_char {
-            c if matches!(self.frontmatter_allowed, FrontmatterAllowed::Yes)
-                && is_whitespace(c) =>
-            {
+            c if matches!(self.frontmatter_allowed, FrontmatterAllowed::Yes) && is_whitespace(c) => {
                 let mut last = first_char;
                 while is_whitespace(self.first()) {
                     let Some(c) = self.bump() else {
@@ -564,9 +536,7 @@ impl<'a> Cursor<'a> {
                     Whitespace
                 }
             }
-            '-' if matches!(self.frontmatter_allowed, FrontmatterAllowed::Yes)
-                && self.as_str().starts_with("--") =>
-            {
+            '-' if matches!(self.frontmatter_allowed, FrontmatterAllowed::Yes) && self.as_str().starts_with("--") => {
                 // happy path
                 self.frontmatter(false)
             }
@@ -617,11 +587,7 @@ impl<'a> Cursor<'a> {
             ),
 
             // c-string literal, raw c-string literal or identifier.
-            'c' => self.c_or_byte_string(
-                |terminated| CStr { terminated },
-                |n_hashes| RawCStr { n_hashes },
-                None,
-            ),
+            'c' => self.c_or_byte_string(|terminated| CStr { terminated }, |n_hashes| RawCStr { n_hashes }, None),
 
             // Identifier (this should be checked after other variant that can
             // start as identifier).
@@ -686,9 +652,7 @@ impl<'a> Cursor<'a> {
             c if !c.is_ascii() && blaze_unicode::is_emoji(c) => self.invalid_ident(),
             _ => Unknown,
         };
-        if matches!(self.frontmatter_allowed, FrontmatterAllowed::Yes)
-            && !matches!(token_kind, Whitespace)
-        {
+        if matches!(self.frontmatter_allowed, FrontmatterAllowed::Yes) && !matches!(token_kind, Whitespace) {
             // stop allowing frontmatters after first non-whitespace token
             self.frontmatter_allowed = FrontmatterAllowed::No;
         }
@@ -774,8 +738,8 @@ impl<'a> Cursor<'a> {
                     let line = before.rsplit_once('\n').map_or(before, |(_, line)| line);
                     if line.chars().all(is_horizontal_whitespace) {
                         // candidate found
-                        potential_closing = self.as_str().len().checked_sub(rest.len())
-                            .and_then(|base| base.checked_add(before.len()));
+                        potential_closing =
+                            self.as_str().len().checked_sub(rest.len()).and_then(|base| base.checked_add(before.len()));
                         break;
                     } else {
                         rest = after;
@@ -1225,7 +1189,9 @@ impl<'a> Cursor<'a> {
             } else if n_end_hashes > max_hashes {
                 // Keep track of possible terminators to give a hint about
                 // where there might be a missing terminator
-                possible_terminator_offset = self.pos_within_token().checked_sub(start_pos)
+                possible_terminator_offset = self
+                    .pos_within_token()
+                    .checked_sub(start_pos)
                     .and_then(|offset| offset.checked_sub(n_end_hashes))
                     .and_then(|offset| u32::try_from(offset).ok())
                     .and_then(|offset| offset.checked_add(prefix_len));

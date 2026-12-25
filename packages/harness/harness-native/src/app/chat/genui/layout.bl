@@ -11,14 +11,24 @@ const SHUT: &str = "\u{EAB6}";
 const OPEN: &str = "\u{EAB4}";
 
 /// Draw tier-3 layout element `node` (of `kind`, sitting in `within`) on `v`, with its children `kids`.
-pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], depth: usize, within: &Within, b: &mut Budget<'_, '_>) {
+pub(super) fn element(
+    v: View<'_>,
+    node: &Value,
+    kind: &str,
+    kids: &[&Value],
+    depth: usize,
+    within: &Within,
+    b: &mut Budget<'_, '_>,
+) {
     let (cell, a) = (b.cell, b.fx.shared());
     match kind {
         "Grid" => grid(v, node, kids, depth, b),
         "Stack" => {
             // Where its children that are not Layers sit (a Layer has its own anchor): `align`, else the middle.
             let (across, down) = anchored(prop(node, "align").as_str().unwrap_or("center"));
-            let base = view::prefab(v.entity().world(), "hn.GenStack").and_then(|p| p.try_cloned::<&Flex>()).unwrap_or_default();
+            let base = view::prefab(v.entity().world(), "hn.GenStack")
+                .and_then(|p| p.try_cloned::<&Flex>())
+                .unwrap_or_default();
             let flex = Flex { align: across.0, justify: down.1, ..base };
             if v.entity().try_cloned::<&Flex>() != Some(flex) {
                 v.set(flex);
@@ -49,7 +59,10 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             };
             let h = control::handler(node, "onChange");
             if let Some(row) = v.part("bar").and_then(|bar| bar.part("tabs")) {
-                let rows = tabs.iter().enumerate().map(|(i, t)| (format!("t{i}"), if same(&sel, &t.1) { "hn.GenTabOn" } else { "hn.GenTab" }, t));
+                let rows = tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (format!("t{i}"), if same(&sel, &t.1) { "hn.GenTabOn" } else { "hn.GenTab" }, t));
                 view::for_each_of(row, rows, |tab, (label, value), _| {
                     if let Some(l) = tab.part("head").and_then(|hd| hd.part("label")) {
                         l.text(label);
@@ -64,8 +77,11 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
         "Disclosure" => {
             let open = prop(node, "open") == &Value::Bool(true);
             let h = control::handler(node, "onToggle");
-            let parts: &[(&str, &str)] =
-                if open { &[("head", "hn.GenDisclosureHead"), ("body", "hn.GenDisclosureBody")] } else { &[("head", "hn.GenDisclosureHead")] };
+            let parts: &[(&str, &str)] = if open {
+                &[("head", "hn.GenDisclosureHead"), ("body", "hn.GenDisclosureBody")]
+            } else {
+                &[("head", "hn.GenDisclosureHead")]
+            };
             view::for_each_of(v, parts.iter().map(|(k, p)| (*k, *p, ())), |_, (), _| {});
             if let Some(head) = v.part("head") {
                 if let Some(c) = head.part("chevron") {
@@ -76,7 +92,9 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
                 }
                 // In an Accordion, opening this one closes the one open first.
                 let events: Vec<(String, Value)> = match (&h, within) {
-                    (Some(h), Within::Accordion(Some(o))) if !open && o != h => vec![(o.clone(), Value::Bool(false)), (h.clone(), Value::Bool(true))],
+                    (Some(h), Within::Accordion(Some(o))) if !open && o != h => {
+                        vec![(o.clone(), Value::Bool(false)), (h.clone(), Value::Bool(true))]
+                    }
                     (Some(h), _) => vec![(h.clone(), Value::Bool(!open))],
                     (None, _) => Vec::new(),
                 };
@@ -87,7 +105,11 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             }
         }
         "Accordion" => {
-            let open = kids.iter().find(|k| *prop(k, "open") == true).and_then(|k| prop(k, "onToggle").as_str()).map(str::to_owned);
+            let open = kids
+                .iter()
+                .find(|k| *prop(k, "open") == true)
+                .and_then(|k| prop(k, "onToggle").as_str())
+                .map(str::to_owned);
             b.next = Within::Accordion(open);
             children(v, kids, depth + 1, b);
         }
@@ -110,7 +132,8 @@ fn grid(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b: &mut Budget
     spacing(v, "hn.GenGrid", node);
     let n = usize::try_from(prop(node, "columns").as_u64().unwrap_or(2).clamp(1, 12)).unwrap_or(12);
     let gap = v.entity().try_cloned::<&Flex>().map_or(0.0, |f| f.gap);
-    let base = view::prefab(v.entity().world(), "hn.GenGridRow").and_then(|p| p.try_cloned::<&Flex>()).unwrap_or_default();
+    let base =
+        view::prefab(v.entity().world(), "hn.GenGridRow").and_then(|p| p.try_cloned::<&Flex>()).unwrap_or_default();
     let rows = kids.chunks(n).enumerate().map(|(i, r)| (format!("r{i}"), "hn.GenGridRow", r));
     view::for_each_of(v, rows, |row, r, _| {
         let want = Flex { gap, ..base };
@@ -155,7 +178,8 @@ fn anchored(anchor: &str) -> ((Align, Justify), (Align, Justify)) {
 /// the offset adds no size), above its siblings by `z`. A press on it sends its onClick (null).
 fn layer(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b: &mut Budget<'_, '_>) {
     let (across, down) = anchored(prop(node, "anchor").as_str().unwrap_or("top-left"));
-    let base = view::prefab(v.entity().world(), "hn.GenLayer").and_then(|p| p.try_cloned::<&Flex>()).unwrap_or_default();
+    let base =
+        view::prefab(v.entity().world(), "hn.GenLayer").and_then(|p| p.try_cloned::<&Flex>()).unwrap_or_default();
     let flex = Flex { align: across.0, justify: down.1, ..base };
     if v.entity().try_cloned::<&Flex>() != Some(flex) {
         v.set(flex);

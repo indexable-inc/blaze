@@ -40,12 +40,8 @@ pub struct FabricGrain {
 
 impl FabricGrain {
     /// Standard straight-grain cut (`grain_angle_rad = 0`) with 1:1 unrotated texture UVs.
-    pub const STRAIGHT: Self = Self {
-        grain_angle_rad: 0.0,
-        uv_scale: [1.0, 1.0],
-        uv_rotation_rad: 0.0,
-        uv_offset: [0.0, 0.0],
-    };
+    pub const STRAIGHT: Self =
+        Self { grain_angle_rad: 0.0, uv_scale: [1.0, 1.0], uv_rotation_rad: 0.0, uv_offset: [0.0, 0.0] };
 
     /// Map flat 2D pattern coordinates `uv_m` (in metres) into true grain-aligned physical rest
     /// coordinates `(weft_m, warp_m)` by rotating by `-grain_angle_rad`.
@@ -376,10 +372,13 @@ pub fn measure_cloth_strain_planted<'a>(
     let use_uvs = plant.has(GrainPlant::UseTextureUvsInsteadOfRest);
     let rest_coords: &[Vec2] = if use_uvs { &geometry.uvs } else { &geometry.rest_pos_m };
 
-    if !garment.valid_topology() || positions.len() != geometry.positions.len()
-        || rest_coords.len() != positions.len() || !positions.iter().all(|&p| finite_point(p))
+    if !garment.valid_topology()
+        || positions.len() != geometry.positions.len()
+        || rest_coords.len() != positions.len()
+        || !positions.iter().all(|&p| finite_point(p))
         || !rest_coords.iter().all(|&p| finite_uv(p))
-        || !taut_threshold.is_finite() || !compress_threshold.is_finite()
+        || !taut_threshold.is_finite()
+        || !compress_threshold.is_finite()
         || !garment.valid_panel_assignments()
     {
         return Err(ClothError::Invalid("strain topology, coordinates or thresholds"));
@@ -507,12 +506,16 @@ pub fn relax_compression_zones<'a>(
         return Err(ClothError::Invalid("compression iteration limit"));
     }
     let geometry = garment.get();
-    if !garment.valid_topology() || n_verts != geometry.positions.len()
-        || geometry.rest_pos_m.len() != n_verts || geometry.rigid_anchor.len() != n_verts
-        || geometry.tri_layer.len() != geometry.triangles.len() || !garment.valid_panel_assignments()
+    if !garment.valid_topology()
+        || n_verts != geometry.positions.len()
+        || geometry.rest_pos_m.len() != n_verts
+        || geometry.rigid_anchor.len() != n_verts
+        || geometry.tri_layer.len() != geometry.triangles.len()
+        || !garment.valid_panel_assignments()
         || !posed_positions.iter().all(|&p| finite_point(p))
         || !geometry.rest_pos_m.iter().all(|&p| finite_uv(p))
-        || !opts.taut_stiffness.is_finite() || !opts.gather_damping.is_finite()
+        || !opts.taut_stiffness.is_finite()
+        || !opts.gather_damping.is_finite()
     {
         return Err(ClothError::Invalid("compression topology, coordinates or stiffness"));
     }
@@ -657,11 +660,7 @@ pub fn relax_compression_zones<'a>(
             if !l.is_finite() {
                 return Err(ClothError::Invalid("compression normal overflow"));
             }
-            g.normal = if l > 1e-12 {
-                g.normal * (1.0 / l)
-            } else {
-                Vec3::new(0.0, 0.0, -1.0)
-            };
+            g.normal = if l > 1e-12 { g.normal * (1.0 / l) } else { Vec3::new(0.0, 0.0, -1.0) };
             if g.triangles > 0 {
                 let inv = 1.0 / f64::from(g.triangles);
                 g.comp *= inv;
@@ -691,11 +690,7 @@ pub fn relax_compression_zones<'a>(
             }
             let d = sqrt(d2);
             let err = d - e.rest_len;
-            let k = if err > 0.0 {
-                0.35 * taut_k
-            } else {
-                0.10 * (1.0 - gather_damp)
-            };
+            let k = if err > 0.0 { 0.35 * taut_k } else { 0.10 * (1.0 - gather_damp) };
             let corr = diff * (err * k / (2.0 * d));
             *at_mut(pos.as_mut_slice(), ia)? = pa + corr;
             *at_mut(pos.as_mut_slice(), ib)? = pb - corr;
@@ -767,7 +762,8 @@ pub fn relax_compression_zones<'a>(
 
         // 5. Keep UV-split welded seam twins bit-for-bit coincident.
         for i in 0..n_verts {
-            let r = idx(garment.weld_of(crate::checked_int::<u32, _>(i, ClothError::Invalid("compression vertex index"))?));
+            let r =
+                idx(garment.weld_of(crate::checked_int::<u32, _>(i, ClothError::Invalid("compression vertex index"))?));
             if r != i {
                 *at_mut(pos.as_mut_slice(), i)? = at(pos.as_slice(), r)?;
             }

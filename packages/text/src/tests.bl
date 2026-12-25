@@ -3,12 +3,12 @@
 //! hard cases, and read back; random decimal text against `str::parse`; parse offsets; the
 //! fixed buffer's bound; escapes; human units; the adapter.
 
-use core::fmt::{self, Binary, Display, LowerHex, Octal, UpperHex};
 use alloc::{
     format,
     string::{String as StdString, ToString},
     vec::Vec as StdVec,
 };
+use core::fmt::{self, Binary, Display, LowerHex, Octal, UpperHex};
 
 use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, Overflow, ParseIn, String, cap, planted::Planted};
 use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
@@ -58,7 +58,9 @@ impl fmt::Display for TextBroken {
             TextBroken::ReadBack { value, written, read } => {
                 write!(f, "{value} wrote {written:?}, which read back as {read}")
             }
-            TextBroken::FloatRead { text, got, want } => write!(f, "{text:?} read as bits {got:?}; core reads {want:?}"),
+            TextBroken::FloatRead { text, got, want } => {
+                write!(f, "{text:?} read as bits {got:?}; core reads {want:?}")
+            }
             TextBroken::DecimalLength { at } => write!(f, "decimal_u64 at {at}: wrong length"),
             TextBroken::DecimalRead { at, got, want } => write!(f, "decimal_u64 at {at}: read {got:?}, core {want:?}"),
             TextBroken::NextSpecial { from, at, vector, scalar } => {
@@ -336,7 +338,12 @@ fn hard_floats_match_core_fmt_and_read_back() {
             panic!("{broke:?}");
         }
     }
-    let specials = [(f64::NAN, "NaN", "NaN"), (f64::INFINITY, "inf", "inf"), (f64::NEG_INFINITY, "-inf", "-inf"), (0.0, "0", "0.0")];
+    let specials = [
+        (f64::NAN, "NaN", "NaN"),
+        (f64::INFINITY, "inf", "inf"),
+        (f64::NEG_INFINITY, "-inf", "-inf"),
+        (0.0, "0", "0.0"),
+    ];
     for (x, display, debug) in specials {
         assert_eq!(display_text(x), display);
         assert_eq!(debug_text(x), debug);
@@ -352,7 +359,22 @@ fn hard_floats_match_core_fmt_and_read_back() {
     assert_eq!(text(|o| _ = o.float_fixed(5e-324, 1100)), format!("{:.1100}", 5e-324));
     // `{:e}`, `{:E}` and `{:+}` at the edges, the non-finite ones included (`check_f64` skips
     // nothing, but these are named so a failure says which).
-    for x in [0.0f64, -0.0, 1.0, -1.0, 1e300, 1e-7, 1234.5, f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN, 5e-324] {
+    for x in [
+        0.0f64,
+        -0.0,
+        1.0,
+        -1.0,
+        1e300,
+        1e-7,
+        1234.5,
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MAX,
+        f64::MIN,
+        5e-324,
+    ] {
         assert_eq!(text(|o| _ = o.exp(x, false)), format!("{x:e}"), "{{:e}} of {x:?}");
         assert_eq!(text(|o| _ = o.exp(x, true)), format!("{x:E}"), "{{:E}} of {x:?}");
         assert_eq!(text(|o| _ = o.float_signed(x)), format!("{x:+}"), "{{:+}} of {x:?}");
@@ -561,7 +583,10 @@ fn parse_stops_and_refuses_at_the_right_offset() {
     assert_eq!(i8::parse("-128"), Ok((-128, "")));
     assert_eq!(i8::parse("128"), Err(ParseError { at: 0, expected: "an integer that fits in i8" }));
     assert_eq!(u64::parse("18446744073709551615"), Ok((u64::MAX, "")));
-    assert_eq!(u64::parse("18446744073709551616").map(|_| ()), Err(ParseError { at: 0, expected: "an integer that fits in u64" }));
+    assert_eq!(
+        u64::parse("18446744073709551616").map(|_| ()),
+        Err(ParseError { at: 0, expected: "an integer that fits in u64" })
+    );
     assert_eq!(parse_int::<u32>("ff_", IntSyntax::HEX), Ok((255, "_")));
     assert_eq!(parse_int::<u8>("1012", IntSyntax::BINARY), Ok((5, "2")));
     assert_eq!(parse_all::<u32>("12 "), Err(ParseError { at: 2, expected: "the end of the text" }));
@@ -589,8 +614,8 @@ fn borrowed_strings_reject_escapes() {
 #[cfg(not(blaze_stage0_rustc))]
 #[test]
 fn quoted_strings_borrow_unless_escaped() {
-    use blaze_own::{Erased, Provide, testing::Counting};
     use crate::{Unquoted, parse_quoted};
+    use blaze_own::{Erased, Provide, testing::Counting};
 
     let counting = Counting::new(heap());
     let erased = Erased::new(&counting);
@@ -709,7 +734,8 @@ fn fixed_string_refuses_at_its_bound_and_stays_refused() {
 #[test]
 fn rust_escapes_match_debug_on_ascii() {
     blaze_sim::check(Config::cases(500), |tape: &Tape| {
-        let bytes: StdVec<u8> = (0..tape.below(40, "len")).map(|_| u8::try_from(tape.below(128, "byte")).unwrap_or(0)).collect();
+        let bytes: StdVec<u8> =
+            (0..tape.below(40, "len")).map(|_| u8::try_from(tape.below(128, "byte")).unwrap_or(0)).collect();
         let s = StdString::from_utf8(bytes).map_err(|e| Broken::Harness(format!("{e}")))?;
         same("escaped", &s, text(|o| _ = o.escaped(&s)), format!("{s:?}"))
     });
@@ -874,7 +900,10 @@ fn debug_oracle<T: core::fmt::Debug>(x: &T) -> Result<(), Broken<TextBroken>> {
 
 /// The debug form against `{:?}`, and the pretty form against `{:#?}`; the walk takes `plant`
 /// ([`NoPlant`] for the clean run).
-fn debug_oracle_planted<T: core::fmt::Debug>(x: &T, plant: impl Planted<TextPlant> + Copy) -> Result<(), Broken<TextBroken>> {
+fn debug_oracle_planted<T: core::fmt::Debug>(
+    x: &T,
+    plant: impl Planted<TextPlant> + Copy,
+) -> Result<(), Broken<TextBroken>> {
     let ours = text(|o| crate::debug::debug_planted(x, o, plant));
     let core = format!("{x:?}");
     if ours != core {
@@ -901,7 +930,8 @@ fn everything(tape: &Tape) -> Everything {
         "c1 \u{85} and \u{a0} nbsp",
         "private \u{e000} and unassigned \u{378}",
     ];
-    static CHARS: [char; 11] = ['a', '\'', '"', '\n', '\u{1b}', 'é', '\u{301}', '\u{200b}', '\u{85}', '\u{378}', '\u{1f600}'];
+    static CHARS: [char; 11] =
+        ['a', '\'', '"', '\n', '\u{1b}', 'é', '\u{301}', '\u{200b}', '\u{85}', '\u{378}', '\u{1f600}'];
     let shape = match tape.below(4, "shape") {
         0 => Shape::Empty,
         1 => Shape::Dot(Point { x: i32::from_ne_bytes(tape.next_u32("x").to_ne_bytes()), y: tape.f64("y") }),
@@ -967,13 +997,13 @@ fn debug_form_matches_derive_debug() {
     for shape in &SHAPES {
         debug_oracle(shape).unwrap_or_else(|broke| panic!("{broke:?}"));
     }
-    
+
     debug_oracle(&(1u8, "a")).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&()).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&Unit).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&Some(&5u64)).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&core::marker::PhantomData::<u32>).unwrap_or_else(|broke| panic!("{broke:?}"));
-    
+
     blaze_sim::check(Config::cases(1000), |tape: &Tape| debug_oracle(&everything(tape)));
 }
 
@@ -1000,9 +1030,7 @@ impl DebugControl {
 
 #[test]
 fn every_debug_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(50), |tape, plant: DebugControl| {
-        debug_oracle_planted(&everything(tape), plant.planted())
-    });
+    controls(Config::cases(50), |tape, plant: DebugControl| debug_oracle_planted(&everything(tape), plant.planted()));
 }
 
 struct Celsius(f64);
@@ -1043,10 +1071,7 @@ fn debug_form_handles_option_nonzero_integers() {
         workers: Option<core::num::NonZero<u32>>,
         limit: Option<core::num::NonZero<usize>>,
     }
-    let some = Opts {
-        workers: core::num::NonZero::new(4),
-        limit: core::num::NonZero::new(64),
-    };
+    let some = Opts { workers: core::num::NonZero::new(4), limit: core::num::NonZero::new(64) };
     let none = Opts { workers: None, limit: None };
     debug_oracle(&some).unwrap_or_else(|broke| panic!("{broke:?}"));
     debug_oracle(&none).unwrap_or_else(|broke| panic!("{broke:?}"));
@@ -1083,7 +1108,12 @@ impl fmt::Debug for Built {
             15 => f.debug_map().entry(&p, &[p]).entry(&"k", &None::<u8>).finish(),
             16 => f.debug_map().entry(&1u8, &2u8).finish_non_exhaustive(),
             17 => f.debug_map().finish_non_exhaustive(),
-            _ => f.debug_struct("Nest").field("map", &Built(15)).field("list", &Built(10)).field("etc", &Built(3)).finish(),
+            _ => f
+                .debug_struct("Nest")
+                .field("map", &Built(15))
+                .field("list", &Built(10))
+                .field("etc", &Built(3))
+                .finish(),
         }
     }
 }
@@ -1110,7 +1140,11 @@ impl crate::DebugForm for Built {
             15 => _ = out.debug_map(|m| m.entry(&p, &[p]).entry("k", &None::<u8>)),
             16 => _ = out.debug_map(|m| m.entry(&1u8, &2u8).non_exhaustive()),
             17 => _ = out.debug_map(|m| m.non_exhaustive()),
-            _ => _ = out.debug_struct("Nest", |s| s.field("map", &Built(15)).field("list", &Built(10)).field("etc", &Built(3))),
+            _ => {
+                _ = out.debug_struct("Nest", |s| {
+                    s.field("map", &Built(15)).field("list", &Built(10)).field("etc", &Built(3))
+                })
+            }
         }
     }
 }
@@ -1130,9 +1164,11 @@ fn padded_debug_keeps_the_depth_limit_and_counts_utf8_columns() {
     impl crate::DebugForm for Padded {
         fn debug_form(&self, out: &mut dyn Put) {
             if out.pretty() {
-                out.debug_tuple("P", |t| t.field_with(|o| {
-                    o.left("é\n", 3).center("🦀\n", 4).right(&crate::Dbg(self), 1);
-                }));
+                out.debug_tuple("P", |t| {
+                    t.field_with(|o| {
+                        o.left("é\n", 3).center("🦀\n", 4).right(&crate::Dbg(self), 1);
+                    })
+                });
             } else {
                 out.right(&crate::Dbg(self), 1);
             }
@@ -1157,7 +1193,8 @@ fn pretty_debug_matches_core_on_every_shape() {
     for shape in &SHAPES {
         debug_oracle(shape).unwrap_or_else(|broke| panic!("{broke:?}"));
     }
-    debug_oracle(&Generic { inner: (Pair(1, "x"), Unit, [Some(-1i8), None]) }).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&Generic { inner: (Pair(1, "x"), Unit, [Some(-1i8), None]) })
+        .unwrap_or_else(|broke| panic!("{broke:?}"));
     // Addresses: `{:#?}` writes every hex digit, as `{:#p}` does.
     let v = 7u32;
     debug_oracle(&core::ptr::from_ref(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
@@ -1205,11 +1242,21 @@ fn text_in_and_show_with_match_format() {
         let x = tape.f64("x");
         let name = *tape.one_of(&["", "a", "naïve", "tab\t"], "name");
         let want = format!("{name}: {n} of {x} ({:?})", name);
-        let grown = crate::text_in(heap(), |out| out.str(name).str(": ").int(n).str(" of ").float(x).str(" (").escaped(name).byte(b')'));
-        let exact = crate::text_exact_in(heap(), |out| out.str(name).str(": ").int(n).str(" of ").float(x).str(" (").escaped(name).byte(b')'));
-        let later = crate::show_with(|out| _ = out.str(name).str(": ").int(n).str(" of ").float(x).str(" (").escaped(name).byte(b')'));
+        let grown = crate::text_in(heap(), |out| {
+            out.str(name).str(": ").int(n).str(" of ").float(x).str(" (").escaped(name).byte(b')')
+        });
+        let exact = crate::text_exact_in(heap(), |out| {
+            out.str(name).str(": ").int(n).str(" of ").float(x).str(" (").escaped(name).byte(b')')
+        });
+        let later = crate::show_with(|out| {
+            _ = out.str(name).str(": ").int(n).str(" of ").float(x).str(" (").escaped(name).byte(b')')
+        });
         let shown = text(|o| _ = o.show(&later));
-        for (what, got) in [("text_in", grown.as_str()), ("text_exact_in", exact.as_str()), ("show_with", shown.as_str())] {
+        for (what, got) in [
+            ("text_in", grown.as_str()),
+            ("text_exact_in", exact.as_str()),
+            ("show_with", shown.as_str()),
+        ] {
             if got != want {
                 let (value, got, want) = (format!("{n}, {x}, {name:?}"), StdString::from(got), want.clone());
                 return Err(Broken::Oracle(TextBroken::Wrote { what, value, got, want }));
@@ -1256,8 +1303,11 @@ fn the_arena_forms_match_format() {
         test_arena.reset();
         {
             let arena = test_arena.arena();
-            let exact = crate::text_exact_in_arena(&arena, |out| out.str(name).str(": ").int(n).str(" (").escaped(name).byte(b')'));
-            let finished = crate::text_in_arena(&arena, |out| out.str(name).str(": ").int(n).str(" (").escaped(name).byte(b')'));
+            let exact = crate::text_exact_in_arena(&arena, |out| {
+                out.str(name).str(": ").int(n).str(" (").escaped(name).byte(b')')
+            });
+            let finished =
+                crate::text_in_arena(&arena, |out| out.str(name).str(": ").int(n).str(" (").escaped(name).byte(b')'));
             for (what, got) in [("text_exact_in_arena", exact), ("text_in_arena", finished)] {
                 if got != want {
                     let (value, got) = (format!("{n}, {name:?}"), StdString::from(got));
@@ -1285,7 +1335,8 @@ fn os_str_shows_as_std_lossy() {
         let len = tape.below(24, "len");
         let mut bytes = StdVec::new();
         for _ in 0..len {
-            let byte = *tape.one_of(&[b'a', 0x80, 0xbf, 0xc0, 0xc2, 0xe2, 0x82, 0xed, 0xa0, 0xf0, 0x9f, 0xf4, 0xff], "byte");
+            let byte =
+                *tape.one_of(&[b'a', 0x80, 0xbf, 0xc0, 0xc2, 0xe2, 0x82, 0xed, 0xa0, 0xf0, 0x9f, 0xf4, 0xff], "byte");
             bytes.push(byte);
         }
         let os = blaze_own::OsStr::from_bytes(&bytes);

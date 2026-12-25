@@ -6,13 +6,13 @@ use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::{
-    tests::{must_err_msg, must_ok, must_ok_msg, must_some},
     AddrSpace, GpuBuiltinKind, GpuDerivKind, Op, RayQueryKind, Scalar, SubgroupKind, TexSampleKind, Ty,
     builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic},
     cfg::CfgAnalysis,
     flags::{Flags, IntCond, Ordering},
     func::{Block, BlockKind, Conv, FnAttrs, Func, RefKind, SlotKind},
     gpu_barrier, parse_in, persist, print,
+    tests::{must_err_msg, must_ok, must_ok_msg, must_some},
     verify::{self, verify_in},
 };
 
@@ -172,7 +172,10 @@ fn gpu_structural_refusals() {
         b.begin(entry);
         let _bad = b.slot_addr(slot); // emits Ty::PTR instead of ptr(shared)!
         b.ret(&[]);
-        assert!(matches!(b.finish_checked(), Err(BuildError::Verify(_))), "WorkgroupShared with Ty::PTR must be rejected");
+        assert!(
+            matches!(b.finish_checked(), Err(BuildError::Verify(_))),
+            "WorkgroupShared with Ty::PTR must be rejected"
+        );
     }
 
     // 2. GpuDiscard in GpuKernel and C is rejected.
@@ -419,7 +422,8 @@ fn gpu_postdom_convergence_property(tape: &Tape, skip_convergence_plant: bool) -
             of[at] = block;
         }
     }
-    let verdict = verify::verify_gpu_function(&view, Some(Conv::GpuFragment), &cfg, &of, &TestHeap, skip_convergence_plant);
+    let verdict =
+        verify::verify_gpu_function(&view, Some(Conv::GpuFragment), &cfg, &of, &TestHeap, skip_convergence_plant);
     let expect_ok = op_ctrl_lvl <= op_kind.max_allowed_level();
     if expect_ok && verdict.is_err() {
         return Err(Broke::Oracle(alloc::format!(
@@ -474,11 +478,7 @@ fn previous_version_3_is_rejected() {
     let v3_schema: SchemaHash = schema_of(&parts);
     assert_ne!(v3_schema, persist::SCHEMA, "VERSION 4 schema must differ from VERSION 3");
 
-    let mut out = Writer::new(WriterOpts {
-        schema: v3_schema,
-        alloc: Own(TestHeap),
-        capacity: None,
-    });
+    let mut out = Writer::new(WriterOpts { schema: v3_schema, alloc: Own(TestHeap), capacity: None });
     let root = persist::write(&view, &mut out);
     let bytes = out.finish(root);
     let aligned = Aligned::copy_from(&bytes);

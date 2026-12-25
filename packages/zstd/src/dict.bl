@@ -4,8 +4,8 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Erased, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, LinearGuard, cap::Vec, lz77_preload_default,
-    lz77_preload_fast, replace_linear,
+    Erased, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, LinearGuard, cap::Vec, lz77_preload_default, lz77_preload_fast,
+    replace_linear,
 };
 
 use crate::ZstdError;
@@ -31,12 +31,9 @@ impl<A: Allocator + Copy> Drop for ZstdDict<A> {
     #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = &self.alloc;
-        let _default = LinearGuard::new(replace_linear(&mut self.default_table, Vec::new()), |v| {
-            v.drop_with_fn(alloc, drop)
-        });
-        let _fast = LinearGuard::new(replace_linear(&mut self.fast_table, Vec::new()), |v| {
-            v.drop_with_fn(alloc, drop)
-        });
+        let _default =
+            LinearGuard::new(replace_linear(&mut self.default_table, Vec::new()), |v| v.drop_with_fn(alloc, drop));
+        let _fast = LinearGuard::new(replace_linear(&mut self.fast_table, Vec::new()), |v| v.drop_with_fn(alloc, drop));
         replace_linear(&mut self.bytes, Vec::new()).drop_with_fn(alloc, drop);
     }
 }
@@ -47,15 +44,9 @@ impl<A: Allocator + Copy> ZstdDict<A> {
     /// If `dict_bytes` exceeds [`MAX_DICT_BYTES`], only its trailing [`MAX_DICT_BYTES`] are kept
     /// (the closest prefix to the start of compressed frames).
     pub fn try_new_in(dict_bytes: &[u8], alloc: A) -> Result<Self, ZstdError> {
-        let slice = dict_bytes
-            .get(dict_bytes.len().saturating_sub(MAX_DICT_BYTES)..)
-            .ok_or(ZstdError::CorruptSequences)?;
-        let mut dict = Self {
-            alloc,
-            bytes: Vec::new(),
-            fast_table: Vec::new(),
-            default_table: Vec::new(),
-        };
+        let slice =
+            dict_bytes.get(dict_bytes.len().saturating_sub(MAX_DICT_BYTES)..).ok_or(ZstdError::CorruptSequences)?;
+        let mut dict = Self { alloc, bytes: Vec::new(), fast_table: Vec::new(), default_table: Vec::new() };
         let storage = Erased::new(alloc);
         with alloc = storage.handle() {
             dict.bytes.try_reserve_exact(slice.len())?;

@@ -146,10 +146,7 @@ fn model_threads_in_tasks_at_once_hold_different_slots() {
         let b = thread::spawn(meet(Arc::clone(&entered)));
         let (a, b) = (joined(a.join()), joined(b.join()));
         assert_ne!(a, b, "two threads in tasks at once share a slot");
-        let taken = blocks()
-            .flat_map(|block| &block.slots)
-            .filter(|slot| slot.taken.load(Ordering::Acquire))
-            .count();
+        let taken = blocks().flat_map(|block| &block.slots).filter(|slot| slot.taken.load(Ordering::Acquire)).count();
         assert_eq!(taken, 0, "a slot is still taken after its thread ended");
     });
 }
@@ -176,15 +173,13 @@ fn model_a_horizon_taken_before_a_lock_frees_nothing_retired_after_it() {
         let shared = Arc::new(AtomicPtr::new(Arc::as_ptr(&old).cast_mut()));
         // Reserve the single entry before publication and keep the list
         // alive even if the coordinator unwinds before the reader joins.
-        let retired: ManuallyDrop<Arc<Retired>> =
-            ManuallyDrop::new(Arc::new(Mutex::new(Vec::with_capacity(1))));
+        let retired: ManuallyDrop<Arc<Retired>> = ManuallyDrop::new(Arc::new(Mutex::new(Vec::with_capacity(1))));
         let reader = {
             let shared = Arc::clone(&shared);
             thread::spawn(move || read(&shared))
         };
         let unlinker = {
-            let (shared, retired, drops) =
-                (Arc::clone(&shared), Arc::clone(&retired), Arc::clone(&drops));
+            let (shared, retired, drops) = (Arc::clone(&shared), Arc::clone(&retired), Arc::clone(&drops));
             thread::spawn(move || {
                 let linked = Node::new(2, &drops);
                 let previous = shared.swap(Arc::as_ptr(&linked).cast_mut(), Ordering::AcqRel);
@@ -232,7 +227,9 @@ fn model_guards_survive_both_tls_drop_orders() {
     }
 
     static LAST: blaze_check::thread::LocalKey<Last> = {
-        fn init() -> Last { Last(core::cell::Cell::new(None)) }
+        fn init() -> Last {
+            Last(core::cell::Cell::new(None))
+        }
         std::thread_local!(static NATIVE: Last = init());
         blaze_check::thread_local_slot(&NATIVE, init)
     };

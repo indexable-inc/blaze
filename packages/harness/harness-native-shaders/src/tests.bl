@@ -86,10 +86,14 @@ fn mascot_vs_frames_kip_inside_his_picture() -> Result<(), core::num::TryFromInt
         rim_dir: row(u.rim_dir),
         shade: row(u.shade),
     };
-    let verts: Vec<MascotVertex> = ch.mesh.iter().map(|v| {
-        let [x, y, z, w] = v.info;
-        MascotVertex { pos: row(v.pos), info: uvec4(x, y, z, w) }
-    }).collect();
+    let verts: Vec<MascotVertex> = ch
+        .mesh
+        .iter()
+        .map(|v| {
+            let [x, y, z, w] = v.info;
+            MascotVertex { pos: row(v.pos), info: uvec4(x, y, z, w) }
+        })
+        .collect();
     assert!(!verts.is_empty());
     for (vid, vertex) in verts.iter().enumerate() {
         let index = u32::try_from(vid)?;
@@ -143,20 +147,8 @@ fn emit_msl_covers_harness_and_mascot_entries() {
     let mut harness_msl = String::new();
     assert!(crate::emit_msl(&crate::harness::MODULE, &mut harness_msl).is_ok(), "harness::MODULE emit_msl");
     for entry in [
-        "panel_vs",
-        "panel_fs",
-        "line_vs",
-        "line_fs",
-        "path_vs",
-        "path_fs",
-        "image_vs",
-        "image_fs",
-        "surface_vs",
-        "surface_fs",
-        "sprite_vs",
-        "sprite_fs",
-        "glyph_vs",
-        "glyph_fs",
+        "panel_vs", "panel_fs", "line_vs", "line_fs", "path_vs", "path_fs", "image_vs", "image_fs", "surface_vs",
+        "surface_fs", "sprite_vs", "sprite_fs", "glyph_vs", "glyph_fs",
     ] {
         assert!(harness_msl.contains(entry), "harness MSL missing entry {entry}");
     }

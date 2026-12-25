@@ -5,9 +5,9 @@
 //!
 //! A sans-IO core: the segments and rings are in the caller's allocator, and a refusal is a [`PathError`] naming the
 //! byte and what was wrong there.
+use crate::numeric::to_u32;
 use blaze_own::{Alloc, AllocFailure, DropWith, cap, replace_linear};
 use blaze_text::{Float, Put, PutDisplay, Show, Shown, Writes};
-use crate::numeric::to_u32;
 
 /// A renderer-owned buffer whose grant remains available for teardown on every error path.
 /// Its elements may themselves be buffers with their own teardown.
@@ -51,18 +51,24 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     pub(crate) fn push(&mut self, value: T) {
-        with alloc = self.alloc { self.values.push(value); }
+        with alloc = self.alloc {
+            self.values.push(value);
+        }
     }
 
     pub(crate) fn extend_from_iter(&mut self, iter: impl IntoIterator<Item = T>) {
-        with alloc = self.alloc { self.values.extend_from_iter(iter); }
+        with alloc = self.alloc {
+            self.values.extend_from_iter(iter);
+        }
     }
 
     pub(crate) fn extend_from_slice(&mut self, other: &[T])
     where
         T: Clone,
     {
-        with alloc = self.alloc { self.values.extend_from_slice(other); }
+        with alloc = self.alloc {
+            self.values.extend_from_slice(other);
+        }
     }
 }
 
@@ -152,9 +158,13 @@ impl Show for PathError {
             PathWhy::Allocation(error) => out.str("path segment allocation: ").put_display(&error),
             PathWhy::NoCommandFirst => out.str("path data does not start with a command"),
             PathWhy::BadNumber => out.str("bad number at byte ").int(self.at),
-            PathWhy::ExpectedNumber { expected } => out.str("bad number at byte ").int(self.at).str(": expected ").str(expected),
+            PathWhy::ExpectedNumber { expected } => {
+                out.str("bad number at byte ").int(self.at).str(": expected ").str(expected)
+            }
             PathWhy::BadArcFlag => out.str("bad arc flag at byte ").int(self.at),
-            PathWhy::UnknownCommand { command } => out.str("unknown command ").debug(&char::from(command)).str(" at byte ").int(self.at),
+            PathWhy::UnknownCommand { command } => {
+                out.str("unknown command ").debug(&char::from(command)).str(" at byte ").int(self.at)
+            }
             PathWhy::Stray => out.str("stray input at byte ").int(self.at),
         };
     }
@@ -211,8 +221,7 @@ impl Lexer<'_> {
             i += 1;
         }
         if matches!(at(i), b'e' | b'E')
-            && (at(i + 1).is_ascii_digit()
-                || (matches!(at(i + 1), b'-' | b'+') && at(i + 2).is_ascii_digit()))
+            && (at(i + 1).is_ascii_digit() || (matches!(at(i + 1), b'-' | b'+') && at(i + 2).is_ascii_digit()))
         {
             i += 2;
             while at(i).is_ascii_digit() {
@@ -262,9 +271,7 @@ impl Lexer<'_> {
 /// A parse error at a byte of `d`, or insufficient space for the output.
 pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Scratch<'a, Seg>, PathError> {
     let mut out = Scratch::new(alloc);
-    read_segments(d, |seg| {
-        with alloc = alloc { out.values.try_push(seg).map_err(|refused| refused.why) }
-    })?;
+    read_segments(d, |seg| with alloc = alloc { out.values.try_push(seg).map_err(|refused| refused.why) })?;
     Ok(out)
 }
 
@@ -283,9 +290,7 @@ pub(crate) fn read_segments(d: &str, mut write: impl FnMut(Seg) -> Result<(), Al
         let up = cmd.to_ascii_uppercase();
         let [x, y] = cur;
         let [bx, by] = if rel { cur } else { [0.0, 0.0] };
-        let pt = |lx: &mut Lexer<'_>| -> Result<[f64; 2], PathError> {
-            Ok([bx + lx.number()?, by + lx.number()?])
-        };
+        let pt = |lx: &mut Lexer<'_>| -> Result<[f64; 2], PathError> { Ok([bx + lx.number()?, by + lx.number()?]) };
         let reflect = |kind: u8| match last_c {
             Some((k, [cx, cy])) if k == kind => [2.0 * x - cx, 2.0 * y - cy],
             Some(_) | None => cur,
@@ -442,9 +447,8 @@ pub fn flatten<'a>(
                 for i in 1..=n {
                     let t = f64::from(i) / f64::from(n);
                     let u = 1.0 - t;
-                    let q = [(ax, bx, cx, px), (ay, by, cy, py)].map(|(a, b, c, p)| {
-                        u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * p
-                    });
+                    let q = [(ax, bx, cx, px), (ay, by, cy, py)]
+                        .map(|(a, b, c, p)| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * p);
                     push(&mut cur, to(q), &mut total, &mut cut);
                 }
                 at = p;
@@ -495,8 +499,7 @@ fn arc_cubics(
         co = -co;
     }
     let (cxp, cyp) = (co * rx * y1 / ry, -co * ry * x1 / rx);
-    let (cx, cy) =
-        (cs * cxp - sn * cyp + (ax + bx) * 0.5, sn * cxp + cs * cyp + (ay + by) * 0.5);
+    let (cx, cy) = (cs * cxp - sn * cyp + (ax + bx) * 0.5, sn * cxp + cs * cyp + (ay + by) * 0.5);
     let angle = |ux: f64, uy: f64, vx: f64, vy: f64| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
     let t1 = angle(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
     let mut dt = angle((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
@@ -523,11 +526,7 @@ fn arc_cubics(
         let p3 = if i + 1 == n { b } else { at(tb) };
         let ([dax, day], [dbx, dby]) = (dir(ta), dir(tb));
         let ([x0, y0], [x3, y3]) = (p0, p3);
-        emit(Seg::Cubic(
-            [x0 + k * dax, y0 + k * day],
-            [x3 - k * dbx, y3 - k * dby],
-            p3,
-        ))?;
+        emit(Seg::Cubic([x0 + k * dax, y0 + k * day], [x3 - k * dbx, y3 - k * dby], p3))?;
         p0 = p3;
     }
     Ok(())
@@ -543,12 +542,14 @@ mod tests {
 
     /// The area a path's flattened rings enclose (shoelace, signed by winding, summed).
     fn area(d: &str) -> Result<f64, PathError> {
-        let (rings, _) = flatten(segments(d, alloc())?.as_slice(), |p| p.map(crate::numeric::to_f32), 0.01, 1 << 20, alloc());
+        let (rings, _) =
+            flatten(segments(d, alloc())?.as_slice(), |p| p.map(crate::numeric::to_f32), 0.01, 1 << 20, alloc());
         Ok(rings
             .iter()
             .map(|r| {
                 let pts = r.pts.as_slice();
-                pts.iter().zip(pts.iter().cycle().skip(1))
+                pts.iter()
+                    .zip(pts.iter().cycle().skip(1))
                     .map(|(a, b)| f64::from(a[0] * b[1] - b[0] * a[1]))
                     .sum::<f64>()
                     * 0.5
@@ -589,21 +590,34 @@ mod tests {
         assert_eq!(parsed.as_slice(), &[Seg::Move([-0.5, 1.0])]);
         assert_eq!(segments("M+.5e2 -.25", alloc())?.as_slice(), &[Seg::Move([50.0, -0.25])]);
         for d in ["M2 ?", "M2 1e999", "M2 .1e999"] {
-            assert!(matches!(
-                segments(d, alloc()),
-                Err(PathError { at: 3, why: PathWhy::ExpectedNumber { expected } }) if !expected.is_empty()
-            ), "missing numeric error for {d}");
+            assert!(
+                matches!(
+                    segments(d, alloc()),
+                    Err(PathError { at: 3, why: PathWhy::ExpectedNumber { expected } }) if !expected.is_empty()
+                ),
+                "missing numeric error for {d}"
+            );
         }
         Ok(())
     }
 
     #[test]
     fn an_open_path_stays_open_and_the_cap_cuts() -> Result<(), PathError> {
-        let (rings, cut) =
-            flatten(segments("M0 0 L10 0 L10 10", alloc())?.as_slice(), |p| p.map(crate::numeric::to_f32), 0.1, 100, alloc());
+        let (rings, cut) = flatten(
+            segments("M0 0 L10 0 L10 10", alloc())?.as_slice(),
+            |p| p.map(crate::numeric::to_f32),
+            0.1,
+            100,
+            alloc(),
+        );
         assert!(matches!(rings.as_slice(), [ring] if !ring.closed && !cut));
-        let (_, cut) =
-            flatten(segments("M0 0 L1 0 L2 0 L3 0", alloc())?.as_slice(), |p| p.map(crate::numeric::to_f32), 0.1, 2, alloc());
+        let (_, cut) = flatten(
+            segments("M0 0 L1 0 L2 0 L3 0", alloc())?.as_slice(),
+            |p| p.map(crate::numeric::to_f32),
+            0.1,
+            2,
+            alloc(),
+        );
         assert!(cut);
         Ok(())
     }

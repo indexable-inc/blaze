@@ -25,8 +25,7 @@ mod tests;
 pub use crate::buffer::{OwnedBuf, TextBuffer};
 pub use crate::engine::{Outcome, Register, VimMachine, VimOpts};
 pub use crate::objects::{
-    BuiltinObjects, ChainObjects, DelimSegmentObject, ObjectScope, ShellObjects,
-    TextObjectResolver,
+    BuiltinObjects, ChainObjects, DelimSegmentObject, ObjectScope, ShellObjects, TextObjectResolver,
 };
 
 /// Active Vim editing mode.
@@ -73,11 +72,7 @@ pub struct Span {
 impl Span {
     #[inline]
     pub const fn new(start: usize, end: usize) -> Self {
-        if start <= end {
-            Self { start, end }
-        } else {
-            Self { start: end, end: start }
-        }
+        if start <= end { Self { start, end } } else { Self { start: end, end: start } }
     }
 
     #[inline]

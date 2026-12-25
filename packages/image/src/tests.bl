@@ -19,8 +19,8 @@ use blaze_sim::{Config, Tape};
 
 use blaze_deflate::{Crc32 as Crc, Level, MAX_RATIO, ZlibInto};
 
-use blaze_int::Int;
 use crate::{Color, Depth, Image, ImageError, Limits, decode, decode_bytes, encode};
+use blaze_int::Int;
 
 /// What a frame may round its first allocation up by: the decode limit is checked against the
 /// frame's peak with this much room.
@@ -81,13 +81,19 @@ fn deflate_round_trips_through_inflate() {
         let mode = tape.int_in(0..=2u64, "content mode");
         let data = content(tape, len, mode);
         let mut z = OwnVec::new_in(alloc());
-        blaze_deflate::zlib(&data, Level::Fast, alloc(), &mut z).unwrap_or_else(|e| panic!("compress {len} bytes: {e}"));
+        blaze_deflate::zlib(&data, Level::Fast, alloc(), &mut z)
+            .unwrap_or_else(|e| panic!("compress {len} bytes: {e}"));
         let mut out = vec![0u8; len];
         let limits = blaze_deflate::Limits { most_out: len.widen_to::<u64>(), most_ratio: MAX_RATIO, most_header: 0 };
         let mut inflate = ZlibInto::new(limits);
         inflate.feed(&z, &mut out).unwrap_or_else(|e| panic!("inflate {len} bytes: {e}"));
         inflate.finish().unwrap_or_else(|e| panic!("the stream of {len} bytes did not end: {e}"));
-        assert_eq!(inflate.written(), len.widen_to::<u64>(), "the stream of {len} bytes inflated to {}", inflate.written());
+        assert_eq!(
+            inflate.written(),
+            len.widen_to::<u64>(),
+            "the stream of {len} bytes inflated to {}",
+            inflate.written()
+        );
         assert!(out[..] == data[..], "the stream of {len} bytes inflated to other bytes");
     });
 }
@@ -195,7 +201,8 @@ const RGB_2X4: [u8; 94] = [
     0x8f, 0xf9, 0xeb, 0xaf, 0x9f, 0x3d, 0xcd, 0xdb, 0x58, 0xd8, 0xff, 0xfe, 0x62, 0x66, 0xe6, 0x01, 0x00, 0x6f, 0x8b,
     0x09, 0x4d, 0x7c, 0x76, 0x53, 0xdb, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
-const RGB_2X4_PIXELS: [u8; 24] = [10, 20, 30, 200, 100, 50, 11, 22, 33, 0, 255, 128, 250, 5, 9, 9, 5, 250, 1, 2, 3, 4, 5, 6];
+const RGB_2X4_PIXELS: [u8; 24] =
+    [10, 20, 30, 200, 100, 50, 11, 22, 33, 0, 255, 128, 250, 5, 9, 9, 5, 250, 1, 2, 3, 4, 5, 6];
 
 /// `RGB_2X4`'s stream split across three IDAT chunks of 1, 2 and 34 bytes.
 const RGB_2X4_SPLIT: [u8; 118] = [
@@ -239,7 +246,8 @@ const PALETTE: [u8; 82] = [
 ];
 
 fn image(width: u32, height: u32, color: Color, depth: Depth, pixels: &[u8]) -> Image<Alloc<'static>> {
-    Image::new(width, height, color, depth, OwnVec::from_slice_in(pixels, alloc())).expect("a fixed vector's pixels are its size")
+    Image::new(width, height, color, depth, OwnVec::from_slice_in(pixels, alloc()))
+        .expect("a fixed vector's pixels are its size")
 }
 
 #[test]
@@ -255,7 +263,7 @@ fn fixed_vectors_decode_to_their_pixels() {
         ),
     ];
     for (name, png, want) in &cases {
-        let got = decode(png, alloc(),Limits::DEFAULT).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let got = decode(png, alloc(), Limits::DEFAULT).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(got == *want, "{name} decoded to {got:?}, not {want:?}");
     }
 }
@@ -271,14 +279,14 @@ fn refusals_name_what_they_refuse() {
     let mut bad_crc = GREY_1X1;
     bad_crc[54] ^= 1;
     assert_eq!(
-        decode(&bad_crc, alloc(),Limits::DEFAULT).map(|_| ()),
+        decode(&bad_crc, alloc(), Limits::DEFAULT).map(|_| ()),
         Err(ImageError::Crc { chunk: crate::ChunkName(*b"IDAT"), at: 33 })
     );
     assert_eq!(decode(&INTERLACED, alloc(), Limits::DEFAULT).unwrap().pixels(), &[128]);
     assert_eq!(decode(&PALETTE, alloc(), Limits::DEFAULT).unwrap().pixels(), &[0, 0, 0, 255]);
-    assert_eq!(decode(&GREY_1X1[1..], alloc(),Limits::DEFAULT).map(|_| ()), Err(ImageError::NotPng));
+    assert_eq!(decode(&GREY_1X1[1..], alloc(), Limits::DEFAULT).map(|_| ()), Err(ImageError::NotPng));
     assert_eq!(
-        decode(&GREY_1X1[..45], alloc(),Limits::DEFAULT).map(|_| ()),
+        decode(&GREY_1X1[..45], alloc(), Limits::DEFAULT).map(|_| ()),
         Err(ImageError::Truncated { what: "a chunk's data and CRC", at: 33 })
     );
 }
@@ -288,22 +296,25 @@ fn the_byte_limit_is_exact() {
     let asked = decode_bytes(2, 4, Color::Rgb, Depth::Eight);
     let need = usize::try_from(asked).expect("tiny image");
     let exact = Limits { bytes: need, ..Limits::DEFAULT };
-    assert!(decode(&RGB_2X4, alloc(),exact).is_ok(), "RGB_2X4 does not decode within exactly the {need} bytes it needs");
+    assert!(
+        decode(&RGB_2X4, alloc(), exact).is_ok(),
+        "RGB_2X4 does not decode within exactly the {need} bytes it needs"
+    );
     let short = Limits { bytes: need - 1, ..Limits::DEFAULT };
     assert_eq!(
-        decode(&RGB_2X4, alloc(),short).map(|_| ()),
+        decode(&RGB_2X4, alloc(), short).map(|_| ()),
         Err(ImageError::Limit { limit: "bytes", asked, most: asked - 1 })
     );
     let narrow = Limits { width: 1, ..Limits::DEFAULT };
     assert_eq!(
-        decode(&RGB_2X4, alloc(),narrow).map(|_| ()),
+        decode(&RGB_2X4, alloc(), narrow).map(|_| ()),
         Err(ImageError::Limit { limit: "width", asked: 2, most: 1 })
     );
 }
 
 fn fixture(header: [u8; 13], palette: &[u8], alpha: &[u8], rows: &[u8]) -> OwnVec<u8, Alloc<'static>> {
-    use crate::png::chunk;
     use crate::ChunkName;
+    use crate::png::chunk;
     let mut bytes = OwnVec::from_slice_in(&crate::png::SIGNATURE, alloc());
     chunk(&mut bytes, ChunkName(*b"IHDR"), &header);
     if !palette.is_empty() {
@@ -342,7 +353,7 @@ fn every_idat_must_be_checked_and_consecutive_before_allocation() {
 
 #[test]
 fn the_first_row_predicts_zero_above_every_channel() {
-    let header = [0,0,0,3, 0,0,0,1, 8,4,0,0,0];
+    let header = [0, 0, 0, 3, 0, 0, 0, 1, 8, 4, 0, 0, 0];
     for (kind, expected) in [
         (0, [255, 3, 2, 4, 5, 6]),
         (1, [255, 3, 1, 7, 6, 13]),
@@ -367,7 +378,13 @@ fn paeth_matches_png_including_distance_ties() {
                 let da = (p - i16::from(a)).abs();
                 let db = (p - i16::from(b)).abs();
                 let dc = (p - i16::from(c)).abs();
-                let expected = if da <= db && da <= dc { a } else if db <= dc { b } else { c };
+                let expected = if da <= db && da <= dc {
+                    a
+                } else if db <= dc {
+                    b
+                } else {
+                    c
+                };
                 assert_eq!(crate::png::paeth(a, b, c), expected, "left {a}, up {b}, corner {c}");
             }
         }
@@ -446,24 +463,23 @@ fn converted_rows_reuse_the_space_of_finished_rows() {
 #[test]
 fn adam7_resets_up_at_each_pass() {
     let rows = [
-        2, 0, 2, 4, 2, 20, 24, 2, 2, 2, 20, 2, 10, 12, 14,
-        2, 1, 3, 2, 10, 10, 2, 10, 10,
-        2, 5, 6, 7, 8, 9, 2, 10, 10, 10, 10, 10,
+        2, 0, 2, 4, 2, 20, 24, 2, 2, 2, 20, 2, 10, 12, 14, 2, 1, 3, 2, 10, 10, 2, 10, 10, 2, 5, 6, 7, 8, 9, 2, 10, 10,
+        10, 10, 10,
     ];
-    let png = fixture([0,0,0,5, 0,0,0,5, 8,0,0,0,1], &[], &[], &rows);
+    let png = fixture([0, 0, 0, 5, 0, 0, 0, 5, 8, 0, 0, 0, 1], &[], &[], &rows);
     let img = decode(&png, alloc(), Limits::DEFAULT).expect("seven passes");
     assert!(img.pixels().iter().copied().eq(0u8..25));
 }
 
 #[test]
 fn packed_samples_and_alpha() {
-    let grey = fixture([0,0,0,3, 0,0,0,1, 2,0,0,0,0], &[], &[0,2], &[0,0x6f]);
+    let grey = fixture([0, 0, 0, 3, 0, 0, 0, 1, 2, 0, 0, 0, 0], &[], &[0, 2], &[0, 0x6f]);
     let img = crate::decode_rgba8(&grey, alloc(), Limits::DEFAULT, 3).expect("two-bit grey");
-    assert_eq!(img.pixels(), &[85,85,85,255, 170,170,170,0, 255,255,255,255]);
-    let png = fixture([0,0,0,2, 0,0,0,1, 1,3,0,0,0], &[5,6,7,8,9,10], &[20], &[0,0x80]);
+    assert_eq!(img.pixels(), &[85, 85, 85, 255, 170, 170, 170, 0, 255, 255, 255, 255]);
+    let png = fixture([0, 0, 0, 2, 0, 0, 0, 1, 1, 3, 0, 0, 0], &[5, 6, 7, 8, 9, 10], &[20], &[0, 0x80]);
     let img = decode(&png, alloc(), Limits::DEFAULT).expect("one-bit indexed");
-    assert_eq!(img.pixels(), &[8,9,10,255, 5,6,7,20]);
-    let bad = fixture([0,0,0,1, 0,0,0,1, 4,3,0,0,0], &[1,2,3], &[], &[0,0x10]);
+    assert_eq!(img.pixels(), &[8, 9, 10, 255, 5, 6, 7, 20]);
+    let bad = fixture([0, 0, 0, 1, 0, 0, 0, 1, 4, 3, 0, 0, 0], &[1, 2, 3], &[], &[0, 0x10]);
     assert!(matches!(decode(&bad, alloc(), Limits::DEFAULT), Err(ImageError::PaletteIndex { .. })));
     let short = Limits { bytes: 9, ..Limits::DEFAULT };
     assert!(matches!(decode(&png, alloc(), short), Err(ImageError::Limit { asked: 10, .. })));

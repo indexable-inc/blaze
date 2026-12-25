@@ -2,8 +2,8 @@
 
 use core::hash::{BuildHasher, Hasher};
 
-use crate::seed::{gen_per_hasher_seed, GlobalSeed, SharedSeed};
-use crate::{folded_multiply, hash_bytes_long, hash_bytes_short, rotate_right, ARBITRARY3};
+use crate::seed::{GlobalSeed, SharedSeed, gen_per_hasher_seed};
+use crate::{ARBITRARY3, folded_multiply, hash_bytes_long, hash_bytes_short, rotate_right};
 
 /// A [`Hasher`] instance implementing foldhash, optimized for speed.
 #[derive(Clone)]
@@ -19,12 +19,7 @@ impl<'a> FoldHasher<'a> {
     /// [`SharedSeed`].
     #[inline]
     pub const fn with_seed(per_hasher_seed: u64, shared_seed: &'a SharedSeed) -> FoldHasher<'a> {
-        FoldHasher {
-            accumulator: per_hasher_seed,
-            sponge: 0,
-            sponge_len: 0,
-            seeds: &shared_seed.seeds,
-        }
+        FoldHasher { accumulator: per_hasher_seed, sponge: 0, sponge_len: 0, seeds: &shared_seed.seeds }
     }
 
     #[inline(always)]
@@ -121,10 +116,7 @@ pub struct RandomState {
 impl Default for RandomState {
     #[inline(always)]
     fn default() -> Self {
-        Self {
-            per_hasher_seed: gen_per_hasher_seed(),
-            global_seed: GlobalSeed::new(),
-        }
+        Self { per_hasher_seed: gen_per_hasher_seed(), global_seed: GlobalSeed::new() }
     }
 }
 
@@ -150,18 +142,14 @@ impl FixedState {
     #[inline(always)]
     pub const fn with_seed(per_hasher_seed: u64) -> Self {
         // XOR with ARBITRARY3 such that with_seed(0) matches default.
-        Self {
-            per_hasher_seed: per_hasher_seed ^ ARBITRARY3,
-        }
+        Self { per_hasher_seed: per_hasher_seed ^ ARBITRARY3 }
     }
 }
 
 impl Default for FixedState {
     #[inline(always)]
     fn default() -> Self {
-        Self {
-            per_hasher_seed: ARBITRARY3,
-        }
+        Self { per_hasher_seed: ARBITRARY3 }
     }
 }
 

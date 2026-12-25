@@ -131,11 +131,7 @@ pub struct WsLimits {
 
 impl WsLimits {
     /// Generous default bounds (16 MiB per frame, 64 MiB per message, 4,096 fragments).
-    pub const USUAL: Self = Self {
-        most_frame_bytes: 16 << 20,
-        most_message_bytes: 64 << 20,
-        most_fragments: 4096,
-    };
+    pub const USUAL: Self = Self { most_frame_bytes: 16 << 20, most_message_bytes: 64 << 20, most_fragments: 4096 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -160,9 +156,7 @@ impl<A: Allocator> fmt::Debug for Frame<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<Frame<B>> for Frame<A> {
     fn eq(&self, other: &Frame<B>) -> bool {
-        self.fin == other.fin
-            && self.opcode == other.opcode
-            && self.payload.as_slice() == other.payload.as_slice()
+        self.fin == other.fin && self.opcode == other.opcode && self.payload.as_slice() == other.payload.as_slice()
     }
 }
 
@@ -184,11 +178,9 @@ impl<A: Allocator> fmt::Debug for Message<A> {
             Message::Binary(b) => f.debug_tuple("Binary").field(&b.as_slice()).finish(),
             Message::Ping(b) => f.debug_tuple("Ping").field(&b.as_slice()).finish(),
             Message::Pong(b) => f.debug_tuple("Pong").field(&b.as_slice()).finish(),
-            Message::Close { code, reason } => f
-                .debug_struct("Close")
-                .field("code", code)
-                .field("reason", &reason.as_str())
-                .finish(),
+            Message::Close { code, reason } => {
+                f.debug_struct("Close").field("code", code).field("reason", &reason.as_str()).finish()
+            }
         }
     }
 }
@@ -200,15 +192,16 @@ impl<A: Allocator, B: Allocator> PartialEq<Message<B>> for Message<A> {
             (Message::Binary(a), Message::Binary(b))
             | (Message::Ping(a), Message::Ping(b))
             | (Message::Pong(a), Message::Pong(b)) => a.as_slice() == b.as_slice(),
-            (
-                Message::Close { code: ca, reason: ra },
-                Message::Close { code: cb, reason: rb },
-            ) => ca == cb && ra.as_str() == rb.as_str(),
+            (Message::Close { code: ca, reason: ra }, Message::Close { code: cb, reason: rb }) => {
+                ca == cb && ra.as_str() == rb.as_str()
+            }
             (Message::Text(_), Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Close { .. })
             | (Message::Binary(_), Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Close { .. })
             | (Message::Ping(_), Message::Text(_) | Message::Binary(_) | Message::Pong(_) | Message::Close { .. })
             | (Message::Pong(_), Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Close { .. })
-            | (Message::Close { .. }, Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_)) => false,
+            | (Message::Close { .. }, Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_)) => {
+                false
+            }
         }
     }
 }
@@ -263,15 +256,11 @@ impl fmt::Display for WsError {
             WsError::ControlFrameTooLarge { len } => {
                 write!(f, "ws: control frame payload length {len} exceeds 125 bytes")
             }
-            WsError::UnexpectedContinuation => {
-                f.write_str("ws: unexpected continuation frame with no open message")
-            }
+            WsError::UnexpectedContinuation => f.write_str("ws: unexpected continuation frame with no open message"),
             WsError::ExpectedContinuation { opcode } => {
                 write!(f, "ws: expected continuation frame, got {opcode:?}")
             }
-            WsError::InvalidPayloadLength => {
-                f.write_str("ws: 64-bit payload length has most significant bit set")
-            }
+            WsError::InvalidPayloadLength => f.write_str("ws: 64-bit payload length has most significant bit set"),
             WsError::FrameTooLarge { len, limit } => {
                 write!(f, "ws: frame payload {len} bytes exceeds limit {limit}")
             }
@@ -282,9 +271,7 @@ impl fmt::Display for WsError {
                 write!(f, "ws: fragmented message exceeds limit of {limit} fragments")
             }
             WsError::InvalidUtf8 => f.write_str("ws: invalid UTF-8 in text or close reason"),
-            WsError::InvalidClosePayload => {
-                f.write_str("ws: close frame payload cannot be 1 byte")
-            }
+            WsError::InvalidClosePayload => f.write_str("ws: close frame payload cannot be 1 byte"),
             WsError::InvalidCloseCode { code } => {
                 write!(f, "ws: invalid wire close status code {code}")
             }
@@ -323,38 +310,30 @@ pub fn encode_frame_into(
         10usize
     };
     let mask_len = if mask.is_some() { 4usize } else { 0usize };
-    let needed = header_extra
-        .saturating_add(mask_len)
-        .saturating_add(payload.len());
+    let needed = header_extra.saturating_add(mask_len).saturating_add(payload.len());
     out.try_reserve(needed).map_err(WsError::Alloc)?;
 
     out.try_push(b0).map_err(|r| WsError::Alloc(r.why))?;
 
     if payload.len() <= 125 {
         let len7 = u8::try_from(payload.len()).map_err(|_| WsError::InvalidPayloadLength)?;
-        out.try_push(mask_bit | len7)
-            .map_err(|r| WsError::Alloc(r.why))?;
+        out.try_push(mask_bit | len7).map_err(|r| WsError::Alloc(r.why))?;
     } else if payload.len() <= usize::from(u16::MAX) {
         let len16 = u16::try_from(payload.len()).map_err(|_| WsError::InvalidPayloadLength)?;
-        out.try_push(mask_bit | 126)
-            .map_err(|r| WsError::Alloc(r.why))?;
-        out.try_extend_from_slice(&len16.to_be_bytes())
-            .map_err(WsError::Alloc)?;
+        out.try_push(mask_bit | 126).map_err(|r| WsError::Alloc(r.why))?;
+        out.try_extend_from_slice(&len16.to_be_bytes()).map_err(WsError::Alloc)?;
     } else {
         let len64 = blaze_int::Cast::<usize, u64>::widen(payload.len());
         if (len64 & (1u64 << 63)) != 0 {
             return Err(WsError::InvalidPayloadLength);
         }
-        out.try_push(mask_bit | 127)
-            .map_err(|r| WsError::Alloc(r.why))?;
-        out.try_extend_from_slice(&len64.to_be_bytes())
-            .map_err(WsError::Alloc)?;
+        out.try_push(mask_bit | 127).map_err(|r| WsError::Alloc(r.why))?;
+        out.try_extend_from_slice(&len64.to_be_bytes()).map_err(WsError::Alloc)?;
     }
 
     match mask {
         Some([k0, k1, k2, k3]) => {
-            out.try_extend_from_slice(&[k0, k1, k2, k3])
-                .map_err(WsError::Alloc)?;
+            out.try_extend_from_slice(&[k0, k1, k2, k3]).map_err(WsError::Alloc)?;
             for (idx, &byte) in payload.iter().enumerate() {
                 let k = match idx & 3 {
                     0 => k0,
@@ -362,13 +341,11 @@ pub fn encode_frame_into(
                     2 => k2,
                     _ => k3,
                 };
-                out.try_push(byte ^ k)
-                    .map_err(|r| WsError::Alloc(r.why))?;
+                out.try_push(byte ^ k).map_err(|r| WsError::Alloc(r.why))?;
             }
         }
         None => {
-            out.try_extend_from_slice(payload)
-                .map_err(WsError::Alloc)?;
+            out.try_extend_from_slice(payload).map_err(WsError::Alloc)?;
         }
     }
 
@@ -447,9 +424,7 @@ impl<A: Allocator + Copy> WsDecoder<A> {
             self.buf.clear();
             self.read_pos = 0;
         }
-        self.buf
-            .try_extend_from_slice(bytes)
-            .map_err(WsError::Alloc)
+        self.buf.try_extend_from_slice(bytes).map_err(WsError::Alloc)
     }
 
     /// Parse the next single wire frame if all its bytes have arrived.
@@ -470,8 +445,7 @@ impl<A: Allocator + Copy> WsDecoder<A> {
         }
 
         let opcode_raw = b0 & 0x0F;
-        let opcode = Opcode::from_u8(opcode_raw)
-            .ok_or(WsError::InvalidOpcode { opcode: opcode_raw })?;
+        let opcode = Opcode::from_u8(opcode_raw).ok_or(WsError::InvalidOpcode { opcode: opcode_raw })?;
         let masked = (b1 & 0x80) != 0;
         let len7 = b1 & 0x7F;
 
@@ -511,22 +485,16 @@ impl<A: Allocator + Copy> WsDecoder<A> {
 
         let limit_u64 = u64::try_from(self.limits.most_frame_bytes).unwrap_or(u64::MAX);
         if payload_len_u64 > limit_u64 {
-            return Err(WsError::FrameTooLarge {
-                len: payload_len_u64,
-                limit: self.limits.most_frame_bytes,
-            });
+            return Err(WsError::FrameTooLarge { len: payload_len_u64, limit: self.limits.most_frame_bytes });
         }
-        let payload_len = usize::try_from(payload_len_u64).map_err(|_| WsError::FrameTooLarge {
-            len: payload_len_u64,
-            limit: self.limits.most_frame_bytes,
-        })?;
+        let payload_len = usize::try_from(payload_len_u64)
+            .map_err(|_| WsError::FrameTooLarge { len: payload_len_u64, limit: self.limits.most_frame_bytes })?;
 
         let mask_len = if masked { 4usize } else { 0usize };
         let header_len = header_base + mask_len;
-        let total_len = header_len.checked_add(payload_len).ok_or(WsError::FrameTooLarge {
-            len: payload_len_u64,
-            limit: self.limits.most_frame_bytes,
-        })?;
+        let total_len = header_len
+            .checked_add(payload_len)
+            .ok_or(WsError::FrameTooLarge { len: payload_len_u64, limit: self.limits.most_frame_bytes })?;
 
         if avail.len() < total_len {
             return Ok(None);
@@ -545,8 +513,7 @@ impl<A: Allocator + Copy> WsDecoder<A> {
         };
 
         let raw_payload = avail.get(header_len..total_len).unwrap_or(&[]);
-        let mut payload =
-            Vec::try_with_capacity_in(payload_len, self.alloc).map_err(WsError::Alloc)?;
+        let mut payload = Vec::try_with_capacity_in(payload_len, self.alloc).map_err(WsError::Alloc)?;
         match mask_key {
             Some([k0, k1, k2, k3]) if !plant_skip_unmask => {
                 for (idx, &byte) in raw_payload.iter().enumerate() {
@@ -556,15 +523,11 @@ impl<A: Allocator + Copy> WsDecoder<A> {
                         2 => k2,
                         _ => k3,
                     };
-                    payload
-                        .try_push(byte ^ k)
-                        .map_err(|r| WsError::Alloc(r.why))?;
+                    payload.try_push(byte ^ k).map_err(|r| WsError::Alloc(r.why))?;
                 }
             }
             Some(_) | None => {
-                payload
-                    .try_extend_from_slice(raw_payload)
-                    .map_err(WsError::Alloc)?;
+                payload.try_extend_from_slice(raw_payload).map_err(WsError::Alloc)?;
             }
         }
 
@@ -587,10 +550,7 @@ impl<A: Allocator + Copy> WsDecoder<A> {
         self.next_message_planted(false)
     }
 
-    fn next_message_planted(
-        &mut self,
-        plant_skip_unmask: bool,
-    ) -> Result<Option<Message<A>>, WsError> {
+    fn next_message_planted(&mut self, plant_skip_unmask: bool) -> Result<Option<Message<A>>, WsError> {
         loop {
             let Some(frame) = self.next_frame_planted(plant_skip_unmask)? else {
                 return Ok(None);
@@ -616,14 +576,11 @@ impl<A: Allocator + Copy> WsDecoder<A> {
                     if frame.fin {
                         return match frame.opcode {
                             Opcode::Text => {
-                                let text = String::from_utf8(frame.payload)
-                                    .map_err(|_| WsError::InvalidUtf8)?;
+                                let text = String::from_utf8(frame.payload).map_err(|_| WsError::InvalidUtf8)?;
                                 Ok(Some(Message::Text(text)))
                             }
                             Opcode::Binary => Ok(Some(Message::Binary(frame.payload))),
-                            Opcode::Continuation | Opcode::Close | Opcode::Ping | Opcode::Pong => {
-                                Ok(None)
-                            }
+                            Opcode::Continuation | Opcode::Close | Opcode::Ping | Opcode::Pong => Ok(None),
                         };
                     }
                     if self.limits.most_fragments == 0 {
@@ -638,44 +595,30 @@ impl<A: Allocator + Copy> WsDecoder<A> {
                         return Err(WsError::UnexpectedContinuation);
                     };
                     if self.frag_count >= self.limits.most_fragments {
-                        return Err(WsError::TooManyFragments {
-                            limit: self.limits.most_fragments,
-                        });
+                        return Err(WsError::TooManyFragments { limit: self.limits.most_fragments });
                     }
                     self.frag_count += 1;
                     let new_len = self
                         .frag_buf
                         .len()
                         .checked_add(frame.payload.len())
-                        .ok_or(WsError::MessageTooLarge {
-                            len: usize::MAX,
-                            limit: self.limits.most_message_bytes,
-                        })?;
+                        .ok_or(WsError::MessageTooLarge { len: usize::MAX, limit: self.limits.most_message_bytes })?;
                     if new_len > self.limits.most_message_bytes {
-                        return Err(WsError::MessageTooLarge {
-                            len: new_len,
-                            limit: self.limits.most_message_bytes,
-                        });
+                        return Err(WsError::MessageTooLarge { len: new_len, limit: self.limits.most_message_bytes });
                     }
-                    self.frag_buf
-                        .try_extend_from_slice(frame.payload.as_slice())
-                        .map_err(WsError::Alloc)?;
+                    self.frag_buf.try_extend_from_slice(frame.payload.as_slice()).map_err(WsError::Alloc)?;
 
                     if frame.fin {
                         self.frag_opcode = None;
                         self.frag_count = 0;
-                        let data =
-                            core::mem::replace(&mut self.frag_buf, Vec::new_in(self.alloc));
+                        let data = core::mem::replace(&mut self.frag_buf, Vec::new_in(self.alloc));
                         return match open_op {
                             Opcode::Text => {
-                                let text =
-                                    String::from_utf8(data).map_err(|_| WsError::InvalidUtf8)?;
+                                let text = String::from_utf8(data).map_err(|_| WsError::InvalidUtf8)?;
                                 Ok(Some(Message::Text(text)))
                             }
                             Opcode::Binary => Ok(Some(Message::Binary(data))),
-                            Opcode::Continuation | Opcode::Close | Opcode::Ping | Opcode::Pong => {
-                                Ok(None)
-                            }
+                            Opcode::Continuation | Opcode::Close | Opcode::Ping | Opcode::Pong => Ok(None),
                         };
                     }
                 }
@@ -684,10 +627,7 @@ impl<A: Allocator + Copy> WsDecoder<A> {
     }
 }
 
-fn decode_close_payload<A: Allocator + Copy>(
-    bytes: &[u8],
-    alloc: A,
-) -> Result<Message<A>, WsError> {
+fn decode_close_payload<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Message<A>, WsError> {
     if bytes.is_empty() {
         return Ok(Message::Close { code: None, reason: String::new_in(alloc) });
     }
@@ -730,8 +670,8 @@ mod tests {
     use blaze_sim::{Broke, Config};
 
     use super::{
-        CloseCode, Message, Opcode, WsDecoder, WsError, WsLimits, accept_key,
-        encode_close_frame_into, encode_frame_into,
+        CloseCode, Message, Opcode, WsDecoder, WsError, WsLimits, accept_key, encode_close_frame_into,
+        encode_frame_into,
     };
 
     #[test]
@@ -746,11 +686,15 @@ mod tests {
         let alloc = h.alloc();
         let mut wire = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
 
-        with alloc = alloc { encode_frame_into(false, Opcode::Text, b"Hel", Some([0x37, 0xFA, 0x21, 0x3D]), &mut wire) }
-            .expect("frag 1");
+        with alloc = alloc {
+            encode_frame_into(false, Opcode::Text, b"Hel", Some([0x37, 0xFA, 0x21, 0x3D]), &mut wire)
+        }
+        .expect("frag 1");
         with alloc = alloc { encode_frame_into(true, Opcode::Ping, b"ping!", None, &mut wire) }.expect("ping");
-        with alloc = alloc { encode_frame_into(true, Opcode::Continuation, b"lo, world!", Some([1, 2, 3, 4]), &mut wire) }
-            .expect("frag 2");
+        with alloc = alloc {
+            encode_frame_into(true, Opcode::Continuation, b"lo, world!", Some([1, 2, 3, 4]), &mut wire)
+        }
+        .expect("frag 2");
         with alloc = alloc { encode_close_frame_into(Some(CloseCode::NORMAL), "bye", None, &mut wire) }.expect("close");
 
         let mut dec = WsDecoder::new_in(WsLimits::SHIPPED, alloc);
@@ -770,10 +714,7 @@ mod tests {
         assert_eq!(msgs[1], Message::Text(OwnString::from_str_in("Hello, world!", alloc)));
         assert_eq!(
             msgs[2],
-            Message::Close {
-                code: Some(CloseCode::NORMAL),
-                reason: OwnString::from_str_in("bye", alloc),
-            }
+            Message::Close { code: Some(CloseCode::NORMAL), reason: OwnString::from_str_in("bye", alloc) }
         );
     }
 
@@ -790,10 +731,7 @@ mod tests {
         // Fragmented control frame (Ping with FIN=0).
         let mut dec = WsDecoder::new_in(WsLimits::SHIPPED, alloc);
         dec.feed(&[0x09, 0x00]).expect("feed");
-        assert_eq!(
-            dec.next_message(),
-            Err(WsError::FragmentedControlFrame { opcode: Opcode::Ping })
-        );
+        assert_eq!(dec.next_message(), Err(WsError::FragmentedControlFrame { opcode: Opcode::Ping }));
 
         // Control frame > 125 bytes (len7 = 126, extended 126).
         let mut dec = WsDecoder::new_in(WsLimits::SHIPPED, alloc);
@@ -818,11 +756,9 @@ mod tests {
         assert_eq!(dec.next_message().expect("ok"), Some(Message::Binary(big)));
     }
 
-    fn draw_messages<A: Allocator + Copy>(
-        tape: &blaze_sim::Tape,
-        alloc: A,
-    ) -> OwnVec<Message<A>, A> {
-        const TEXTS: &[&str] = &["", "hi", "hello world", "café 🚀", "longer payload repeated repeated repeated repeated"];
+    fn draw_messages<A: Allocator + Copy>(tape: &blaze_sim::Tape, alloc: A) -> OwnVec<Message<A>, A> {
+        const TEXTS: &[&str] =
+            &["", "hi", "hello world", "café 🚀", "longer payload repeated repeated repeated repeated"];
         let count = tape.int_in(1usize..=6, "msgs");
         let mut msgs = OwnVec::new_in(alloc);
         for _ in 0..count {
@@ -862,10 +798,7 @@ mod tests {
                 }
                 _ => {
                     if tape.coin("close_with_code") {
-                        Message::Close {
-                            code: Some(CloseCode::NORMAL),
-                            reason: OwnString::from_str_in("done", alloc),
-                        }
+                        Message::Close { code: Some(CloseCode::NORMAL), reason: OwnString::from_str_in("done", alloc) }
                     } else {
                         Message::Close { code: None, reason: OwnString::new_in(alloc) }
                     }
@@ -901,10 +834,14 @@ mod tests {
                     let bytes = s.as_bytes();
                     if bytes.len() >= 2 && tape.coin("fragment") {
                         let split = tape.int_in(1usize..=(bytes.len() - 1), "split");
-                        with alloc = scratch { encode_frame_into(false, Opcode::Text, &bytes[..split], mask, &mut wire) }
-                            .expect("enc f1");
-                        with alloc = scratch { encode_frame_into(true, Opcode::Continuation, &bytes[split..], mask, &mut wire) }
-                            .expect("enc f2");
+                        with alloc = scratch {
+                            encode_frame_into(false, Opcode::Text, &bytes[..split], mask, &mut wire)
+                        }
+                        .expect("enc f1");
+                        with alloc = scratch {
+                            encode_frame_into(true, Opcode::Continuation, &bytes[split..], mask, &mut wire)
+                        }
+                        .expect("enc f2");
                     } else {
                         with alloc = scratch { encode_frame_into(true, Opcode::Text, bytes, mask, &mut wire) }
                             .expect("enc text");
@@ -914,10 +851,14 @@ mod tests {
                     let bytes = b.as_slice();
                     if bytes.len() >= 2 && tape.coin("fragment") {
                         let split = tape.int_in(1usize..=(bytes.len() - 1), "split");
-                        with alloc = scratch { encode_frame_into(false, Opcode::Binary, &bytes[..split], mask, &mut wire) }
-                            .expect("enc b1");
-                        with alloc = scratch { encode_frame_into(true, Opcode::Continuation, &bytes[split..], mask, &mut wire) }
-                            .expect("enc b2");
+                        with alloc = scratch {
+                            encode_frame_into(false, Opcode::Binary, &bytes[..split], mask, &mut wire)
+                        }
+                        .expect("enc b1");
+                        with alloc = scratch {
+                            encode_frame_into(true, Opcode::Continuation, &bytes[split..], mask, &mut wire)
+                        }
+                        .expect("enc b2");
                     } else {
                         with alloc = scratch { encode_frame_into(true, Opcode::Binary, bytes, mask, &mut wire) }
                             .expect("enc bin");
@@ -946,8 +887,7 @@ mod tests {
             let max_step = (raw.len() - pos).min(19);
             let step = tape.int_in(1usize..=max_step, "chunk");
             let end = (pos + step).min(raw.len());
-            dec.feed(&raw[pos..end])
-                .map_err(|e| Broke::Oracle(format_in!(alloc, "feed failed: {e}").as_str().into()))?;
+            dec.feed(&raw[pos..end]).map_err(|e| Broke::Oracle(format_in!(alloc, "feed failed: {e}").as_str().into()))?;
             while let Some(msg) = dec
                 .next_message_planted(plant_skip_unmask)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "decode failed: {e}").as_str().into()))?
@@ -959,17 +899,13 @@ mod tests {
 
         if decoded.len() != messages.len() {
             return Err(Broke::Oracle(
-                format_in!(alloc, "count mismatch: expected {}, got {}", messages.len(), decoded.len())
-                    .as_str()
-                    .into(),
+                format_in!(alloc, "count mismatch: expected {}, got {}", messages.len(), decoded.len()).as_str().into(),
             ));
         }
         for (i, (got, exp)) in decoded.iter().zip(messages.iter()).enumerate() {
             if got != exp {
                 return Err(Broke::Oracle(
-                    format_in!(alloc, "msg {i} mismatch: expected {exp:?}, got {got:?}")
-                        .as_str()
-                        .into(),
+                    format_in!(alloc, "msg {i} mismatch: expected {exp:?}, got {got:?}").as_str().into(),
                 ));
             }
         }

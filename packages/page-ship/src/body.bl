@@ -1,139 +1,185 @@
 //! Wardrobe choices, ship-space placement and hand-held props.
+use crate::watch::{EAT, PUMP, Sailor, Watch};
+use figure::{Beard, Body, Clothing, Color, Hair, Hat, Part};
 use math::Vec3;
-use crate::watch::{Watch,Sailor,EAT,PUMP};
-use figure::{Color,Body,Clothing,Hat,Part,Hair,Beard};
-type Limb = [f32;16];
-const LIMIT: usize = figure::MAX_PARTS+3;
-const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
+type Limb = [f32; 16];
+const LIMIT: usize = figure::MAX_PARTS + 3;
+const UP: Vec3 = Vec3::new(0.0, 0.0, 1.0);
 
 impl Watch {
-    fn pick<T: Copy, const N:usize>(mut self, values:[T;N]) -> T {
-        let index = (self.random()*N as f64) as usize;
-        values[index%N]
+    fn pick<T: Copy, const N: usize>(mut self, values: [T; N]) -> T {
+        let index = (self.random() * N as f64) as usize;
+        values[index % N]
     }
 
-    fn outfit(mut self, index:usize) -> (Body,Clothing) {
-        let captain = index==0;
-        let height = (0.95+self.random()*0.13)*1.06;
-        let skin = self.pick([[0.58,0.36,0.25],[0.42,0.24,0.15],[0.25,0.13,0.075],
-            [0.66,0.44,0.32],[0.12,0.062,0.036],[0.50,0.30,0.19]]);
-        let linen = [0.74,0.69,0.58];
-        let (shirt,pattern) = if captain { ([0.035,0.05,0.095],0.0) } else {
-            self.pick([(linen,0.0),(linen,7.0),([0.055,0.10,0.17],0.0),([0.10,0.27,0.31],0.0),
-                ([0.62,0.53,0.40],0.0),(linen,9.0),([0.33,0.12,0.07],0.0)])
+    fn outfit(mut self, index: usize) -> (Body, Clothing) {
+        let captain = index == 0;
+        let height = (0.95 + self.random() * 0.13) * 1.06;
+        let skin = self.pick([
+            [0.58, 0.36, 0.25],
+            [0.42, 0.24, 0.15],
+            [0.25, 0.13, 0.075],
+            [0.66, 0.44, 0.32],
+            [0.12, 0.062, 0.036],
+            [0.50, 0.30, 0.19],
+        ]);
+        let linen = [0.74, 0.69, 0.58];
+        let (shirt, pattern) = if captain {
+            ([0.035, 0.05, 0.095], 0.0)
+        } else {
+            self.pick([
+                (linen, 0.0),
+                (linen, 7.0),
+                ([0.055, 0.10, 0.17], 0.0),
+                ([0.10, 0.27, 0.31], 0.0),
+                ([0.62, 0.53, 0.40], 0.0),
+                (linen, 9.0),
+                ([0.33, 0.12, 0.07], 0.0),
+            ])
         };
-        let legs = if captain { [0.70,0.66,0.56] } else {
-            self.pick([[0.60,0.54,0.42],[0.07,0.08,0.11],[0.20,0.125,0.07],[0.42,0.36,0.27]])
+        let legs = if captain {
+            [0.70, 0.66, 0.56]
+        } else {
+            self.pick([[0.60, 0.54, 0.42], [0.07, 0.08, 0.11], [0.20, 0.125, 0.07], [0.42, 0.36, 0.27]])
         };
-        let hair = self.pick([[0.02,0.014,0.01],[0.10,0.05,0.022],[0.26,0.15,0.06],
-            [0.03,0.03,0.03],[0.30,0.28,0.26]]);
-        let hat = if captain { Hat::Tricorn } else { self.pick([Hat::Bandana,Hat::Bandana,Hat::Brim,Hat::None,Hat::None]) };
-        let cap = self.pick([[1.0,0.20,0.012],[0.10,0.27,0.31],[0.33,0.12,0.07],[0.05,0.09,0.15]]);
+        let hair = self.pick([
+            [0.02, 0.014, 0.01],
+            [0.10, 0.05, 0.022],
+            [0.26, 0.15, 0.06],
+            [0.03, 0.03, 0.03],
+            [0.30, 0.28, 0.26],
+        ]);
+        let hat = if captain {
+            Hat::Tricorn
+        } else {
+            self.pick([Hat::Bandana, Hat::Bandana, Hat::Brim, Hat::None, Hat::None])
+        };
+        let cap = self.pick([[1.0, 0.20, 0.012], [0.10, 0.27, 0.31], [0.33, 0.12, 0.07], [0.05, 0.09, 0.15]]);
         let cap = match hat {
-            Hat::Brim => [0.50,0.37,0.17],
-            Hat::Tricorn => [0.018,0.02,0.03],
-            Hat::Bandana|Hat::None => cap,
+            Hat::Brim => [0.50, 0.37, 0.17],
+            Hat::Tricorn => [0.018, 0.02, 0.03],
+            Hat::Bandana | Hat::None => cap,
         };
-        let scarf = if captain { [0.86,0.79,0.62] } else { [0.40,0.043,0.017] };
+        let scarf = if captain { [0.86, 0.79, 0.62] } else { [0.40, 0.043, 0.017] };
         // Keep wardrobe choices independent of the random stream used by
         // work and navigation. Each sailor keeps their look between jobs.
-        let style = match index%4 {
-            0 => Hair::Braid, 1 => Hair::Swept, 2 => Hair::Twists, _ => Hair::Quiff,
+        let style = match index % 4 {
+            0 => Hair::Braid,
+            1 => Hair::Swept,
+            2 => Hair::Twists,
+            _ => Hair::Quiff,
         };
-        let beard = match index%5 {
-            0 => Beard::Moustache, 1 => Beard::Short, 3 => Beard::Pointed, _ => Beard::None,
+        let beard = match index % 5 {
+            0 => Beard::Moustache,
+            1 => Beard::Short,
+            3 => Beard::Pointed,
+            _ => Beard::None,
         };
-        let mut body = Body { height:height*figure::HEIGHT, skin, hair, style, beard, ..Body::default() };
-        let mut clothing = Clothing { shirt, pattern, legs, hat, cap, scarf, coat:captain, vest:None };
-        if index==1 {
-            body.hair = [0.052,0.022,0.014];
+        let mut body = Body { height: height * figure::HEIGHT, skin, hair, style, beard, ..Body::default() };
+        let mut clothing = Clothing { shirt, pattern, legs, hat, cap, scarf, coat: captain, vest: None };
+        if index == 1 {
+            body.hair = [0.052, 0.022, 0.014];
             clothing.hat = Hat::None;
-            clothing.shirt = [0.94,0.86,0.73];
+            clothing.shirt = [0.94, 0.86, 0.73];
             clothing.pattern = 0.0;
-            clothing.vest = Some([0.019,0.145,0.27]);
-            clothing.scarf = [0.67,0.051,0.022];
-            clothing.legs = [0.23,0.15,0.095];
+            clothing.vest = Some([0.019, 0.145, 0.27]);
+            clothing.scarf = [0.67, 0.051, 0.022];
+            clothing.legs = [0.23, 0.15, 0.095];
         }
-        (body,clothing)
+        (body, clothing)
     }
 }
 
-fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
+fn unit(v: Vec3) -> Vec3 {
+    v.normalized().unwrap_or(Vec3::ZERO)
+}
 
 #[test]
 fn a_gust_changes_only_the_shirt_guide_and_preserves_its_frame() {
     let mut watch = Watch::default();
-    watch.step(0.0,24,18.0,0.6,0.0,0.0);
+    watch.step(0.0, 24, 18.0, 0.6, 0.0, 0.0);
     let mut calm = crate::Formation::default();
     let mut gust = crate::Formation::default();
-    gust.air = Vec3::new(12.0,-22.0,0.0);
-    for model in [&mut calm,&mut gust] {
-        model.update(watch,0.0,0.0,[0.0,0.0,1.0],1.0);
+    gust.air = Vec3::new(12.0, -22.0, 0.0);
+    for model in [&mut calm, &mut gust] {
+        model.update(watch, 0.0, 0.0, [0.0, 0.0, 1.0], 1.0);
     }
-    assert_eq!(calm.count,gust.count);
+    assert_eq!(calm.count, gust.count);
     let mut shirts = 0;
-    for (a,b) in calm.instances[..calm.count].iter().zip(gust.instances.iter()) {
-        if a[15]>-11.0 {
-            assert_eq!(a,b);
+    for (a, b) in calm.instances[..calm.count].iter().zip(gust.instances.iter()) {
+        if a[15] > -11.0 {
+            assert_eq!(a, b);
             continue;
         }
-        shirts+=1;
-        assert_eq!(a[..8],b[..8]);
-        assert_eq!(a[11..],b[11..]);
-        assert_ne!(a[8..11],b[8..11]);
+        shirts += 1;
+        assert_eq!(a[..8], b[..8]);
+        assert_eq!(a[11..], b[11..]);
+        assert_ne!(a[8..11], b[8..11]);
     }
-    assert!(shirts>8);
+    assert!(shirts > 8);
 }
 
 #[test]
 fn eyes_follow_the_sailors_clock_across_skin_tones_and_detail_levels() {
-    let face = |time:f64, scale:f64, skin:Color| {
+    let face = |time: f64, scale: f64, skin: Color| {
         let mut q = Sailor::default();
         q.time = time;
         q.body.skin = skin;
-        let mut rig = Rig::new(q,UP,scale);
-        let mut parts = [[0.0;16];LIMIT];
-        rig.draw(mut parts,q,figure::Pose::default(),figure::HairPose::default());
+        let mut rig = Rig::new(q, UP, scale);
+        let mut parts = [[0.0; 16]; LIMIT];
+        rig.draw(mut parts, q, figure::Pose::default(), figure::HairPose::default());
         let mut faces = parts.iter().filter(|part| (-2.5..=-2.0).contains(&part[15]));
         let face = faces.next().unwrap()[15];
         assert!(faces.next().is_none());
         face
     };
     let skin = Body::default().skin;
-    assert_eq!(face(1.0,1.0,skin),face(1.0,1.4,[0.3,0.1,0.05]));
-    assert_ne!(face(1.0,1.0,skin),face(3.0,1.0,skin));
-    assert_eq!(face(1.0,1.0,skin),face(9.0,1.0,skin));
+    assert_eq!(face(1.0, 1.0, skin), face(1.0, 1.4, [0.3, 0.1, 0.05]));
+    assert_ne!(face(1.0, 1.0, skin), face(3.0, 1.0, skin));
+    assert_eq!(face(1.0, 1.0, skin), face(9.0, 1.0, skin));
 }
 
 test the_helmsmans_drawn_heels_and_toes_rest_on_the_quarterdeck {
     let mut q = Sailor::default();
     q.path.arrive(crate::deck::spots(q.slot).start);
-    for scale in [1.0,1.12] {
-        q.body.height = figure::HEIGHT*scale;
-        for roll in [-0.2,0.0,0.2] {
-            let mut rig = Rig::new(q,Vec3::new(0.0,roll,1.0),1.0);
+    for scale in [1.0, 1.12] {
+        q.body.height = figure::HEIGHT * scale;
+        for roll in [-0.2, 0.0, 0.2] {
+            let mut rig = Rig::new(q, Vec3::new(0.0, roll, 1.0), 1.0);
             let mut pose = crate::pose::Pose::default();
-            pose.advance(q,1,0.0,0.0,rig);
-            let mut parts = [[0.0;16];LIMIT];
-            rig.draw(mut parts,q,pose.frame,figure::HairPose::default());
+            pose.advance(q, 1, 0.0, 0.0, rig);
+            let mut parts = [[0.0; 16]; LIMIT];
+            rig.draw(mut parts, q, pose.frame, figure::HairPose::default());
             let mut count = 0;
             for p in &parts {
-                if p[15]!= -7.0 || p[11]!=figure::SHOE[1].flat as f32 { continue; }
-                let up = Vec3::new(p[8] as f64,p[9] as f64,p[10] as f64);
-                for [x,y,z,r] in [[p[0],p[1],p[2],p[3]],[p[4],p[5],p[6],p[7]]] {
-                    let bottom = Vec3::new(x as f64,y as f64,z as f64)-up*(r as f64*p[11] as f64);
-                    let gap = bottom.z-crate::planks::height(bottom.x,bottom.y).unwrap();
-                    assert!(gap.abs()<0.001,"scale {scale}, roll {roll}, boot {count}, gap {gap}");
+                if p[15] != -7.0 || p[11] != figure::SHOE[1].flat as f32 {
+                    continue;
+                }
+                let up = Vec3::new(p[8] as f64, p[9] as f64, p[10] as f64);
+                for [x, y, z, r] in [[p[0], p[1], p[2], p[3]], [p[4], p[5], p[6], p[7]]] {
+                    let bottom = Vec3::new(x as f64, y as f64, z as f64) - up * (r as f64 * p[11] as f64);
+                    let gap = bottom.z - crate::planks::height(bottom.x, bottom.y).unwrap();
+                    assert!(gap.abs() < 0.001, "scale {scale}, roll {roll}, boot {count}, gap {gap}");
                 }
                 count += 1;
             }
-            assert_eq!(count,2);
+            assert_eq!(count, 2);
         }
     }
 }
 
-type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool, standing:bool, time:f64,
-    draft:math::Vec2)
+type Rig(
+    origin: Vec3,
+    front: Vec3,
+    left: Vec3,
+    up: Vec3,
+    size: f64,
+    count: usize,
+    close: bool,
+    standing: bool,
+    time: f64,
+    draft: math::Vec2,
+)
 
 impl Rig {
     fn new(q: Sailor, up: Vec3, scale: f64) -> Self {
@@ -142,63 +188,91 @@ impl Rig {
             None => (2..13).contains(&q.slot),
         };
         // A hand on the wheel, rail or rigging shares the load with the legs.
-        let braced = q.path.left==0 && matches!(q.slot,0|13|PUMP|17);
-        let tilt = if q.slot==15 && q.path.left==0 { 0.0 }
-            else if climbing { 0.25 } else if braced { 0.15 } else { 1.0 };
-        let up = unit(UP+(up-UP)*tilt);
-        let (s,c) = math::sin_cos(q.path.facing);
-        let dir = Vec3::new(c,s,0.0);
-        let front = unit(dir-up*dir.dot(up));
+        let braced = q.path.left == 0 && matches!(q.slot, 0 | 13 | PUMP | 17);
+        let tilt = if q.slot == 15 && q.path.left == 0 {
+            0.0
+        } else if climbing {
+            0.25
+        } else if braced {
+            0.15
+        } else {
+            1.0
+        };
+        let up = unit(UP + (up - UP) * tilt);
+        let (s, c) = math::sin_cos(q.path.facing);
+        let dir = Vec3::new(c, s, 0.0);
+        let front = unit(dir - up * dir.dot(up));
         let left = up.cross(front);
-        let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
-        Rig { origin, front, left, up, size:q.body.scale(), count:0, close:scale<1.29, time:q.time,
-            standing:q.path.left==0 && crate::deck::deck(q.path.n), draft:math::Vec2::ZERO }
+        let origin = Vec3::from_array(q.path.at) + Vec3::new(q.offset[0], q.offset[1], 0.0);
+        Rig {
+            origin,
+            front,
+            left,
+            up,
+            size: q.body.scale(),
+            count: 0,
+            close: scale < 1.29,
+            time: q.time,
+            standing: q.path.left == 0 && crate::deck::deck(q.path.n),
+            draft: math::Vec2::ZERO,
+        }
     }
 
-    fn direction(self, v: Vec3) -> Vec3 { self.front*v.x+self.left*v.y+self.up*v.z }
+    fn direction(self, v: Vec3) -> Vec3 {
+        self.front * v.x + self.left * v.y + self.up * v.z
+    }
 
     // Both shoe layers turn about the same footprint. Read the slope
     // under the actual outsole, independent of the current camera detail.
     // The tread solver owns the stairs. A step over a coil stays raised.
-    fn planted(self, part:Part, along:Vec3) -> Option<(Vec3,Vec3,Vec3)> {
-        if !self.standing { return None; }
-        let [upper,sole] = figure::SHOE;
-        let layer = if part.flat==sole.flat { sole } else { upper };
-        let foot = self.origin+self.direction(part.a-layer.a-UP*figure::ANKLE)*self.size;
-        if crate::pose::gait::treads::near(foot,self).is_some() { return None; }
-        let heel = foot+along*(self.size*sole.a.x);
-        let toe = foot+along*(self.size*sole.b.x);
-        let a = crate::planks::height(heel.x,heel.y)?;
-        let b = crate::planks::height(toe.x,toe.y)?;
-        let slope = (b-a)/(self.size*(sole.b.x-sole.a.x));
-        let z = a-slope*self.size*sole.a.x;
-        if (foot.z-z).abs()>0.002 || (b-a).abs()>figure::ANKLE*self.size { return None; }
-        let normal = unit(UP-along*slope);
-        let front = unit(along+UP*slope);
-        let pivot = Vec3::new(foot.x,foot.y,z);
-        let ankle = pivot+normal*((sole.r*sole.flat-sole.a.z)*self.size);
-        let place = |p:Vec3| ankle+(front*p.x+normal*p.z)*self.size;
-        Some((place(layer.a),place(layer.b),normal))
+    fn planted(self, part: Part, along: Vec3) -> Option<(Vec3, Vec3, Vec3)> {
+        if !self.standing {
+            return None;
+        }
+        let [upper, sole] = figure::SHOE;
+        let layer = if part.flat == sole.flat { sole } else { upper };
+        let foot = self.origin + self.direction(part.a - layer.a - UP * figure::ANKLE) * self.size;
+        if crate::pose::gait::treads::near(foot, self).is_some() {
+            return None;
+        }
+        let heel = foot + along * (self.size * sole.a.x);
+        let toe = foot + along * (self.size * sole.b.x);
+        let a = crate::planks::height(heel.x, heel.y)?;
+        let b = crate::planks::height(toe.x, toe.y)?;
+        let slope = (b - a) / (self.size * (sole.b.x - sole.a.x));
+        let z = a - slope * self.size * sole.a.x;
+        if (foot.z - z).abs() > 0.002 || (b - a).abs() > figure::ANKLE * self.size {
+            return None;
+        }
+        let normal = unit(UP - along * slope);
+        let front = unit(along + UP * slope);
+        let pivot = Vec3::new(foot.x, foot.y, z);
+        let ankle = pivot + normal * ((sole.r * sole.flat - sole.a.z) * self.size);
+        let place = |p: Vec3| ankle + (front * p.x + normal * p.z) * self.size;
+        Some((place(layer.a), place(layer.b), normal))
     }
 
-    fn part(mut self, mut buf:[Limb], part:Part) {
+    fn part(mut self, mut buf: [Limb], part: Part) {
         if let Some(item) = buf.get_mut(self.count) {
             let mut world = Part {
-                a:self.origin+self.direction(part.a)*self.size,
-                b:self.origin+self.direction(part.b)*self.size,
-                side:self.direction(part.side),r:part.r*self.size,s:part.s*self.size,..part
+                a: self.origin + self.direction(part.a) * self.size,
+                b: self.origin + self.direction(part.b) * self.size,
+                side: self.direction(part.side),
+                r: part.r * self.size,
+                s: part.s * self.size,
+                ..part
             };
             // The ankle bends. A tilted skeleton must not drive a planted
             // toe through the deck. Preserve the shoe's own heel-to-toe drop.
-            if part.kind==figure::Material::Shoe {
-                let along = unit(Vec3::new(self.front.x,self.front.y,0.0));
-                if let Some((heel,toe,normal)) = self.planted(part,along) {
+            if part.kind == figure::Material::Shoe {
+                let along = unit(Vec3::new(self.front.x, self.front.y, 0.0));
+                if let Some((heel, toe, normal)) = self.planted(part, along) {
                     world.a = heel;
                     world.b = toe;
                     world.side = normal;
                 } else {
-                    let d = (part.b-part.a)*self.size;
-                    world.b = world.a+along*d.x+UP*d.z;
+                    let d = (part.b - part.a) * self.size;
+                    world.b = world.a + along * d.x + UP * d.z;
                     world.side = UP;
                 }
             }
@@ -207,131 +281,160 @@ impl Rig {
             // two signed draft coefficients without rotating the frame.
             // The unit slack bound keeps the projected length in [.75,1.25].
             if let figure::Material::Shirt(_) = part.kind {
-                let axis = unit(world.b-world.a);
-                world.side = world.side*(1.0+0.25*self.draft.x)+axis*(0.25*self.draft.y);
+                let axis = unit(world.b - world.a);
+                world.side = world.side * (1.0 + 0.25 * self.draft.x) + axis * (0.25 * self.draft.y);
             }
             *item = world.instance();
             // The face owns the interval [-2.5,-2] in the material lane.
             // Keep its eight-second clock with the sailor even when the
             // visible watch or level of detail changes the instance order.
-            if part.kind==figure::Material::Face {
-                item[15] -= ((self.time%8.0)/16.0) as f32;
+            if part.kind == figure::Material::Face {
+                item[15] -= ((self.time % 8.0) / 16.0) as f32;
             }
             self.count += 1;
         }
     }
 
-    fn tube(mut self, mut buf:[Limb], a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
-        self.part(mut buf,Part { a,b,r,s,color,side:Vec3::new(0.0,1.0,0.0),flat:1.0,kind:figure::Material::Plain });
+    fn tube(mut self, mut buf: [Limb], a: Vec3, b: Vec3, r: f64, s: f64, color: Color) {
+        self.part(
+            mut buf,
+            Part { a, b, r, s, color, side: Vec3::new(0.0, 1.0, 0.0), flat: 1.0, kind: figure::Material::Plain },
+        );
     }
 
     // Return the solved palm anchors in ship metres. A
     // reach beyond arm length stops at the same place as the drawn palms.
-    fn draw(mut self, mut buf:[Limb], q:Sailor, pose:figure::Pose, hair:figure::HairPose) -> [Vec3;2] {
+    fn draw(mut self, mut buf: [Limb], q: Sailor, pose: figure::Pose, hair: figure::HairPose) -> [Vec3; 2] {
         // Scale the reference skeleton once, in the ship frame. The
         // lens chooses detail but never changes the sailor's height.
-        let model = Body { height:figure::HEIGHT, ..q.body };
-        let joints = hair.parts(model,q.clothing,pose,self.close,|part| self.part(mut buf,part));
-        if q.path.left==0 {
-            self.tools(mut buf,q,joints.hands[0],joints.hands[1],pose);
+        let model = Body { height: figure::HEIGHT, ..q.body };
+        let joints = hair.parts(model, q.clothing, pose, self.close, |part| self.part(mut buf, part));
+        if q.path.left == 0 {
+            self.tools(mut buf, q, joints.hands[0], joints.hands[1], pose);
         }
-        joints.hands.map(|p| self.origin+self.direction(p)*self.size)
+        joints.hands.map(|p| self.origin + self.direction(p) * self.size)
     }
 
-    fn fixed(mut self, mut buf:[Limb], a:Vec3, b:Vec3, radius:f64, color:Color) {
-        let start = self.local_offset(a-self.origin);
-        let end = self.local_offset(b-self.origin);
-        let r = radius/self.size;
-        self.tube(mut buf,start,end,r,r,color);
+    fn fixed(mut self, mut buf: [Limb], a: Vec3, b: Vec3, radius: f64, color: Color) {
+        let start = self.local_offset(a - self.origin);
+        let end = self.local_offset(b - self.origin);
+        let r = radius / self.size;
+        self.tube(mut buf, start, end, r, r, color);
     }
 
     // Ship-space line. Its circular section leaves the guide length free
     // for the half-width of a grip. The colour lanes locate both grips and
     // this section's start along one continuous line measured from the yard.
-    fn cord(mut self, mut buf:[Limb], a:Vec3, b:Vec3, radius:f64, start:f64, grips:[f64;2], extent:f64) {
+    fn cord(mut self, mut buf: [Limb], a: Vec3, b: Vec3, radius: f64, start: f64, grips: [f64; 2], extent: f64) {
         if let Some(item) = buf.get_mut(self.count) {
-            *item = [a.x,a.y,a.z,radius,b.x,b.y,b.z,radius,
-                0.0,extent,0.0,1.0,grips[0],grips[1],start,-0.5].map(|v|v as f32);
+            *item =
+                [a.x, a.y, a.z, radius, b.x, b.y, b.z, radius, 0.0, extent, 0.0, 1.0, grips[0], grips[1], start, -0.5]
+                    .map(|v| v as f32);
             self.count += 1;
         }
     }
 
-    fn tools(mut self, mut buf:[Limb], q:Sailor, a:Vec3, b:Vec3, pose:figure::Pose) {
+    fn tools(mut self, mut buf: [Limb], q: Sailor, a: Vec3, b: Vec3, pose: figure::Pose) {
         match q.slot {
             13 => {
                 let radius = crate::pose::equipment::HEMP;
                 let line = crate::pose::equipment::line(q);
-                let hands = [a,b].map(|p| self.origin+self.direction(p)*self.size);
-                let held = [pose.holds(0,a),pose.holds(1,b)];
-                let grip = if held[0] { hands[0] } else if held[1] { hands[1] } else { line.tail };
+                let hands = [a, b].map(|p| self.origin + self.direction(p) * self.size);
+                let held = [pose.holds(0, a), pose.holds(1, b)];
+                let grip = if held[0] {
+                    hands[0]
+                } else if held[1] {
+                    hands[1]
+                } else {
+                    line.tail
+                };
                 let line = line.through(grip);
-                let bend = line.bend(q.time,hands,q.body);
+                let bend = line.bend(q.time, hands, q.body);
                 let extent = q.body.grip_extent();
-                let grips = [(held[0],hands[0]),(held[1],hands[1])].map(|(closed,palm)|
-                    if closed { -(line.high-palm).length() } else { 1.0 });
-                let start = -(line.high-bend).length();
-                self.tube(mut buf,self.local_offset(line.socket-self.origin),
-                    self.local_offset(line.tail-self.origin),0.029/self.size,0.045/self.size,[0.225,0.069,0.023]);
-                self.cord(mut buf,line.tail,bend,radius,start-(bend-line.tail).length(),grips,extent);
-                self.cord(mut buf,bend,line.high,radius,start,grips,extent);
+                let grips = [(held[0], hands[0]), (held[1], hands[1])]
+                    .map(|(closed, palm)| if closed { -(line.high - palm).length() } else { 1.0 });
+                let start = -(line.high - bend).length();
+                self.tube(
+                    mut buf,
+                    self.local_offset(line.socket - self.origin),
+                    self.local_offset(line.tail - self.origin),
+                    0.029 / self.size,
+                    0.045 / self.size,
+                    [0.225, 0.069, 0.023],
+                );
+                self.cord(mut buf, line.tail, bend, radius, start - (bend - line.tail).length(), grips, extent);
+                self.cord(mut buf, bend, line.high, radius, start, grips, extent);
             }
             PUMP => {
                 let bar = crate::pose::equipment::pump(q);
-                let half = bar.across*0.23;
-                self.fixed(mut buf,bar.pivot,bar.tip,0.029,[0.03,0.03,0.03]);
-                self.fixed(mut buf,bar.tip-half,bar.tip+half,crate::pose::equipment::HANDLE,[0.39,0.20,0.07]);
+                let half = bar.across * 0.23;
+                self.fixed(mut buf, bar.pivot, bar.tip, 0.029, [0.03, 0.03, 0.03]);
+                self.fixed(mut buf, bar.tip - half, bar.tip + half, crate::pose::equipment::HANDLE, [0.39, 0.20, 0.07]);
             }
             15 => {
-                let grip = unit(a-b)*0.10;
+                let grip = unit(a - b) * 0.10;
                 let radius = crate::pose::equipment::BRUSH;
-                self.tube(mut buf,a+grip,b-grip,radius,radius,[0.40,0.26,0.12]);
+                self.tube(mut buf, a + grip, b - grip, radius, radius, [0.40, 0.26, 0.12]);
             }
             16 => {
-                let rod = unit(a-b);
-                let tip = a+rod*1.85;
-                self.tube(mut buf,b-rod*0.09,tip,0.015,0.006,[0.30,0.18,0.08]);
-                let end = Vec3::new(tip.x+0.12,tip.y,-2.6);
-                self.cord(mut buf,self.origin+self.direction(tip)*self.size,
-                    self.origin+self.direction(end)*self.size,0.004*self.size,0.0,[-1.0;2],q.body.grip_extent());
+                let rod = unit(a - b);
+                let tip = a + rod * 1.85;
+                self.tube(mut buf, b - rod * 0.09, tip, 0.015, 0.006, [0.30, 0.18, 0.08]);
+                let end = Vec3::new(tip.x + 0.12, tip.y, -2.6);
+                self.cord(
+                    mut buf,
+                    self.origin + self.direction(tip) * self.size,
+                    self.origin + self.direction(end) * self.size,
+                    0.004 * self.size,
+                    0.0,
+                    [-1.0; 2],
+                    q.body.grip_extent(),
+                );
             }
-            EAT => self.tube(mut buf,a+Vec3::new(0.0,0.0,0.04),a+Vec3::new(0.0,0.0,0.07),
-                0.055,0.075,[0.42,0.28,0.15]),
+            EAT => self.tube(
+                mut buf,
+                a + Vec3::new(0.0, 0.0, 0.04),
+                a + Vec3::new(0.0, 0.0, 0.07),
+                0.055,
+                0.075,
+                [0.42, 0.28, 0.15],
+            ),
             _ => {}
         }
     }
 }
 
 test line_keeps_its_lay_through_the_bend_and_shades_only_loaded_grips {
-    use crate::pose::{Pose,tests::end,equipment::HEMP};
+    use crate::pose::{Pose, equipment::HEMP, tests::end};
     let spot = crate::deck::spots(13).start;
-    let mut q = Sailor { slot:13,activity:13,spot,..Sailor::default() };
+    let mut q = Sailor { slot: 13, activity: 13, spot, ..Sailor::default() };
     q.path.arrive(spot);
-    for held in [0.23,0.48] {
-        let mut rig = Rig::new(q,UP,1.0);
-        let mut pose = Pose { work:13,ready:true,held,..Pose::default() };
-        pose.advance(q,spot,0.0,0.0,rig);
-        let mut buf = [[0.0;16];LIMIT];
-        let hands = rig.draw(mut buf,q,pose.frame,figure::HairPose::default());
-        let lower = *buf.get(rig.count-2).unwrap();
-        let upper = *buf.get(rig.count-1).unwrap();
-        for run in [lower,upper] {
-            assert_eq!(run[15],-0.5);
-            assert_eq!(run[3],HEMP as f32);
-            assert_eq!(run[7],run[3]);
-            assert_eq!(run[9],q.body.grip_extent() as f32);
-            assert_eq!(run[11],1.0);
+    for held in [0.23, 0.48] {
+        let mut rig = Rig::new(q, UP, 1.0);
+        let mut pose = Pose { work: 13, ready: true, held, ..Pose::default() };
+        pose.advance(q, spot, 0.0, 0.0, rig);
+        let mut buf = [[0.0; 16]; LIMIT];
+        let hands = rig.draw(mut buf, q, pose.frame, figure::HairPose::default());
+        let lower = *buf.get(rig.count - 2).unwrap();
+        let upper = *buf.get(rig.count - 1).unwrap();
+        for run in [lower, upper] {
+            assert_eq!(run[15], -0.5);
+            assert_eq!(run[3], HEMP as f32);
+            assert_eq!(run[7], run[3]);
+            assert_eq!(run[9], q.body.grip_extent() as f32);
+            assert_eq!(run[11], 1.0);
         }
-        let bend = end(upper,0);
-        let high = end(upper,4);
-        assert!((lower[14] as f64+(bend-end(lower,0)).length()-upper[14] as f64).abs()<1e-5);
-        assert!((upper[14] as f64+(high-bend).length()).abs()<1e-5);
-        let contacts = [upper[12],upper[13]];
+        let bend = end(upper, 0);
+        let high = end(upper, 4);
+        assert!((lower[14] as f64 + (bend - end(lower, 0)).length() - upper[14] as f64).abs() < 1e-5);
+        assert!((upper[14] as f64 + (high - bend).length()).abs() < 1e-5);
+        let contacts = [upper[12], upper[13]];
         for i in 0..2 {
-            let local = rig.local_offset(hands[i]-rig.origin);
-            if pose.frame.holds(i,local) {
-                assert!((contacts[i] as f64+(high-hands[i]).length()).abs()<1e-5);
+            let local = rig.local_offset(hands[i] - rig.origin);
+            if pose.frame.holds(i, local) {
+                assert!((contacts[i] as f64 + (high - hands[i]).length()).abs() < 1e-5);
             } else {
-                assert!(contacts[i]>q.body.grip_extent() as f32);
+                assert!(contacts[i] > q.body.grip_extent() as f32);
             }
         }
     }
@@ -340,23 +443,23 @@ test line_keeps_its_lay_through_the_bend_and_shades_only_loaded_grips {
 #[test]
 fn packed_draft_recovers_both_coefficients_without_turning_the_shirt() {
     let q = Sailor::default();
-    for lean in [-0.74,0.0,0.91] {
-        let (sn,cs) = math::sin_cos(lean);
-        let front = Vec3::new(cs,0.0,-sn);
-        let axis = Vec3::new(sn,0.0,cs);
-        for draft in [math::Vec2::ZERO,math::Vec2::new(-1.0,0.0),math::Vec2::new(0.6,-0.8)] {
-            let mut rig = Rig::new(q,UP,1.0);
+    for lean in [-0.74, 0.0, 0.91] {
+        let (sn, cs) = math::sin_cos(lean);
+        let front = Vec3::new(cs, 0.0, -sn);
+        let axis = Vec3::new(sn, 0.0, cs);
+        for draft in [math::Vec2::ZERO, math::Vec2::new(-1.0, 0.0), math::Vec2::new(0.6, -0.8)] {
+            let mut rig = Rig::new(q, UP, 1.0);
             rig.draft = draft;
-            let mut buf = [[0.0;16];1];
-            let shirt = Part { side:front, b:axis, kind:figure::Material::Shirt(7.0), ..Part::default() };
-            rig.part(mut buf,shirt);
+            let mut buf = [[0.0; 16]; 1];
+            let shirt = Part { side: front, b: axis, kind: figure::Material::Shirt(7.0), ..Part::default() };
+            rig.part(mut buf, shirt);
             let v = buf[0];
-            let packed = Vec3::new(v[8] as f64,v[9] as f64,v[10] as f64);
+            let packed = Vec3::new(v[8] as f64, v[9] as f64, v[10] as f64);
             let along = packed.dot(axis);
-            let side = packed-axis*along;
-            assert!((unit(side)-front).length()<1e-6);
-            assert!((4.0*(side.length()-1.0)-draft.x).abs()<1e-6);
-            assert!((4.0*along-draft.y).abs()<1e-6);
+            let side = packed - axis * along;
+            assert!((unit(side) - front).length() < 1e-6);
+            assert!((4.0 * (side.length() - 1.0) - draft.x).abs() < 1e-6);
+            assert!((4.0 * along - draft.y).abs() < 1e-6);
         }
     }
 }

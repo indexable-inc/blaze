@@ -334,11 +334,7 @@ impl<'a> Iterator for WrapTokenizer<'a> {
             }
             match segments(tail).next() {
                 Some(Segment::Text(txt)) => {
-                    let wlen = txt
-                        .as_bytes()
-                        .iter()
-                        .position(|&b| b == b' ' || b == b'\n')
-                        .unwrap_or(txt.len());
+                    let wlen = txt.as_bytes().iter().position(|&b| b == b' ' || b == b'\n').unwrap_or(txt.len());
                     if wlen == 0 {
                         break;
                     }
@@ -372,11 +368,7 @@ fn apply_escapes_in(slice: &str, style: &mut Style) {
 }
 
 /// Emit a slice verbatim while updating `style` on every ANSI escape segment.
-fn emit_slice_updating<W: fmt::Write>(
-    slice: &str,
-    style: &mut Style,
-    out: &mut W,
-) -> fmt::Result {
+fn emit_slice_updating<W: fmt::Write>(slice: &str, style: &mut Style, out: &mut W) -> fmt::Result {
     for seg in segments(slice) {
         match seg {
             Segment::Escape(esc) => {
@@ -455,11 +447,7 @@ fn emit_word_wrapped<W: fmt::Write>(
 /// when a style is active, and re-opens the active SGR style at the start of the next line.
 /// Preserves explicit `\n`, respects CJK/emoji display widths, and never splits inside an ANSI
 /// escape sequence.
-pub fn wrap_ansi_into<W: fmt::Write>(
-    input: &str,
-    max_width: usize,
-    out: &mut W,
-) -> fmt::Result {
+pub fn wrap_ansi_into<W: fmt::Write>(input: &str, max_width: usize, out: &mut W) -> fmt::Result {
     wrap_ansi_into_planted(input, max_width, out, false)
 }
 
@@ -512,15 +500,7 @@ fn wrap_ansi_into_planted<W: fmt::Write>(
                         } else {
                             emit_wrap_break(&mut style, Some(sp), out, plant_skip_reopen)?;
                             col = 0;
-                            emit_word_wrapped(
-                                word,
-                                ww,
-                                max_width,
-                                &mut col,
-                                &mut style,
-                                out,
-                                plant_skip_reopen,
-                            )?;
+                            emit_word_wrapped(word, ww, max_width, &mut col, &mut style, out, plant_skip_reopen)?;
                         }
                     } else if sw + ww <= max_width {
                         emit_slice_updating(sp, &mut style, out)?;
@@ -535,30 +515,14 @@ fn wrap_ansi_into_planted<W: fmt::Write>(
                         } else if !plant_skip_reopen && !style.is_plain() && was_plain {
                             write_sgr_open(style, out)?;
                         }
-                        emit_word_wrapped(
-                            word,
-                            ww,
-                            max_width,
-                            &mut col,
-                            &mut style,
-                            out,
-                            plant_skip_reopen,
-                        )?;
+                        emit_word_wrapped(word, ww, max_width, &mut col, &mut style, out, plant_skip_reopen)?;
                     }
                 } else {
                     if col > 0 && col + ww > max_width {
                         emit_wrap_break(&mut style, None, out, plant_skip_reopen)?;
                         col = 0;
                     }
-                    emit_word_wrapped(
-                        word,
-                        ww,
-                        max_width,
-                        &mut col,
-                        &mut style,
-                        out,
-                        plant_skip_reopen,
-                    )?;
+                    emit_word_wrapped(word, ww, max_width, &mut col, &mut style, out, plant_skip_reopen)?;
                 }
             }
         }
@@ -581,11 +545,7 @@ fn wrap_ansi_into_planted<W: fmt::Write>(
 }
 
 /// Word-wrap `input` to at most `max_width` visible terminal columns, allocating in `alloc`.
-pub fn wrap_ansi_in<A: Allocator + Copy>(
-    input: &str,
-    max_width: usize,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn wrap_ansi_in<A: Allocator + Copy>(input: &str, max_width: usize, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(input.len(), alloc)?;
     let mut writer = TryStringWriter { out: &mut out, err: None };
     if wrap_ansi_into(input, max_width, &mut writer).is_err() {
@@ -831,11 +791,7 @@ fn write_cell_content<W: fmt::Write>(
                         continue;
                     }
                     let rendered = if ch == '\n' { ' ' } else { ch };
-                    let cw = if plant_use_byte_len {
-                        rendered.len_utf8()
-                    } else {
-                        char_width(rendered)
-                    };
+                    let cw = if plant_use_byte_len { rendered.len_utf8() } else { char_width(rendered) };
                     if emitted + cw > budget {
                         stopped = true;
                         break;
@@ -879,11 +835,7 @@ fn write_aligned_cell<W: fmt::Write>(
                         continue;
                     }
                     let rendered = if ch == '\n' { ' ' } else { ch };
-                    let cw = if plant_use_byte_len {
-                        rendered.len_utf8()
-                    } else {
-                        char_width(rendered)
-                    };
+                    let cw = if plant_use_byte_len { rendered.len_utf8() } else { char_width(rendered) };
                     if acc + cw > budget {
                         done = true;
                         break;
@@ -1086,64 +1038,27 @@ fn render_table_into_planted<W: fmt::Write, H: AsRef<str>, R: AsRef<[C]>, C: AsR
     if let Some(bc) = box_chars {
         newline_if(&mut wrote_any, out)?;
         write_rule(
-            bc.top_left,
-            bc.horiz,
-            bc.top_mid,
-            bc.top_right,
-            num_cols,
-            &cached,
-            headers,
-            rows,
-            opts,
-            plant_use_byte_len,
-            out,
+            bc.top_left, bc.horiz, bc.top_mid, bc.top_right, num_cols, &cached, headers, rows, opts,
+            plant_use_byte_len, out,
         )?;
     }
 
     if !headers.is_empty() {
         newline_if(&mut wrote_any, out)?;
-        write_data_row(
-            headers,
-            num_cols,
-            &cached,
-            headers,
-            rows,
-            aligns,
-            opts,
-            plant_use_byte_len,
-            out,
-        )?;
+        write_data_row(headers, num_cols, &cached, headers, rows, aligns, opts, plant_use_byte_len, out)?;
         match opts.style {
             BoxStyle::Unicode | BoxStyle::Rounded | BoxStyle::Ascii => {
                 if let (Some(bc), false) = (box_chars, rows.is_empty()) {
                     newline_if(&mut wrote_any, out)?;
                     write_rule(
-                        bc.mid_left,
-                        bc.horiz,
-                        bc.mid_mid,
-                        bc.mid_right,
-                        num_cols,
-                        &cached,
-                        headers,
-                        rows,
-                        opts,
-                        plant_use_byte_len,
-                        out,
+                        bc.mid_left, bc.horiz, bc.mid_mid, bc.mid_right, num_cols, &cached, headers, rows, opts,
+                        plant_use_byte_len, out,
                     )?;
                 }
             }
             BoxStyle::Markdown => {
                 newline_if(&mut wrote_any, out)?;
-                write_markdown_sep(
-                    num_cols,
-                    &cached,
-                    headers,
-                    rows,
-                    aligns,
-                    opts,
-                    plant_use_byte_len,
-                    out,
-                )?;
+                write_markdown_sep(num_cols, &cached, headers, rows, aligns, opts, plant_use_byte_len, out)?;
             }
             BoxStyle::Plain => {}
         }
@@ -1151,33 +1066,14 @@ fn render_table_into_planted<W: fmt::Write, H: AsRef<str>, R: AsRef<[C]>, C: AsR
 
     for row in rows {
         newline_if(&mut wrote_any, out)?;
-        write_data_row(
-            row.as_ref(),
-            num_cols,
-            &cached,
-            headers,
-            rows,
-            aligns,
-            opts,
-            plant_use_byte_len,
-            out,
-        )?;
+        write_data_row(row.as_ref(), num_cols, &cached, headers, rows, aligns, opts, plant_use_byte_len, out)?;
     }
 
     if let Some(bc) = box_chars {
         newline_if(&mut wrote_any, out)?;
         write_rule(
-            bc.bot_left,
-            bc.horiz,
-            bc.bot_mid,
-            bc.bot_right,
-            num_cols,
-            &cached,
-            headers,
-            rows,
-            opts,
-            plant_use_byte_len,
-            out,
+            bc.bot_left, bc.horiz, bc.bot_mid, bc.bot_right, num_cols, &cached, headers, rows, opts,
+            plant_use_byte_len, out,
         )?;
     }
 
@@ -1209,8 +1105,7 @@ mod tests {
 
     use crate::ansi::{Color, Style, strip_in, visible_width};
     use crate::table::{
-        Align, BoxStyle, TableOpts, render_table_in, render_table_into_planted, wrap_ansi_in,
-        wrap_ansi_into_planted,
+        Align, BoxStyle, TableOpts, render_table_in, render_table_into_planted, wrap_ansi_in, wrap_ansi_into_planted,
     };
 
     #[test]
@@ -1218,10 +1113,7 @@ mod tests {
         let h = heap();
         let input = "\x1b[1;31mhello world again\x1b[0m";
         let wrapped = wrap_ansi_in(input, 7, h.alloc()).expect("wrap");
-        assert_eq!(
-            wrapped.as_str(),
-            "\x1b[1;31mhello\x1b[0m\n\x1b[1;31mworld\x1b[0m\n\x1b[1;31magain\x1b[0m"
-        );
+        assert_eq!(wrapped.as_str(), "\x1b[1;31mhello\x1b[0m\n\x1b[1;31mworld\x1b[0m\n\x1b[1;31magain\x1b[0m");
         let stripped = strip_in(wrapped.as_str(), h.alloc()).expect("strip");
         assert_eq!(stripped.as_str(), "hello\nworld\nagain");
     }
@@ -1244,36 +1136,17 @@ mod tests {
         let rows = [["alpha", "42", "ok"], ["beta", "1000", "fail"]];
         let aligns = [Align::Left, Align::Right, Align::Center];
 
-        for style in [
-            BoxStyle::Unicode,
-            BoxStyle::Rounded,
-            BoxStyle::Ascii,
-            BoxStyle::Markdown,
-            BoxStyle::Plain,
-        ] {
-            let rendered =
-                render_table_in(&headers, &rows, &aligns, TableOpts::new(style), h.alloc())
-                    .expect("render");
+        for style in [BoxStyle::Unicode, BoxStyle::Rounded, BoxStyle::Ascii, BoxStyle::Markdown, BoxStyle::Plain] {
+            let rendered = render_table_in(&headers, &rows, &aligns, TableOpts::new(style), h.alloc()).expect("render");
             let mut lines = rendered.as_str().split('\n');
             let first_w = visible_width(lines.next().expect("first line"));
             assert!(first_w > 0);
             for line in lines {
-                assert_eq!(
-                    visible_width(line),
-                    first_w,
-                    "style {style:?} uneven line: {line:?}"
-                );
+                assert_eq!(visible_width(line), first_w, "style {style:?} uneven line: {line:?}");
             }
         }
 
-        let md = render_table_in(
-            &headers,
-            &rows,
-            &aligns,
-            TableOpts::new(BoxStyle::Markdown),
-            h.alloc(),
-        )
-        .expect("md");
+        let md = render_table_in(&headers, &rows, &aligns, TableOpts::new(BoxStyle::Markdown), h.alloc()).expect("md");
         assert!(md.as_str().contains("| :---- | ----: | :----: |"));
     }
 
@@ -1288,22 +1161,16 @@ mod tests {
         let styled_bstd = format_in!(h.alloc(), "{}", Style::new().fg(Color::Yellow).paint("bstd"));
         let styled_fast = format_in!(h.alloc(), "{}", Style::new().fg(Color::Red).paint("fast"));
 
-        let styled_rows = [
-            [styled_crate.as_str(), styled_note.as_str()],
-            [styled_bstd.as_str(), styled_fast.as_str()],
-        ];
+        let styled_rows = [[styled_crate.as_str(), styled_note.as_str()], [styled_bstd.as_str(), styled_fast.as_str()]];
 
         let opts = TableOpts::new(BoxStyle::Rounded);
-        let plain_tbl =
-            render_table_in(&plain_headers, &plain_rows, &[], opts, h.alloc()).expect("plain");
-        let styled_tbl =
-            render_table_in(&plain_headers, &styled_rows, &[], opts, h.alloc()).expect("styled");
+        let plain_tbl = render_table_in(&plain_headers, &plain_rows, &[], opts, h.alloc()).expect("plain");
+        let styled_tbl = render_table_in(&plain_headers, &styled_rows, &[], opts, h.alloc()).expect("styled");
         let stripped = strip_in(styled_tbl.as_str(), h.alloc()).expect("strip");
         assert_eq!(stripped.as_str(), plain_tbl.as_str());
 
         let capped = TableOpts { style: BoxStyle::Unicode, padding: 1, max_col_width: Some(4) };
-        let trunc_tbl =
-            render_table_in(&plain_headers, &styled_rows, &[], capped, h.alloc()).expect("trunc");
+        let trunc_tbl = render_table_in(&plain_headers, &styled_rows, &[], capped, h.alloc()).expect("trunc");
         let stripped_trunc = strip_in(trunc_tbl.as_str(), h.alloc()).expect("strip trunc");
         assert!(stripped_trunc.as_str().contains("bla…"));
         let mut lines = trunc_tbl.as_str().split('\n');
@@ -1361,11 +1228,9 @@ mod tests {
             let mut styled = OwnString::new_in(h.alloc());
             for _ in 0..count {
                 let piece_idx =
-                    usize::try_from(tape.below(u64::try_from(PIECES.len()).unwrap_or(1), "piece"))
-                        .unwrap_or(0);
+                    usize::try_from(tape.below(u64::try_from(PIECES.len()).unwrap_or(1), "piece")).unwrap_or(0);
                 let style_idx =
-                    usize::try_from(tape.below(u64::try_from(STYLES.len()).unwrap_or(1), "style"))
-                        .unwrap_or(0);
+                    usize::try_from(tape.below(u64::try_from(STYLES.len()).unwrap_or(1), "style")).unwrap_or(0);
                 let piece = PIECES[piece_idx];
                 let st = STYLES[style_idx];
                 if st.is_plain() {
@@ -1379,8 +1244,7 @@ mod tests {
             let plain = strip_in(styled.as_str(), h.alloc()).expect("strip input");
             let wrapped_styled = wrap_ansi_in(styled.as_str(), max_width, h.alloc()).expect("wrap");
             let wrapped_plain = wrap_ansi_in(plain.as_str(), max_width, h.alloc()).expect("wrap p");
-            let stripped_wrapped =
-                strip_in(wrapped_styled.as_str(), h.alloc()).expect("strip wrapped");
+            let stripped_wrapped = strip_in(wrapped_styled.as_str(), h.alloc()).expect("strip wrapped");
 
             if stripped_wrapped.as_str() != wrapped_plain.as_str() {
                 return Err(Broke::Oracle(
@@ -1398,9 +1262,7 @@ mod tests {
                 let lw = visible_width(line);
                 if lw > max_width {
                     return Err(Broke::Oracle(
-                        format_in!(h.alloc(), "line width {lw} > max_width {max_width}: {line:?}")
-                            .as_str()
-                            .into(),
+                        format_in!(h.alloc(), "line width {lw} > max_width {max_width}: {line:?}").as_str().into(),
                     ));
                 }
             }
@@ -1412,30 +1274,22 @@ mod tests {
     fn property_table_lines_have_uniform_visible_width() {
         let h = heap();
         const CELLS: &[&str] = &["", "hi", "blaze", "日本", "a\nb", "verylongcellname"];
-        const STYLES: &[BoxStyle] =
-            &[BoxStyle::Unicode, BoxStyle::Rounded, BoxStyle::Ascii, BoxStyle::Markdown];
+        const STYLES: &[BoxStyle] = &[BoxStyle::Unicode, BoxStyle::Rounded, BoxStyle::Ascii, BoxStyle::Markdown];
         const ALIGNS: &[Align] = &[Align::Left, Align::Center, Align::Right];
 
         blaze_sim::check(Config::cases(256), |tape| {
             let style =
-                STYLES[usize::try_from(tape.below(u64::try_from(STYLES.len()).unwrap_or(1), "st"))
-                    .unwrap_or(0)];
+                STYLES[usize::try_from(tape.below(u64::try_from(STYLES.len()).unwrap_or(1), "st")).unwrap_or(0)];
             let cols = usize::try_from(tape.int_in(1..=4, "cols")).unwrap_or(1);
             let nrows = usize::try_from(tape.int_in(0..=5, "rows")).unwrap_or(0);
             let pad = usize::try_from(tape.int_in(0..=2, "pad")).unwrap_or(1);
-            let cap = if tape.coin("cap") {
-                Some(usize::try_from(tape.int_in(2..=10, "cap_w")).unwrap_or(4))
-            } else {
-                None
-            };
+            let cap =
+                if tape.coin("cap") { Some(usize::try_from(tape.int_in(2..=10, "cap_w")).unwrap_or(4)) } else { None };
 
             let mut headers: OwnVec<OwnString<_>, _> = OwnVec::new_in(h.alloc());
             let mut aligns: OwnVec<Align, _> = OwnVec::new_in(h.alloc());
             for _ in 0..cols {
-                let c = CELLS[usize::try_from(
-                    tape.below(u64::try_from(CELLS.len()).unwrap_or(1), "h"),
-                )
-                .unwrap_or(0)];
+                let c = CELLS[usize::try_from(tape.below(u64::try_from(CELLS.len()).unwrap_or(1), "h")).unwrap_or(0)];
                 let s = if tape.coin("h_color") {
                     format_in!(h.alloc(), "{}", Style::new().bold().fg(Color::Cyan).paint(c))
                 } else {
@@ -1443,10 +1297,7 @@ mod tests {
                 };
                 headers.push(s);
                 aligns.push(
-                    ALIGNS[usize::try_from(
-                        tape.below(u64::try_from(ALIGNS.len()).unwrap_or(1), "al"),
-                    )
-                    .unwrap_or(0)],
+                    ALIGNS[usize::try_from(tape.below(u64::try_from(ALIGNS.len()).unwrap_or(1), "al")).unwrap_or(0)],
                 );
             }
 
@@ -1455,10 +1306,8 @@ mod tests {
                 let rcols = usize::try_from(tape.int_in(0..=5, "rcols")).unwrap_or(1);
                 let mut row: OwnVec<OwnString<_>, _> = OwnVec::new_in(h.alloc());
                 for _ in 0..rcols {
-                    let c = CELLS[usize::try_from(
-                        tape.below(u64::try_from(CELLS.len()).unwrap_or(1), "c"),
-                    )
-                    .unwrap_or(0)];
+                    let c =
+                        CELLS[usize::try_from(tape.below(u64::try_from(CELLS.len()).unwrap_or(1), "c")).unwrap_or(0)];
                     let s = if tape.coin("c_color") {
                         format_in!(h.alloc(), "{}", Style::new().fg(Color::Green).paint(c))
                     } else {
@@ -1470,23 +1319,15 @@ mod tests {
             }
 
             let opts = TableOpts { style, padding: pad, max_col_width: cap };
-            let rendered = render_table_in(
-                headers.as_slice(),
-                rows.as_slice(),
-                aligns.as_slice(),
-                opts,
-                h.alloc(),
-            )
-            .expect("render");
+            let rendered = render_table_in(headers.as_slice(), rows.as_slice(), aligns.as_slice(), opts, h.alloc())
+                .expect("render");
             let mut lines = rendered.as_str().split('\n');
             let first = visible_width(lines.next().expect("line"));
             for line in lines {
                 let w = visible_width(line);
                 if w != first {
                     return Err(Broke::Oracle(
-                        format_in!(h.alloc(), "row width {w} != {first} in {rendered:?}")
-                            .as_str()
-                            .into(),
+                        format_in!(h.alloc(), "row width {w} != {first} in {rendered:?}").as_str().into(),
                     ));
                 }
             }
@@ -1504,22 +1345,13 @@ mod tests {
             let headers = ["Col"];
             let rows = [[colored.as_str()], ["plain"]];
             let mut out = OwnString::new_in(h.alloc());
-            render_table_into_planted(
-                &headers,
-                &rows,
-                &[],
-                TableOpts::new(BoxStyle::Unicode),
-                &mut out,
-                plant,
-            )
-            .expect("render");
+            render_table_into_planted(&headers, &rows, &[], TableOpts::new(BoxStyle::Unicode), &mut out, plant)
+                .expect("render");
             let mut lines = out.as_str().split('\n');
             let first = visible_width(lines.next().expect("top"));
             for line in lines {
                 if visible_width(line) != first {
-                    return Err(Broke::Oracle(
-                        format_in!(h.alloc(), "misaligned line: {line:?}").as_str().into(),
-                    ));
+                    return Err(Broke::Oracle(format_in!(h.alloc(), "misaligned line: {line:?}").as_str().into()));
                 }
             }
             Ok(())
@@ -1527,19 +1359,13 @@ mod tests {
 
         // Planted bug 2: forgetting to reopen SGR style on wrapped line breaks style continuity.
         blaze_sim::control(Config::cases(64), false, true, "", |tape, plant| {
-            let input = if tape.coin("s") {
-                "\x1b[32mhello world\x1b[0m"
-            } else {
-                "\x1b[1;31malpha beta\x1b[0m"
-            };
+            let input = if tape.coin("s") { "\x1b[32mhello world\x1b[0m" } else { "\x1b[1;31malpha beta\x1b[0m" };
             let mut out = OwnString::new_in(h.alloc());
             wrap_ansi_into_planted(input, 6, &mut out, plant).expect("wrap");
             let second_line = out.as_str().split('\n').nth(1).unwrap_or("");
             if !second_line.starts_with("\x1b[") {
                 return Err(Broke::Oracle(
-                    format_in!(h.alloc(), "second line lost active SGR: {second_line:?}")
-                        .as_str()
-                        .into(),
+                    format_in!(h.alloc(), "second line lost active SGR: {second_line:?}").as_str().into(),
                 ));
             }
             Ok(())

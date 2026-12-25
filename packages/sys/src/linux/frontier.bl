@@ -21,38 +21,25 @@ pub const PR_RSEQ_SLICE_EXT_ENABLE: usize = 1;
 /// ENXIO also indicates support, with no registered rseq area.
 pub fn rseq_slice_extension() -> Result<bool, Errno> {
     // SAFETY: GET takes only scalar arguments and all reserved words are zero.
-    let flags = raw::check(unsafe {
-        raw::syscall5(nr::PRCTL, PR_RSEQ_SLICE_EXTENSION, PR_RSEQ_SLICE_EXTENSION_GET, 0, 0, 0)
-    })?;
+    let flags =
+        raw::check(unsafe { raw::syscall5(nr::PRCTL, PR_RSEQ_SLICE_EXTENSION, PR_RSEQ_SLICE_EXTENSION_GET, 0, 0, 0) })?;
     Ok(flags & PR_RSEQ_SLICE_EXT_ENABLE != 0)
 }
 
 /// Verify the required flag pair on a temporary ring without starting a poller.
 pub fn probe_sq_rewind() -> Result<(), Errno> {
-    let mut params = UringParams {
-        flags: IORING_SETUP_NO_SQARRAY | IORING_SETUP_SQ_REWIND,
-        ..UringParams::default()
-    };
+    let mut params = UringParams { flags: IORING_SETUP_NO_SQARRAY | IORING_SETUP_SQ_REWIND, ..UringParams::default() };
     close(io_uring_setup(1, &mut params)?)
 }
 
 /// A recognized filter registration reads one user record. A null record
 /// yields EFAULT without installing any filter. Preserve all other refusals.
 pub fn probe_sqe_filter() -> Result<(), Errno> {
-    let mut params = UringParams {
-        flags: SetupFlags::R_DISABLED.bits(),
-        ..UringParams::default()
-    };
+    let mut params = UringParams { flags: SetupFlags::R_DISABLED.bits(), ..UringParams::default() };
     let ring = io_uring_setup(1, &mut params)?;
     // SAFETY: the descriptor is live, and the kernel checks the null user pointer.
     let result = raw::check(unsafe {
-        raw::syscall4(
-            nr::IO_URING_REGISTER,
-            super::fs::arg(ring.fd()),
-            raw::unsigned(IORING_REGISTER_BPF_FILTER),
-            0,
-            1,
-        )
+        raw::syscall4(nr::IO_URING_REGISTER, super::fs::arg(ring.fd()), raw::unsigned(IORING_REGISTER_BPF_FILTER), 0, 1)
     });
     close(ring)?;
     match result {

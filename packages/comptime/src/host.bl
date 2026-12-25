@@ -24,10 +24,12 @@
 
 #![blaze::limit(io)]
 
-use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::cap::Vec;
+use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
-use blaze_roots::{Checked, Digest, Full, ReadList, ReadListOpts, Refused, RelPath, RootId, RootKind, Seen, listing_digest};
+use blaze_roots::{
+    Checked, Digest, Full, ReadList, ReadListOpts, Refused, RelPath, RootId, RootKind, Seen, listing_digest,
+};
 
 use crate::call::{Answer, Call, CallKind, ClockKind, FileKind, Stream, SysError, Want, Words};
 use crate::grant::{EnvValue, Grants, Spawns};
@@ -52,7 +54,10 @@ pub enum HostState {
 
 impl HostState {
     pub fn ended(self) -> bool {
-        matches!(self, HostState::Finished | HostState::StoppedByFuel | HostState::StoppedByDeadline | HostState::Crashed)
+        matches!(
+            self,
+            HostState::Finished | HostState::StoppedByFuel | HostState::StoppedByDeadline | HostState::Crashed
+        )
     }
 }
 
@@ -325,7 +330,13 @@ impl<'a> Facts<'a> {
         Facts { table: table(alloc) }
     }
 
-    fn push(&mut self, kind: FactKind, name: &[u8], value: Option<Digest>, limits: blaze_roots::Limits) -> Result<(), Full> {
+    fn push(
+        &mut self,
+        kind: FactKind,
+        name: &[u8],
+        value: Option<Digest>,
+        limits: blaze_roots::Limits,
+    ) -> Result<(), Full> {
         let text = self.table.0.text.as_slice();
         let pos = match self.table.0.rows.binary_search_by(|row| {
             let row_name = &text[wide(row.at)..wide(row.at) + wide(row.len)];
@@ -546,7 +557,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
 
     /// When the run's deadline falls, while it runs.
     pub fn next_deadline(&self) -> Option<Nanos> {
-        if self.state.ended() { return None; }
+        if self.state.ended() {
+            return None;
+        }
         Some(Nanos(self.start?.0.saturating_add(self.grants.deadline.within_ns)))
     }
 
@@ -580,8 +593,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             // Facts about a process already over: nothing is left to do with them.
             return match event {
                 Event::Gone | Event::Tick | Event::Cpu { .. } | Event::Retired { .. } => Ok(()),
-                Event::Frame(_) | Event::Looked(_) | Event::Bridged { .. } | Event::Spawned { .. } =>
-                    Err(HostError::Unexpected { state: self.state, event: event.kind() }),
+                Event::Frame(_) | Event::Looked(_) | Event::Bridged { .. } | Event::Spawned { .. } => {
+                    Err(HostError::Unexpected { state: self.state, event: event.kind() })
+                }
             };
         }
         if self.out.is_some() {
@@ -617,7 +631,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 self.frame(body);
                 Ok(())
             }
-            (HostState::Answering, Event::Looked(found)) if matches!(self.pending, Some(Pending::Look { .. } | Pending::Track { .. })) => {
+            (HostState::Answering, Event::Looked(found))
+                if matches!(self.pending, Some(Pending::Look { .. } | Pending::Track { .. })) =>
+            {
                 self.looked(found);
                 Ok(())
             }
@@ -626,7 +642,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 self.reply(Answer::Bridge { reply });
                 Ok(())
             }
-            (HostState::Answering, Event::Spawned { status, stdout, stderr }) if matches!(self.pending, Some(Pending::Spawn { .. })) => {
+            (HostState::Answering, Event::Spawned { status, stdout, stderr })
+                if matches!(self.pending, Some(Pending::Spawn { .. })) =>
+            {
                 self.spawned(status, stdout, stderr);
                 Ok(())
             }
@@ -871,7 +889,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
     fn look(&mut self, call: CallKind, path: &[u8], want: Option<Want>) using alloc: Alloc<'_> {
         let root = match resolve(self.grants.mounts, path, self.grants.limits.most_path, &mut self.work.0.scratch) {
             Ok(root) => root,
-            Err(blaze_roots::Unmounted::Path(_)) => return self.refuse(call, path, Grant::Unaddressable, SysError::NotFound),
+            Err(blaze_roots::Unmounted::Path(_)) => {
+                return self.refuse(call, path, Grant::Unaddressable, SysError::NotFound)
+            }
             Err(_) => return self.refuse(call, path, Grant::Mount, SysError::NotFound),
         };
         let Some(r) = self.grants.roots.get(root) else {
@@ -908,7 +928,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         let (root, want, listed) = match self.pending.take() {
             Some(Pending::Look { root, want, listed }) => (root, Some(want), listed),
             Some(Pending::Track { root, listed }) => (root, None, listed),
-            None | Some(Pending::Bridge | Pending::Spawn { .. }) => return self.crashed(Crash::Order { got: CallKind::Look }),
+            None | Some(Pending::Bridge | Pending::Spawn { .. }) => {
+                return self.crashed(Crash::Order { got: CallKind::Look })
+            }
         };
         let Some(r) = self.grants.roots.get(root) else {
             return self.crashed(Crash::Order { got: CallKind::Look });
@@ -928,7 +950,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         let mut listing_fits = true;
         let wire = self.wire;
         let seen = match found {
-            Found::File { bytes } => Ok(Seen::File { digest: Digest(blaze_blake3::hash(bytes)), len: len64(bytes.len()) }),
+            Found::File { bytes } => {
+                Ok(Seen::File { digest: Digest(blaze_blake3::hash(bytes)), len: len64(bytes.len()) })
+            }
             Found::Absent => Ok(Seen::Absent),
             // A directory stat'ed or opened as a file is seen to exist, not listed: adding a
             // file under it moves nothing the run saw.
@@ -953,9 +977,10 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                     Some(name)
                 });
                 // The public crash code carries no index for the out-of-order name.
-                listing_digest(unique).map(|digest| Seen::Listing { digest })
+                listing_digest(unique)
+                    .map(|digest| Seen::Listing { digest })
                     .map_err(|blaze_roots::NotSorted { at: _ }| Crash::Listing)
-            },
+            }
         };
         let pushed = match seen {
             Ok(_) if !listed || self.plant.has(HostPlant::ReadUnlisted) => Ok(()),
@@ -1055,7 +1080,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         let path = work.scratch.as_slice();
         let answer = match (entry, want) {
             (None, _) => Answer::Error(SysError::NotFound),
-            (Some(Some(at)), Want::Read) if !self.buffers.0.files[at].dir => Answer::File { bytes: &self.buffers.0.files[at].data },
+            (Some(Some(at)), Want::Read) if !self.buffers.0.files[at].dir => {
+                Answer::File { bytes: &self.buffers.0.files[at].data }
+            }
             (Some(Some(at)), Want::Stat) if !self.buffers.0.files[at].dir => {
                 Answer::Stat { kind: FileKind::File, len: len64(self.buffers.0.files[at].data.len()) }
             }
@@ -1069,17 +1096,24 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 if path.is_empty() {
                     for file in self.buffers.0.files.iter() {
                         let name = file.path.as_slice();
-                        if !name.is_empty() && !name.contains(&b'/') && !append_word(&mut work.spare, self.wire, &[name]) {
+                        if !name.is_empty()
+                            && !name.contains(&b'/')
+                            && !append_word(&mut work.spare, self.wire, &[name])
+                        {
                             return self.reply(Answer::Error(SysError::TooLarge));
                         }
                     }
                 } else {
-                    let start = self.buffers.0.files.partition_point(|file| cmp_with_slash(file.path.as_slice(), path).is_lt());
+                    let start =
+                        self.buffers.0.files.partition_point(|file| cmp_with_slash(file.path.as_slice(), path).is_lt());
                     for file in &self.buffers.0.files[start..] {
                         let Some(rest) = file.path.strip_prefix(path).and_then(|rest| rest.strip_prefix(b"/")) else {
                             break;
                         };
-                        if !rest.is_empty() && !rest.contains(&b'/') && !append_word(&mut work.spare, self.wire, &[rest]) {
+                        if !rest.is_empty()
+                            && !rest.contains(&b'/')
+                            && !append_word(&mut work.spare, self.wire, &[rest])
+                        {
                             return self.reply(Answer::Error(SysError::TooLarge));
                         }
                     }
@@ -1098,7 +1132,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             Ok(_) | Err(blaze_roots::Unmounted::Outside | blaze_roots::Unmounted::NoCwd) => {
                 return self.refuse(call, path, Grant::Write, SysError::ReadOnly);
             }
-            Err(blaze_roots::Unmounted::Path(_)) => return self.refuse(call, path, Grant::Unaddressable, SysError::NotFound),
+            Err(blaze_roots::Unmounted::Path(_)) => {
+                return self.refuse(call, path, Grant::Unaddressable, SysError::NotFound)
+            }
         }
         let caps = self.grants.output;
         let at = self.find(&self.work.0.scratch);
@@ -1169,12 +1205,22 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
     fn has_children(&self, at: usize) -> bool {
         let dir = self.buffers.0.files[at].path.as_slice();
         let start = self.buffers.0.files.partition_point(|file| cmp_with_slash(file.path.as_slice(), dir).is_lt());
-        self.buffers.0.files.get(start).is_some_and(|file| file.path.strip_prefix(dir).is_some_and(|rest| rest.first() == Some(&b'/')))
+        self.buffers
+            .0
+            .files
+            .get(start)
+            .is_some_and(|file| file.path.strip_prefix(dir).is_some_and(|rest| rest.first() == Some(&b'/')))
     }
 
     /// Checks caps and returns the file at `at` (creating it only once every cap passes, so
     /// `NoSpace` never leaks a ghost 0-byte file).
-    fn prepare_write(&mut self, at: Option<usize>, target_len: u64, grow_only: bool, caps: crate::grant::OutputCaps) -> Result<usize, SysError> using alloc: Alloc<'_> {
+    fn prepare_write(
+        &mut self,
+        at: Option<usize>,
+        target_len: u64,
+        grow_only: bool,
+        caps: crate::grant::OutputCaps,
+    ) -> Result<usize, SysError> using alloc: Alloc<'_> {
         let Ok(target) = usize::try_from(target_len) else {
             return Err(SysError::NoSpace);
         };
@@ -1253,7 +1299,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         let Some(at) = at else { return Err(SysError::NotFound) };
         let from = self.work.0.scratch.as_slice();
         // Into itself (a directory moved beneath itself) or onto the root: refused, as `rename(2)`.
-        if self.work.0.spare.is_empty() || (self.work.0.spare.starts_with(from) && self.work.0.spare.get(from.len()) == Some(&b'/')) {
+        if self.work.0.spare.is_empty()
+            || (self.work.0.spare.starts_with(from) && self.work.0.spare.get(from.len()) == Some(&b'/'))
+        {
             return Err(SysError::Invalid);
         }
         let target = self.work.0.spare.as_slice();
@@ -1265,7 +1313,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             if existing == at {
                 return Ok(());
             }
-            if self.buffers.0.files[existing].dir != self.buffers.0.files[at].dir || (self.buffers.0.files[existing].dir && self.has_children(existing)) {
+            if self.buffers.0.files[existing].dir != self.buffers.0.files[at].dir
+                || (self.buffers.0.files[existing].dir && self.has_children(existing))
+            {
                 return Err(SysError::Exists);
             }
         }
@@ -1365,11 +1415,7 @@ fn cmp_with_slash(entry: &[u8], dir: &[u8]) -> core::cmp::Ordering {
     let n = entry.len().min(dir.len());
     match entry[..n].cmp(&dir[..n]) {
         core::cmp::Ordering::Equal => {
-            if entry.len() <= dir.len() {
-                core::cmp::Ordering::Less
-            } else {
-                entry[dir.len()].cmp(&b'/')
-            }
+            if entry.len() <= dir.len() { core::cmp::Ordering::Less } else { entry[dir.len()].cmp(&b'/') }
         }
         ord => ord,
     }
@@ -1408,7 +1454,9 @@ fn put(send: &mut Vec<u8>, wire: WireLimits, answer: &Answer<'_>) -> Result<(), 
     send.clear();
     match write_answer(answer, send, wire) {
         Ok(()) => Ok(()),
-        Err(WireError::Frame { .. } | WireError::Cbor(_)) if !matches!(answer, Answer::Clock { .. } | Answer::Hello { .. }) => {
+        Err(WireError::Frame { .. } | WireError::Cbor(_))
+            if !matches!(answer, Answer::Clock { .. } | Answer::Hello { .. }) =>
+        {
             send.clear();
             write_answer(&Answer::Error(SysError::TooLarge), send, wire)
         }
@@ -1441,10 +1489,17 @@ mod tests {
     #[test]
     fn maximum_call_budget_still_stops_the_next_frame() {
         let grants = Grants::proc_macro(crate::ProcMacroOpts {
-            key: crate::CallKey([0; 32]), name: b"m", input: b"", attr: None,
-            roots: blaze_roots::Roots::new(&[]).unwrap(), mounts: blaze_roots::Mounts::NONE, env: &[],
-            fuel: crate::Fuel { calls: u32::MAX, ..crate::Fuel::MACRO }, ..
-        }).unwrap();
+            key: crate::CallKey([0; 32]),
+            name: b"m",
+            input: b"",
+            attr: None,
+            roots: blaze_roots::Roots::new(&[]).unwrap(),
+            mounts: blaze_roots::Mounts::NONE,
+            env: &[],
+            fuel: crate::Fuel { calls: u32::MAX, ..crate::Fuel::MACRO },
+            ..
+        })
+        .unwrap();
         let mut host = Host::new(HostOpts { grants, alloc: blaze_own::testing::heap().alloc(), .. });
         host.calls = u32::MAX;
         host.step(Nanos(0), Event::Frame(&[])).unwrap();

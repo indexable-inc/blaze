@@ -32,11 +32,8 @@
 
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
+use crate::{cx::Cx, mem::Bytes};
 use blaze_stop::Stopped;
-use crate::{
-    cx::Cx,
-    mem::Bytes,
-};
 
 /// A source of bytes read in order (std's `io::Read`).
 pub trait ReadSome {

@@ -29,7 +29,8 @@ pub fn page(path: &str, line: Option<u32>) -> Option<PathBuf> {
         return None;
     }
     let text = String::from_utf8_lossy(&bytes);
-    let body = if matches!(ext.as_str(), "md" | "mdx" | "markdown") { markdown(&text, line) } else { lines(&text, line) };
+    let body =
+        if matches!(ext.as_str(), "md" | "mdx" | "markdown") { markdown(&text, line) } else { lines(&text, line) };
     let html = format!(
         "<!doctype html><meta charset=utf-8><title>{}</title><style>{CSS}</style>{body}<script>{JS}</script>",
         escape(path)
@@ -68,7 +69,10 @@ fn markdown(text: &str, line: Option<u32>) -> String {
         let before = usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX);
         text.split_inclusive('\n').take(before).map(str::len).sum::<usize>()
     });
-    let opts = Extension::ENABLE_TABLES | Extension::ENABLE_STRIKETHROUGH | Extension::ENABLE_TASKLISTS | Extension::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let opts = Extension::ENABLE_TABLES
+        | Extension::ENABLE_STRIKETHROUGH
+        | Extension::ENABLE_TASKLISTS
+        | Extension::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut out = String::from("<article>"); // alloc: the page, built once an open
     let (mut depth, mut block, mut from) = (0usize, Vec::new(), 0usize);
     for (ev, range) in Parser::new_ext(text, opts).into_offset_iter() {
@@ -93,14 +97,19 @@ fn markdown(text: &str, line: Option<u32>) -> String {
             let cited = at.is_some_and(|a| a >= from && a < end.max(from + 1));
             // In a cited list, the item the line is in is the part cited; the list around it is not.
             let item = cited.then(|| {
-                block.iter().find_map(|(e, r)| (matches!(e, Event::Start(Tag::Item)) && at.is_some_and(|a| r.contains(&a))).then(|| r.clone()))
+                block.iter().find_map(|(e, r)| {
+                    (matches!(e, Event::Start(Tag::Item)) && at.is_some_and(|a| r.contains(&a))).then(|| r.clone())
+                })
             });
             let mut inner = String::new();
             match item.flatten() {
                 Some(item) => {
                     let mut marked = Vec::with_capacity(block.len().min(1024)); // alloc: one block's events
                     for (e, r) in block.drain(..) {
-                        let (open, close) = (matches!(e, Event::Start(Tag::Item)) && r == item, matches!(e, Event::End(TagEnd::Item)) && r == item);
+                        let (open, close) = (
+                            matches!(e, Event::Start(Tag::Item)) && r == item,
+                            matches!(e, Event::End(TagEnd::Item)) && r == item,
+                        );
                         if open {
                             marked.push(Event::Html("<li class=cited id=cite>".into()));
                         } else if close {

@@ -46,8 +46,8 @@ use core::{
 };
 
 pub use reach::{
-    Acyclic, Ask, Cycle, Find, Inline, Jointly, Mutably, Nothing, Owns, Question, Reason, Solely,
-    Through, Verdict, none, reaches,
+    Acyclic, Ask, Cycle, Find, Inline, Jointly, Mutably, Nothing, Owns, Question, Reason, Solely, Through, Verdict,
+    none, reaches,
 };
 pub use shares::Shares;
 

@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use blaze_format_core::derive_record::usize_to_u64;
 use self::frame::FrameSink;
+use blaze_format_core::derive_record::usize_to_u64;
 
 /// Appends little-endian fields: what a [`blaze_format_core::cursor::Reader`] reads, written.
 ///

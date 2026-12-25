@@ -1,187 +1,242 @@
 //! The forecastle capstan. Only the drum and its removable bars turn.
-use super::{Mesh,Section,turn_count,radial,X,Y,Z,BRASS,BRONZE,IRON,OAK,WALNUT,EBONY,BOLT};
-use math::Vec3;
-use blaze_cad_mesh::bolt_circle::{Plate,Surface};
+use super::{BOLT, BRASS, BRONZE, EBONY, IRON, Mesh, OAK, Section, WALNUT, X, Y, Z, radial, turn_count};
+use blaze_cad_mesh::bolt_circle::{Plate, Surface};
 use blaze_units::Length;
+use math::Vec3;
 
 pub const CAPSTAN_FIRST: usize = 57600;
 pub const CAPSTAN_END: usize = 57840;
-const AXLE: Vec3 = Vec3::new(12.7,0.0,4.965);
+const AXLE: Vec3 = Vec3::new(12.7, 0.0, 4.965);
 const BARS: usize = 4;
 const WRAPS: usize = 4;
 
 // Chain travel follows the centre of the line, midway between
 // the wooden drum and the crowns of the four turns.
-pub const WINDING_RADIUS: f64 = (0.216+0.262)*0.5;
+pub const WINDING_RADIUS: f64 = (0.216 + 0.262) * 0.5;
 
 // The bronze foot is bedded below the camber of the planks. A ring of
 // deck bolts stays fixed while the wooden barrel runs on its iron race.
 const FOOT: &[Section] = &[
-    (-1.14,0.39,IRON),(-1.012,0.39,BRONZE),(-0.996,0.375,BRONZE),
-    (-0.996,0.293,IRON),(-0.943,0.293,IRON),(-0.943,0.0,IRON),
+    (-1.14, 0.39, IRON),
+    (-1.012, 0.39, BRONZE),
+    (-0.996, 0.375, BRONZE),
+    (-0.996, 0.293, IRON),
+    (-0.943, 0.293, IRON),
+    (-0.943, 0.0, IRON),
 ];
 const BARREL: &[Section] = &[
-    (-0.945,0.0,IRON),(-0.945,0.317,IRON),(-0.903,0.317,BRONZE),
-    (-0.878,0.293,OAK),(-0.808,0.239,WALNUT),(-0.724,0.216,OAK),
-    (-0.331,0.216,OAK),(-0.210,0.254,WALNUT),(-0.15,0.308,IRON),
-    (-0.138,0.324,IRON),(-0.095,0.324,BRONZE),(-0.083,0.315,OAK),
-    (0.081,0.315,BRONZE),(0.093,0.326,IRON),(0.131,0.326,BRASS),
-    (0.15,0.301,WALNUT),(0.15,0.0,WALNUT),
+    (-0.945, 0.0, IRON),
+    (-0.945, 0.317, IRON),
+    (-0.903, 0.317, BRONZE),
+    (-0.878, 0.293, OAK),
+    (-0.808, 0.239, WALNUT),
+    (-0.724, 0.216, OAK),
+    (-0.331, 0.216, OAK),
+    (-0.210, 0.254, WALNUT),
+    (-0.15, 0.308, IRON),
+    (-0.138, 0.324, IRON),
+    (-0.095, 0.324, BRONZE),
+    (-0.083, 0.315, OAK),
+    (0.081, 0.315, BRONZE),
+    (0.093, 0.326, IRON),
+    (0.131, 0.326, BRASS),
+    (0.15, 0.301, WALNUT),
+    (0.15, 0.0, WALNUT),
 ];
 // The drilled head plate laps the wooden lid by 2 mm. The shanks run
 // through the holes and the washer below each hex nut bridges its bore.
 const FLANGE: Plate = Plate {
-    radius:Length::nm(261_000_000), thickness:Length::nm(18_000_000),
-    pitch:Length::nm(205_000_000), bore:Length::nm(16_000_000),
-    holes:8, sides:4,
+    radius: Length::nm(261_000_000),
+    thickness: Length::nm(18_000_000),
+    pitch: Length::nm(205_000_000),
+    bore: Length::nm(16_000_000),
+    holes: 8,
+    sides: 4,
 };
 const CROWN: f64 = 0.157;
-const STUD: [Section;8] = [
-    (-0.021,0.006,IRON),(0.0,0.006,IRON),(0.0,0.023,IRON),
-    (0.005,0.023,BRONZE),(0.005,0.016,BRASS),(0.018,0.016,BRASS),
-    (0.022,0.012,IRON),(0.022,0.0,IRON),
+const STUD: [Section; 8] = [
+    (-0.021, 0.006, IRON),
+    (0.0, 0.006, IRON),
+    (0.0, 0.023, IRON),
+    (0.005, 0.023, BRONZE),
+    (0.005, 0.016, BRASS),
+    (0.018, 0.016, BRASS),
+    (0.022, 0.012, IRON),
+    (0.022, 0.0, IRON),
 ];
-const SPINDLE: [Section;9] = [
-    (0.162,0.119,IRON),(0.174,0.119,BRONZE),(0.184,0.104,BRASS),
-    (0.184,0.078,IRON),(0.190,0.069,IRON),(0.190,0.053,BRONZE),
-    (0.207,0.053,BRASS),(0.218,0.043,IRON),(0.218,0.0,IRON),
+const SPINDLE: [Section; 9] = [
+    (0.162, 0.119, IRON),
+    (0.174, 0.119, BRONZE),
+    (0.184, 0.104, BRASS),
+    (0.184, 0.078, IRON),
+    (0.190, 0.069, IRON),
+    (0.190, 0.053, BRONZE),
+    (0.207, 0.053, BRASS),
+    (0.218, 0.043, IRON),
+    (0.218, 0.0, IRON),
 ];
 // The iron sockets stay on the head after the hands remove the bars.
 const SOCKET: &[Section] = &[
-    (0.293,0.082,IRON),(0.353,0.082,BRONZE),(0.366,0.073,BRASS),
-    (0.366,0.058,IRON),(0.320,0.058,EBONY),(0.320,0.0,EBONY),
+    (0.293, 0.082, IRON),
+    (0.353, 0.082, BRONZE),
+    (0.366, 0.073, BRASS),
+    (0.366, 0.058, IRON),
+    (0.320, 0.058, EBONY),
+    (0.320, 0.0, EBONY),
 ];
 const BAR: &[Section] = &[
-    (0.316,0.055,OAK),(0.369,0.055,BRONZE),(0.374,0.065,BRASS),
-    (0.392,0.065,WALNUT),(0.413,0.051,OAK),(0.48,0.037,BRONZE),
-    (0.491,0.037,OAK),(0.510,0.031,OAK),(0.655,0.034,WALNUT),
-    (0.675,0.040,BRASS),(0.69,0.040,WALNUT),(0.71,0.046,OAK),
-    (0.729,0.041,BRONZE),(0.739,0.026,BRASS),(0.739,0.0,BRASS),
+    (0.316, 0.055, OAK),
+    (0.369, 0.055, BRONZE),
+    (0.374, 0.065, BRASS),
+    (0.392, 0.065, WALNUT),
+    (0.413, 0.051, OAK),
+    (0.48, 0.037, BRONZE),
+    (0.491, 0.037, OAK),
+    (0.510, 0.031, OAK),
+    (0.655, 0.034, WALNUT),
+    (0.675, 0.040, BRASS),
+    (0.69, 0.040, WALNUT),
+    (0.71, 0.046, OAK),
+    (0.729, 0.041, BRONZE),
+    (0.739, 0.026, BRASS),
+    (0.739, 0.0, BRASS),
 ];
 const HEMP: &[Section] = &[
-    (-0.043,0.216,EBONY),(-0.03,0.249,[0.32,0.17,0.075]),
-    (0.0,0.262,[0.45,0.25,0.114]),(0.03,0.249,[0.24,0.10,0.044]),(0.043,0.216,EBONY),
+    (-0.043, 0.216, EBONY),
+    (-0.03, 0.249, [0.32, 0.17, 0.075]),
+    (0.0, 0.262, [0.45, 0.25, 0.114]),
+    (0.03, 0.249, [0.24, 0.10, 0.044]),
+    (0.043, 0.216, EBONY),
 ];
-const LEVERS: usize = BARS*turn_count(8,BAR);
-const ROTATING: usize = turn_count(16,BARREL)
-    +WRAPS*turn_count(16,HEMP)+FLANGE.vertices().unwrap()+turn_count(16,&SPINDLE)
-    +FLANGE.holes*(turn_count(6,&STUD)+36)+BARS*turn_count(8,SOCKET);
-const COUNT: usize = turn_count(16,FOOT)+8*turn_count(6,BOLT)+ROTATING+LEVERS;
+const LEVERS: usize = BARS * turn_count(8, BAR);
+const ROTATING: usize = turn_count(16, BARREL)
+    + WRAPS * turn_count(16, HEMP)
+    + FLANGE.vertices().unwrap()
+    + turn_count(16, &SPINDLE)
+    + FLANGE.holes * (turn_count(6, &STUD) + 36)
+    + BARS * turn_count(8, SOCKET);
+const COUNT: usize = turn_count(16, FOOT) + 8 * turn_count(6, BOLT) + ROTATING + LEVERS;
 
 impl Mesh<'_> {
     // Whelps are tapered cheeks on the drum. The narrow ends stop above
     // the last wrap. Bury the inner faces in the timber at both ends.
     fn whelp(mut self, radial: Vec3) {
         let tangent = Z.cross(radial);
-        let blank = math::Aabb3::new(Vec3::new(0.0,-1.0,0.0),Vec3::new(1.0,1.0,1.0));
+        let blank = math::Aabb3::new(Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
         for face in blank.faces() {
-            let [a,b,c,d] = face.map(|v| {
-                let r = 0.198+0.05*v.z+v.x*(0.042+0.024*v.z);
-                AXLE+radial*r+tangent*(v.y*(0.022+0.017*v.z))+Z*(-0.363+0.218*v.z)
+            let [a, b, c, d] = face.map(|v| {
+                let r = 0.198 + 0.05 * v.z + v.x * (0.042 + 0.024 * v.z);
+                AXLE + radial * r + tangent * (v.y * (0.022 + 0.017 * v.z)) + Z * (-0.363 + 0.218 * v.z)
             });
-            let n = (b-a).cross(d-a).normalized().unwrap();
-            for p in [a,b,c,a,c,d] { self.emit(p,n,WALNUT); }
+            let n = (b - a).cross(d - a).normalized().unwrap();
+            for p in [a, b, c, a, c, d] {
+                self.emit(p, n, WALNUT);
+            }
         }
     }
 
     fn capstan(mut self) {
         self.material = 7.0;
-        self.turn(AXLE,Z,X,16,FOOT);
+        self.turn(AXLE, Z, X, 16, FOOT);
         for i in 0..8 {
-            self.turn(AXLE+radial(X,Y,i,8)*0.335-Z*0.996,Z,X,6,BOLT);
+            self.turn(AXLE + radial(X, Y, i, 8) * 0.335 - Z * 0.996, Z, X, 6, BOLT);
         }
         self.material = 13.0;
-        self.turn(AXLE,Z,X,16,BARREL);
+        self.turn(AXLE, Z, X, 16, BARREL);
         for i in 0..WRAPS {
-            self.turn(AXLE-Z*(0.686-0.086*i as f64),Z,X,16,HEMP);
+            self.turn(AXLE - Z * (0.686 - 0.086 * i as f64), Z, X, 16, HEMP);
         }
-        let crown = AXLE+Z*CROWN;
-        let made = FLANGE.triangles(|p,n,surface| {
+        let crown = AXLE + Z * CROWN;
+        let made = FLANGE.triangles(|p, n, surface| {
             let color = match surface {
                 Surface::Face => BRONZE,
                 Surface::Rim => BRASS,
                 Surface::Bore => IRON,
             };
-            self.emit(crown+p,n,color);
+            self.emit(crown + p, n, color);
         });
-        debug_assert_eq!(made,Ok(FLANGE.vertices().unwrap()));
-        self.turn(AXLE,Z,X,16,&SPINDLE);
+        debug_assert_eq!(made, Ok(FLANGE.vertices().unwrap()));
+        self.turn(AXLE, Z, X, 16, &SPINDLE);
         for i in 0..FLANGE.holes {
             let center = FLANGE.center(i).unwrap();
-            self.turn(crown+center+Z*(0.5*FLANGE.thickness.as_m()),Z,X,6,&STUD);
+            self.turn(crown + center + Z * (0.5 * FLANGE.thickness.as_m()), Z, X, 6, &STUD);
             self.whelp(center.normalized().unwrap());
         }
         for i in 0..BARS {
-            self.turn(AXLE,radial(X,Y,2*i+1,2*BARS),Z,8,SOCKET);
+            self.turn(AXLE, radial(X, Y, 2 * i + 1, 2 * BARS), Z, 8, SOCKET);
         }
         self.material = 14.0;
         for i in 0..BARS {
-            self.turn(AXLE,radial(X,Y,2*i+1,2*BARS),Z,8,BAR);
+            self.turn(AXLE, radial(X, Y, 2 * i + 1, 2 * BARS), Z, 8, BAR);
         }
     }
 }
 
 #[test]
 fn the_drilled_hub_keeps_the_pin_shanks_clear_and_the_washers_seated() {
-    let mut vertices = [[0.0;14];COUNT];
-    let mut mesh = Mesh { vertices:&mut vertices,cursor:0,material:7.0 };
+    let mut vertices = [[0.0; 14]; COUNT];
+    let mut mesh = Mesh { vertices: &mut vertices, cursor: 0, material: 7.0 };
     mesh.capstan();
-    assert_eq!(mesh.cursor,COUNT);
+    assert_eq!(mesh.cursor, COUNT);
     let thick = FLANGE.thickness.as_m();
     assert!(STUD[0].0 < -thick && STUD[0].1 < FLANGE.bore.as_m());
     assert!(STUD[2].1 > FLANGE.bore.as_m());
-    let hub = AXLE + Z*(CROWN+thick*0.5);
+    let hub = AXLE + Z * (CROWN + thick * 0.5);
     // Measure the emitted stream, so a different bolt circle, origin
     // or spin group for the fasteners cannot silently break the joint.
     for i in 0..FLANGE.holes {
-        let center = hub+FLANGE.center(i).unwrap();
+        let center = hub + FLANGE.center(i).unwrap();
         let mut bore = 0;
         let mut washer = false;
         let mut shank = false;
         for v in mesh.vertices.iter() {
-            if v[8]!=13.0 { continue; }
-            let p = Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64)-center;
-            let r = math::sqrt(p.x*p.x+p.y*p.y);
-            if (r-FLANGE.bore.as_m()).abs()<1e-5 && v[5]==0.0 && p.z<=1e-5 && p.z>=-thick-1e-5 {
-                assert!(p.x*(v[3] as f64)+p.y*(v[4] as f64)<0.0);
+            if v[8] != 13.0 {
+                continue;
+            }
+            let p = Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64) - center;
+            let r = math::sqrt(p.x * p.x + p.y * p.y);
+            if (r - FLANGE.bore.as_m()).abs() < 1e-5 && v[5] == 0.0 && p.z <= 1e-5 && p.z >= -thick - 1e-5 {
+                assert!(p.x * (v[3] as f64) + p.y * (v[4] as f64) < 0.0);
                 bore += 1;
             }
-            washer |= p.z.abs()<1e-5 && (r-STUD[2].1).abs()<1e-5;
-            shank |= (p.z-STUD[0].0).abs()<1e-5 && (r-STUD[0].1).abs()<1e-5;
+            washer |= p.z.abs() < 1e-5 && (r - STUD[2].1).abs() < 1e-5;
+            shank |= (p.z - STUD[0].0).abs() < 1e-5 && (r - STUD[0].1).abs() < 1e-5;
         }
         assert!(washer && shank);
-        assert_eq!(bore,6*(FLANGE.sides+2));
+        assert_eq!(bore, 6 * (FLANGE.sides + 2));
     }
-    assert!(hub.z>AXLE.z+0.15 && hub.z<AXLE.z+SPINDLE[1].0);
+    assert!(hub.z > AXLE.z + 0.15 && hub.z < AXLE.z + SPINDLE[1].0);
 }
 
 #[test]
 fn the_drum_replaces_the_old_post_between_the_skylight_and_rail() {
     let mut removed = 0;
-    for (i,raw) in crate::hull().chunks_exact(56).enumerate() {
+    for (i, raw) in crate::hull().chunks_exact(56).enumerate() {
         let x = f32::from_le_bytes(raw[..4].try_into().unwrap());
         let y = f32::from_le_bytes(raw[4..8].try_into().unwrap());
         let z = f32::from_le_bytes(raw[8..12].try_into().unwrap());
-        let on_post = (x-12.7)*(x-12.7)+y*y<0.29*0.29 && (3.82..5.08).contains(&z);
+        let on_post = (x - 12.7) * (x - 12.7) + y * y < 0.29 * 0.29 && (3.82..5.08).contains(&z);
         if (CAPSTAN_FIRST..CAPSTAN_END).contains(&i) {
             assert!(on_post);
             removed += 1;
         }
-        if i==CAPSTAN_FIRST-1 || i==CAPSTAN_END { assert!(!on_post); }
+        if i == CAPSTAN_FIRST - 1 || i == CAPSTAN_END {
+            assert!(!on_post);
+        }
     }
-    assert_eq!(removed,240);
+    assert_eq!(removed, 240);
 }
 
 #[test]
 fn deployed_bars_leave_room_around_the_meal_stations() {
     // The swept radius includes the ferrules, independent of drum angle.
     let mut reach = 0.0f64;
-    for &(length,radius,_) in BAR {
-        reach = reach.max(math::sqrt(length*length+radius*radius));
+    for &(length, radius, _) in BAR {
+        reach = reach.max(math::sqrt(length * length + radius * radius));
     }
     for spot in crate::deck::spots(crate::watch::EAT) {
-        let [x,y,_] = crate::deck::station(spot);
-        let distance = (Vec3::new(x,y,AXLE.z)-AXLE).length();
-        assert!(distance-reach>0.45);
+        let [x, y, _] = crate::deck::station(spot);
+        let distance = (Vec3::new(x, y, AXLE.z) - AXLE).length();
+        assert!(distance - reach > 0.45);
     }
 }

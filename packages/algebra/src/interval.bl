@@ -83,10 +83,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
                         }
                     }
                     Op::Var(v) => {
-                        let iv = var_bounds
-                            .get(u32_to_usize(v.0))
-                            .copied()
-                            .unwrap_or(Interval::ENTIRE);
+                        let iv = var_bounds.get(u32_to_usize(v.0)).copied().unwrap_or(Interval::ENTIRE);
                         if let Some(slot) = memo.get_mut(idx) {
                             *slot = Some(iv);
                         }
@@ -102,31 +99,22 @@ fn eval_interval_iter<A: Allocator + Copy>(
                     | Op::Abs(a) => {
                         stack.push(EvalStep::Finish(id));
                         stack.push(EvalStep::Visit(a));
-                    },
-                    Op::Add(a, b)
-                    | Op::Sub(a, b)
-                    | Op::Mul(a, b)
-                    | Op::Div(a, b)
-                    | Op::Pow(a, b) => {
+                    }
+                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                         stack.push(EvalStep::Finish(id));
                         stack.push(EvalStep::Visit(b));
                         stack.push(EvalStep::Visit(a));
-                    },
+                    }
                     Op::Select(c, t, e) => {
-                        stack.push(EvalStep::SelectDispatch {
-                            id,
-                            cond: c,
-                            then_id: t,
-                            else_id: e,
-                        });
+                        stack.push(EvalStep::SelectDispatch { id, cond: c, then_id: t, else_id: e });
                         stack.push(EvalStep::Visit(c));
-                    },
+                    }
                     Op::Fma(a, b, c) => {
                         stack.push(EvalStep::Finish(id));
                         stack.push(EvalStep::Visit(c));
                         stack.push(EvalStep::Visit(b));
                         stack.push(EvalStep::Visit(a));
-                    },
+                    }
                 }
             }
             EvalStep::SelectDispatch { id, cond, then_id, else_id } => {
@@ -144,7 +132,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
                     stack.push(EvalStep::Visit(else_id));
                     stack.push(EvalStep::Visit(then_id));
                 }
-            },
+            }
             EvalStep::Finish(id) => {
                 let idx = u32_to_usize(id.0);
                 if memo.get(idx).copied().flatten().is_some() {
@@ -156,10 +144,18 @@ fn eval_interval_iter<A: Allocator + Copy>(
                 let finite = |e| is_finite(get_iv(memo, e));
                 let bounded = match op {
                     Op::Const(_) | Op::Var(_) | Op::Select(_, _, _) => true,
-                    Op::Neg(a) | Op::Sin(a) | Op::Cos(a) | Op::Tan(a) | Op::Exp(a)
-                    | Op::Ln(a) | Op::Sqrt(a) | Op::Tanh(a) | Op::Abs(a) => finite(a),
-                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b)
-                    | Op::Pow(a, b) => finite(a) && finite(b),
+                    Op::Neg(a)
+                    | Op::Sin(a)
+                    | Op::Cos(a)
+                    | Op::Tan(a)
+                    | Op::Exp(a)
+                    | Op::Ln(a)
+                    | Op::Sqrt(a)
+                    | Op::Tanh(a)
+                    | Op::Abs(a) => finite(a),
+                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
+                        finite(a) && finite(b)
+                    }
                     Op::Fma(a, b, c) => finite(a) && finite(b) && finite(c),
                 };
                 if !bounded {
@@ -170,10 +166,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
                 }
                 let iv = match op {
                     Op::Const(bits) => Interval::point(f64::from_bits(bits)),
-                    Op::Var(v) => var_bounds
-                        .get(u32_to_usize(v.0))
-                        .copied()
-                        .unwrap_or(Interval::ENTIRE),
+                    Op::Var(v) => var_bounds.get(u32_to_usize(v.0)).copied().unwrap_or(Interval::ENTIRE),
                     Op::Neg(a) => get_iv(memo, a).neg(),
                     Op::Add(a, b) => get_iv(memo, a).add(get_iv(memo, b)),
                     Op::Sub(a, b) => get_iv(memo, a).sub(get_iv(memo, b)),
@@ -281,12 +274,10 @@ fn prune_iter<A: Allocator + Copy>(
     intervals: &[Option<Interval>],
     memo: &mut [Option<ExprId>],
 ) -> Result<ExprId, AlgebraError> using alloc: Alloc<'_> {
-    let iv_of = |e: ExprId| -> Interval {
-        intervals.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(Interval::ENTIRE)
-    };
-    let get_pruned = |memo: &[Option<ExprId>], e: ExprId| -> ExprId {
-        memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(e)
-    };
+    let iv_of =
+        |e: ExprId| -> Interval { intervals.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(Interval::ENTIRE) };
+    let get_pruned =
+        |memo: &[Option<ExprId>], e: ExprId| -> ExprId { memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(e) };
     let mut stack = cap::Vec::<(ExprId, bool)>::new();
     stack.push((root, false));
     while let Some((id, ready)) = stack.pop() {
@@ -313,16 +304,12 @@ fn prune_iter<A: Allocator + Copy>(
                 | Op::Abs(a) => {
                     stack.push((id, true));
                     stack.push((a, false));
-                },
-                Op::Add(a, b)
-                | Op::Sub(a, b)
-                | Op::Mul(a, b)
-                | Op::Div(a, b)
-                | Op::Pow(a, b) => {
+                }
+                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                     stack.push((id, true));
                     stack.push((b, false));
                     stack.push((a, false));
-                },
+                }
                 Op::Select(c, t, e) => {
                     let ic = iv_of(c);
                     stack.push((id, true));
@@ -335,13 +322,13 @@ fn prune_iter<A: Allocator + Copy>(
                         stack.push((t, false));
                         stack.push((c, false));
                     }
-                },
+                }
                 Op::Fma(a, b, c) => {
                     stack.push((id, true));
                     stack.push((c, false));
                     stack.push((b, false));
                     stack.push((a, false));
-                },
+                }
             }
             continue;
         }
@@ -370,11 +357,7 @@ fn prune_iter<A: Allocator + Copy>(
                 let pa = get_pruned(memo, a);
                 let pb = get_pruned(memo, b);
                 let ib = iv_of(b);
-                if pa == pb && is_nonzero(ib) && is_finite(ib) {
-                    g.lit(1.0)
-                } else {
-                    g.div(pa, pb)
-                }
+                if pa == pb && is_nonzero(ib) && is_finite(ib) { g.lit(1.0) } else { g.div(pa, pb) }
             }
             Op::Pow(a, b) => {
                 let pa = get_pruned(memo, a);

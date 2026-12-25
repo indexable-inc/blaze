@@ -6,8 +6,8 @@
 //! - `BlazeSite` single-pass `den` Slug + SDF instance emission & native WebGPU Cmd+F Find Bar
 
 use blaze_ecs::guarded::guard_in;
-use blaze_own::cap::Vec;
 use blaze_own::String as OwnString;
+use blaze_own::cap::Vec;
 use blaze_own::testing::heap;
 use blaze_ui::slug_shader::site_kind;
 
@@ -114,9 +114,12 @@ fn parses_page_model_and_mounts_ecs_with_dont_fragment_tags() {
         assert!(site.world.has_tag_typed::<SiteHovered>(e0).expect("has hover"));
 
         let mut hovered_links = 0usize;
-        site.world.query::<&crate::SiteNodeKind>()
-            .with_relation::<blaze_ecs::ChildOf>(root).expect("child")
-            .with_tag::<SiteHovered>().expect("hover")
+        site.world
+            .query::<&crate::SiteNodeKind>()
+            .with_relation::<blaze_ecs::ChildOf>(root)
+            .expect("child")
+            .with_tag::<SiteHovered>()
+            .expect("hover")
             .each_with_entity(|ent, kind| {
                 assert_eq!(ent, e0);
                 assert_eq!(*kind, crate::SiteNodeKind::Link(0));
@@ -218,14 +221,8 @@ fn layout_find_matches_and_cursor_anchored_pinch_zoom_work() {
         assert!((site.pan_x()).abs() < 1e-5);
 
         // Verify responsive narrow layout builds cleanly too
-        let narrow_layout = layout_page(
-            &site.model,
-            390.0,
-            &site.table,
-            Viewport { width: 390.0, height: 844.0 },
-            a,
-        )
-        .expect("narrow layout");
+        let narrow_layout = layout_page(&site.model, 390.0, &site.table, Viewport { width: 390.0, height: 844.0 }, a)
+            .expect("narrow layout");
         assert!(narrow_layout.height > 100.0);
     }
 }
@@ -263,10 +260,13 @@ fn projection_uses_svg_presentation_attributes_and_escaped_links() {
     with alloc = a {
         let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
         let site = &mut owner.0;
-        site.load_page_json(br#"{
+        site.load_page_json(
+            br#"{
             "blocks": [{"kind":"title","words":[{"image":"helix"},{"text":"A&B","link":0}]}],
             "links": [{"href":"/docs?a=1&b=2"}]
-        }"#).expect("load");
+        }"#,
+        )
+        .expect("load");
         let mut html = OwnString::new_in(a);
         site.project_html(&mut html).expect("project");
         let s = html.as_str();
@@ -348,8 +348,10 @@ fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
 
         // 1. Inline Flecs `each` query with `&mut`, `&`, `!Frozen`, `tag(Active)` (excludes prefab & frozen)
         w.query::<(&mut Pos, &Vel)>()
-            .without::<Frozen>().expect("not frozen")
-            .with_tag::<Active>().expect("active")
+            .without::<Frozen>()
+            .expect("not frozen")
+            .with_tag::<Active>()
+            .expect("active")
             .each(|(p, v)| p.x += v.dx)
             .expect("inline each");
         assert_eq!(w.get::<Pos>(root).unwrap().unwrap().x, 11);
@@ -360,21 +362,28 @@ fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
 
         // 2. Flecs `cascade(ChildOf)` visits strictly parent-before-child (`0 -> 1 -> 2`)!
         let mut visited_depths = guard_in(Vec::<u32>::new(), a);
-        w.query::<&Depth>().cascade::<ChildOf>().expect("cascade filter")
+        w.query::<&Depth>()
+            .cascade::<ChildOf>()
+            .expect("cascade filter")
             .each(|d| visited_depths.0.try_push(d.0).expect("depth"))
             .expect("cascade");
         assert_eq!(visited_depths.0.as_slice(), &[0, 1, 2]);
 
         // 3. Flecs 4.2 `DontFragment` sparse tag filtering (`tag(HoveredSparse)` & `!tag(HoveredSparse)`)!
         let mut hovered_ents = guard_in(Vec::<Entity>::new(), a);
-        w.query::<&Pos>().with_tag::<HoveredSparse>().expect("hovered")
+        w.query::<&Pos>()
+            .with_tag::<HoveredSparse>()
+            .expect("hovered")
             .each_with_entity(|ent, _p| hovered_ents.0.try_push(ent).expect("entity"))
             .expect("sparse tag query");
         assert_eq!(hovered_ents.0.as_slice(), &[child]);
 
-        let not_hovered = w.query::<&Pos>()
-            .with_tag::<Active>().expect("active")
-            .without::<Frozen>().expect("not frozen")
+        let not_hovered = w
+            .query::<&Pos>()
+            .with_tag::<Active>()
+            .expect("active")
+            .without::<Frozen>()
+            .expect("not frozen")
             .without_tag::<HoveredSparse>()
             .expect("not hovered")
             .count()
@@ -384,8 +393,10 @@ fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
         // 4. Exact & wildcard relation pairs: `(Likes, *)`, `!(Likes, enemy)`, `(ChildOf, root)`!
         let likes_any = w.query::<&Pos>().with_any_relation::<Likes>().expect("q").count().expect("c");
         assert_eq!(likes_any, 2);
-        let likes_not_enemy = w.query::<&Pos>()
-            .with_any_relation::<Likes>().expect("likes")
+        let likes_not_enemy = w
+            .query::<&Pos>()
+            .with_any_relation::<Likes>()
+            .expect("likes")
             .without_relation::<Likes>(enemy)
             .expect("q")
             .count()
@@ -394,7 +405,9 @@ fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
 
         // 5. SoA `chunk` mode & `prefabs` inclusion + `.build_cached()`
         let mut chunk_sum = 0i32;
-        w.query::<&Pos>().with_relation::<ChildOf>(root).expect("child")
+        w.query::<&Pos>()
+            .with_relation::<ChildOf>(root)
+            .expect("child")
             .each_chunk(|ps| {
                 for p in ps {
                     chunk_sum += p.x;
@@ -406,10 +419,7 @@ fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
         let with_prefabs = w.query::<&Pos>().include_prefabs().count().expect("prefabs");
         assert_eq!(with_prefabs, 5);
 
-        let cached = w.query::<(&Pos, &Vel)>().without::<Frozen>()
-            .expect("build")
-            .build_cached()
-            .expect("cached");
+        let cached = w.query::<(&Pos, &Vel)>().without::<Frozen>().expect("build").build_cached().expect("cached");
         let mut cached = guard_in(cached, a);
         let matched_tables = w.query_tables(&mut cached.0).expect("sync");
         assert!(!matched_tables.is_empty());
@@ -464,22 +474,26 @@ fn scene_builder_declares_prefabs_relations_tags_singletons_and_hierarchies() {
 
         let mut scene = SceneBuilder::new(w);
         scene.singleton(Gravity(98)).expect("gravity");
-        let planet = scene.prefab("Planet", |scene, planet| {
-            scene.world_mut().set_copy(planet, Mass(100))?;
-            scene.world_mut().set_copy(planet, Radius(64))
-        }).expect("planet");
-        scene.entity("SolarSystem", |scene, _| {
-            scene.instantiate(planet, "Earth", |scene, earth| {
-                scene.world_mut().add_tag_typed::<Habitable>(earth)?;
-                scene.world_mut().set_copy(earth, Radius(6371))?;
-                scene.entity("Moon", |scene, moon| {
-                    scene.world_mut().relate::<Orbits>(moon, earth)?;
-                    scene.world_mut().set_copy(moon, Mass(1))
+        let planet = scene
+            .prefab("Planet", |scene, planet| {
+                scene.world_mut().set_copy(planet, Mass(100))?;
+                scene.world_mut().set_copy(planet, Radius(64))
+            })
+            .expect("planet");
+        scene
+            .entity("SolarSystem", |scene, _| {
+                scene.instantiate(planet, "Earth", |scene, earth| {
+                    scene.world_mut().add_tag_typed::<Habitable>(earth)?;
+                    scene.world_mut().set_copy(earth, Radius(6371))?;
+                    scene.entity("Moon", |scene, moon| {
+                        scene.world_mut().relate::<Orbits>(moon, earth)?;
+                        scene.world_mut().set_copy(moon, Mass(1))
+                    })?;
+                    Ok(())
                 })?;
                 Ok(())
-            })?;
-            Ok(())
-        }).expect("solar system");
+            })
+            .expect("solar system");
 
         assert_eq!(w.singleton::<Gravity>().unwrap().copied(), Some(Gravity(98)));
         let sys = w.entity_by_name("SolarSystem").expect("SolarSystem");
@@ -492,8 +506,10 @@ fn scene_builder_declares_prefabs_relations_tags_singletons_and_hierarchies() {
         assert_eq!(w.get::<Mass>(earth).unwrap().copied(), Some(Mass(100)));
         assert_eq!(w.get::<Radius>(earth).unwrap().copied(), Some(Radius(6371)));
 
-        let orbiters = w.query::<&Mass>()
-            .with_relation::<Orbits>(earth).expect("orbits")
+        let orbiters = w
+            .query::<&Mass>()
+            .with_relation::<Orbits>(earth)
+            .expect("orbits")
             .with_relation::<ChildOf>(earth)
             .expect("q")
             .count()
@@ -516,13 +532,7 @@ fn ios_touch_selection_long_press_handles_drag_copy_and_dismiss() {
         // to verify word selection converts to the character under the touch (not the next separator).
         let total_chars = site.layout.chars.len();
         assert!(total_chars > 20, "expected laid out chars");
-        let r_idx = site
-            .layout
-            .chars
-            .as_slice()
-            .iter()
-            .position(|c| c.ch == 'R')
-            .expect("expected 'R' in sample page");
+        let r_idx = site.layout.chars.as_slice().iter().position(|c| c.ch == 'R').expect("expected 'R' in sample page");
         let last_of_rust = site.layout.chars.as_slice()[r_idx + 3];
         assert_eq!(last_of_rust.ch, 't');
         let right_half_x = last_of_rust.x0 + (last_of_rust.x1 - last_of_rust.x0) * 0.85;
@@ -596,13 +606,7 @@ fn ios_touch_double_tap_word_and_triple_tap_paragraph_selection() {
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
         let _ = site.render_frame(390.0, 844.0, 2.0, 100.0).expect("render");
 
-        let r_idx = site
-            .layout
-            .chars
-            .as_slice()
-            .iter()
-            .position(|c| c.ch == 'R')
-            .expect("expected 'R' in sample page");
+        let r_idx = site.layout.chars.as_slice().iter().position(|c| c.ch == 'R').expect("expected 'R' in sample page");
         let last_of_rust = site.layout.chars.as_slice()[r_idx + 3];
         let (sx, sy) = site.page_to_screen(
             last_of_rust.x0 + (last_of_rust.x1 - last_of_rust.x0) * 0.85,

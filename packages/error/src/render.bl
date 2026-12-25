@@ -127,11 +127,7 @@ pub fn render_agent<E: ErrorMeta + ?Sized, W: Write + ?Sized, const N: usize>(
     if let Some(fix) = err.fix() {
         out.write_str(" fix: {summary: ")?;
         quoted(out, fix.summary)?;
-        for (key, value) in [
-            ("replacement", fix.replacement),
-            ("expected", fix.expected),
-            ("found", fix.found),
-        ] {
+        for (key, value) in [("replacement", fix.replacement), ("expected", fix.expected), ("found", fix.found)] {
             if let Some(text) = value {
                 out.write_char(' ')?;
                 out.write_str(key)?;

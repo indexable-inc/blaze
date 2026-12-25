@@ -11,11 +11,11 @@
 #![blaze::limit(io)]
 
 use blaze_int::Int as _;
-use core::alloc::Allocator;
-use core::ops::Range;
 use blaze_own::spin::{SpinMutex, SpinMutexOpts, Yield};
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_rng::SplitMix64;
+use core::alloc::Allocator;
+use core::ops::Range;
 
 use crate::Root;
 use crate::board::{at, u64_of};
@@ -120,9 +120,11 @@ impl Record {
         let value = crate::check::playing(|| body(&tape))?;
         let difference = tape.with(FINISH, |state| {
             let at = state.choices.len();
-            state.exact.as_ref().and_then(|exact| exact.stopped).or_else(|| {
-                self.at(at).map(|choice| Difference { at, recorded: Some(choice), asked: None })
-            })
+            state
+                .exact
+                .as_ref()
+                .and_then(|exact| exact.stopped)
+                .or_else(|| self.at(at).map(|choice| Difference { at, recorded: Some(choice), asked: None }))
         });
         match difference {
             Some(diff) => Err(diff),
@@ -131,7 +133,10 @@ impl Record {
     }
 
     /// Empty, in the test root, allocating nothing.
-    #[blaze::limit(panic, trusted = "only a failed clone of the root would end a vector here, and cloning a handle does not fail")]
+    #[blaze::limit(
+        panic,
+        trusted = "only a failed clone of the root would end a vector here, and cloning a handle does not fail"
+    )]
     #[blaze::limit(block)]
     pub fn new() -> Record {
         RecordIn::new_in(Root::default())
@@ -140,7 +145,14 @@ impl Record {
 
 impl<A: Allocator + Clone> RecordIn<A> {
     /// Empty, in `alloc`, allocating nothing.
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "Allocator::clone copies an allocator handle without side effects")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "Allocator::clone copies an allocator handle without side effects"
+    )]
     #[blaze::limit(panic, trusted = "Allocator::clone copies an allocator handle without panicking")]
     #[blaze::limit(block, trusted = "Allocator::clone copies an allocator handle without blocking")]
     pub fn new_in(alloc: A) -> RecordIn<A> {
@@ -215,7 +227,10 @@ impl<A: Allocator> RecordIn<A> {
         }
     }
 
-    #[blaze::limit(block, trusted = "Clearing and refilling the usize RawParts buffer only copies recorded values using the supplied allocator")]
+    #[blaze::limit(
+        block,
+        trusted = "Clearing and refilling the usize RawParts buffer only copies recorded values using the supplied allocator"
+    )]
     pub(crate) fn values_cap(&self, out: &mut CapVec<u64>) using alloc: Alloc<'_> {
         out.clear();
         let choices = self.significant_choices();
@@ -357,7 +372,10 @@ impl State {
         count(self.choices.len())
     }
 
-    #[blaze::limit(block, trusted = "The usize RawParts buffers reset in memory and only the prefix grows in the test root")]
+    #[blaze::limit(
+        block,
+        trusted = "The usize RawParts buffers reset in memory and only the prefix grows in the test root"
+    )]
     fn start(&mut self, prefix: &[u64], tail: Tail) {
         // Only equality across a live span matters, never the ordering of epochs.
         self.span_epoch = self.span_epoch.wrapping_add(1);
@@ -483,12 +501,7 @@ impl Tape {
         state.start(prefix, tail);
         Tape {
             state: blaze_own::Arc::new_in(
-                SpinMutex::new(SpinMutexOpts {
-                    name: "blaze_sim.tape",
-                    value: state,
-                    yielder: OnlyTried,
-                    rounds: 0,
-                }),
+                SpinMutex::new(SpinMutexOpts { name: "blaze_sim.tape", value: state, yielder: OnlyTried, rounds: 0 }),
                 root,
             ),
             recording,
@@ -550,11 +563,7 @@ impl Tape {
 
     /// `body` on what `vec` keeps for replay (src/shape.bl), under the lock as `with`.
     #[cfg(feature = "edge-first")]
-    pub(crate) fn with_shaping<R>(
-        &self,
-        label: &'static str,
-        body: impl FnOnce(&mut crate::shape::Shaping) -> R,
-    ) -> R {
+    pub(crate) fn with_shaping<R>(&self, label: &'static str, body: impl FnOnce(&mut crate::shape::Shaping) -> R) -> R {
         self.with(label, |state| body(&mut state.shaping))
     }
 
@@ -582,7 +591,9 @@ impl Tape {
             if let Some(exact) = &mut state.exact {
                 let at = state.choices.len();
                 let recorded = exact.expected.as_slice().get(at).copied();
-                if let Some(diff) = exact.stopped { return Err(DrawError::Changed(diff)) }
+                if let Some(diff) = exact.stopped {
+                    return Err(DrawError::Changed(diff))
+                }
                 if let Some(choice) = recorded {
                     if choice.label == label && choice.most == most && choice.value <= most {
                         with alloc = crate::root_alloc() {
@@ -799,8 +810,7 @@ impl Tape {
             let moved = usize::try_from(moved).unwrap_or(at);
             let other = at - moved;
             #[cfg(test)]
-            let other =
-                if self.plant == Plant::ShuffleSwapsWithValue { moved } else { other };
+            let other = if self.plant == Plant::ShuffleSwapsWithValue { moved } else { other };
             items.swap(at, other);
         }
     }
@@ -943,9 +953,7 @@ impl Tape {
         let (lo, hi) = (range.start().to_ordered(), range.end().to_ordered());
         assert!(lo <= hi, "the range of `{label}` is empty");
         #[cfg(feature = "edge-first")]
-        if let Some(edge) =
-            crate::edge_ints::in_range(self, lo, hi, crate::edge_ints::Width::of::<T>(), label)
-        {
+        if let Some(edge) = crate::edge_ints::in_range(self, lo, hi, crate::edge_ints::Width::of::<T>(), label) {
             return T::from_ordered(edge);
         }
         T::from_ordered(self.ordered_in(lo, hi, label))
@@ -1049,10 +1057,7 @@ impl Tape {
     /// panics naming `label`.
     pub fn limit<T: Int>(&self, shipped: T, smallest: T, label: &'static str) -> T {
         let (low, high) = (smallest.to_ordered(), shipped.to_ordered());
-        assert!(
-            low <= high,
-            "the limit `{label}`: its smallest legal value is above the value it ships with"
-        );
+        assert!(low <= high, "the limit `{label}`: its smallest legal value is above the value it ships with");
         if low == high {
             return shipped;
         }
@@ -1077,10 +1082,7 @@ impl Tape {
     /// nothing is drawn and `min` is returned. Panics naming `label` if `min > max`.
     pub fn tiny_cap<T: Int>(&self, min: T, max: T, label: &'static str) -> T {
         let (low, high) = (min.to_ordered(), max.to_ordered());
-        assert!(
-            low <= high,
-            "the tiny cap `{label}`: its minimum is above its maximum"
-        );
+        assert!(low <= high, "the tiny cap `{label}`: its minimum is above its maximum");
         if low == high {
             return min;
         }
@@ -1095,11 +1097,7 @@ impl Tape {
                 if exp == 0 {
                     low
                 } else {
-                    let band_hi = if exp >= u64::from(u128::BITS) {
-                        span
-                    } else {
-                        ((1u128 << exp) - 1).min(span)
-                    };
+                    let band_hi = if exp >= u64::from(u128::BITS) { span } else { ((1u128 << exp) - 1).min(span) };
                     let band_lo = if exp == 1 { 1 } else { (1u128 << (exp - 1)).min(band_hi) };
                     low + self.ordered_in(band_lo, band_hi, label)
                 }
@@ -1113,13 +1111,7 @@ impl Tape {
     /// 4 GiB segment cap) cross rollovers on nearly every seed while `shipped` is still exercised.
     ///
     /// Calm (`0`) lands on `min`. Returns `None` unless `min <= hostile_max <= shipped`.
-    pub fn tiny_cap_or_shipped<T: Int>(
-        &self,
-        shipped: T,
-        min: T,
-        hostile_max: T,
-        label: &'static str,
-    ) -> Option<T> {
+    pub fn tiny_cap_or_shipped<T: Int>(&self, shipped: T, min: T, hostile_max: T, label: &'static str) -> Option<T> {
         crate::limits::CapRange::new(shipped, min, hostile_max).map(|range| range.draw(self, label))
     }
 
@@ -1173,13 +1165,9 @@ fn draw_signed<T: Int>(tape: &Tape, label: &'static str) -> T {
     #[cfg(feature = "edge-first")]
     {
         let half = mask >> 1;
-        if let Some(edge) = crate::edge_ints::in_range(
-            tape,
-            SIGN - half - 1,
-            SIGN + half,
-            crate::edge_ints::Width::of::<T>(),
-            label,
-        ) {
+        if let Some(edge) =
+            crate::edge_ints::in_range(tape, SIGN - half - 1, SIGN + half, crate::edge_ints::Width::of::<T>(), label)
+        {
             return T::from_ordered(edge);
         }
     }

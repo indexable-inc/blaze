@@ -141,9 +141,16 @@ impl Reached {
             (source, Reach::Nth(nth), _) => Reached::Other { source, goal_source, nth },
             // A reach whose goal above is not of the kind the rule reads it from (never by
             // construction): said as the rule's own order, not guessed.
-            (source, Reach::Clause(_) | Reach::Field(_) | Reach::AdtArg(_) | Reach::Captures | Reach::Interior | Reach::Hidden, _) => {
-                Reached::Other { source, goal_source, nth: u32::MAX }
-            }
+            (
+                source,
+                Reach::Clause(_)
+                | Reach::Field(_)
+                | Reach::AdtArg(_)
+                | Reach::Captures
+                | Reach::Interior
+                | Reach::Hidden,
+                _,
+            ) => Reached::Other { source, goal_source, nth: u32::MAX },
         }
     }
 }
@@ -257,7 +264,9 @@ impl<'a> NoLog<'a> {
             return None;
         }
         let Ok(idx) = u32::try_from(self.rows.0.len()) else { return None };
-        with alloc = self.rows.1 { self.rows.0.push(Row { input, failed: None, refused: 0, first_refused: None, negative: None }) };
+        with alloc = self.rows.1 {
+            self.rows.0.push(Row { input, failed: None, refused: 0, first_refused: None, negative: None })
+        };
         self.index.insert(input, idx);
         self.rows.0.last_mut()
     }
@@ -323,8 +332,11 @@ impl<'a> NoLog<'a> {
                         (Some(impl_), _) => Leaf::NegativeImpl { impl_ },
                         (None, Some((first, why))) => match first.source {
                             Source::Builtin(source) if row.refused == 1 => Leaf::BuiltinNo { source },
-                            Source::Builtin(_) | Source::ParamEnv { .. } | Source::AliasBound { .. }
-                            | Source::Impl(_) | Source::CoherenceUnknowable => Leaf::Refused { first, why, count: row.refused },
+                            Source::Builtin(_)
+                            | Source::ParamEnv { .. }
+                            | Source::AliasBound { .. }
+                            | Source::Impl(_)
+                            | Source::CoherenceUnknowable => Leaf::Refused { first, why, count: row.refused },
                         },
                         (None, None) => Leaf::NoImpl,
                     };

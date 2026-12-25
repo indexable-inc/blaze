@@ -15,13 +15,13 @@ use std::collections::BTreeMap;
 use harness_native_api::{Clock, moving, reduced, settle};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{
-    Collapse, Flex, FlexAxis, NoScroller, Padding, ScrollAxis, ScrollExtent, ScrollState, Scroller, ScrollerGrip, ScrollerPart, ScrollerState, Size, Sizing,
-    Viewport, axis_bit, overflows,
+    Collapse, Flex, FlexAxis, NoScroller, Padding, ScrollAxis, ScrollExtent, ScrollState, Scroller, ScrollerGrip,
+    ScrollerPart, ScrollerState, Size, Sizing, Viewport, axis_bit, overflows,
 };
 use harness_native_ui_look_api::{Fill, Rgba};
 use harness_native_ui_motion_api::{
-    Animate, CopyFlash, Drawn, FillTween, FromEdge, Leaving, Flip, Matched, MatchedGeometry, Motion, PadTween, Pose, Posed, Posing, Reveal, Settling, Shown, ShownWhen, SizeTween, Target,
-    Transition, TransitionKind,
+    Animate, CopyFlash, Drawn, FillTween, Flip, FromEdge, Leaving, Matched, MatchedGeometry, Motion, PadTween, Pose,
+    Posed, Posing, Reveal, Settling, Shown, ShownWhen, SizeTween, Target, Transition, TransitionKind,
 };
 use harness_native_ui_node_api::{Hidden, Laid};
 use harness_native_ui_spring_api::{Spring, Tune};
@@ -77,7 +77,16 @@ impl Tween for Size {
     fn lerp(a: Self, b: Self, t: f32) -> Self {
         // An axis that changes kind (Fit to Fixed) has nothing to ease between: it lands.
         let axis = |a: Sizing, b: Sizing| {
-            if a.kind == b.kind { Sizing { kind: b.kind, value: mixf(a.value, b.value, t), min: mixf(a.min, b.min, t), max: mixf(a.max, b.max, t) } } else { b }
+            if a.kind == b.kind {
+                Sizing {
+                    kind: b.kind,
+                    value: mixf(a.value, b.value, t),
+                    min: mixf(a.min, b.min, t),
+                    max: mixf(a.max, b.max, t),
+                }
+            } else {
+                b
+            }
         };
         Self { w: axis(a.w, b.w), h: axis(a.h, b.h) }
     }
@@ -91,7 +100,12 @@ impl Tween for Padding {
 
 impl Tween for Fill {
     fn lerp(a: Self, b: Self, t: f32) -> Self {
-        let c = |a: Rgba, b: Rgba| Rgba { r: mixf(a.r, b.r, t), g: mixf(a.g, b.g, t), b: mixf(a.b, b.b, t), a: mixf(a.a, b.a, t) };
+        let c = |a: Rgba, b: Rgba| Rgba {
+            r: mixf(a.r, b.r, t),
+            g: mixf(a.g, b.g, t),
+            b: mixf(a.b, b.b, t),
+            a: mixf(a.a, b.a, t),
+        };
         Self { dark: c(a.dark, b.dark), light: c(a.light, b.light) }
     }
 }
@@ -99,7 +113,12 @@ impl Tween for Fill {
 /// One step of an eased value: `cur` is what the node holds now, `tw` the tween so far (from, to, last written, spring).
 /// Returns the tween to keep, the value to write (if it differs from `cur`) and whether it is still moving. A `cur` that is
 /// neither the last value written nor the target is a new target, eased to from where the last value was.
-fn ease<T: Tween>(cur: T, tw: Option<(T, T, T, Spring)>, tune: Option<Tune>, dt: f32) -> ((T, T, T, Spring), Option<T>, bool) {
+fn ease<T: Tween>(
+    cur: T,
+    tw: Option<(T, T, T, Spring)>,
+    tune: Option<Tune>,
+    dt: f32,
+) -> ((T, T, T, Spring), Option<T>, bool) {
     let (mut from, mut to, mut shown, mut t) = tw.unwrap_or((cur, cur, cur, Spring::at(1.0)));
     if cur != shown && cur != to {
         from = shown;
@@ -258,7 +277,12 @@ pub fn install(world: WorldRef<'_>) {
                     e.set(Collapse { k });
                 }
                 let row = e.parent().and_then(|p| p.try_cloned::<&Flex>()).is_some_and(|f| f.axis == FlexAxis::Row);
-                let d = Drawn { x: laid.x, y: laid.y, w: if row { laid.w * k } else { laid.w }, h: if row { laid.h } else { laid.h * k } };
+                let d = Drawn {
+                    x: laid.x,
+                    y: laid.y,
+                    w: if row { laid.w * k } else { laid.w },
+                    h: if row { laid.h } else { laid.h * k },
+                };
                 if e.try_cloned::<&Drawn>() != Some(d) {
                     e.set(d);
                 }
@@ -274,59 +298,61 @@ pub fn install(world: WorldRef<'_>) {
     // Matched geometry: per id, the drawn frame springs to where the newest live node with that id is laid out, in its
     // scroll content's space (see `Matched`).
     // After layout, reading this pass's Laid (layout `writes` it); it writes Drawn, which the draw pass reads this pass.
-    world.system_named::<&Clock>("Matched").phase(Phase::AfterLayout).reads(Laid::id()).writes(Drawn::id()).each_iter(|it, _, _| {
-        let (w, dt) = (it.world(), it.delta_time());
-        let room = w.try_get::<&Viewport>(|v| (v.w, v.h)).unwrap_or((0.0, 0.0));
-        let now = w.try_get::<&Clock>(|c| c.time).unwrap_or(0.0);
-        let still_motion = reduced(w);
-        // Per id, its newest live node and that node's Laid (None: made this frame, layout has not reached it yet).
-        let mut by: BTreeMap<String, (u64, Option<Laid>, f32)> = BTreeMap::new();
-        w.new_query::<&MatchedGeometry>().each_entity(|e, m| {
-            if e.has(Leaving::id()) || e.has(Hidden::id()) {
-                return;
-            }
-            let k = m.id.as_str().to_owned();
-            if by.get(&k).map_or(true, |(id, _, _)| e.id().0 > *id) {
-                by.insert(k, (e.id().0, e.try_cloned::<&Laid>(), m.jump));
-            }
-        });
-        let mut still = false;
-        for (k, (owner, l, jump)) in by {
-            let name: String = k.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-            let holder = w.entity_named(&format!("ui_matched::{name}"));
-            let o = w.entity_from_id(owner);
-            let (sx, sy) = scrolled(o);
-            let mut st = holder.try_cloned::<&Matched>().unwrap_or_default();
-            // Not laid out yet, or laid in a frame that is not its own yet (a Settling ancestor: a row still folding in):
-            // drawn where the slide is, going on toward where it was last sent (a new selection's pill neither lands on
-            // its row for a frame, nor loses one of the slide, nor squeezes into a row that has not opened). With
-            // nowhere it was going, it is drawn nowhere until it has a frame.
-            let settling = core::iter::successors(Some(o), |n| n.parent()).any(|n| n.has(Settling::id()));
-            let to = match l.filter(|_| !settling) {
-                Some(l) => Laid { x: l.x + sx, y: l.y + sy, ..l },
-                None if st.started => Laid { x: st.gx, y: st.gy, w: st.gw, h: st.gh },
-                None => {
-                    let d = Drawn { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
-                    if l.is_some() && o.try_cloned::<&Drawn>() != Some(d) {
-                        o.set(d);
-                    }
-                    continue;
+    world.system_named::<&Clock>("Matched").phase(Phase::AfterLayout).reads(Laid::id()).writes(Drawn::id()).each_iter(
+        |it, _, _| {
+            let (w, dt) = (it.world(), it.delta_time());
+            let room = w.try_get::<&Viewport>(|v| (v.w, v.h)).unwrap_or((0.0, 0.0));
+            let now = w.try_get::<&Clock>(|c| c.time).unwrap_or(0.0);
+            let still_motion = reduced(w);
+            // Per id, its newest live node and that node's Laid (None: made this frame, layout has not reached it yet).
+            let mut by: BTreeMap<String, (u64, Option<Laid>, f32)> = BTreeMap::new();
+            w.new_query::<&MatchedGeometry>().each_entity(|e, m| {
+                if e.has(Leaving::id()) || e.has(Hidden::id()) {
+                    return;
                 }
-            };
-            (st.gx, st.gy, st.gw, st.gh) = (to.x, to.y, to.w, to.h);
-            let land = rescaled(&mut st, room, now) || still_motion;
-            still |= chase(&mut st, to, tune_of(w, o, "ui::spring::matched"), jump, land, dt);
-            st.owner = owner;
-            holder.set(st);
-            let d = Drawn { x: st.x.x - sx, y: st.y.x - sy, w: st.w.x.max(0.0), h: st.h.x.max(0.0) };
-            if o.try_cloned::<&Drawn>() != Some(d) {
-                o.set(d);
+                let k = m.id.as_str().to_owned();
+                if by.get(&k).map_or(true, |(id, _, _)| e.id().0 > *id) {
+                    by.insert(k, (e.id().0, e.try_cloned::<&Laid>(), m.jump));
+                }
+            });
+            let mut still = false;
+            for (k, (owner, l, jump)) in by {
+                let name: String = k.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let holder = w.entity_named(&format!("ui_matched::{name}"));
+                let o = w.entity_from_id(owner);
+                let (sx, sy) = scrolled(o);
+                let mut st = holder.try_cloned::<&Matched>().unwrap_or_default();
+                // Not laid out yet, or laid in a frame that is not its own yet (a Settling ancestor: a row still folding in):
+                // drawn where the slide is, going on toward where it was last sent (a new selection's pill neither lands on
+                // its row for a frame, nor loses one of the slide, nor squeezes into a row that has not opened). With
+                // nowhere it was going, it is drawn nowhere until it has a frame.
+                let settling = core::iter::successors(Some(o), |n| n.parent()).any(|n| n.has(Settling::id()));
+                let to = match l.filter(|_| !settling) {
+                    Some(l) => Laid { x: l.x + sx, y: l.y + sy, ..l },
+                    None if st.started => Laid { x: st.gx, y: st.gy, w: st.gw, h: st.gh },
+                    None => {
+                        let d = Drawn { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+                        if l.is_some() && o.try_cloned::<&Drawn>() != Some(d) {
+                            o.set(d);
+                        }
+                        continue;
+                    }
+                };
+                (st.gx, st.gy, st.gw, st.gh) = (to.x, to.y, to.w, to.h);
+                let land = rescaled(&mut st, room, now) || still_motion;
+                still |= chase(&mut st, to, tune_of(w, o, "ui::spring::matched"), jump, land, dt);
+                st.owner = owner;
+                holder.set(st);
+                let d = Drawn { x: st.x.x - sx, y: st.y.x - sy, w: st.w.x.max(0.0), h: st.h.x.max(0.0) };
+                if o.try_cloned::<&Drawn>() != Some(d) {
+                    o.set(d);
+                }
             }
-        }
-        if still {
-            moving(&w);
-        }
-    });
+            if still {
+                moving(&w);
+            }
+        },
+    );
 
     // Implicit animation: an Animate node's Size, Padding and Fill ease to whatever was last written to them.
     world.system_named::<&Animate>("Animate").each_iter(|it, row, _| {
@@ -374,7 +400,8 @@ pub fn install(world: WorldRef<'_>) {
             e.set(Posing::at(*p, 0.0));
             return;
         };
-        let pairs = |s: &Posing| [(s.x, p.x), (s.y, p.y), (s.scale, p.scale), (s.opacity, p.opacity), (s.share, p.share)];
+        let pairs =
+            |s: &Posing| [(s.x, p.x), (s.y, p.y), (s.scale, p.scale), (s.opacity, p.opacity), (s.share, p.share)];
         if pairs(&s).iter().all(|(sp, to)| sp.x == *to && sp.v == 0.0) {
             return;
         }
@@ -383,13 +410,23 @@ pub fn install(world: WorldRef<'_>) {
             moving(&w);
             return;
         }
-        let tune = if p.omega > 0.0 { Some(Tune { omega: p.omega, zeta: if p.zeta > 0.0 { p.zeta } else { 1.0 } }) } else { tune_of(w, e, "ui::spring::pose") };
+        let tune = if p.omega > 0.0 {
+            Some(Tune { omega: p.omega, zeta: if p.zeta > 0.0 { p.zeta } else { 1.0 } })
+        } else {
+            tune_of(w, e, "ui::spring::pose")
+        };
         let Some(tune) = tune else {
             e.set(Posing::at(*p, s.hold));
             return;
         };
         let mut going = false;
-        for (sp, to) in [(&mut s.x, p.x), (&mut s.y, p.y), (&mut s.scale, p.scale), (&mut s.opacity, p.opacity), (&mut s.share, p.share)] {
+        for (sp, to) in [
+            (&mut s.x, p.x),
+            (&mut s.y, p.y),
+            (&mut s.scale, p.scale),
+            (&mut s.opacity, p.opacity),
+            (&mut s.share, p.share),
+        ] {
             if settle(sp, to, tune, dt) {
                 going = true;
             } else {
@@ -404,23 +441,28 @@ pub fn install(world: WorldRef<'_>) {
 
     // FLIP: after layout, a Flip node whose place in its parent moved has its Posing pushed back by the move, so it is
     // drawn where it was this pass and springs to where it is (the Posing system, next frame on). The draw pass reads it.
-    world.system_named::<(&Laid, &mut Flip)>("Flip").phase(Phase::AfterLayout).reads(Laid::id()).writes(Posing::id()).each_iter(|it, row, (l, f)| {
-        let (e, w) = (it.entity(row), it.world());
-        let p = e.parent().and_then(|p| p.try_cloned::<&Laid>()).unwrap_or_default();
-        let (x, y) = (l.x - p.x, l.y - p.y);
-        let (dx, dy) = (f.x - x, f.y - y);
-        let seen = f.seen;
-        *f = Flip { x, y, seen: true };
-        if !seen || (dx.abs() < 0.01 && dy.abs() < 0.01) {
-            return;
-        }
-        if let Some(mut s) = e.try_cloned::<&Posing>() {
-            s.x.x += dx;
-            s.y.x += dy;
-            e.set(s);
-            moving(&w);
-        }
-    });
+    world
+        .system_named::<(&Laid, &mut Flip)>("Flip")
+        .phase(Phase::AfterLayout)
+        .reads(Laid::id())
+        .writes(Posing::id())
+        .each_iter(|it, row, (l, f)| {
+            let (e, w) = (it.entity(row), it.world());
+            let p = e.parent().and_then(|p| p.try_cloned::<&Laid>()).unwrap_or_default();
+            let (x, y) = (l.x - p.x, l.y - p.y);
+            let (dx, dy) = (f.x - x, f.y - y);
+            let seen = f.seen;
+            *f = Flip { x, y, seen: true };
+            if !seen || (dx.abs() < 0.01 && dy.abs() < 0.01) {
+                return;
+            }
+            if let Some(mut s) = e.try_cloned::<&Posing>() {
+                s.x.x += dx;
+                s.y.x += dy;
+                e.set(s);
+                moving(&w);
+            }
+        });
 
     // Overlay scrollers (`Scroller`, layout-api): shown while the scroll moves, `hold` seconds after and while the pointer
     // is near or holds it, then faded (the `ui.spring.scroller_show` / `scroller_hide` springs); each axis's knob wide
@@ -434,59 +476,63 @@ pub fn install(world: WorldRef<'_>) {
         .writes(ScrollerState::id())
         .writes(Pose::id())
         .each_iter(|it, row, (c, s)| {
-        let (e, w, dt) = (it.entity(row), it.world(), it.delta_time());
-        let grip = e.try_cloned::<&ScrollerGrip>().unwrap_or_default();
-        let was = e.try_cloned::<&ScrollerState>();
-        let mut st = was.unwrap_or_default();
-        if !st.started {
-            // A scroller flashes once as its scroll first shows, as AppKit's do.
-            st.started = true;
-            (st.seen_x, st.seen_y, st.still) = (s.x, s.y, 0.0);
-        } else if (s.x - st.seen_x).abs() > 0.01 || (s.y - st.seen_y).abs() > 0.01 {
-            (st.seen_x, st.seen_y, st.still) = (s.x, s.y, 0.0);
-        } else {
-            st.still += dt;
-        }
-        let view = e.try_cloned::<&Laid>().map_or([0.0; 2], |l| [l.w, l.h]);
-        let ext = e.try_cloned::<&ScrollExtent>().map_or(view, |x| [x.w, x.h]);
-        let moves = |a: ScrollAxis| overflows(view, ext, a);
-        let any = moves(ScrollAxis::Y) || moves(ScrollAxis::X);
-        let holding = st.still < c.hold;
-        let show = any && (holding || grip.near != 0 || grip.drag != 0 || grip.page != 0);
-        let target = f32::from(u8::from(show));
-        let spring = |name: &str, fallback: Tune| token(w, name).map_or(fallback, |m| Tune { omega: m.omega, zeta: m.zeta });
-        let shown_tune = spring(if target > st.shown.x { "ui::spring::scroller_show" } else { "ui::spring::scroller_hide" }, Tune { omega: 30.0, zeta: 1.0 });
-        let wide_tune = spring("ui::spring::scroller_wide", Tune { omega: 30.0, zeta: 1.0 });
-        let mut going = settle(&mut st.shown, target, shown_tune, dt);
-        if !going {
-            st.shown = Spring::at(target);
-        }
-        for (a, sp) in [(ScrollAxis::Y, &mut st.wide_y), (ScrollAxis::X, &mut st.wide_x)] {
-            let bit = axis_bit(a);
-            let want = f32::from(u8::from(show && moves(a) && (grip.near & bit != 0 || grip.drag == bit)));
-            if settle(sp, want, wide_tune, dt) {
-                going = true;
+            let (e, w, dt) = (it.entity(row), it.world(), it.delta_time());
+            let grip = e.try_cloned::<&ScrollerGrip>().unwrap_or_default();
+            let was = e.try_cloned::<&ScrollerState>();
+            let mut st = was.unwrap_or_default();
+            if !st.started {
+                // A scroller flashes once as its scroll first shows, as AppKit's do.
+                st.started = true;
+                (st.seen_x, st.seen_y, st.still) = (s.x, s.y, 0.0);
+            } else if (s.x - st.seen_x).abs() > 0.01 || (s.y - st.seen_y).abs() > 0.01 {
+                (st.seen_x, st.seen_y, st.still) = (s.x, s.y, 0.0);
             } else {
-                *sp = Spring::at(want);
+                st.still += dt;
             }
-        }
-        // Through the hold nothing moves, but its end must be drawn: the fade starts then.
-        if going || (show && holding) {
-            moving(&w);
-        }
-        if was != Some(st) {
-            e.set(st);
-        }
-        let shown = st.shown.x.clamp(0.0, 1.0);
-        e.each_child(|p| {
-            let Some(part) = p.try_cloned::<&ScrollerPart>() else { return };
-            let a = if part.track { shown * st.wide(part.axis) } else { shown };
-            let pose = Pose { fade: 1.0 - a, ..p.try_cloned::<&Pose>().unwrap_or_default() };
-            if p.try_cloned::<&Pose>() != Some(pose) {
-                p.set(pose);
+            let view = e.try_cloned::<&Laid>().map_or([0.0; 2], |l| [l.w, l.h]);
+            let ext = e.try_cloned::<&ScrollExtent>().map_or(view, |x| [x.w, x.h]);
+            let moves = |a: ScrollAxis| overflows(view, ext, a);
+            let any = moves(ScrollAxis::Y) || moves(ScrollAxis::X);
+            let holding = st.still < c.hold;
+            let show = any && (holding || grip.near != 0 || grip.drag != 0 || grip.page != 0);
+            let target = f32::from(u8::from(show));
+            let spring =
+                |name: &str, fallback: Tune| token(w, name).map_or(fallback, |m| Tune { omega: m.omega, zeta: m.zeta });
+            let shown_tune = spring(
+                if target > st.shown.x { "ui::spring::scroller_show" } else { "ui::spring::scroller_hide" },
+                Tune { omega: 30.0, zeta: 1.0 },
+            );
+            let wide_tune = spring("ui::spring::scroller_wide", Tune { omega: 30.0, zeta: 1.0 });
+            let mut going = settle(&mut st.shown, target, shown_tune, dt);
+            if !going {
+                st.shown = Spring::at(target);
             }
+            for (a, sp) in [(ScrollAxis::Y, &mut st.wide_y), (ScrollAxis::X, &mut st.wide_x)] {
+                let bit = axis_bit(a);
+                let want = f32::from(u8::from(show && moves(a) && (grip.near & bit != 0 || grip.drag == bit)));
+                if settle(sp, want, wide_tune, dt) {
+                    going = true;
+                } else {
+                    *sp = Spring::at(want);
+                }
+            }
+            // Through the hold nothing moves, but its end must be drawn: the fade starts then.
+            if going || (show && holding) {
+                moving(&w);
+            }
+            if was != Some(st) {
+                e.set(st);
+            }
+            let shown = st.shown.x.clamp(0.0, 1.0);
+            e.each_child(|p| {
+                let Some(part) = p.try_cloned::<&ScrollerPart>() else { return };
+                let a = if part.track { shown * st.wide(part.axis) } else { shown };
+                let pose = Pose { fade: 1.0 - a, ..p.try_cloned::<&Pose>().unwrap_or_default() };
+                if p.try_cloned::<&Pose>() != Some(pose) {
+                    p.set(pose);
+                }
+            });
         });
-    });
 }
 
 harness_native_api::module!(

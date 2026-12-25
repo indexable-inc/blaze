@@ -85,9 +85,7 @@ impl ParseError {
             | Self::UnexpectedOperator { offset, .. }
             | Self::UnexpectedTrailing { offset } => offset,
             Self::UnclosedParen { open_offset } => open_offset,
-            Self::UnterminatedQuote { start_offset } | Self::UnterminatedRegex { start_offset } => {
-                start_offset
-            }
+            Self::UnterminatedQuote { start_offset } | Self::UnterminatedRegex { start_offset } => start_offset,
         }
     }
 }
@@ -176,15 +174,7 @@ impl fmt::Display for TabSyntaxError<'_> {
         if self.path.is_empty() {
             write!(f, "at byte {} ({}:{}): {}", self.at, self.line, self.col, self.what)
         } else {
-            write!(
-                f,
-                "at byte {} ({}:{}, {}): {}",
-                self.at,
-                self.line,
-                self.col,
-                self.path.as_str(),
-                self.what
-            )
+            write!(f, "at byte {} ({}:{}, {}): {}", self.at, self.line, self.col, self.path.as_str(), self.what)
         }
     }
 }

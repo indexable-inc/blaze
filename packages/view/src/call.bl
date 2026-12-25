@@ -5,7 +5,9 @@ trait Status {
 }
 
 impl<T> Status for T {
-    default fn call_status(self) -> u8 { 0 }
+    default fn call_status(self) -> u8 {
+        0
+    }
 }
 
 impl<T, E> Status for Result<T, E> {
@@ -19,14 +21,16 @@ impl<T, E> Status for Result<T, E> {
 
 /// Send one bounded session sample, including its line terminator.
 pub fn finish<T: blaze_session::Describe>(answer: T, move send: fn(&str, &[u8]) -> bool) -> u8 {
-    let ask = blaze_session::Ask {
-        path: Vec::new(), skip: 0, items: 10, text: 64, depth: 3,
-    };
+    let ask = blaze_session::Ask { path: Vec::new(), skip: 0, items: 10, text: 64, depth: 3 };
     let sample = blaze_session::Describe::describe(answer, ask);
     let mut line = String::new();
-    if sample.report(mut line).is_err() { return 2; }
+    if sample.report(mut line).is_err() {
+        return 2;
+    }
     line.push('\n');
-    if !send(core::any::type_name::<T>(), line.as_bytes()) { return 2; }
+    if !send(core::any::type_name::<T>(), line.as_bytes()) {
+        return 2;
+    }
     Status::call_status(answer)
 }
 

@@ -207,7 +207,9 @@ pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> 
 /// Negative PIDs return [`Errno::Inval`] because Darwin's P_PID takes an unsigned ID.
 #[cfg(target_os = "macos")]
 pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> {
-    if pid < 0 { return Err(Errno::Inval); }
+    if pid < 0 {
+        return Err(Errno::Inval);
+    }
     let id = pid.unsigned_abs();
     // Zeroed, so that a child still running, of which the call writes nothing, reads as pid 0.
     let mut info = crate::posix::signal::siginfo_t::ZERO;
@@ -231,15 +233,14 @@ pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> 
 /// [`WaitFlags::NO_HANG`] found it running. [`Errno::Child`]; [`Errno::Intr`]. On Linux the
 /// call is `crate::linux::wait4_now`.
 #[cfg(target_os = "macos")]
-pub fn wait_usage(
-    pid: pid_t,
-    options: WaitFlags,
-) -> Result<Option<(pid_t, WaitStatus, crate::macos::Rusage)>, Errno> {
+pub fn wait_usage(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitStatus, crate::macos::Rusage)>, Errno> {
     let mut status: c_int = 0;
     let mut usage = crate::macos::Rusage::default();
     // SAFETY: `status` (an `int`) and `usage` (a `struct rusage` of integers, the layout
     // `crate::macos::Rusage` asserts) are live locals the call writes and does not keep.
-    let reaped = said(unsafe { wait4(pid, core::ptr::addr_of_mut!(status), options.bits(), core::ptr::addr_of_mut!(usage).cast()) })?;
+    let reaped = said(unsafe {
+        wait4(pid, core::ptr::addr_of_mut!(status), options.bits(), core::ptr::addr_of_mut!(usage).cast())
+    })?;
     Ok(match reaped {
         0 => None,
         reaped => Some((reaped, WaitStatus(status), usage)),

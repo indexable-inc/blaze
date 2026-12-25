@@ -29,8 +29,7 @@ fn external_arguments_cannot_forge_internal_values_or_supply_high_bits() {
         Val::Pair(0, false),
         Val::Ptr { slot: 1, offset: 0 },
     ] {
-        assert!(matches!(run_in(f.view(), &[arg], FUEL, TestHeap),
-            Err(EvalError::Unsupported { op: Op::Param, .. })));
+        assert!(matches!(run_in(f.view(), &[arg], FUEL, TestHeap), Err(EvalError::Unsupported { op: Op::Param, .. })));
     }
 }
 
@@ -147,7 +146,12 @@ fn a_call_runs_its_callee_and_returns_its_value() {
         run_calls_in(f.view(), F, &[Val::Int(3), Val::Int(7)], FUEL, &bodies, TestHeap),
         "the evaluator runs the call",
     );
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(u128::from(u32::from_ne_bytes((-3i32).to_ne_bytes())))].to_vec_in(TestHeap)));
+    assert_eq!(
+        outcome,
+        Outcome::<TestHeap>::Returned(
+            [Val::Int(u128::from(u32::from_ne_bytes((-3i32).to_ne_bytes())))].to_vec_in(TestHeap)
+        )
+    );
 }
 
 /// A run holds at most 64 frames: `h(63)` (64 frames) returns 0, `h(64)` (65) is refused at

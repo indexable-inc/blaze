@@ -27,7 +27,11 @@ impl Io {
     /// directory, its lock runtime and each lock's worker slots) handed by the caller: the
     /// process's heap from the program's entry (D120), or a test's root.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub fn native_in_heap(os: &blaze_core::Os, world: NativeWorld<'_>, heap: crate::mem::Heap) -> Result<Io, OpenError> {
+    pub fn native_in_heap(
+        os: &blaze_core::Os,
+        world: NativeWorld<'_>,
+        heap: crate::mem::Heap,
+    ) -> Result<Io, OpenError> {
         open_native_in(os, world, None, heap.shared())
     }
 
@@ -84,7 +88,8 @@ fn open_native_in(
             // slots or telemetry hands its own `Workers` (`Io::native_in_on_heap`, `rt::run_with_workers`,
             // `rt::run_with_heap_at`). One sparse reservation, nothing backed until a task uses its
             // cell; no seed, as the start draws no randomness.
-            let setup = crate::workers::WorkersSetup { limits: crate::workers::Limits::BARE, seed: world.seed, models: 0 };
+            let setup =
+                crate::workers::WorkersSetup { limits: crate::workers::Limits::BARE, seed: world.seed, models: 0 };
             // alloc: an error's message.
             crate::workers::Workers::bare(setup).map_err(|error| refused(error.to_string()))?
         }

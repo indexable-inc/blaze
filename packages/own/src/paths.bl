@@ -86,8 +86,8 @@ fn write_dir<'n>(d: u32, parent: &impl Fn(u32) -> u32, name: &impl Fn(u32) -> &'
         }
         let Some(previous) = count.checked_sub(1) else { break };
         count = previous;
-        (cur, depth) = pending.get(count).copied()
-            .unwrap_or_else(|| out_of_bounds("path traversal stack", count, pending.len()));
+        (cur, depth) =
+            pending.get(count).copied().unwrap_or_else(|| out_of_bounds("path traversal stack", count, pending.len()));
     }
 }
 
@@ -156,7 +156,8 @@ impl<'a> PathsView<'a> {
         let dirs = cols.dir_parent.len();
         let files = cols.file_dir.len();
         let bad = |rule, at| Err(BadColumns { rule, at });
-        if dirs == 0 || cols.dirs_end.len() != dirs || cols.files_end.len() != dirs || cols.dir_name_ends.len() != dirs {
+        if dirs == 0 || cols.dirs_end.len() != dirs || cols.files_end.len() != dirs || cols.dir_name_ends.len() != dirs
+        {
             return bad("every directory column has one row a directory, the root at least", 0);
         }
         if cols.file_name_ends.len() != files {
@@ -225,14 +226,20 @@ impl<'a> PathsView<'a> {
     pub fn dir_name(&self, d: DirId) -> &'a str {
         let Some(bytes) = run(self.cols.dir_name_ends, idx(d.0), 0)
             .and_then(|range| self.cols.dir_name_bytes.get(idx(range.start)..idx(range.end)))
-        else { out_of_bounds("PathsView::dir_name", idx(d.0), self.dirs()) };
+        else {
+            out_of_bounds("PathsView::dir_name", idx(d.0), self.dirs())
+        };
         // SAFETY: `new` checked every name run is UTF-8.
         unsafe { str::from_utf8_unchecked(bytes) }
     }
 
     /// Panics if the file id is outside this view.
     pub fn parent(&self, p: PathId) -> DirId {
-        self.cols.file_dir.get(idx(p.0)).copied().map(DirId)
+        self.cols
+            .file_dir
+            .get(idx(p.0))
+            .copied()
+            .map(DirId)
             .unwrap_or_else(|| out_of_bounds("PathsView::parent", idx(p.0), self.len()))
     }
 
@@ -240,7 +247,9 @@ impl<'a> PathsView<'a> {
     pub fn name(&self, p: PathId) -> &'a str {
         let Some(bytes) = run(self.cols.file_name_ends, idx(p.0), 0)
             .and_then(|range| self.cols.file_name_bytes.get(idx(range.start)..idx(range.end)))
-        else { out_of_bounds("PathsView::name", idx(p.0), self.len()) };
+        else {
+            out_of_bounds("PathsView::name", idx(p.0), self.len())
+        };
         // SAFETY: `new` called `check_names` on these file name columns, validating
         // each run as UTF-8 with the same boundaries used here.
         unsafe { str::from_utf8_unchecked(bytes) }
@@ -302,8 +311,13 @@ impl<'a> PathsView<'a> {
 
     /// Emits nothing for the root. Panics for an invalid directory id.
     pub fn write_dir(&self, d: DirId, put: &mut impl FnMut(&str)) {
-        let parent = |id: u32| self.cols.dir_parent.get(idx(id)).copied()
-            .unwrap_or_else(|| out_of_bounds("PathsView::write_dir", idx(id), self.dirs()));
+        let parent = |id: u32| {
+            self.cols
+                .dir_parent
+                .get(idx(id))
+                .copied()
+                .unwrap_or_else(|| out_of_bounds("PathsView::write_dir", idx(id), self.dirs()))
+        };
         write_dir(d.0, &parent, &|id| self.dir_name(DirId(id)), put);
     }
 

@@ -54,7 +54,8 @@ fn fixtures(dir: &Path) -> Vec<Fixture> {
     let entries = fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
     for entry in entries {
         let path = entry.unwrap_or_else(|error| panic!("{}: {error}", dir.display())).path();
-        let file = path.file_name().and_then(|it| it.to_str()).unwrap_or_else(|| panic!("{}: not UTF-8", path.display()));
+        let file =
+            path.file_name().and_then(|it| it.to_str()).unwrap_or_else(|| panic!("{}: not UTF-8", path.display()));
         if file.ends_with(".twin.bl") {
             let refused = path.with_file_name(file.replace(".twin.bl", ".bl"));
             assert!(refused.exists(), "{}: a twin with no refusal beside it ({})", path.display(), refused.display());
@@ -102,14 +103,7 @@ struct Started {
 }
 
 /// Compile `file` inside this run's scratch package under `target/`.
-fn start(
-    blaze: &str,
-    root: &Path,
-    packages: &Path,
-    home: &Path,
-    file: &Path,
-    crate_name: &str,
-) -> Started {
+fn start(blaze: &str, root: &Path, packages: &Path, home: &Path, file: &Path, crate_name: &str) -> Started {
     let out = packages.join(crate_name);
     let src = out.join("src");
     fs::create_dir_all(&src).unwrap_or_else(|error| panic!("{}: {error}", src.display()));
@@ -142,7 +136,10 @@ fn start(
     let said = out.join("stderr.txt");
     let stderr = fs::File::create(&said).unwrap_or_else(|error| panic!("{}: {error}", said.display()));
     let package_rel = out.strip_prefix(root).expect("scratch package under the root");
-    #[expect(clippy::disallowed_methods, reason = "a test of the compiler's answer runs blaze; the directory is named below")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test of the compiler's answer runs blaze; the directory is named below"
+    )]
     let mut command = Command::new(blaze);
     command
         .current_dir(root)
@@ -183,11 +180,14 @@ fn finish(blaze: &str, started: Started, until: Instant) -> Option<(bool, String
 fn each_refusal_refuses_and_its_twin_compiles() {
     let blaze = blaze_bin();
     let root = workspace_root();
-    let fixtures: Vec<_> = ["entry", "sim-test"].into_iter().flat_map(|package| {
-        let cases = fixtures(&root.join("packages").join(package).join("refusals"));
-        assert!(!cases.is_empty(), "{package}: no refusals");
-        cases
-    }).collect();
+    let fixtures: Vec<_> = ["entry", "sim-test"]
+        .into_iter()
+        .flat_map(|package| {
+            let cases = fixtures(&root.join("packages").join(package).join("refusals"));
+            assert!(!cases.is_empty(), "{package}: no refusals");
+            cases
+        })
+        .collect();
     let mut failures = String::new();
     // Share a warm store only within this run.
     let base = DirGuard(support::fresh_home("runtime-refusals", true));
@@ -213,16 +213,29 @@ fn each_refusal_refuses_and_its_twin_compiles() {
                 None => writeln!(failures, "{}: no answer within {COMPILE_MOST:?}", fixture.refused.display()).unwrap(),
                 Some((passed, said)) => {
                     if passed {
-                        writeln!(failures, "{}: compiled; it must be refused with {:?}", fixture.refused.display(), fixture.says).unwrap();
+                        writeln!(
+                            failures,
+                            "{}: compiled; it must be refused with {:?}",
+                            fixture.refused.display(),
+                            fixture.says
+                        )
+                        .unwrap();
                     } else if !said.contains(&fixture.says) {
-                        writeln!(failures, "{}: refused, but without {:?}; blaze said:\n{said}", fixture.refused.display(), fixture.says).unwrap();
+                        writeln!(
+                            failures,
+                            "{}: refused, but without {:?}; blaze said:\n{said}",
+                            fixture.refused.display(),
+                            fixture.says
+                        )
+                        .unwrap();
                     }
                 }
             }
             match finish(&blaze, twin, until) {
                 None => writeln!(failures, "{}: no answer within {COMPILE_MOST:?}", fixture.twin.display()).unwrap(),
                 Some((false, said)) => {
-                    writeln!(failures, "{}: the twin did not compile; blaze said:\n{said}", fixture.twin.display()).unwrap();
+                    writeln!(failures, "{}: the twin did not compile; blaze said:\n{said}", fixture.twin.display())
+                        .unwrap();
                 }
                 Some(_) => {}
             }

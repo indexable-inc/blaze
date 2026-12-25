@@ -21,9 +21,7 @@ use std::{
     time::Instant,
 };
 
-use blaze_own::{
-    Alloc, AllocFailure, Box, CloneIn, CollectIn, Erased, Vec, VecDeque, cap,
-};
+use blaze_own::{Alloc, AllocFailure, Box, CloneIn, CollectIn, Erased, Vec, VecDeque, cap};
 
 /// A bump allocator over one buffer, like a task's frame: the newest block is freed, grown and
 /// shrunk in place; older blocks remain reserved until the buffer is dropped.
@@ -38,9 +36,7 @@ const BUMP_ALIGN: usize = 4096;
 impl Bump {
     fn new(cap: usize) -> Bump {
         let layout = Layout::from_size_align(cap, BUMP_ALIGN).expect("valid bump buffer layout");
-        let base = Global.allocate(layout)
-            .unwrap_or_else(|_| std::alloc::handle_alloc_error(layout))
-            .cast();
+        let base = Global.allocate(layout).unwrap_or_else(|_| std::alloc::handle_alloc_error(layout)).cast();
         Bump { base, layout, top: Cell::new(0) }
     }
 
@@ -98,9 +94,7 @@ unsafe impl Allocator for &Bump {
         if new.align() > BUMP_ALIGN {
             return Err(AllocError);
         }
-        if start + old.size() == self.top.get()
-            && start % new.align() == 0
-            && new.size() <= self.layout.size() - start
+        if start + old.size() == self.top.get() && start % new.align() == 0 && new.size() <= self.layout.size() - start
         {
             self.top.set(start + new.size());
             return Ok(self.block(start, new.size()));
@@ -232,48 +226,60 @@ fn fast_paths() {
     let plain_into = std::cell::RefCell::new(Vec::with_capacity_in(VALUES, Global));
     row(
         "extend_from_slice, u32",
-        best(|| per_value(|| {
-            let mut v = into.borrow_mut();
-            v.clear();
-            v.extend_from_slice(black_box(&words));
-            black_box(v.as_slice());
-        })),
-        best(|| per_value(|| {
-            let mut v = plain_into.borrow_mut();
-            v.clear();
-            v.extend_from_slice(black_box(&plain_words));
-            black_box(v.as_slice());
-        })),
+        best(|| {
+            per_value(|| {
+                let mut v = into.borrow_mut();
+                v.clear();
+                v.extend_from_slice(black_box(&words));
+                black_box(v.as_slice());
+            })
+        }),
+        best(|| {
+            per_value(|| {
+                let mut v = plain_into.borrow_mut();
+                v.clear();
+                v.extend_from_slice(black_box(&plain_words));
+                black_box(v.as_slice());
+            })
+        }),
     );
     row(
         "extend(&[T]), u32",
-        best(|| per_value(|| {
-            let mut v = into.borrow_mut();
-            v.clear();
-            v.extend(black_box(&words).iter());
-            black_box(v.as_slice());
-        })),
-        best(|| per_value(|| {
-            let mut v = into.borrow_mut();
-            v.clear();
-            v.extend(Hidden(black_box(&words).iter()));
-            black_box(v.as_slice());
-        })),
+        best(|| {
+            per_value(|| {
+                let mut v = into.borrow_mut();
+                v.clear();
+                v.extend(black_box(&words).iter());
+                black_box(v.as_slice());
+            })
+        }),
+        best(|| {
+            per_value(|| {
+                let mut v = into.borrow_mut();
+                v.clear();
+                v.extend(Hidden(black_box(&words).iter()));
+                black_box(v.as_slice());
+            })
+        }),
     );
     row(
         "insert_many at 0 of 4096, u32",
-        best(|| per_value(|| {
-            let mut v = into.borrow_mut();
-            v.clear();
-            v.insert_slice_shift(0, black_box(&words));
-            black_box(v.as_slice());
-        })),
-        best(|| per_value(|| {
-            let mut v = plain_into.borrow_mut();
-            v.clear();
-            v.insert_slice_shift(0, black_box(&plain_words));
-            black_box(v.as_slice());
-        })),
+        best(|| {
+            per_value(|| {
+                let mut v = into.borrow_mut();
+                v.clear();
+                v.insert_slice_shift(0, black_box(&words));
+                black_box(v.as_slice());
+            })
+        }),
+        best(|| {
+            per_value(|| {
+                let mut v = plain_into.borrow_mut();
+                v.clear();
+                v.insert_slice_shift(0, black_box(&plain_words));
+                black_box(v.as_slice());
+            })
+        }),
     );
     row(
         "clone_in (alloc + copy), u32",
@@ -287,40 +293,56 @@ fn fast_paths() {
     );
     row(
         "position of an absent byte",
-        best(|| per_value(|| { let _ = black_box(black_box(&byte_vec).scan_for(&3)); })),
-        best(|| per_value(|| { let _ = black_box(black_box(&plain_byte_vec).scan_for(&Plain(3))); })),
+        best(|| {
+            per_value(|| {
+                let _ = black_box(black_box(&byte_vec).scan_for(&3));
+            })
+        }),
+        best(|| {
+            per_value(|| {
+                let _ = black_box(black_box(&plain_byte_vec).scan_for(&Plain(3)));
+            })
+        }),
     );
     let erased = Erased::new(Global);
     with alloc = erased.handle() {
         row(
             "cap::Vec from_slice, u32",
-            best(|| per_value(|| {
-                let copy = cap::Vec::from_slice(black_box(&words));
-                black_box(copy.as_slice());
-                copy.free();
-            })),
-            best(|| per_value(|| {
-                let copy = cap::Vec::from_slice(black_box(&plain_words));
-                black_box(copy.as_slice());
-                copy.free();
-            })),
+            best(|| {
+                per_value(|| {
+                    let copy = cap::Vec::from_slice(black_box(&words));
+                    black_box(copy.as_slice());
+                    copy.free();
+                })
+            }),
+            best(|| {
+                per_value(|| {
+                    let copy = cap::Vec::from_slice(black_box(&plain_words));
+                    black_box(copy.as_slice());
+                    copy.free();
+                })
+            }),
         );
         let text = core::str::from_utf8(&bytes).expect("the byte workload is ASCII");
         row(
             "cap::String copy vs push, ASCII",
-            best(|| per_value(|| {
-                let copy = cap::String::from_str(black_box(text));
-                black_box(copy.as_str());
-                copy.free();
-            })),
-            best(|| per_value(|| {
-                let mut copy = cap::String::with_capacity(VALUES);
-                for ch in black_box(text).chars() {
-                    copy.push(ch);
-                }
-                black_box(copy.as_str());
-                copy.free();
-            })),
+            best(|| {
+                per_value(|| {
+                    let copy = cap::String::from_str(black_box(text));
+                    black_box(copy.as_str());
+                    copy.free();
+                })
+            }),
+            best(|| {
+                per_value(|| {
+                    let mut copy = cap::String::with_capacity(VALUES);
+                    for ch in black_box(text).chars() {
+                        copy.push(ch);
+                    }
+                    black_box(copy.as_str());
+                    copy.free();
+                })
+            }),
         );
         let mut fast_rows: cap::Soa<(u8, u32)> = cap::Soa::new();
         let mut plain_rows: cap::Soa<(Plain<u8>, u32)> = cap::Soa::new();
@@ -331,38 +353,49 @@ fn fast_paths() {
         }
         row(
             "cap::Soa<(u8, u32)> clone_in",
-            best(|| per_value(|| {
-                let copy = black_box(&fast_rows).clone_in();
-                black_box(&copy);
-                copy.free();
-            })),
-            best(|| per_value(|| {
-                let copy = black_box(&plain_rows).clone_in();
-                black_box(&copy);
-                copy.free();
-            })),
+            best(|| {
+                per_value(|| {
+                    let copy = black_box(&fast_rows).clone_in();
+                    black_box(&copy);
+                    copy.free();
+                })
+            }),
+            best(|| {
+                per_value(|| {
+                    let copy = black_box(&plain_rows).clone_in();
+                    black_box(&copy);
+                    copy.free();
+                })
+            }),
         );
         fast_rows.free();
         plain_rows.free();
     }
-    let ring = std::cell::RefCell::new((VecDeque::with_capacity_in(VALUES, Global), VecDeque::with_capacity_in(VALUES, Global)));
+    let ring = std::cell::RefCell::new((
+        VecDeque::with_capacity_in(VALUES, Global),
+        VecDeque::with_capacity_in(VALUES, Global),
+    ));
     ring.borrow_mut().0.extend(words.iter().copied());
     row(
         "VecDeque append (runs vs per value)",
-        best(|| per_value(|| {
-            let (a, b) = &mut *ring.borrow_mut();
-            b.append(a);
-            core::mem::swap(a, b);
-            black_box(&*a);
-        })),
-        best(|| per_value(|| {
-            let (a, b) = &mut *ring.borrow_mut();
-            while let Some(value) = a.pop_front() {
-                b.push_back(value);
-            }
-            core::mem::swap(a, b);
-            black_box(&*a);
-        })),
+        best(|| {
+            per_value(|| {
+                let (a, b) = &mut *ring.borrow_mut();
+                b.append(a);
+                core::mem::swap(a, b);
+                black_box(&*a);
+            })
+        }),
+        best(|| {
+            per_value(|| {
+                let (a, b) = &mut *ring.borrow_mut();
+                while let Some(value) = a.pop_front() {
+                    b.push_back(value);
+                }
+                core::mem::swap(a, b);
+                black_box(&*a);
+            })
+        }),
     );
 }
 
@@ -401,24 +434,33 @@ fn main() {
     let row = |bytes: usize, measures: [f64; 4]| {
         println!("{bytes:>10} {:>12.2} {:>12.2} {:>12.2} {:>12.2}", measures[0], measures[1], measures[2], measures[3]);
     };
-    row(16, [
-        best(|| per_box::<_, 16>(&bump)),
-        best(|| with alloc = bump_handle { per_cap_box::<16>() }),
-        best(|| per_box::<_, 16>(Global)),
-        best(|| with alloc = global_handle { per_cap_box::<16>() }),
-    ]);
-    row(128, [
-        best(|| per_box::<_, 128>(&bump)),
-        best(|| with alloc = bump_handle { per_cap_box::<128>() }),
-        best(|| per_box::<_, 128>(Global)),
-        best(|| with alloc = global_handle { per_cap_box::<128>() }),
-    ]);
-    row(1024, [
-        best(|| per_box::<_, 1024>(&bump)),
-        best(|| with alloc = bump_handle { per_cap_box::<1024>() }),
-        best(|| per_box::<_, 1024>(Global)),
-        best(|| with alloc = global_handle { per_cap_box::<1024>() }),
-    ]);
+    row(
+        16,
+        [
+            best(|| per_box::<_, 16>(&bump)),
+            best(|| with alloc = bump_handle { per_cap_box::<16>() }),
+            best(|| per_box::<_, 16>(Global)),
+            best(|| with alloc = global_handle { per_cap_box::<16>() }),
+        ],
+    );
+    row(
+        128,
+        [
+            best(|| per_box::<_, 128>(&bump)),
+            best(|| with alloc = bump_handle { per_cap_box::<128>() }),
+            best(|| per_box::<_, 128>(Global)),
+            best(|| with alloc = global_handle { per_cap_box::<128>() }),
+        ],
+    );
+    row(
+        1024,
+        [
+            best(|| per_box::<_, 1024>(&bump)),
+            best(|| with alloc = bump_handle { per_cap_box::<1024>() }),
+            best(|| per_box::<_, 1024>(Global)),
+            best(|| with alloc = global_handle { per_cap_box::<1024>() }),
+        ],
+    );
 
     fast_paths();
 }

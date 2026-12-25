@@ -8,11 +8,11 @@
 //! - Bumps [`remote_complete_revision`] whenever a remote query or org avatar download completes
 //!   so the UI event loop repaints seamlessly.
 
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,8 +20,8 @@ use blaze_cli_spec::remote::{RemoteProvider, build_endpoint, parse_response};
 use blaze_own::Alloc;
 use blaze_sh::Scoped;
 
-use crate::{CaptureLimit, capture_command};
 use crate::git_meta_driver::avatar_cache_dir;
+use crate::{CaptureLimit, capture_command};
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static LATEST_QUERY_GEN: AtomicU64 = AtomicU64::new(0);
@@ -107,9 +107,7 @@ impl<T> CachedQuery<T> {
         if cache.len() >= MAX_QUERY_CACHE_ENTRIES && !cache.contains_key(&key) {
             cache.retain(|_, entry| entry.fresh(self.fetched_at).is_some());
             if cache.len() >= MAX_QUERY_CACHE_ENTRIES {
-                if let Some(oldest) = cache.iter().min_by_key(|&(k, v)| (v.fetched_at, k))
-                    .map(|(k, _)| k.clone())
-                {
+                if let Some(oldest) = cache.iter().min_by_key(|&(k, v)| (v.fetched_at, k)).map(|(k, _)| k.clone()) {
                     cache.remove(&oldest);
                 }
             }
@@ -132,21 +130,14 @@ impl QueryCache {
 
     fn insert_failed(&mut self, key: String, why: String, now: Instant) {
         self.entries.remove(&key);
-        CachedQuery { fetched_at: now, ttl: QUERY_ERROR_TTL, value: why }
-            .insert_into(&mut self.failed, key);
+        CachedQuery { fetched_at: now, ttl: QUERY_ERROR_TTL, value: why }.insert_into(&mut self.failed, key);
     }
 
     fn get_fresh(&self, key: &str, now: Instant) -> Option<&[CachedCandidate]> {
         Some(self.entries.get(key)?.fresh(now)?.as_slice())
     }
 
-    fn insert(
-        &mut self,
-        key: String,
-        candidates: Vec<CachedCandidate>,
-        now: Instant,
-        ttl: Duration,
-    ) {
+    fn insert(&mut self, key: String, candidates: Vec<CachedCandidate>, now: Instant, ttl: Duration) {
         self.failed.remove(&key);
         CachedQuery { fetched_at: now, ttl, value: candidates }.insert_into(&mut self.entries, key);
     }
@@ -194,8 +185,7 @@ fn try_acquire_worker_slot(counter: &AtomicUsize, max: usize) -> bool {
 }
 
 fn is_cache_entry_fresh(fetched_at: Instant, now: Instant, ttl: Duration) -> bool {
-    now.checked_duration_since(fetched_at)
-        .is_some_and(|age| age < ttl)
+    now.checked_duration_since(fetched_at).is_some_and(|age| age < ttl)
 }
 
 fn record_latest_query(cache_key: &str) -> u64 {
@@ -215,10 +205,7 @@ fn is_query_still_current(my_gen: u64, cache_key: &str) -> bool {
     if LATEST_QUERY_GEN.load(Ordering::Acquire) == my_gen {
         return true;
     }
-    LATEST_CACHE_KEY
-        .get()
-        .and_then(|m| m.lock().ok())
-        .is_some_and(|latest| *latest == cache_key)
+    LATEST_CACHE_KEY.get().and_then(|m| m.lock().ok()).is_some_and(|latest| *latest == cache_key)
 }
 
 /// Non-blocking remote completion lookup for `provider` and `query`.
@@ -241,25 +228,22 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
 
     let now = Instant::now();
     let cache = QUERY_CACHE.get_or_init(|| Mutex::new(QueryCache::default()));
-    let cached_failure: Option<String> = cache
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get_failed(&cache_key, now).map(str::to_owned));
+    let cached_failure: Option<String> =
+        cache.lock().ok().and_then(|guard| guard.get_failed(&cache_key, now).map(str::to_owned));
     if let Some(why) = cached_failure {
         return RemotePoll::Failed { why };
     }
-    let cached_hit: Option<Vec<CachedCandidate>> = cache
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get_fresh(&cache_key, now).map(|s| s.to_vec()));
+    let cached_hit: Option<Vec<CachedCandidate>> =
+        cache.lock().ok().and_then(|guard| guard.get_fresh(&cache_key, now).map(|s| s.to_vec()));
 
     if let Some(candidates) = cached_hit {
         let suggestions = candidates
             .into_iter()
             .map(|cand| {
-                let avatar_path = cand.owner_login.as_deref().and_then(|login| {
-                    lookup_or_fetch_org_avatar(login, cand.avatar_url.as_deref())
-                });
+                let avatar_path = cand
+                    .owner_login
+                    .as_deref()
+                    .and_then(|login| lookup_or_fetch_org_avatar(login, cand.avatar_url.as_deref()));
                 RemoteSuggestion {
                     label: cand.label,
                     insert: cand.insert,
@@ -293,102 +277,97 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
 
     if acquired {
         let key_bg = cache_key.clone();
-        let spawn_res = std::thread::Builder::new()
-            .name("blaze-remote-query".to_owned())
-            .spawn(move || {
-                let guard = InFlightWorkerGuard {
-                    key: key_bg.clone(),
-                    in_flight: &IN_FLIGHT,
-                    active_workers: &ACTIVE_QUERY_WORKERS,
-                };
+        let spawn_res = std::thread::Builder::new().name("blaze-remote-query".to_owned()).spawn(move || {
+            let guard = InFlightWorkerGuard {
+                key: key_bg.clone(),
+                in_flight: &IN_FLIGHT,
+                active_workers: &ACTIVE_QUERY_WORKERS,
+            };
 
-                std::thread::sleep(DEBOUNCE_DELAY);
-                if !is_query_still_current(my_gen, &key_bg) {
-                    // Superseded while debouncing: release slot and poke UI in case a newer
-                    // query was waiting for a worker slot.
-                    drop(guard);
-                    REVISION.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-
-                let (candidates, ttl) = match fetch_remote_body(provider.clone(), &url) {
-                    Some(body) => {
-                        let alloc = Alloc::global();
-                        let parsed = match parse_response(provider, &body, alloc) {
-                            Ok(parsed) => Scoped::new(parsed, alloc),
-                            Err(error) => {
-                                // Kept as the query's failure (shown by the completion menu),
-                                // never as an empty candidate list.
-                                if let Ok(mut map) = cache.lock() {
-                                    map.insert_failed(key_bg, format!("{error} ({url})"), Instant::now());
-                                }
-                                drop(guard);
-                                REVISION.fetch_add(1, Ordering::Relaxed);
-                                return;
-                            }
-                        };
-                        let mut out = Vec::with_capacity(parsed.as_slice().len().min(MAX_CANDIDATES));
-                        // Bound retained string data as well as the number of entries.
-                        let mut remaining = 128 * 1024usize;
-                        for cand in parsed.as_slice().iter().take(MAX_CANDIDATES) {
-                            let bytes = cand.label.as_str().len()
-                                .saturating_add(cand.insert.as_str().len())
-                                .saturating_add(cand.detail.as_str().len())
-                                .saturating_add(cand.doc.as_str().len())
-                                .saturating_add(cand.owner_login.as_ref().map_or(0, |s| s.as_str().len()))
-                                .saturating_add(cand.avatar_url.as_ref().map_or(0, |s| s.as_str().len()));
-                            let Some(left) = remaining.checked_sub(bytes) else {
-                                if let Ok(mut map) = cache.lock() {
-                                    map.insert_failed(key_bg, "remote results exceed cache budget".to_owned(), Instant::now());
-                                }
-                                drop(guard);
-                                REVISION.fetch_add(1, Ordering::Relaxed);
-                                return;
-                            };
-                            remaining = left;
-                            out.push(CachedCandidate {
-                                label: cand.label.as_str().to_owned(),
-                                insert: cand.insert.as_str().to_owned(),
-                                detail: cand.detail.as_str().to_owned(),
-                                doc: cand.doc.as_str().to_owned(),
-                                owner_login: cand
-                                    .owner_login
-                                    .as_ref()
-                                    .map(|s| s.as_str().to_owned()),
-                                avatar_url: cand
-                                    .avatar_url
-                                    .as_ref()
-                                    .map(|s| s.as_str().to_owned()),
-                                provider: provider.clone(),
-                            });
-                        }
-                        (out, QUERY_CACHE_TTL)
-                    }
-                    None => (Vec::new(), QUERY_ERROR_TTL),
-                };
-
-                let prefetch_avatars: Vec<(String, Option<String>)> = candidates
-                    .iter()
-                    .take(MAX_PREFETCH_AVATARS)
-                    .filter_map(|c| {
-                        c.owner_login
-                            .as_ref()
-                            .map(|login| (login.clone(), c.avatar_url.clone()))
-                    })
-                    .collect();
-
-                if let Ok(mut map) = cache.lock() {
-                    map.insert(key_bg, candidates, Instant::now(), ttl);
-                }
-
+            std::thread::sleep(DEBOUNCE_DELAY);
+            if !is_query_still_current(my_gen, &key_bg) {
+                // Superseded while debouncing: release slot and poke UI in case a newer
+                // query was waiting for a worker slot.
                 drop(guard);
-
-                for (login, avatar_url) in prefetch_avatars {
-                    let _ = lookup_or_fetch_org_avatar(&login, avatar_url.as_deref());
-                }
-
                 REVISION.fetch_add(1, Ordering::Relaxed);
-            });
+                return;
+            }
+
+            let (candidates, ttl) = match fetch_remote_body(provider.clone(), &url) {
+                Some(body) => {
+                    let alloc = Alloc::global();
+                    let parsed = match parse_response(provider, &body, alloc) {
+                        Ok(parsed) => Scoped::new(parsed, alloc),
+                        Err(error) => {
+                            // Kept as the query's failure (shown by the completion menu),
+                            // never as an empty candidate list.
+                            if let Ok(mut map) = cache.lock() {
+                                map.insert_failed(key_bg, format!("{error} ({url})"), Instant::now());
+                            }
+                            drop(guard);
+                            REVISION.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                    let mut out = Vec::with_capacity(parsed.as_slice().len().min(MAX_CANDIDATES));
+                    // Bound retained string data as well as the number of entries.
+                    let mut remaining = 128 * 1024usize;
+                    for cand in parsed.as_slice().iter().take(MAX_CANDIDATES) {
+                        let bytes = cand
+                            .label
+                            .as_str()
+                            .len()
+                            .saturating_add(cand.insert.as_str().len())
+                            .saturating_add(cand.detail.as_str().len())
+                            .saturating_add(cand.doc.as_str().len())
+                            .saturating_add(cand.owner_login.as_ref().map_or(0, |s| s.as_str().len()))
+                            .saturating_add(cand.avatar_url.as_ref().map_or(0, |s| s.as_str().len()));
+                        let Some(left) = remaining.checked_sub(bytes) else {
+                            if let Ok(mut map) = cache.lock() {
+                                map.insert_failed(
+                                    key_bg,
+                                    "remote results exceed cache budget".to_owned(),
+                                    Instant::now(),
+                                );
+                            }
+                            drop(guard);
+                            REVISION.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        };
+                        remaining = left;
+                        out.push(CachedCandidate {
+                            label: cand.label.as_str().to_owned(),
+                            insert: cand.insert.as_str().to_owned(),
+                            detail: cand.detail.as_str().to_owned(),
+                            doc: cand.doc.as_str().to_owned(),
+                            owner_login: cand.owner_login.as_ref().map(|s| s.as_str().to_owned()),
+                            avatar_url: cand.avatar_url.as_ref().map(|s| s.as_str().to_owned()),
+                            provider: provider.clone(),
+                        });
+                    }
+                    (out, QUERY_CACHE_TTL)
+                }
+                None => (Vec::new(), QUERY_ERROR_TTL),
+            };
+
+            let prefetch_avatars: Vec<(String, Option<String>)> = candidates
+                .iter()
+                .take(MAX_PREFETCH_AVATARS)
+                .filter_map(|c| c.owner_login.as_ref().map(|login| (login.clone(), c.avatar_url.clone())))
+                .collect();
+
+            if let Ok(mut map) = cache.lock() {
+                map.insert(key_bg, candidates, Instant::now(), ttl);
+            }
+
+            drop(guard);
+
+            for (login, avatar_url) in prefetch_avatars {
+                let _ = lookup_or_fetch_org_avatar(&login, avatar_url.as_deref());
+            }
+
+            REVISION.fetch_add(1, Ordering::Relaxed);
+        });
 
         if spawn_res.is_err() {
             if let Ok(mut set) = inflight.lock() {
@@ -407,15 +386,7 @@ fn fetch_remote_body(provider: RemoteProvider, url: &str) -> Option<Vec<u8>> {
     }
 
     let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sSfL",
-        "--max-time",
-        "4",
-        "--connect-timeout",
-        "3",
-        "-H",
-        "User-Agent: blaze-shell/0.1",
-    ]);
+    cmd.args(["-sSfL", "--max-time", "4", "--connect-timeout", "3", "-H", "User-Agent: blaze-shell/0.1"]);
 
     match provider {
         RemoteProvider::GitHubRepo { .. } => {
@@ -501,15 +472,8 @@ pub(crate) fn is_valid_image_bytes(bytes: &[u8]) -> bool {
 }
 
 fn normalize_avatar_url(url: &str) -> String {
-    if url.starts_with("https://avatars.githubusercontent.com/")
-        && !url.contains("s=")
-        && !url.contains("size=")
-    {
-        if url.contains('?') {
-            format!("{url}&s=96")
-        } else {
-            format!("{url}?s=96")
-        }
+    if url.starts_with("https://avatars.githubusercontent.com/") && !url.contains("s=") && !url.contains("size=") {
+        if url.contains('?') { format!("{url}&s=96") } else { format!("{url}?s=96") }
     } else {
         url.to_owned()
     }
@@ -574,13 +538,7 @@ pub fn lookup_or_fetch_org_avatar(owner_login: &str, avatar_url: Option<&str>) -
     let img_path = dir.join(format!("org_{sanitized}.img"));
     if is_fresh_avatar_file(&img_path, SystemTime::now(), AVATAR_DISK_TTL) {
         let path_str = img_path.to_string_lossy().into_owned();
-        record_org_avatar_mem(
-            sanitized,
-            OrgAvatarState::Ready {
-                path: path_str.clone(),
-                checked_at: now_instant,
-            },
-        );
+        record_org_avatar_mem(sanitized, OrgAvatarState::Ready { path: path_str.clone(), checked_at: now_instant });
         return Some(path_str);
     }
 
@@ -595,8 +553,7 @@ pub fn lookup_or_fetch_org_avatar(owner_login: &str, avatar_url: Option<&str>) -
         .map(|mut set| {
             if set.contains(&sanitized) {
                 false
-            } else if try_acquire_worker_slot(&ACTIVE_AVATAR_WORKERS, MAX_CONCURRENT_AVATAR_WORKERS)
-            {
+            } else if try_acquire_worker_slot(&ACTIVE_AVATAR_WORKERS, MAX_CONCURRENT_AVATAR_WORKERS) {
                 set.insert(sanitized.clone());
                 true
             } else {
@@ -608,20 +565,18 @@ pub fn lookup_or_fetch_org_avatar(owner_login: &str, avatar_url: Option<&str>) -
     if acquired {
         let key_bg = sanitized.clone();
         let url_bg = normalize_avatar_url(url);
-        let spawn_res = std::thread::Builder::new()
-            .name("blaze-org-avatar".to_owned())
-            .spawn(move || {
-                let guard = InFlightWorkerGuard {
-                    key: key_bg.clone(),
-                    in_flight: &AVATAR_IN_FLIGHT,
-                    active_workers: &ACTIVE_AVATAR_WORKERS,
-                };
-                let ok = fetch_org_avatar_bg(&key_bg, &url_bg, &dir);
-                drop(guard);
-                if ok {
-                    REVISION.fetch_add(1, Ordering::Relaxed);
-                }
-            });
+        let spawn_res = std::thread::Builder::new().name("blaze-org-avatar".to_owned()).spawn(move || {
+            let guard = InFlightWorkerGuard {
+                key: key_bg.clone(),
+                in_flight: &AVATAR_IN_FLIGHT,
+                active_workers: &ACTIVE_AVATAR_WORKERS,
+            };
+            let ok = fetch_org_avatar_bg(&key_bg, &url_bg, &dir);
+            drop(guard);
+            if ok {
+                REVISION.fetch_add(1, Ordering::Relaxed);
+            }
+        });
 
         if spawn_res.is_err() {
             if let Ok(mut set) = inflight.lock() {
@@ -658,29 +613,21 @@ fn fetch_org_avatar_bg(sanitized: &str, url: &str, dir: &Path) -> bool {
     if cache_avatar(cmd, url, &final_path, is_valid_image_bytes) {
         record_org_avatar_mem(
             sanitized.to_owned(),
-            OrgAvatarState::Ready {
-                path: final_path.to_string_lossy().into_owned(),
-                checked_at: Instant::now(),
-            },
+            OrgAvatarState::Ready { path: final_path.to_string_lossy().into_owned(), checked_at: Instant::now() },
         );
         return true;
     }
 
-    record_org_avatar_mem(
-        sanitized.to_owned(),
-        OrgAvatarState::Failed {
-            failed_at: Instant::now(),
-        },
-    );
+    record_org_avatar_mem(sanitized.to_owned(), OrgAvatarState::Failed { failed_at: Instant::now() });
     false
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedCandidate, Duration, Instant, MAX_IMAGE_BYTES, MAX_QUERY_CACHE_ENTRIES,
-        MAX_SANITIZED_LOGIN_LEN, QUERY_CACHE_TTL, QUERY_ERROR_TTL, QueryCache, RemoteProvider,
-        is_valid_image_bytes, normalize_avatar_url, sanitize_login,
+        CachedCandidate, Duration, Instant, MAX_IMAGE_BYTES, MAX_QUERY_CACHE_ENTRIES, MAX_SANITIZED_LOGIN_LEN,
+        QUERY_CACHE_TTL, QUERY_ERROR_TTL, QueryCache, RemoteProvider, is_valid_image_bytes, normalize_avatar_url,
+        sanitize_login,
     };
 
     fn sample_candidate(label: &str) -> CachedCandidate {
@@ -759,36 +706,18 @@ mod tests {
         let mut cache = QueryCache::default();
         let t0 = Instant::now();
 
-        cache.insert(
-            "crates:ripgrep".to_owned(),
-            vec![sample_candidate("ripgrep")],
-            t0,
-            QUERY_CACHE_TTL,
-        );
+        cache.insert("crates:ripgrep".to_owned(), vec![sample_candidate("ripgrep")], t0, QUERY_CACHE_TTL);
 
         // Fresh inside 5-minute TTL window.
-        assert_eq!(
-            cache.get_fresh("crates:ripgrep", t0).map(<[_]>::len),
-            Some(1)
-        );
-        assert_eq!(
-            cache
-                .get_fresh("crates:ripgrep", t0 + Duration::from_secs(299))
-                .map(<[_]>::len),
-            Some(1)
-        );
+        assert_eq!(cache.get_fresh("crates:ripgrep", t0).map(<[_]>::len), Some(1));
+        assert_eq!(cache.get_fresh("crates:ripgrep", t0 + Duration::from_secs(299)).map(<[_]>::len), Some(1));
 
         // Expired at and after 300s boundary.
         assert!(cache.get_fresh("crates:ripgrep", t0 + Duration::from_secs(300)).is_none());
         assert!(cache.get_fresh("crates:ripgrep", t0 + Duration::from_secs(600)).is_none());
 
         // Error entry expires on shorter error TTL.
-        cache.insert(
-            "gh:offline".to_owned(),
-            Vec::new(),
-            t0,
-            QUERY_ERROR_TTL,
-        );
+        cache.insert("gh:offline".to_owned(), Vec::new(), t0, QUERY_ERROR_TTL);
         assert!(cache.get_fresh("gh:offline", t0 + Duration::from_secs(14)).is_some());
         assert!(cache.get_fresh("gh:offline", t0 + Duration::from_secs(15)).is_none());
 
@@ -797,22 +726,13 @@ mod tests {
         for i in 0..=MAX_QUERY_CACHE_ENTRIES {
             let Ok(millis) = u64::try_from(i) else { panic!("cache index exceeds u64") };
             let ts = t1 + Duration::from_millis(millis);
-            cache.insert(
-                format!("crates:pkg{i}"),
-                vec![sample_candidate(&format!("pkg{i}"))],
-                ts,
-                QUERY_CACHE_TTL,
-            );
+            cache.insert(format!("crates:pkg{i}"), vec![sample_candidate(&format!("pkg{i}"))], ts, QUERY_CACHE_TTL);
         }
         assert!(cache.entries.len() <= MAX_QUERY_CACHE_ENTRIES);
         let check_time = t1 + Duration::from_secs(1);
         assert!(cache.get_fresh("crates:ripgrep", check_time).is_none());
         assert!(cache.get_fresh("crates:pkg0", check_time).is_none());
-        assert!(
-            cache
-                .get_fresh(&format!("crates:pkg{MAX_QUERY_CACHE_ENTRIES}"), check_time)
-                .is_some()
-        );
+        assert!(cache.get_fresh(&format!("crates:pkg{MAX_QUERY_CACHE_ENTRIES}"), check_time).is_some());
     }
 
     #[test]
@@ -829,9 +749,6 @@ mod tests {
             normalize_avatar_url("https://avatars.githubusercontent.com/u/5430905?v=4&s=64"),
             "https://avatars.githubusercontent.com/u/5430905?v=4&s=64"
         );
-        assert_eq!(
-            normalize_avatar_url("https://example.com/avatar.png"),
-            "https://example.com/avatar.png"
-        );
+        assert_eq!(normalize_avatar_url("https://example.com/avatar.png"), "https://example.com/avatar.png");
     }
 }

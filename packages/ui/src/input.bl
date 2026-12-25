@@ -9,8 +9,8 @@ use blaze_ecs::{Entity, World};
 use blaze_own::{Alloc, Erased, cap::Vec};
 
 use crate::components::{
-    ActionTag, Active, ComputedRect, Disabled, Focusable, Focused, Hovered, Interactive,
-    ScrollOffset, SliderState, TextInputState, ToggleState, WidgetKind,
+    ActionTag, Active, ComputedRect, Disabled, Focusable, Focused, Hovered, Interactive, ScrollOffset, SliderState,
+    TextInputState, ToggleState, WidgetKind,
 };
 use crate::dock::{DOCK_HEADER_H, DockDrag, DockTab, DockWorkspace, SplitDir, tab_width};
 use crate::draw::DrawList;
@@ -163,8 +163,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         draw: &DrawList<A>,
         dock: &mut DockWorkspace<A>,
         ev: InputEvent,
-    ) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<(), UiError> using alloc: Alloc<'a> {
         // Ignore malformed samples before they can enter capture or the event queue.
         // A primary release must still end capture, without activating a stale target.
         let finite = match ev {
@@ -217,13 +216,8 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                     let dy = f64::from(y) - f64::from(oy);
                     if dx * dx + dy * dy >= 36.0 {
                         let target = dock.compute_drop_target(x, y);
-                        dock.dragging_tab = Some(DockDrag {
-                            tab,
-                            source_leaf: src_leaf,
-                            pointer_x: x,
-                            pointer_y: y,
-                            target,
-                        });
+                        dock.dragging_tab =
+                            Some(DockDrag { tab, source_leaf: src_leaf, pointer_x: x, pointer_y: y, target });
                         self.tab_drag_origin = None;
                         self.dirty_layout = true;
                         self.cursor = CursorHint::Grabbing;
@@ -324,11 +318,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                     } else if kind == WidgetKind::Canvas {
                         if let Some(cr) = world.get::<ComputedRect>(e)?.copied() {
                             let (local_x, local_y) = canvas_point(e, cr.content_rect, x, y)?;
-                            self.emit(UiEvent::CanvasClick {
-                                    entity: e,
-                                    local_x,
-                                    local_y,
-                                })?;
+                            self.emit(UiEvent::CanvasClick { entity: e, local_x, local_y })?;
                         }
                     }
                 } else {
@@ -398,13 +388,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                     if world.get::<WidgetKind>(e)? == Some(&WidgetKind::Canvas) {
                         if let Some(cr) = world.get::<ComputedRect>(e)?.copied() {
                             let (local_x, local_y) = canvas_point(e, cr.content_rect, x, y)?;
-                            self.emit(UiEvent::CanvasWheel {
-                                    entity: e,
-                                    local_x,
-                                    local_y,
-                                    dy,
-                                    ctrl_or_meta,
-                                })?;
+                            self.emit(UiEvent::CanvasWheel { entity: e, local_x, local_y, dy, ctrl_or_meta })?;
                             return Ok(());
                         }
                     }
@@ -419,8 +403,10 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                     if let Some(mut scroll) = world.get::<ScrollOffset>(ent)?.copied() {
                         if let Some(cr) = world.get::<ComputedRect>(ent)?.copied() {
                             if !cr.content_rect.is_valid()
-                                || !scroll.x.is_finite() || !scroll.y.is_finite()
-                                || !scroll.content_w.is_finite() || !scroll.content_h.is_finite()
+                                || !scroll.x.is_finite()
+                                || !scroll.y.is_finite()
+                                || !scroll.content_w.is_finite()
+                                || !scroll.content_h.is_finite()
                             {
                                 return Err(UiError::InvalidEntity(ent));
                             }
@@ -458,8 +444,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         Ok(())
     }
 
-    fn focused_key<'a>(&mut self, world: &mut World<'a>, key: Key) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    fn focused_key<'a>(&mut self, world: &mut World<'a>, key: Key) -> Result<(), UiError> using alloc: Alloc<'a> {
         let Some(entity) = self.focused else { return Ok(()) };
         if !world.is_alive(entity) || world.has_tag_typed::<Disabled>(entity)? {
             return Ok(());
@@ -474,8 +459,14 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
             Key::Space => Some(' '),
             Key::Char(ch) => Some(ch),
             Key::Backspace => None,
-            Key::Escape | Key::Enter | Key::Tab | Key::Delete | Key::ArrowLeft
-            | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => return Ok(()),
+            Key::Escape
+            | Key::Enter
+            | Key::Tab
+            | Key::Delete
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::ArrowDown => return Ok(()),
         };
         let affects_layout = crate::layout::text_affects_layout(world, entity)?;
         let Some(st) = world.get_mut::<TextInputState<A>>(entity)? else {
@@ -512,12 +503,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         Ok(())
     }
 
-    fn scrub_slider<'a>(
-        &mut self,
-        world: &mut World<'a>,
-        entity: Entity,
-        pointer_x: f32,
-    ) -> Result<(), UiError>
+    fn scrub_slider<'a>(&mut self, world: &mut World<'a>, entity: Entity, pointer_x: f32) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         let Some(cr) = world.get::<ComputedRect>(entity)?.copied() else {
             return Ok(());
@@ -624,19 +610,14 @@ fn hit_dock_tab<'a, A: Allocator + Copy + 'static>(
     dock: &DockWorkspace<A>,
     px: f32,
     py: f32,
-) -> Result<Option<DockHeaderHit>, UiError>
-using alloc: Alloc<'a> {
+) -> Result<Option<DockHeaderHit>, UiError> using alloc: Alloc<'a> {
     for &leaf_r in dock.leaves.as_slice() {
         if leaf_r.header.is_empty() || !leaf_r.header.contains(px, py) {
             continue;
         }
         // Rightmost 24px of header is the maximize/restore button (`⤢`).
-        let exp_rect = Rect::new(
-            leaf_r.header.right() - 26.0,
-            leaf_r.header.y + 3.0,
-            22.0,
-            (DOCK_HEADER_H - 6.0).max(12.0),
-        );
+        let exp_rect =
+            Rect::new(leaf_r.header.right() - 26.0, leaf_r.header.y + 3.0, 22.0, (DOCK_HEADER_H - 6.0).max(12.0));
         if exp_rect.contains(px, py) {
             if let Some(tab) = dock.active_tab_of(world, leaf_r.leaf)? {
                 return Ok(Some(DockHeaderHit::Maximize { tab }));
@@ -714,28 +695,14 @@ fn hit_test_world<A: Allocator + Copy + 'static>(
     Ok(None)
 }
 
-fn cursor_for_entity(
-    world: &World<'_>,
-    entity: Entity,
-) -> Result<CursorHint, UiError> {
+fn cursor_for_entity(world: &World<'_>, entity: Entity) -> Result<CursorHint, UiError> {
     let kind = world.get::<WidgetKind>(entity)?.copied().unwrap_or(WidgetKind::Container);
     Ok(match kind {
         WidgetKind::TextInput => CursorHint::Text,
         WidgetKind::Slider => CursorHint::EwResize,
-        WidgetKind::Button
-        | WidgetKind::Toggle
-        | WidgetKind::TreeRow
-        | WidgetKind::DockTab => CursorHint::Pointer,
-        WidgetKind::Container
-        | WidgetKind::Panel
-        | WidgetKind::Card
-        | WidgetKind::Toolbar
-        | WidgetKind::Badge
-        | WidgetKind::Label
-        | WidgetKind::PropertyRow
-        | WidgetKind::Canvas
-        | WidgetKind::Tooltip
-        | WidgetKind::DockSplit
-        | WidgetKind::DockLeaf => CursorHint::Default,
+        WidgetKind::Button | WidgetKind::Toggle | WidgetKind::TreeRow | WidgetKind::DockTab => CursorHint::Pointer,
+        WidgetKind::Container | WidgetKind::Panel | WidgetKind::Card | WidgetKind::Toolbar | WidgetKind::Badge
+        | WidgetKind::Label | WidgetKind::PropertyRow | WidgetKind::Canvas | WidgetKind::Tooltip
+        | WidgetKind::DockSplit | WidgetKind::DockLeaf => CursorHint::Default,
     })
 }

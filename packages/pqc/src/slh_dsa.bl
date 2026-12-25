@@ -65,17 +65,13 @@ pub enum SlhDsaError {
 impl fmt::Display for SlhDsaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            SlhDsaError::InvalidLength { expected, got } => write!(
-                f,
-                "blaze-pqc::slh_dsa: invalid byte length (expected {expected}, got {got})"
-            ),
-            SlhDsaError::ContextTooLong { len } => write!(
-                f,
-                "blaze-pqc::slh_dsa: context length {len} exceeds FIPS 205 maximum of 255 bytes"
-            ),
-            SlhDsaError::VerificationFailed => {
-                f.write_str("blaze-pqc::slh_dsa: signature verification failed")
+            SlhDsaError::InvalidLength { expected, got } => {
+                write!(f, "blaze-pqc::slh_dsa: invalid byte length (expected {expected}, got {got})")
             }
+            SlhDsaError::ContextTooLong { len } => {
+                write!(f, "blaze-pqc::slh_dsa: context length {len} exceeds FIPS 205 maximum of 255 bytes")
+            }
+            SlhDsaError::VerificationFailed => f.write_str("blaze-pqc::slh_dsa: signature verification failed"),
         }
     }
 }
@@ -158,24 +154,11 @@ impl Adrs {
 // FIPS 205 §11.1 SHAKE256 tweakable hash primitives
 // ---------------------------------------------------------------------------
 
-fn prf_msg(
-    sk_prf: &[u8; N],
-    opt_rand: &[u8; N],
-    ctx_len: u8,
-    ctx: &[u8],
-    msg: &[u8],
-) -> [u8; N] {
+fn prf_msg(sk_prf: &[u8; N], opt_rand: &[u8; N], ctx_len: u8, ctx: &[u8], msg: &[u8]) -> [u8; N] {
     shake256_parts(&[sk_prf, opt_rand, &[0x00, ctx_len], ctx, msg])
 }
 
-fn h_msg(
-    r: &[u8; N],
-    pk_seed: &[u8; N],
-    pk_root: &[u8; N],
-    ctx_len: u8,
-    ctx: &[u8],
-    msg: &[u8],
-) -> [u8; M_BYTES] {
+fn h_msg(r: &[u8; N], pk_seed: &[u8; N], pk_root: &[u8; N], ctx_len: u8, ctx: &[u8], msg: &[u8]) -> [u8; M_BYTES] {
     shake256_parts(&[r, pk_seed, pk_root, &[0x00, ctx_len], ctx, msg])
 }
 
@@ -399,13 +382,7 @@ fn xmss_sign_and_root(
 }
 
 /// FIPS 205 Algorithm 11 (`xmss_pkFromSig`).
-fn xmss_pk_from_sig(
-    idx: u32,
-    sig_xmss: &[u8],
-    msg: &[u8; N],
-    pk_seed: &[u8; N],
-    base_adrs: Adrs,
-) -> [u8; N] {
+fn xmss_pk_from_sig(idx: u32, sig_xmss: &[u8], msg: &[u8; N], pk_seed: &[u8; N], base_adrs: Adrs) -> [u8; N] {
     let mut adrs = base_adrs;
     adrs.set_type_and_clear(ADRS_WOTS_HASH);
     adrs.set_key_pair_address(idx);
@@ -470,13 +447,7 @@ fn fors_indices(md: &[u8]) -> [u32; K_FORS] {
 }
 
 /// FIPS 205 Algorithms 16 & 17 combined: writes `SIG_FORS` (2912 bytes) and returns `PK_FORS`.
-fn fors_sign_and_pk(
-    md: &[u8],
-    sk_seed: &[u8; N],
-    pk_seed: &[u8; N],
-    fors_adrs: Adrs,
-    sig_out: &mut [u8],
-) -> [u8; N] {
+fn fors_sign_and_pk(md: &[u8], sk_seed: &[u8; N], pk_seed: &[u8; N], fors_adrs: Adrs, sig_out: &mut [u8]) -> [u8; N] {
     let indices = fors_indices(md);
     let kp = fors_adrs.get_key_pair_address();
     let mut roots = [[0u8; N]; K_FORS];
@@ -651,9 +622,7 @@ impl PartialEq for SlhDsaShake128sPublicKey {
 impl SlhDsaShake128sPublicKey {
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            SlhDsaError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| SlhDsaError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -674,14 +643,8 @@ impl SlhDsaShake128sPublicKey {
     }
 
     /// Verify a pure `SLH-DSA-SHAKE-128s` signature over `(msg, ctx)` (FIPS 205 Algorithm 24).
-    pub fn verify(
-        &self,
-        msg: &[u8],
-        ctx: &[u8],
-        sig: &SlhDsaShake128sSignature,
-    ) -> Result<(), SlhDsaError> {
-        let ctx_len =
-            u8::try_from(ctx.len()).map_err(|_| SlhDsaError::ContextTooLong { len: ctx.len() })?;
+    pub fn verify(&self, msg: &[u8], ctx: &[u8], sig: &SlhDsaShake128sSignature) -> Result<(), SlhDsaError> {
+        let ctx_len = u8::try_from(ctx.len()).map_err(|_| SlhDsaError::ContextTooLong { len: ctx.len() })?;
         let (pk_seed, pk_root) = self.parts();
 
         let mut r = [0u8; N];
@@ -702,9 +665,7 @@ impl SlhDsaShake128sPublicKey {
 
         // Hypertree verification across d = 7 layers (FIPS 205 Algorithm 13).
         for layer in 0..D {
-            let sig_xmss = sig_ht
-                .get(layer * SIG_XMSS_LEN..(layer + 1) * SIG_XMSS_LEN)
-                .unwrap_or(&[]);
+            let sig_xmss = sig_ht.get(layer * SIG_XMSS_LEN..(layer + 1) * SIG_XMSS_LEN).unwrap_or(&[]);
             let mut adrs = Adrs::new();
             adrs.set_layer_address(u32::try_from(layer).unwrap_or(0));
             adrs.set_tree_address(idx_tree);
@@ -714,11 +675,7 @@ impl SlhDsaShake128sPublicKey {
             idx_tree >>= HP;
         }
 
-        if ct_eq(&cur_root, &pk_root) {
-            Ok(())
-        } else {
-            Err(SlhDsaError::VerificationFailed)
-        }
+        if ct_eq(&cur_root, &pk_root) { Ok(()) } else { Err(SlhDsaError::VerificationFailed) }
     }
 }
 
@@ -732,9 +689,7 @@ pub struct SlhDsaShake128sSecretKey {
 impl SlhDsaShake128sSecretKey {
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            SlhDsaError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| SlhDsaError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -853,9 +808,7 @@ pub struct SlhDsaShake128sSignature {
 impl SlhDsaShake128sSignature {
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            SlhDsaError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| SlhDsaError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -929,19 +882,15 @@ impl SlhDsaShake128sKeyPair {
 
 impl core::fmt::Debug for SlhDsaShake128sKeyPair {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SlhDsaShake128sKeyPair")
-            .field("pk", &self.pk)
-            .field("sk", &"[REDACTED]")
-            .finish()
+        f.debug_struct("SlhDsaShake128sKeyPair").field("pk", &self.pk).field("sk", &"[REDACTED]").finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        N, SLH_DSA_SHAKE_128S_SEED_LEN, SLH_DSA_SHAKE_128S_SIG_LEN, SlhDsaError,
-        SlhDsaShake128sKeyPair, SlhDsaShake128sPublicKey, SlhDsaShake128sSecretKey,
-        SlhDsaShake128sSignature,
+        N, SLH_DSA_SHAKE_128S_SEED_LEN, SLH_DSA_SHAKE_128S_SIG_LEN, SlhDsaError, SlhDsaShake128sKeyPair,
+        SlhDsaShake128sPublicKey, SlhDsaShake128sSecretKey, SlhDsaShake128sSignature,
     };
 
     #[test]
@@ -975,25 +924,13 @@ mod tests {
         );
 
         // Tampered context fails.
-        assert_eq!(
-            pk.verify(msg, b"blaze-ctx-v2", &sig_rt),
-            Err(SlhDsaError::VerificationFailed)
-        );
+        assert_eq!(pk.verify(msg, b"blaze-ctx-v2", &sig_rt), Err(SlhDsaError::VerificationFailed));
 
         // Context > 255 bytes is rejected.
         let long_ctx = [0x41u8; 256];
-        assert_eq!(
-            sk.sign(msg, &long_ctx, Some([0x55; N])).err(),
-            Some(SlhDsaError::ContextTooLong { len: 256 })
-        );
-        assert_eq!(
-            sk.sign(msg, &long_ctx, None).err(),
-            Some(SlhDsaError::ContextTooLong { len: 256 })
-        );
-        assert_eq!(
-            pk.verify(msg, &long_ctx, &sig_rt),
-            Err(SlhDsaError::ContextTooLong { len: 256 })
-        );
+        assert_eq!(sk.sign(msg, &long_ctx, Some([0x55; N])).err(), Some(SlhDsaError::ContextTooLong { len: 256 }));
+        assert_eq!(sk.sign(msg, &long_ctx, None).err(), Some(SlhDsaError::ContextTooLong { len: 256 }));
+        assert_eq!(pk.verify(msg, &long_ctx, &sig_rt), Err(SlhDsaError::ContextTooLong { len: 256 }));
 
         // Tampered signature byte (in R, FORS, and HT regions) fails.
         for pos in [0usize, 16, 1000, 3000, SLH_DSA_SHAKE_128S_SIG_LEN - 1] {

@@ -15,34 +15,20 @@ use gpu::cpu::dispatch_compute;
 use gpu::prelude::{RawOut, UVec4, Vec4, uvec4};
 
 use crate::bloom::{BLOOM_WORDS_UVEC4, MAX_BLOOM_CLAUSES};
-use crate::kernels::{
-    COSINE_LANES, WORKGROUP_SIZE, bm25_batch_score, cosine_similarity_64, trigram_bloom_filter,
-};
+use crate::kernels::{COSINE_LANES, WORKGROUP_SIZE, bm25_batch_score, cosine_similarity_64, trigram_bloom_filter};
 
 /// Errors returned by `bfind-gpu` batch dispatch helpers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DispatchError {
     /// `docs.len()` was not an exact multiple of the per-document stride (16 `Vec4`s for cosine,
     /// 2 `UVec4`s for trigram Bloom).
-    MisalignedBuffer {
-        buffer: &'static str,
-        len: usize,
-        stride: usize,
-    },
+    MisalignedBuffer { buffer: &'static str, len: usize, stride: usize },
     /// More than [`MAX_BLOOM_CLAUSES`] (8) query clauses were supplied to `trigram_bloom_filter`.
-    TooManyClauses {
-        got: usize,
-        max: u32,
-    },
+    TooManyClauses { got: usize, max: u32 },
     /// Document count exceeded `u32::MAX` (cannot form a 1D GPU dispatch grid).
-    DocumentCountOverflow {
-        count: usize,
-    },
+    DocumentCountOverflow { count: usize },
     /// Output slice was shorter than the number of documents in the batch.
-    OutputTooSmall {
-        required: usize,
-        actual: usize,
-    },
+    OutputTooSmall { required: usize, actual: usize },
     /// Pre-dispatch verification via [`gpu::compute::check_launch_entry_covered`] failed.
     Launch(LaunchError),
     /// Explicit allocator refused an allocation in an `*_in` convenience helper.

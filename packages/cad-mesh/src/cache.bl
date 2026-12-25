@@ -23,10 +23,10 @@
 
 use blaze_own::{Alloc, AllocFailure};
 
-use crate::{item, slot};
-use crate::ids::{VertexPair, VertexId};
+use crate::ids::{VertexId, VertexPair};
 use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::vecs::{V, adjacency, at, filled, len32, push};
+use crate::{item, slot};
 
 #[blaze::args]
 #[derive(Clone, Copy, Debug)]

@@ -4,9 +4,9 @@
 //! workgroup shared memory ([`SharedMem`], [`SharedWrite`] → `.barrier()` → [`SharedRead`]) whose
 //! typestate prevents read-before-barrier and write-after-barrier at compile time.
 
-use crate::{u64_from_u32, u64_from_usize};
 use crate::entry::{EntryDesc, MAX_THREADS, Pod, RawOut, Stage, Thread};
 use crate::vec::{UVec2, UVec3, uvec2, uvec3};
+use crate::{u64_from_u32, u64_from_usize};
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ops::Range;
@@ -30,10 +30,7 @@ impl Grid {
     #[inline]
     pub const fn cover(n: u32, threads: u32) -> Self {
         let groups_x = if threads == 0 { 0 } else { crate::ceil_div(n, threads) };
-        Self {
-            groups: uvec3(groups_x, 1, 1),
-            threads: uvec3(threads, 1, 1),
-        }
+        Self { groups: uvec3(groups_x, 1, 1), threads: uvec3(threads, 1, 1) }
     }
 
     /// Creates a 2D grid covering at least `w × h` invocations using `threads` per workgroup.
@@ -42,10 +39,7 @@ impl Grid {
     pub const fn cover_2d(w: u32, h: u32, threads: UVec2) -> Self {
         let gx = if threads.x == 0 { 0 } else { crate::ceil_div(w, threads.x) };
         let gy = if threads.y == 0 { 0 } else { crate::ceil_div(h, threads.y) };
-        Self {
-            groups: uvec3(gx, gy, 1),
-            threads: uvec3(threads.x, threads.y, 1),
-        }
+        Self { groups: uvec3(gx, gy, 1), threads: uvec3(threads.x, threads.y, 1) }
     }
 
     /// Total threads along each axis, or None if a coordinate would wrap.
@@ -67,7 +61,8 @@ impl Grid {
     /// separately rejects overflowing coordinates and volumes.
     #[inline]
     pub const fn thread_count(self) -> u64 {
-        let groups = (u64_from_u32(self.groups.x) * u64_from_u32(self.groups.y)).saturating_mul(u64_from_u32(self.groups.z));
+        let groups =
+            (u64_from_u32(self.groups.x) * u64_from_u32(self.groups.y)).saturating_mul(u64_from_u32(self.groups.z));
         groups.saturating_mul(self.workgroup_size())
     }
 
@@ -92,7 +87,9 @@ impl<const N: usize> Chunks<N> {
     #[inline]
     pub const fn range_for(&self, t: &Thread) -> Option<Range<usize>> {
         let g = t.global();
-        if N == 0 || g.y != 0 || g.z != 0 { return None; }
+        if N == 0 || g.y != 0 || g.z != 0 {
+            return None;
+        }
         let Some(start) = crate::usize_from_u32(g.x).checked_mul(N) else { return None };
         let Some(end) = start.checked_add(N) else { return None };
         Some(start..end)
@@ -101,7 +98,9 @@ impl<const N: usize> Chunks<N> {
     /// Minimum output buffer length required so every thread in `grid` stays in bounds.
     #[inline]
     pub const fn required_len(&self, grid: Grid) -> Option<usize> {
-        if N == 0 { return None; }
+        if N == 0 {
+            return None;
+        }
         let Some(total) = grid.total_threads() else { return None };
         crate::usize_from_u32(total.x).checked_mul(N)
     }
@@ -122,7 +121,9 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
     #[inline]
     pub const fn origin_for(&self, t: &Thread) -> Option<UVec2> {
         let g = t.global();
-        if W == 0 || H == 0 || g.z != 0 { return None; }
+        if W == 0 || H == 0 || g.z != 0 {
+            return None;
+        }
         let Some(x) = g.x.checked_mul(W) else { return None };
         let Some(y) = g.y.checked_mul(H) else { return None };
         Some(uvec2(x, y))
@@ -144,7 +145,9 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
     /// Minimum output buffer length required for a `width × height` image.
     #[inline]
     pub const fn required_len(&self, width: u32, height: u32) -> Option<usize> {
-        if W == 0 || H == 0 { return None; }
+        if W == 0 || H == 0 {
+            return None;
+        }
         host_index(u64_from_u32(width) * u64_from_u32(height))
     }
 }
@@ -516,10 +519,7 @@ fn large_image_row_cannot_alias_pixel_zero() {
 #[cfg(target_pointer_width = "32")]
 fn full_grid_larger_than_usize_cannot_report_zero_required() {
     let grid = Grid::new(uvec3(65536, 65536, 1), uvec3(1, 1, 1));
-    assert_eq!(
-        check_launch_grid(grid, 0),
-        Err(LaunchError::OutputTooSmall { required: usize::MAX, actual: 0 })
-    );
+    assert_eq!(check_launch_grid(grid, 0), Err(LaunchError::OutputTooSmall { required: usize::MAX, actual: 0 }));
 }
 
 #[test]
@@ -729,11 +729,7 @@ impl<const N: usize> RangeIx<N> {
     /// Constructs a validated index in `0..N`, returning `None` if `i >= N`.
     #[inline]
     pub const fn new(i: usize) -> Option<Self> {
-        if i < N {
-            Some(Self(i))
-        } else {
-            None
-        }
+        if i < N { Some(Self(i)) } else { None }
     }
 
     /// Underlying ordinal value in `0..N`.
@@ -870,7 +866,9 @@ impl<'a, I: IndexSet, T> IxSlice<'a, I, T> {
     /// Wraps `data[..I::LEN]` if `data.len() >= I::LEN`.
     #[inline]
     pub fn new(data: &'a [T]) -> Option<Self> {
-        if I::CHECKED_LEN? != I::LEN { return None; }
+        if I::CHECKED_LEN? != I::LEN {
+            return None;
+        }
         let prefix = data.get(..I::LEN)?;
         Some(Self { data: prefix, _ix: PhantomData })
     }
@@ -927,7 +925,9 @@ impl<'a, I: IndexSet, T> DpsOut<'a, I, T> {
     /// `buf.len() < I::LEN`.
     #[inline]
     pub fn new(buf: &'a mut [T]) -> Option<Self> {
-        if I::CHECKED_LEN? != I::LEN { return None; }
+        if I::CHECKED_LEN? != I::LEN {
+            return None;
+        }
         let prefix = buf.get_mut(..I::LEN)?;
         Some(Self { buf: prefix, written: 0, _ix: PhantomData })
     }

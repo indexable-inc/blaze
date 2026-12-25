@@ -18,10 +18,10 @@
 
 use core::alloc::Allocator;
 
+use crate::OwnedVec;
 use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell, Value};
 use blaze_hash::Fnv1a64;
 use blaze_own::{DefaultIn, HostPath, String};
-use crate::OwnedVec;
 use blaze_text::{Writes, text_in};
 
 use crate::wire::{Out, float, named, or_default, pair_field, pair_opt, record, single, tag, unknown_tag};
@@ -463,7 +463,12 @@ impl<A: Allocator> Tell for KernelUp<A> {
         match self {
             Self::Hello { schema } => _ = o.tag("t", "hello").field("schema", schema),
             Self::Open { req, url, owner, size, keep } => {
-                o.tag("t", "open").field("req", req).field("url", url).some("owner", owner).some("size", size).field("keep", keep);
+                o.tag("t", "open")
+                    .field("req", req)
+                    .field("url", url)
+                    .some("owner", owner)
+                    .some("size", size)
+                    .field("keep", keep);
             }
             Self::Attach { req, view } => _ = o.tag("t", "attach").field("req", req).field("view", view),
             Self::Cdp { view, message } => _ = o.tag("t", "cdp").field("view", view).field("message", message),
@@ -561,7 +566,9 @@ impl<A: Allocator> Tell for Ime<A> {
     fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
         let mut o = Out::new(to);
         match self {
-            Self::Set { text, sel, replace } => _ = o.tag("op", "set").field("text", text).field("sel", sel).some("replace", replace),
+            Self::Set { text, sel, replace } => {
+                _ = o.tag("op", "set").field("text", text).field("sel", sel).some("replace", replace)
+            }
             Self::Commit { text, replace } => _ = o.tag("op", "commit").field("text", text).some("replace", replace),
             Self::Finish => _ = o.tag("op", "finish"),
             Self::Cancel => _ = o.tag("op", "cancel"),
@@ -621,7 +628,12 @@ impl<A: Allocator> Tell for AppDown<A> {
             Self::Hello { schema, pid } => _ = o.tag("t", "hello").field("schema", schema).field("pid", pid),
             Self::Views { views } => _ = o.tag("t", "views").field("views", views),
             Self::Ring { view, generation, w, h, slots } => {
-                o.tag("t", "ring").field("view", view).field("gen", generation).field("w", w).field("h", h).field("slots", slots);
+                o.tag("t", "ring")
+                    .field("view", view)
+                    .field("gen", generation)
+                    .field("w", w)
+                    .field("h", h)
+                    .field("slots", slots);
             }
             Self::Frame { view, generation, slot, seq } => {
                 o.tag("t", "frame").field("view", view).field("gen", generation).field("slot", slot).field("seq", seq);
@@ -682,7 +694,8 @@ impl<A: Allocator + Clone> FromValue<A> for Extension<A> {
     }
 }
 
-const KERNEL_UP: &[&str] = &["hello", "open", "attach", "cdp", "close", "views", "extensions", "manage", "location", "places"];
+const KERNEL_UP: &[&str] =
+    &["hello", "open", "attach", "cdp", "close", "views", "extensions", "manage", "location", "places"];
 const KERNEL_DOWN: &[&str] =
     &["hello", "opened", "cdp", "closed", "views", "extensions", "location", "places", "done", "error"];
 const IME: &[&str] = &["set", "commit", "finish", "cancel"];
@@ -691,8 +704,10 @@ const APP_UP: &[&str] = &[
     "hello", "watch", "resize", "pointer", "key", "ime", "focus", "latched", "nav", "open", "post", "close", "manage",
     "extensions", "action",
 ];
-const APP_DOWN: &[&str] =
-    &["hello", "views", "ring", "frame", "cursor", "ime_rect", "opened", "closed", "extensions", "message", "link", "error"];
+const APP_DOWN: &[&str] = &[
+    "hello", "views", "ring", "frame", "cursor", "ime_rect", "opened", "closed", "extensions", "message", "link",
+    "error",
+];
 
 impl<A: Allocator + Clone> FromValue<A> for KernelUp<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
@@ -757,7 +772,9 @@ impl<A: Allocator + Clone> FromValue<A> for KernelDown<A> {
             "cdp" => record(c, |f| Ok(Self::Cdp { view: f.take("view")?, message: f.take("message")? }))?,
             "closed" => record(c, |f| Ok(Self::Closed { view: f.take("view")?, why: f.take("why")? }))?,
             "views" => record(c, |f| Ok(Self::Views { req: f.take("req")?, views: f.take("views")? }))?,
-            "extensions" => record(c, |f| Ok(Self::Extensions { req: f.take("req")?, extensions: f.take("extensions")? }))?,
+            "extensions" => {
+                record(c, |f| Ok(Self::Extensions { req: f.take("req")?, extensions: f.take("extensions")? }))?
+            }
             "location" => record(c, |f| {
                 Ok(Self::Location {
                     req: f.take("req")?,
@@ -855,7 +872,9 @@ impl<A: Allocator + Clone> FromValue<A> for AppUp<A> {
                 Ok(Self::Latched { view: f.take("view")?, generation: f.take("gen")?, slot: f.take("slot")? })
             })?,
             "nav" => record(c, |f| Ok(Self::Nav { view: f.take("view")?, go: f.take("go")? }))?,
-            "open" => record(c, |f| Ok(Self::Open { req: f.take("req")?, url: f.take("url")?, ui: or_default(f, "ui", &a)? }))?,
+            "open" => record(c, |f| {
+                Ok(Self::Open { req: f.take("req")?, url: f.take("url")?, ui: or_default(f, "ui", &a)? })
+            })?,
             "post" => record(c, |f| Ok(Self::Post { view: f.take("view")?, msg: f.take("msg")? }))?,
             "close" => record(c, |f| Ok(Self::Close { view: f.take("view")? }))?,
             "manage" => record(c, |f| Ok(Self::Manage { url: f.take_opt("url")? }))?,
@@ -883,7 +902,12 @@ impl<A: Allocator + Clone> FromValue<A> for AppDown<A> {
                 })
             })?,
             "frame" => record(c, |f| {
-                Ok(Self::Frame { view: f.take("view")?, generation: f.take("gen")?, slot: f.take("slot")?, seq: f.take("seq")? })
+                Ok(Self::Frame {
+                    view: f.take("view")?,
+                    generation: f.take("gen")?,
+                    slot: f.take("slot")?,
+                    seq: f.take("seq")?,
+                })
             })?,
             "cursor" => record(c, |f| Ok(Self::Cursor { view: f.take("view")?, shape: f.take("shape")? }))?,
             "ime_rect" => record(c, |f| {
@@ -897,7 +921,9 @@ impl<A: Allocator + Clone> FromValue<A> for AppDown<A> {
             })?,
             "opened" => record(c, |f| Ok(Self::Opened { req: f.take("req")?, view: f.take("view")? }))?,
             "closed" => record(c, |f| Ok(Self::Closed { view: f.take("view")?, why: f.take("why")? }))?,
-            "extensions" => record(c, |f| Ok(Self::Extensions { req: f.take("req")?, extensions: f.take("extensions")? }))?,
+            "extensions" => {
+                record(c, |f| Ok(Self::Extensions { req: f.take("req")?, extensions: f.take("extensions")? }))?
+            }
             "message" => record(c, |f| Ok(Self::Message { view: f.take("view")?, msg: f.take("msg")? }))?,
             "link" => record(c, |f| Ok(Self::Link { view: f.take("view")?, url: f.take("url")? }))?,
             "error" => record(c, |f| Ok(Self::Error { req: f.take_opt("req")?, error: f.take("error")? }))?,
@@ -921,7 +947,16 @@ mod tests {
         let a = TestHeap;
         let up: AppUp<TestHeap> = AppUp::Pointer {
             view: 3,
-            ev: Pointer { kind: PointerKind::Down, x: 1.5, y: 2.0, button: 0, clicks: 2, dx: 0.0, dy: 0.0, mods: mods::SHIFT },
+            ev: Pointer {
+                kind: PointerKind::Down,
+                x: 1.5,
+                y: 2.0,
+                button: 0,
+                clicks: 2,
+                dx: 0.0,
+                dy: 0.0,
+                mods: mods::SHIFT,
+            },
         };
         assert!(decode::<AppUp<_>, _>(encode(&up, a).as_slice(), a)? == up);
         let down = KernelDown::Opened {

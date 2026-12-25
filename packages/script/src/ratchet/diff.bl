@@ -106,10 +106,13 @@ pub fn since_of(diff: &str) -> Result<Since, BaseError> {
 /// moved over an existing re-export is eligible for the same similarity check.
 pub fn since(root: &Path, base: &str) -> Result<Since, BaseError> {
     let id = commit_id(root, base)?;
-    let diff = git(root, &[
-        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
-        "--break-rewrites", "--find-renames", "-l0", "--unified=0", "--inter-hunk-context=0", &id, "--", "crates",
-    ])
-        .map_err(|why| BaseError::Git { base: base.to_owned(), what: "diff the tree", why })?;
+    let diff = git(
+        root,
+        &[
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+            "--break-rewrites", "--find-renames", "-l0", "--unified=0", "--inter-hunk-context=0", &id, "--", "crates",
+        ],
+    )
+    .map_err(|why| BaseError::Git { base: base.to_owned(), what: "diff the tree", why })?;
     since_of(&diff)
 }

@@ -41,10 +41,10 @@ use blaze_mem::Frame;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
 use super::{Dir, Entries, EntryKind, FsError, FsKind, FsOp, Meta, Rights, stat};
-use blaze_stop::Stopped;
 use blaze_path::Path;
 use blaze_path::PathError;
 use blaze_runtime::cx::Cx;
+use blaze_stop::Stopped;
 
 /// The bounds of one [`Dir::walk`], given by its caller: there is no default.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -114,12 +114,22 @@ impl<E: fmt::Display> fmt::Display for WalkError<E> {
         match self {
             WalkError::Fs(error) => write!(f, "a walk: {error}"),
             WalkError::Limit { folder, limit } => {
-                write!(f, "{}: a walk passed {limit} here (rule bounded-progress: a walk is bounded by its caller)", shown(folder))
+                write!(
+                    f,
+                    "{}: a walk passed {limit} here (rule bounded-progress: a walk is bounded by its caller)",
+                    shown(folder)
+                )
             }
             WalkError::NotAFolder { entry, kind } => {
-                write!(f, "{}: a walk was asked to enter it and it is no folder ({kind:?}; links are never followed)", shown(entry))
+                write!(
+                    f,
+                    "{}: a walk was asked to enter it and it is no folder ({kind:?}; links are never followed)",
+                    shown(entry)
+                )
             }
-            WalkError::NoSuchEntry { folder, index } => write!(f, "{}: a walk was asked to enter entry {index}, which it has not", shown(folder)),
+            WalkError::NoSuchEntry { folder, index } => {
+                write!(f, "{}: a walk was asked to enter entry {index}, which it has not", shown(folder))
+            }
             WalkError::Name(error) => write!(f, "a walk: an entry's name is no path: {error:?}"),
             WalkError::Visit(error) => write!(f, "a walk's visitor: {error}"),
         }
@@ -243,15 +253,10 @@ impl<P: Rights> Dir<P> {
             // particular, enter_all never grows a second vector of indices.
             let mut marks = chosen.iter().copied().peekable();
             let kinds = if all { entries.kinds() } else { &[] };
-            let needed = if all {
-                kinds.iter().filter(|&&kind| kind == EntryKind::Dir).count()
-            } else {
-                chosen.len()
-            };
+            let needed = if all { kinds.iter().filter(|&&kind| kind == EntryKind::Dir).count() } else { chosen.len() };
             with alloc = grant { stack.try_reserve(needed) }.map_err(|error| out_of_room(&folder, error))?;
-            let mut dirs = kinds.iter().enumerate()
-                .filter_map(|(i, kind)| (*kind == EntryKind::Dir).then_some(i))
-                .peekable();
+            let mut dirs =
+                kinds.iter().enumerate().filter_map(|(i, kind)| (*kind == EntryKind::Dir).then_some(i)).peekable();
             loop {
                 let i = match (marks.peek().copied(), dirs.peek().copied()) {
                     (None, None) => break,
@@ -274,7 +279,10 @@ impl<P: Rights> Dir<P> {
                     return Err(WalkError::NotAFolder { entry: DirName::Named(self.beneath(&sub)), kind });
                 }
                 if depth + 1 > limits.depth {
-                    return Err(WalkError::Limit { folder: DirName::Named(self.beneath(&sub)), limit: WalkLimit::Depth(limits.depth) });
+                    return Err(WalkError::Limit {
+                        folder: DirName::Named(self.beneath(&sub)),
+                        limit: WalkLimit::Depth(limits.depth),
+                    });
                 }
                 let pushed = with alloc = grant { stack.try_push((sub, depth + 1)) };
                 pushed.map_err(|refused| out_of_room(&folder, refused.why))?;
@@ -284,7 +292,10 @@ impl<P: Rights> Dir<P> {
             let Some((next, level)) = stack.pop() else { return Ok(walked) };
             let name = self.beneath(&next);
             if walked.folders >= limits.folders {
-                return Err(WalkError::Limit { folder: DirName::Named(name), limit: WalkLimit::Folders(limits.folders) });
+                return Err(WalkError::Limit {
+                    folder: DirName::Named(name),
+                    limit: WalkLimit::Folders(limits.folders),
+                });
             }
             let listed = self.list_one(cx, DirName::Named(name), Some(next)).map_err(WalkError::Fs)?;
             current = (listed, level);

@@ -120,8 +120,7 @@ pub fn b64url_decode(s: &str) -> Result<Vec<u8>, CryptoError> {
 
 pub fn csprng_bytes_32() -> Result<[u8; 32], CryptoError> {
     use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom")
-        .map_err(|err| CryptoError::RngFailed(err.to_string()))?;
+    let mut file = std::fs::File::open("/dev/urandom").map_err(|err| CryptoError::RngFailed(err.to_string()))?;
     let mut bytes = [0u8; 32];
     let mut filled = 0;
     while filled < bytes.len() {
@@ -168,13 +167,7 @@ impl Identity {
         sk[0] &= 248;
         sk[31] = (sk[31] & 127) | 64;
         let pk = ed25519_public_key(&seed);
-        Self {
-            seed,
-            ed25519_pk: pk,
-            x25519_sk: sk,
-            x25519_pk: x25519_base(&sk),
-            peer_id: PeerId::from_ed25519_pk(&pk),
-        }
+        Self { seed, ed25519_pk: pk, x25519_sk: sk, x25519_pk: x25519_base(&sk), peer_id: PeerId::from_ed25519_pk(&pk) }
     }
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
         ed25519_sign(&self.seed, msg)
@@ -183,8 +176,10 @@ impl Identity {
 
 #[cfg(test)]
 mod tests {
-    use super::{b64url_decode, b64url_encode, blake3_hash, ct_eq, ed25519_verify,
-        from_hex, from_hex_32, to_hex, CryptoError, Identity, PeerId};
+    use super::{
+        CryptoError, Identity, PeerId, b64url_decode, b64url_encode, blake3_hash, ct_eq, ed25519_verify, from_hex,
+        from_hex_32, to_hex,
+    };
 
     #[test]
     fn hex() -> Result<(), CryptoError> {

@@ -14,10 +14,10 @@ fn line_tokenizers_include_only_existing_lines() {
         assert!(tokenize::Lines(text).eq(expected.iter().copied()));
         assert!(tokenize::Lines(text).rev().eq(expected.iter().rev().copied()));
         let grant = heap().alloc();
-        let lines = LinearGuard::new(
-            with alloc = grant { tokenize::split_lines(text) }.expect("line slices"),
-            move |v| v.drop_with(grant),
-        );
+        let lines =
+            LinearGuard::new(with alloc = grant { tokenize::split_lines(text) }.expect("line slices"), move |v| {
+                v.drop_with(grant)
+            });
         assert_eq!(&lines[..], &expected[..]);
 
         let tokens = LinearGuard::new(
@@ -91,10 +91,7 @@ fn reconstruct_slices<T: Copy, A: Allocator + Copy>(
     (old, new)
 }
 
-fn reconstruct_text<A: Allocator + Copy>(
-    changes: &[TextChange<'_>],
-    alloc: A,
-) -> (OwnString<A>, OwnString<A>) {
+fn reconstruct_text<A: Allocator + Copy>(changes: &[TextChange<'_>], alloc: A) -> (OwnString<A>, OwnString<A>) {
     let mut old = OwnString::new_in(alloc);
     let mut new = OwnString::new_in(alloc);
     for ch in changes {
@@ -159,13 +156,9 @@ fn bun_diff_screenshot_examples() {
     assert!(patch.as_str().contains("-    \"start\": \"node index.js\","));
     assert!(patch.as_str().contains("+    \"start\": \"bun index.ts\","));
 
-    let applied = apply_patch_text(
-        a,
-        patch.as_str(),
-        ParsePatchLimits::USUAL,
-        ApplyOpts { max_offset: 0, alloc: h.alloc() },
-    )
-    .expect("patch applies");
+    let applied =
+        apply_patch_text(a, patch.as_str(), ParsePatchLimits::USUAL, ApplyOpts { max_offset: 0, alloc: h.alloc() })
+            .expect("patch applies");
     assert_eq!(applied.as_str(), b);
 
     let parsed = parse_patch(patch.as_str(), ParsePatchLimits::USUAL, h.alloc()).expect("parses");
@@ -173,8 +166,7 @@ fn bun_diff_screenshot_examples() {
     assert_eq!(parsed.stats(), DiffStats { equal: 7, inserted: 2, deleted: 2 });
 
     let reversed =
-        apply_patch_reverse(b, &parsed, ApplyOpts { max_offset: 0, alloc: h.alloc() })
-            .expect("reverse applies");
+        apply_patch_reverse(b, &parsed, ApplyOpts { max_offset: 0, alloc: h.alloc() }).expect("reverse applies");
     assert_eq!(reversed.as_str(), a);
 
     let word_diff = words(
@@ -194,16 +186,10 @@ fn bun_diff_screenshot_examples() {
         ]
     );
 
-    let char_diff = chars(
-        "color",
-        "colour",
-        DiffOpts { algorithm: Algorithm::Myers, budget: DEFAULT_BUDGET, alloc: h.alloc() },
-    )
-    .expect("chars diff");
-    assert_eq!(
-        char_diff.as_slice(),
-        &[TextChange::Equal("colo"), TextChange::Insert("u"), TextChange::Equal("r")]
-    );
+    let char_diff =
+        chars("color", "colour", DiffOpts { algorithm: Algorithm::Myers, budget: DEFAULT_BUDGET, alloc: h.alloc() })
+            .expect("chars diff");
+    assert_eq!(char_diff.as_slice(), &[TextChange::Equal("colo"), TextChange::Insert("u"), TextChange::Equal("r")]);
 
     let arr_diff = arrays(
         &[1, 2, 3],
@@ -213,12 +199,7 @@ fn bun_diff_screenshot_examples() {
     .expect("arrays diff");
     assert_eq!(
         arr_diff.as_slice(),
-        &[
-            Change::Equal(&[1]),
-            Change::Delete(&[2]),
-            Change::Equal(&[3]),
-            Change::Insert(&[4]),
-        ]
+        &[Change::Equal(&[1]), Change::Delete(&[2]), Change::Equal(&[3]), Change::Insert(&[4]),]
     );
 
     let colored = format_patch_ansi(patch.as_str(), h.alloc()).expect("ansi patch");
@@ -252,13 +233,11 @@ index 111..222 100644
     assert_eq!(patches[1].hunks[0].header, Some("fn heading()"));
 
     let shifted_base = "header1\nheader2\na\nb\n";
-    let strict =
-        apply_patch(shifted_base, &patches[1], ApplyOpts { max_offset: 0, alloc: h.alloc() });
+    let strict = apply_patch(shifted_base, &patches[1], ApplyOpts { max_offset: 0, alloc: h.alloc() });
     assert!(matches!(strict, Err(ApplyPatchError::HunkMismatch { hunk: 0, .. })));
 
     let fuzzy =
-        apply_patch(shifted_base, &patches[1], ApplyOpts { max_offset: 4, alloc: h.alloc() })
-            .expect("fuzzy applies");
+        apply_patch(shifted_base, &patches[1], ApplyOpts { max_offset: 4, alloc: h.alloc() }).expect("fuzzy applies");
     assert_eq!(fuzzy.as_str(), "header1\nheader2\na\ninserted\nb\n");
 }
 
@@ -298,10 +277,12 @@ fn sparse_patches_store_only_visible_lines_and_decline_ambiguous_runs() {
     let old = format!("left\n{middle}before");
     let new = format!("right\n{middle}after");
     let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
-    let patch = hunks(&old, &new, PatchOpts {
-        algorithm: Algorithm::Myers, context: 2, old_name: None, new_name: None,
-        budget: 0, alloc: &arena,
-    }).expect("two independent replacements");
+    let patch = hunks(
+        &old,
+        &new,
+        PatchOpts { algorithm: Algorithm::Myers, context: 2, old_name: None, new_name: None, budget: 0, alloc: &arena },
+    )
+    .expect("two independent replacements");
     assert_eq!(patch.len(), 2);
     assert!(arena.used() < 8192, "less than one byte per unchanged line");
 
@@ -321,8 +302,12 @@ fn sparse_text_hunks_match_indexed_lines_at_every_boundary() {
         let mut new = std::string::String::new();
         for at in 0..100 {
             let line = format!("line {at}: αβ\r\n");
-            if at == 31 { new.push_str("added\n"); }
-            if at == 56 { old.push_str("removed\n"); }
+            if at == 31 {
+                new.push_str("added\n");
+            }
+            if at == 56 {
+                old.push_str("removed\n");
+            }
             if at == 2 || at == 89 {
                 old.push_str(&format!("{at}: é\n"));
                 new.push_str(&format!("{at}: ê\n"));
@@ -341,12 +326,16 @@ fn sparse_text_hunks_match_indexed_lines_at_every_boundary() {
         for algorithm in [Algorithm::Myers, Algorithm::Patience] {
             let script = ops(&a, &b, DiffOpts { algorithm, budget: 0, alloc }).expect("indexed script");
             for context in [0, 1, 3, 12, 16, usize::MAX] {
-                let indexed = patch::build_hunks(&a, &b, script.as_slice(), context, alloc, DiffPlant::None).expect("indexed");
-                let sparse = patch::text_hunks(&old, &new, bytes.as_slice(), context, alloc, DiffPlant::None).expect("text");
+                let indexed =
+                    patch::build_hunks(&a, &b, script.as_slice(), context, alloc, DiffPlant::None).expect("indexed");
+                let sparse =
+                    patch::text_hunks(&old, &new, bytes.as_slice(), context, alloc, DiffPlant::None).expect("text");
                 let mut expected = std::string::String::new();
                 let mut actual = std::string::String::new();
-                patch::write_patch_hunks(None, None, indexed.as_slice(), &mut expected, DiffPlant::None).expect("indexed patch");
-                patch::write_patch_hunks(None, None, sparse.as_slice(), &mut actual, DiffPlant::None).expect("text patch");
+                patch::write_patch_hunks(None, None, indexed.as_slice(), &mut expected, DiffPlant::None)
+                    .expect("indexed patch");
+                patch::write_patch_hunks(None, None, sparse.as_slice(), &mut actual, DiffPlant::None)
+                    .expect("text patch");
                 assert_eq!(actual, expected);
             }
         }
@@ -358,11 +347,27 @@ fn each_hunk_reserves_only_its_changes_and_the_context_it_keeps() {
     let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj";
     let new = "a\nB\nc\nD\ne\nf\ng\nh\ni\nj\nk";
     for context in [0, 1, 3, usize::MAX] {
-        let hs = hunks(old, new, PatchOpts {
-            algorithm: Algorithm::Myers, context, old_name: None, new_name: None,
-            budget: DEFAULT_BUDGET, alloc: heap().alloc(),
-        }).expect("hunks");
-        assert_eq!(hs.len(), match context { 0 => 3, 1 => 2, _ => 1 });
+        let hs = hunks(
+            old,
+            new,
+            PatchOpts {
+                algorithm: Algorithm::Myers,
+                context,
+                old_name: None,
+                new_name: None,
+                budget: DEFAULT_BUDGET,
+                alloc: heap().alloc(),
+            },
+        )
+        .expect("hunks");
+        assert_eq!(
+            hs.len(),
+            match context {
+                0 => 3,
+                1 => 2,
+                _ => 1,
+            }
+        );
         for h in hs.as_slice() {
             assert_eq!(h.lines.capacity(), h.lines.len());
         }
@@ -378,15 +383,18 @@ fn sparse_changes_need_no_table_for_the_unchanged_middle() {
     for algorithm in [Algorithm::Myers, Algorithm::Patience] {
         let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
         let script = ops(&old, &new, DiffOpts { algorithm, budget: 0, alloc: &arena }).expect("two substitutions");
-        assert_eq!(script.as_slice(), &[
-            Op::Equal { old_start: 0, new_start: 0, len: 1 },
-            Op::Delete { old_start: 1, len: 1 },
-            Op::Insert { new_start: 1, len: 1 },
-            Op::Equal { old_start: 2, new_start: 2, len: 4092 },
-            Op::Delete { old_start: 4094, len: 1 },
-            Op::Insert { new_start: 4094, len: 1 },
-            Op::Equal { old_start: 4095, new_start: 4095, len: 1 },
-        ]);
+        assert_eq!(
+            script.as_slice(),
+            &[
+                Op::Equal { old_start: 0, new_start: 0, len: 1 },
+                Op::Delete { old_start: 1, len: 1 },
+                Op::Insert { new_start: 1, len: 1 },
+                Op::Equal { old_start: 2, new_start: 2, len: 4092 },
+                Op::Delete { old_start: 4094, len: 1 },
+                Op::Insert { new_start: 4094, len: 1 },
+                Op::Equal { old_start: 4095, new_start: 4095, len: 1 },
+            ]
+        );
         assert!(arena.used() < old.len(), "even one byte per unchanged element is too much");
     }
 }
@@ -396,7 +404,9 @@ fn sparse_mixed_edits_keep_repetitions_even_with_hash_collisions() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Item(usize);
     impl core::hash::Hash for Item {
-        fn hash<H: core::hash::Hasher>(&self, into: &mut H) { into.write_u8(0); }
+        fn hash<H: core::hash::Hasher>(&self, into: &mut H) {
+            into.write_u8(0);
+        }
     }
     let mut old = core::array::from_fn::<_, 96, _>(Item);
     // The deleted value also occurs inside an unchanged run.
@@ -408,14 +418,17 @@ fn sparse_mixed_edits_keep_repetitions_even_with_hash_collisions() {
     for algorithm in [Algorithm::Myers, Algorithm::Patience] {
         let script = ops(&old, &new, DiffOpts { algorithm, budget: usize::MAX, alloc: heap().alloc() })
             .expect("delete, insert and replace");
-        assert_eq!(script.as_slice(), &[
-            Op::Delete { old_start: 0, len: 1 },
-            Op::Equal { old_start: 1, new_start: 0, len: 23 },
-            Op::Insert { new_start: 23, len: 1 },
-            Op::Equal { old_start: 24, new_start: 24, len: 71 },
-            Op::Delete { old_start: 95, len: 1 },
-            Op::Insert { new_start: 95, len: 1 },
-        ]);
+        assert_eq!(
+            script.as_slice(),
+            &[
+                Op::Delete { old_start: 0, len: 1 },
+                Op::Equal { old_start: 1, new_start: 0, len: 23 },
+                Op::Insert { new_start: 23, len: 1 },
+                Op::Equal { old_start: 24, new_start: 24, len: 71 },
+                Op::Delete { old_start: 95, len: 1 },
+                Op::Insert { new_start: 95, len: 1 },
+            ]
+        );
     }
 }
 
@@ -521,8 +534,7 @@ fn property_slices_match_dp_oracle() {
         }
 
         let expected_dist = dp_edit_distance(a.as_slice(), b.as_slice(), h.alloc());
-        let myers_dist =
-            edit_distance(a.as_slice(), b.as_slice(), DEFAULT_BUDGET, h.alloc()).expect("dist");
+        let myers_dist = edit_distance(a.as_slice(), b.as_slice(), DEFAULT_BUDGET, h.alloc()).expect("dist");
         assert_eq!(myers_dist, expected_dist, "edit_distance disagrees with DP oracle");
 
         let changes = slices(a.as_slice(), b.as_slice(), DEFAULT_BUDGET, h.alloc()).expect("slices");
@@ -550,8 +562,7 @@ fn property_slices_match_dp_oracle() {
         assert_eq!(pat_a.as_slice(), a.as_slice());
         assert_eq!(pat_b.as_slice(), b.as_slice());
 
-        let sim =
-            similarity(a.as_slice(), b.as_slice(), DEFAULT_BUDGET, h.alloc()).expect("similarity");
+        let sim = similarity(a.as_slice(), b.as_slice(), DEFAULT_BUDGET, h.alloc()).expect("similarity");
         assert!((0.0..=1.0).contains(&sim));
         if a.as_slice() == b.as_slice() {
             assert_eq!(sim, 1.0);
@@ -559,13 +570,7 @@ fn property_slices_match_dp_oracle() {
     });
 }
 
-fn check_patch_round_trip(
-    a: &str,
-    b: &str,
-    context: usize,
-    algo: Algorithm,
-    plant: DiffPlant,
-) -> Result<(), Broke> {
+fn check_patch_round_trip(a: &str, b: &str, context: usize, algo: Algorithm, plant: DiffPlant) -> Result<(), Broke> {
     let h = heap();
     let patch_text = create_patch_planted(
         a,
@@ -582,34 +587,24 @@ fn check_patch_round_trip(
     )
     .map_err(|e| Broke::Oracle(format_in!(h.alloc(), "create_patch failed: {e}").as_str().into()))?;
 
-    let parsed = parse_patch(patch_text.as_str(), ParsePatchLimits::USUAL, h.alloc()).map_err(
-        |e| Broke::Oracle(format_in!(h.alloc(), "parse_patch failed: {e}").as_str().into()),
-    )?;
+    let parsed = parse_patch(patch_text.as_str(), ParsePatchLimits::USUAL, h.alloc())
+        .map_err(|e| Broke::Oracle(format_in!(h.alloc(), "parse_patch failed: {e}").as_str().into()))?;
 
-    let forward = apply_patch(a, &parsed, ApplyOpts { max_offset: 0, alloc: h.alloc() }).map_err(
-        |e| Broke::Oracle(format_in!(h.alloc(), "apply_patch failed: {e}").as_str().into()),
-    )?;
+    let forward = apply_patch(a, &parsed, ApplyOpts { max_offset: 0, alloc: h.alloc() })
+        .map_err(|e| Broke::Oracle(format_in!(h.alloc(), "apply_patch failed: {e}").as_str().into()))?;
     if forward.as_str() != b {
         return Err(Broke::Oracle(
-            format_in!(h.alloc(), "forward apply mismatch: expected {b:?}, got {:?}", forward.as_str())
-                .as_str()
-                .into(),
+            format_in!(h.alloc(), "forward apply mismatch: expected {b:?}, got {:?}", forward.as_str()).as_str().into(),
         ));
     }
 
     let backward = apply_patch_reverse(b, &parsed, ApplyOpts { max_offset: 0, alloc: h.alloc() })
-        .map_err(|e| {
-            Broke::Oracle(format_in!(h.alloc(), "apply_patch_reverse failed: {e}").as_str().into())
-        })?;
+        .map_err(|e| Broke::Oracle(format_in!(h.alloc(), "apply_patch_reverse failed: {e}").as_str().into()))?;
     if backward.as_str() != a {
         return Err(Broke::Oracle(
-            format_in!(
-                h.alloc(),
-                "reverse apply mismatch: expected {a:?}, got {:?}",
-                backward.as_str()
-            )
-            .as_str()
-            .into(),
+            format_in!(h.alloc(), "reverse apply mismatch: expected {a:?}, got {:?}", backward.as_str())
+                .as_str()
+                .into(),
         ));
     }
 
@@ -629,30 +624,16 @@ fn property_patch_and_text_diffs_round_trip() {
         check_patch_round_trip(a.as_str(), b.as_str(), context, algo, DiffPlant::None)?;
 
         for ch in [
-            lines(
-                a.as_str(),
-                b.as_str(),
-                DiffOpts { algorithm: algo, budget: DEFAULT_BUDGET, alloc: h.alloc() },
-            )
-            .expect("lines"),
-            words(
-                a.as_str(),
-                b.as_str(),
-                DiffOpts { algorithm: algo, budget: DEFAULT_BUDGET, alloc: h.alloc() },
-            )
-            .expect("words"),
-            chars(
-                a.as_str(),
-                b.as_str(),
-                DiffOpts { algorithm: algo, budget: DEFAULT_BUDGET, alloc: h.alloc() },
-            )
-            .expect("chars"),
+            lines(a.as_str(), b.as_str(), DiffOpts { algorithm: algo, budget: DEFAULT_BUDGET, alloc: h.alloc() })
+                .expect("lines"),
+            words(a.as_str(), b.as_str(), DiffOpts { algorithm: algo, budget: DEFAULT_BUDGET, alloc: h.alloc() })
+                .expect("words"),
+            chars(a.as_str(), b.as_str(), DiffOpts { algorithm: algo, budget: DEFAULT_BUDGET, alloc: h.alloc() })
+                .expect("chars"),
         ] {
             let (ra, rb) = reconstruct_text(ch.as_slice(), h.alloc());
             if ra.as_str() != a.as_str() || rb.as_str() != b.as_str() {
-                return Err(Broke::Oracle(
-                    format_in!(h.alloc(), "text reconstruction failed").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(h.alloc(), "text reconstruction failed").as_str().into()));
             }
         }
         Ok(())
@@ -662,35 +643,23 @@ fn property_patch_and_text_diffs_round_trip() {
 #[test]
 fn the_oracle_catches_skipped_no_newline_marker() {
     let h = heap();
-    blaze_sim::control(
-        Config::cases(256),
-        DiffPlant::None,
-        DiffPlant::SkipNoNewlineMarker,
-        "",
-        |tape, plant| {
-            let a = draw_text(tape, "a_lines", h.alloc());
-            let b = draw_text(tape, "b_lines", h.alloc());
-            let context = usize::try_from(tape.int_in(0..=3, "context")).unwrap_or(0);
-            check_patch_round_trip(a.as_str(), b.as_str(), context, Algorithm::Myers, plant)
-        },
-    );
+    blaze_sim::control(Config::cases(256), DiffPlant::None, DiffPlant::SkipNoNewlineMarker, "", |tape, plant| {
+        let a = draw_text(tape, "a_lines", h.alloc());
+        let b = draw_text(tape, "b_lines", h.alloc());
+        let context = usize::try_from(tape.int_in(0..=3, "context")).unwrap_or(0);
+        check_patch_round_trip(a.as_str(), b.as_str(), context, Algorithm::Myers, plant)
+    });
 }
 
 #[test]
 fn the_oracle_catches_off_by_one_hunk_count() {
     let h = heap();
-    blaze_sim::control(
-        Config::cases(256),
-        DiffPlant::None,
-        DiffPlant::OffByOneHunkCount,
-        "",
-        |tape, plant| {
-            let a = draw_text(tape, "a_lines", h.alloc());
-            let b = draw_text(tape, "b_lines", h.alloc());
-            let context = usize::try_from(tape.int_in(0..=3, "context")).unwrap_or(0);
-            check_patch_round_trip(a.as_str(), b.as_str(), context, Algorithm::Myers, plant)
-        },
-    );
+    blaze_sim::control(Config::cases(256), DiffPlant::None, DiffPlant::OffByOneHunkCount, "", |tape, plant| {
+        let a = draw_text(tape, "a_lines", h.alloc());
+        let b = draw_text(tape, "b_lines", h.alloc());
+        let context = usize::try_from(tape.int_in(0..=3, "context")).unwrap_or(0);
+        check_patch_round_trip(a.as_str(), b.as_str(), context, Algorithm::Myers, plant)
+    });
 }
 
 #[test]
@@ -746,9 +715,7 @@ fn merge3_clean_convergent_and_conflict() {
     )
     .expect("merge3");
     assert!(res.is_clean());
-    let merged = res
-        .render_in(ConflictStyle::Standard, "base", "ours", "theirs", h.alloc())
-        .expect("render");
+    let merged = res.render_in(ConflictStyle::Standard, "base", "ours", "theirs", h.alloc()).expect("render");
     assert_eq!(merged.as_str(), "LINE1\nline2\nline3\nLINE4\n");
 
     // Identical edits on both sides converge with zero conflicts.
@@ -769,9 +736,7 @@ fn merge3_clean_convergent_and_conflict() {
     .expect("convergent");
     assert!(same.is_clean());
     assert_eq!(
-        same.render_in(ConflictStyle::Standard, "base", "ours", "theirs", h.alloc())
-            .expect("render")
-            .as_str(),
+        same.render_in(ConflictStyle::Standard, "base", "ours", "theirs", h.alloc()).expect("render").as_str(),
         ours
     );
 
@@ -793,13 +758,8 @@ fn merge3_clean_convergent_and_conflict() {
     .expect("conflict");
     assert!(conf.has_conflicts());
     assert_eq!(conf.conflict_count, 1);
-    let txt = conf
-        .render_in(ConflictStyle::Diff3, "base", "ours", "theirs", h.alloc())
-        .expect("render");
-    assert_eq!(
-        txt.as_str(),
-        "a\n<<<<<<< ours\nOURS\n||||||| base\nb\n=======\nTHEIRS\n>>>>>>> theirs\nc\n"
-    );
+    let txt = conf.render_in(ConflictStyle::Diff3, "base", "ours", "theirs", h.alloc()).expect("render");
+    assert_eq!(txt.as_str(), "a\n<<<<<<< ours\nOURS\n||||||| base\nb\n=======\nTHEIRS\n>>>>>>> theirs\nc\n");
 }
 
 #[test]

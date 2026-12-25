@@ -152,21 +152,14 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
             return Err(ScriptError::CapacityExceeded { cap: N, dropped: self.overflowed });
         }
         let remaining = self.steps.len().saturating_sub(self.cursor);
-        if remaining == 0 {
-            Ok(())
-        } else {
-            Err(ScriptError::UnconsumedSteps { step: self.cursor, remaining })
-        }
+        if remaining == 0 { Ok(()) } else { Err(ScriptError::UnconsumedSteps { step: self.cursor, remaining }) }
     }
 
     /// Consumes a script holding `#[blaze::linear]` requests, draining any unconsumed step
     /// requests via `consume_req` and returning a linear-free summary status.
     #[inline]
     #[blaze::consumes]
-    pub fn finish_with(
-        self,
-        mut consume_req: impl FnMut(Req),
-    ) -> Result<(), ScriptError<()>> {
+    pub fn finish_with(self, mut consume_req: impl FnMut(Req)) -> Result<(), ScriptError<()>> {
         let Self { mut steps, cursor, overflowed } = self;
         let len = steps.len();
         while let Some(slot) = steps.pop() {
@@ -178,11 +171,7 @@ impl<Req, Ans, const N: usize> Script<Req, Ans, N> {
             return Err(ScriptError::CapacityExceeded { cap: N, dropped: overflowed });
         }
         let remaining = len.saturating_sub(cursor);
-        if remaining == 0 {
-            Ok(())
-        } else {
-            Err(ScriptError::UnconsumedSteps { step: cursor, remaining })
-        }
+        if remaining == 0 { Ok(()) } else { Err(ScriptError::UnconsumedSteps { step: cursor, remaining }) }
     }
 }
 
@@ -252,9 +241,6 @@ fn exhausted_script_keeps_the_last_committed_step() {
     let mut script = Script::<Tick, (), 1>::with_capacity();
     script.expect_answer(Tick, ());
     assert_eq!(script.perform(Tick, |_| ()), Ok(()));
-    assert_eq!(
-        script.perform(Tick, |_| ()),
-        Err(ScriptError::UnexpectedRequest { step: 1, actual: Tick })
-    );
+    assert_eq!(script.perform(Tick, |_| ()), Err(ScriptError::UnexpectedRequest { step: 1, actual: Tick }));
     assert_eq!(script.steps_run(), 1);
 }

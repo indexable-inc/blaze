@@ -10,9 +10,8 @@ use core::{
 };
 
 use super::{
-    Arc, BTreeMap, BTreeSet, BitCol, Box, BucketWriter, Buckets, FlatMap, FlatSet, Heap4,
-    Lists, Packed, RawBuf, Rc, SharedSegs, SmallTagCol, Soa, String, StringIdx, ThinArc,
-    ThinStr, Vec, VecDeque, VecIdx,
+    Arc, BTreeMap, BTreeSet, BitCol, Box, BucketWriter, Buckets, FlatMap, FlatSet, Heap4, Lists, Packed, RawBuf, Rc,
+    SharedSegs, SmallTagCol, Soa, String, StringIdx, ThinArc, ThinStr, Vec, VecDeque, VecIdx,
 };
 use crate::{
     Alloc, DropWith, LenIdx, MayDangleDropWith, Pack, SharedAlloc,
@@ -306,7 +305,8 @@ impl<T: Retained, A: OwnerAlloc> Eq for Owner<T, A>
 where
     Self: Deref,
     <Self as Deref>::Target: Eq,
-{}
+{
+}
 
 impl<T: Retained, A: OwnerAlloc> Hash for Owner<T, A>
 where
@@ -347,7 +347,10 @@ impl<T, I: LenIdx, A: OwnerAlloc> Owner<VecIdx<T, I>, A> {
         }
     }
 
-    pub fn from_slice_in(items: &[T], provider: A) -> Self where T: Clone {
+    pub fn from_slice_in(items: &[T], provider: A) -> Self
+    where
+        T: Clone,
+    {
         with alloc = provider.handle() {
             // SAFETY: the retained handle supplied this allocation.
             unsafe { Self::from_parts(VecIdx::from_slice(items), provider) }
@@ -362,32 +365,53 @@ impl<T, I: LenIdx, A: OwnerAlloc> Owner<VecIdx<T, I>, A> {
         self.value.as_mut_slice()
     }
 
-    pub fn clone_into_in<'a>(&self, alloc: Alloc<'a>) -> Owned<'a, VecIdx<T, I>> where T: Clone {
+    pub fn clone_into_in<'a>(&self, alloc: Alloc<'a>) -> Owned<'a, VecIdx<T, I>>
+    where
+        T: Clone,
+    {
         Owned::<VecIdx<T, I>>::from_slice_in(self.as_slice(), alloc)
     }
 
     pub fn push_in(&mut self, value: T) {
-        with alloc = self.alloc.handle() { self.value.push(value); }
+        with alloc = self.alloc.handle() {
+            self.value.push(value);
+        }
     }
 
     pub fn reserve_in(&mut self, additional: usize) {
-        with alloc = self.alloc.handle() { self.value.reserve(additional); }
+        with alloc = self.alloc.handle() {
+            self.value.reserve(additional);
+        }
     }
 
-    pub fn extend_from_slice_in(&mut self, items: &[T]) where T: Clone {
-        with alloc = self.alloc.handle() { self.value.extend_from_slice(items); }
+    pub fn extend_from_slice_in(&mut self, items: &[T])
+    where
+        T: Clone,
+    {
+        with alloc = self.alloc.handle() {
+            self.value.extend_from_slice(items);
+        }
     }
 
     pub fn extend_in(&mut self, items: impl IntoIterator<Item = T>) {
-        with alloc = self.alloc.handle() { self.value.extend_from_iter(items); }
+        with alloc = self.alloc.handle() {
+            self.value.extend_from_iter(items);
+        }
     }
 
     pub fn insert_shift_in(&mut self, index: usize, value: T) {
-        with alloc = self.alloc.handle() { self.value.insert_shift(index, value); }
+        with alloc = self.alloc.handle() {
+            self.value.insert_shift(index, value);
+        }
     }
 
-    pub fn resize_in(&mut self, len: usize, value: T) where T: Clone {
-        with alloc = self.alloc.handle() { self.value.resize(len, value); }
+    pub fn resize_in(&mut self, len: usize, value: T)
+    where
+        T: Clone,
+    {
+        with alloc = self.alloc.handle() {
+            self.value.resize(len, value);
+        }
     }
 }
 
@@ -425,7 +449,9 @@ impl<C: Columns, A: OwnerAlloc> Owner<Soa<C>, A> {
     }
 
     pub fn push_in(&mut self, row: C) {
-        with alloc = self.alloc.handle() { self.value.push(row); }
+        with alloc = self.alloc.handle() {
+            self.value.push(row);
+        }
     }
 
     pub fn column_mut<const I: usize>(&mut self) -> &mut [<C as ColumnAt<I>>::T]
@@ -463,7 +489,9 @@ impl<I: LenIdx, A: OwnerAlloc> Owner<StringIdx<I>, A> {
     }
 
     pub fn push_str_in(&mut self, text: &str) {
-        with alloc = self.alloc.handle() { self.value.push_str(text); }
+        with alloc = self.alloc.handle() {
+            self.value.push_str(text);
+        }
     }
 
     pub fn as_str(&self) -> &str {

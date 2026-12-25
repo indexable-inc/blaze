@@ -155,5 +155,8 @@ fn code_loads_modules_and_a_narrowed_one_makes_nothing_executable() {
     let narrowed = code.only(&jit);
     assert_eq!(narrowed.executable(&cx, &[0x90]).expect_err("only a module").kind, Refused::NotAllowed);
     // clone: a test's name, a refcount.
-    assert_eq!(io.script(|host| (host.script::<SimCode>().executable.clone(), host.script::<SimCode>().loaded.clone())), Some((vec![16], vec![jit.clone()])));
+    assert_eq!(
+        io.script(|host| (host.script::<SimCode>().executable.clone(), host.script::<SimCode>().loaded.clone())),
+        Some((vec![16], vec![jit.clone()]))
+    );
 }

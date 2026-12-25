@@ -3,12 +3,12 @@
 //! Replaces C Flecs `ecs_meta_*` / `ecs_ptr_to_json` / `ecs_entity_to_json` / `ecs_iter_to_json`
 //! with deterministic recipe-driven JSON serialization, partial JSON patching, numeric timeline
 //! member writes, and lightweight query-expression evaluation.
+use crate::WorldRef;
 use crate::engine::{ResolvedId, WorldCore};
 use crate::migrate::truncated_integer;
 use crate::migrate::write_integer;
 use crate::string::TextOutput;
 use crate::system::Event;
-use crate::WorldRef;
 use crate::{ScriptString, engine::FilterTerm, migrate::write_tag};
 use blaze_data::Value;
 use blaze_ecs::Entity as EcsEntity;
@@ -376,11 +376,7 @@ fn patch_integer(kind: Prim, val: &Value<Alloc<'_>>, dst: Option<&mut [u8]>) -> 
 /// and covered by a Layout proof matching `recipe`.
 // SAFETY: validation with None checks only the input shape. For Some, the
 // caller must supply initialized storage since replacing a string drops it.
-unsafe fn patch_recipe_value(
-    recipe: &'static Recipe,
-    dst: Option<*mut u8>,
-    val: &Value<Alloc<'_>>,
-) -> bool {
+unsafe fn patch_recipe_value(recipe: &'static Recipe, dst: Option<*mut u8>, val: &Value<Alloc<'_>>) -> bool {
     // SAFETY: proven fields and array elements lie within the destination.
     // Only valid scalar values and declared discriminants are written, and
     // assigning an aligned ScriptString drops the previous owner exactly once.
@@ -396,8 +392,7 @@ unsafe fn patch_recipe_value(
                     }
                     None => false,
                 },
-                Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64
-                | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 => {
+                Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 => {
                     // The integer leaf has initialized bytes and no padding.
                     patch_integer(*kind, val, dst.map(|p| core::slice::from_raw_parts_mut(p, recipe.size())))
                 }
@@ -473,7 +468,12 @@ unsafe fn patch_recipe_value(
 }
 
 pub(crate) type PatchJson = for<'s> fn(
-    &mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>, &Value<Alloc<'_>>, &'s str, &mut TextOutput<'_>,
+    &mut blaze_ecs::World<'static>,
+    EcsEntity,
+    Alloc<'static>,
+    &Value<Alloc<'_>>,
+    &'s str,
+    &mut TextOutput<'_>,
 ) -> Result<(), ReflectError<'s>>;
 
 /// Prepare the entire response before publishing a component or stamping its change tick.
@@ -709,9 +709,8 @@ impl WorldRef<'_> {
     pub fn schema_json_into<P: Put + ?Sized>(self, out: &mut P, _alloc: Alloc<'_>) {
         // A caller-supplied Put can register components and reallocate the
         // registry. Keep only static metadata across calls into the sink.
-        let mut entries: Vec<_> = self.core.borrow().comps.iter()
-            .map(|c| (c.name, c.recipe, c.size, c.host_owned))
-            .collect();
+        let mut entries: Vec<_> =
+            self.core.borrow().comps.iter().map(|c| (c.name, c.recipe, c.size, c.host_owned)).collect();
         entries.sort_unstable_by_key(|entry| entry.0);
         out.str("{\"components\":{");
         for (i, &(name, recipe, size, _)) in entries.iter().enumerate() {
@@ -751,10 +750,7 @@ impl WorldRef<'_> {
     #[must_use]
     pub fn host_owned_in(self, name: &str, _alloc: Alloc<'_>) -> bool {
         let core = self.core.borrow();
-        core.comps_by_name
-            .get(name)
-            .and_then(|&idx| core.comps.get(idx))
-            .is_some_and(|entry| entry.host_owned)
+        core.comps_by_name.get(name).and_then(|&idx| core.comps.get(idx)).is_some_and(|entry| entry.host_owned)
     }
 
     /// Components whose metadata lacks a proof for reading or patching values.
@@ -770,11 +766,7 @@ impl WorldRef<'_> {
     }
 
     /// Evaluate a comma-separated ECS query expression and serialize matching rows as JSON.
-    pub fn query_json_in<'s, 'a>(
-        self,
-        expr: &'s str,
-        alloc: Alloc<'a>,
-    ) -> Result<cap::String, ReflectError<'s>> {
+    pub fn query_json_in<'s, 'a>(self, expr: &'s str, alloc: Alloc<'a>) -> Result<cap::String, ReflectError<'s>> {
         if expr.as_bytes().contains(&0) {
             return Err(ReflectError::NulInQuery { expr });
         }
@@ -826,11 +818,7 @@ impl WorldRef<'_> {
     }
 
     /// Serialize entity `path` (`hn.Theme.card`) and its owned + inherited components as JSON.
-    pub fn entity_json_in<'s, 'a>(
-        self,
-        path: &'s str,
-        alloc: Alloc<'a>,
-    ) -> Result<cap::String, ReflectError<'s>> {
+    pub fn entity_json_in<'s, 'a>(self, path: &'s str, alloc: Alloc<'a>) -> Result<cap::String, ReflectError<'s>> {
         let core = self.core.borrow();
         let Some(e) = core.lookup_path(path) else {
             return Err(ReflectError::NoEntity { path });
@@ -888,12 +876,12 @@ impl WorldRef<'_> {
         if self.host_owned_in(component, alloc) {
             return Err(ReflectError::HostOwned { path, component });
         }
-        let limits = blaze_json::Limits {
-            duplicates: blaze_json::Duplicates::LastWins,
-            ..blaze_json::Limits::SHIPPED
-        };
-        let parsed = blaze_json::read_in(json.as_bytes(), limits, alloc)
-            .map_err(|cause| ReflectError::InvalidJson { component, json, cause })?;
+        let limits = blaze_json::Limits { duplicates: blaze_json::Duplicates::LastWins, ..blaze_json::Limits::SHIPPED };
+        let parsed = blaze_json::read_in(json.as_bytes(), limits, alloc).map_err(|cause| ReflectError::InvalidJson {
+            component,
+            json,
+            cause,
+        })?;
         let (ent, cid, comp_entity, out) = {
             let mut core_mut = self.core.borrow_mut();
             let Some(ent) = core_mut.lookup_path(path) else {
@@ -966,10 +954,7 @@ impl WorldRef<'_> {
         if json.as_bytes().contains(&0) {
             return false;
         }
-        let limits = blaze_json::Limits {
-            duplicates: blaze_json::Duplicates::LastWins,
-            ..blaze_json::Limits::SHIPPED
-        };
+        let limits = blaze_json::Limits { duplicates: blaze_json::Duplicates::LastWins, ..blaze_json::Limits::SHIPPED };
         let alloc = self.core.borrow().alloc;
         let Ok(parsed) = blaze_json::read_in(json.as_bytes(), limits, alloc) else {
             return false;
@@ -993,8 +978,7 @@ impl WorldRef<'_> {
             // SAFETY: the successful typed downcast matches the proven
             // recipe, and the guard holds exclusive access until patched.
             unsafe {
-                patch_recipe_value(entry.recipe, None, &parsed)
-                    && patch_recipe_value(entry.recipe, Some(ptr), &parsed)
+                patch_recipe_value(entry.recipe, None, &parsed) && patch_recipe_value(entry.recipe, Some(ptr), &parsed)
             }
         };
         if updated {
@@ -1051,9 +1035,8 @@ mod tests {
     #[test]
     fn write_numeric_member_refuses_out_of_bounds_recipe_offset() {
         static F32_PRIM: Recipe = Recipe::Prim { name: "f32", kind: Prim::F32, size: 4, align: 4 };
-        static OOB_FIELDS: [hyperion_layout::layout::Field; 1] = [
-            hyperion_layout::layout::Field { name: "x", offset: 8, ty: &F32_PRIM },
-        ];
+        static OOB_FIELDS: [hyperion_layout::layout::Field; 1] =
+            [hyperion_layout::layout::Field { name: "x", offset: 8, ty: &F32_PRIM }];
         static OOB_STRUCT: Recipe = Recipe::Struct { fields: &OOB_FIELDS, size: 4, align: 4 };
 
         let mut called = false;

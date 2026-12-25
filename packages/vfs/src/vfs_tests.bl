@@ -2,8 +2,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::{
-    FileKind, FileSystem, FsError, MAX_NAME_LEN, MAX_PATH_LEN, MemFs, OsFs, OverlayFs,
-    ReadOnlyFileSystem, ReadOnlyFs, SubtreeFs, VfsPath, VfsPathBuf, VfsPathError,
+    FileKind, FileSystem, FsError, MAX_NAME_LEN, MAX_PATH_LEN, MemFs, OsFs, OverlayFs, ReadOnlyFileSystem, ReadOnlyFs,
+    SubtreeFs, VfsPath, VfsPathBuf, VfsPathError,
 };
 use crate::block_fs::BlockFs;
 use blaze_file_system::Fs;
@@ -51,15 +51,9 @@ fn run_vfs_conformance<F: FileSystem>(fs: &mut F) {
     // 3. Positional write_file (middle overwrite, sparse gap) & read_file.
     fs.write_file(p("sparse.bin"), 8, b"ABCD").expect("sparse write_file");
     assert_eq!(fs.stat(p("sparse.bin")).expect("stat sparse").size, 12);
-    assert_eq!(
-        fs.read_all(p("sparse.bin")).expect("read sparse"),
-        b"\0\0\0\0\0\0\0\0ABCD"
-    );
+    assert_eq!(fs.read_all(p("sparse.bin")).expect("read sparse"), b"\0\0\0\0\0\0\0\0ABCD");
     fs.write_file(p("sparse.bin"), 2, b"XY").expect("middle write_file");
-    assert_eq!(
-        fs.read_all(p("sparse.bin")).expect("read patched"),
-        b"\0\0XY\0\0\0\0ABCD"
-    );
+    assert_eq!(fs.read_all(p("sparse.bin")).expect("read patched"), b"\0\0XY\0\0\0\0ABCD");
     let mut slice_buf = [0u8; 4];
     assert_eq!(fs.read_file(p("sparse.bin"), 8, &mut slice_buf).expect("read_file"), 4);
     assert_eq!(&slice_buf, b"ABCD");
@@ -92,10 +86,7 @@ fn run_vfs_conformance<F: FileSystem>(fs: &mut F) {
     fs.rename(p("alpha/a.txt"), p("alpha/a.txt")).expect("self rename");
     assert_eq!(fs.rename(p("alpha/a.txt"), p("alpha/beta")), Err(FsError::IsADirectory));
     assert_eq!(fs.rename(p("alpha/beta"), p("alpha/a.txt")), Err(FsError::NotADirectory));
-    assert!(matches!(
-        fs.rename(p("alpha"), p("alpha/beta/inside")),
-        Err(FsError::InvalidOperation(_))
-    ));
+    assert!(matches!(fs.rename(p("alpha"), p("alpha/beta/inside")), Err(FsError::InvalidOperation(_))));
     // Overwrite existing file atomically.
     fs.rename(p("alpha/a.txt"), p("alpha/z.txt")).expect("rename replacing file");
     assert!(!fs.exists(p("alpha/a.txt")).expect("old gone"));
@@ -113,10 +104,7 @@ fn run_vfs_conformance<F: FileSystem>(fs: &mut F) {
     fs.create_dir(p("empty_dst")).expect("mkdir empty_dst");
     fs.rename(p("alpha/beta"), p("empty_dst")).expect("rename dir onto empty dir");
     assert!(!fs.exists(p("alpha/beta")).expect("old dir gone"));
-    assert_eq!(
-        fs.read_all(p("empty_dst/gamma/leaf.txt")).expect("nested leaf moved"),
-        b"deep-leaf"
-    );
+    assert_eq!(fs.read_all(p("empty_dst/gamma/leaf.txt")).expect("nested leaf moved"), b"deep-leaf");
 
     // 6. Removal semantics: remove_file, remove_dir, remove_dir_all.
     assert_eq!(fs.remove_file(p("dest")), Err(FsError::IsADirectory));
@@ -172,10 +160,7 @@ fn vfs_path_rejects_traversal_and_non_canonical_inputs() {
         }
         long_path.push_str("segment");
     }
-    assert!(matches!(
-        VfsPath::parse(long_path.as_str()),
-        Err(VfsPathError::PathTooLong { .. })
-    ));
+    assert!(matches!(VfsPath::parse(long_path.as_str()), Err(VfsPathError::PathTooLong { .. })));
 
     let base = VfsPathBuf::parse("a/b").expect("base");
     let joined = base.join(p("c/d")).expect("join");
@@ -219,14 +204,8 @@ fn conformance_subtree_fs_over_block_fs() {
         run_vfs_conformance(&mut jailed);
     }
 
-    assert_eq!(
-        base.read_all(p("outside.txt")).expect("outside file intact"),
-        b"protected-host-secret"
-    );
-    assert_eq!(
-        base.read_all(p("jail/work/dyn.txt")).expect("jailed file under prefix"),
-        b"via-dyn"
-    );
+    assert_eq!(base.read_all(p("outside.txt")).expect("outside file intact"), b"protected-host-secret");
+    assert_eq!(base.read_all(p("jail/work/dyn.txt")).expect("jailed file under prefix"), b"via-dyn");
     let _ = base.audit_invariants().expect("BlockFs invariants after SubtreeFs");
 }
 
@@ -253,10 +232,7 @@ fn conformance_and_copy_up_whiteouts_overlay_fs_over_block_fs_and_mem_fs() {
     // Partial write_file copies up lazily without touching lower.
     ov.write_file(p("readme.md"), 6, b"UPPER").expect("copy-up write_file");
     assert_eq!(ov.read_all(p("readme.md")).expect("merged readme"), b"hello UPPER world");
-    assert_eq!(
-        ov.lower().read_all(p("readme.md")).expect("lower untouched"),
-        b"hello lower world"
-    );
+    assert_eq!(ov.lower().read_all(p("readme.md")).expect("lower untouched"), b"hello lower world");
 
     // Deleting a lower file records a whiteout without mutating lower.
     ov.remove_file(p("etc/conf/old.toml")).expect("whiteout remove");
@@ -277,10 +253,7 @@ fn conformance_and_copy_up_whiteouts_overlay_fs_over_block_fs_and_mem_fs() {
     assert_eq!(entries[0].name, "fresh.toml");
 
     // Lower remains 100% untouched throughout.
-    assert_eq!(
-        ov.lower().read_all(p("etc/conf/app.toml")).expect("lower intact"),
-        b"port = 8080\n"
-    );
+    assert_eq!(ov.lower().read_all(p("etc/conf/app.toml")).expect("lower intact"), b"port = 8080\n");
 
     // Regression: replacing a lower file with an upper directory must allow creating children
     // under that directory without falling through to lower's `NotADirectory`.
@@ -364,11 +337,7 @@ fn block_fs_over_time_travel_volume_reads_historical_snapshot() {
     let mut fs = BlockFs::format(ttv).expect("format BlockFs over TimeTravelVolume");
 
     fs.write_all(p("history.txt"), b"snapshot-v1-payload").expect("write historical file");
-    let snap = fs
-        .driver_mut()
-        .expect("writable BlockFs driver")
-        .checkpoint(b"v1", 1_000, 0)
-        .expect("checkpoint v1");
+    let snap = fs.driver_mut().expect("writable BlockFs driver").checkpoint(b"v1", 1_000, 0).expect("checkpoint v1");
 
     // Mutate and delete the file on the live filesystem.
     fs.write_all(p("history.txt"), b"mutated-v2").expect("overwrite live file");
@@ -378,9 +347,6 @@ fn block_fs_over_time_travel_volume_reads_historical_snapshot() {
     // Mount the O(1) read-only historical block snapshot directly via `BlockFs::open_read_only`.
     let mut hist_fs = BlockFs::open_read_only(fs.driver().open_at(snap).expect("open_at snap"))
         .expect("open_read_only BlockFs on TimeTravelVolume snapshot");
-    assert_eq!(
-        hist_fs.read_all(p("history.txt")).expect("read historical file"),
-        b"snapshot-v1-payload"
-    );
+    assert_eq!(hist_fs.read_all(p("history.txt")).expect("read historical file"), b"snapshot-v1-payload");
     assert_eq!(hist_fs.write_all(p("history.txt"), b"nope"), Err(FsError::ReadOnly));
 }

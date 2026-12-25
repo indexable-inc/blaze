@@ -37,13 +37,19 @@ pub trait Sink {
     }
 
     /// A key and its value.
-    fn field<T: Tell + ?Sized>(mut self, name: &str, value: &T) -> Result<(), Self::Error> where Self: Sized {
+    fn field<T: Tell + ?Sized>(mut self, name: &str, value: &T) -> Result<(), Self::Error>
+    where
+        Self: Sized,
+    {
         self.key(name)?;
         value.tell(mut self)
     }
 
     /// A key and its value, or nothing if there is no value.
-    fn opt_field<T: Tell>(mut self, name: &str, value: &Option<T>) -> Result<(), Self::Error> where Self: Sized {
+    fn opt_field<T: Tell>(mut self, name: &str, value: &Option<T>) -> Result<(), Self::Error>
+    where
+        Self: Sized,
+    {
         match value {
             Some(value) => self.field(name, value),
             None => Ok(()),
@@ -66,7 +72,10 @@ pub fn tell_name<E: core::reflect::Enum, S: Sink>(value: &E, mut to: S) -> Resul
 }
 
 /// The fields of `value` as a map, which is how a [`Record`] tells itself.
-pub fn tell_fields<T: core::reflect::Struct, S: Sink>(value: &T, mut to: S) -> Result<(), S::Error> where each T: Tell {
+pub fn tell_fields<T: core::reflect::Struct, S: Sink>(value: &T, mut to: S) -> Result<(), S::Error>
+where
+    each T: Tell,
+{
     to.start_map(0)?;
     inline for field in fields::<T>() {
         to.key(field.name)?;
@@ -75,7 +84,10 @@ pub fn tell_fields<T: core::reflect::Struct, S: Sink>(value: &T, mut to: S) -> R
     to.end()
 }
 
-impl<T: Record> Tell for T where each T: Tell {
+impl<T: Record> Tell for T
+where
+    each T: Tell,
+{
     fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
         tell_fields(self, mut to)
     }

@@ -8,7 +8,9 @@ use core::hash::BuildHasher;
 use blaze_data::{Sink, pointer};
 use blaze_own::{BTreeMap, String, Vec};
 
-use crate::{Duplicates, Error, Event, Expected, Limits, Reader, Str, StreamError, What, WriteOptions, Writer, read::Raw};
+use crate::{
+    Duplicates, Error, Event, Expected, Limits, Reader, Str, StreamError, What, WriteOptions, Writer, read::Raw,
+};
 
 /// JSON with every number kept exactly as written, including negative zero, exponent
 /// signs and trailing zeros. Whitespace and string escapes are not preserved.
@@ -21,7 +23,9 @@ pub struct Document<'t, A: Allocator> {
 pub(crate) struct Spelling<'t>(&'t str);
 
 impl<'t> Spelling<'t> {
-    pub(crate) fn text(self) -> &'t str { self.0 }
+    pub(crate) fn text(self) -> &'t str {
+        self.0
+    }
 }
 
 /// The value at a JSON Pointer. Containers give the number of members or elements.
@@ -40,7 +44,9 @@ pub enum Node<'t> {
 pub(crate) struct Plain<'t>(&'t str);
 
 impl<'t> Plain<'t> {
-    pub(crate) fn text(self) -> &'t str { self.0 }
+    pub(crate) fn text(self) -> &'t str {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -51,13 +57,18 @@ enum Text<'t> {
 
 impl<'t> Text<'t> {
     fn store<A: Allocator>(s: Str<'t>, decoded: &mut String<A>) -> Self {
-        if let Some(text) = s.as_plain() { return Self::Plain(Plain(text)); }
+        if let Some(text) = s.as_plain() {
+            return Self::Plain(Plain(text));
+        }
         let start = decoded.len();
         s.decode_into(decoded);
         Self::Decoded(start, decoded.len())
     }
 
-    fn read<'a>(self, decoded: &'a str) -> Option<&'a str> where 't: 'a {
+    fn read<'a>(self, decoded: &'a str) -> Option<&'a str>
+    where
+        't: 'a,
+    {
         match self {
             Self::Plain(text) => Some(text.text()),
             Self::Decoded(start, end) => decoded.get(start..end),
@@ -146,7 +157,9 @@ impl<A: Allocator + Clone> Open<A> {
     /// the decoded UTF-8 text costs the same for short and long keys. Compare
     /// the whole name on a possible hit, including keys written with escapes.
     fn position(&mut self, key: &str, doc: &Document<'_, A>) -> Option<usize> {
-        if let Some(keys) = &self.keys { return keys.get(key).copied(); }
+        if let Some(keys) = &self.keys {
+            return keys.get(key).copied();
+        }
         let bytes = key.as_bytes();
         let first = bytes.first().copied().unwrap_or(0);
         let last = bytes.last().copied().unwrap_or(0);
@@ -161,7 +174,9 @@ impl<A: Allocator + Clone> Open<A> {
         while i != 0 {
             let child = doc.slots.get(i)?;
             let name = child.key?.read(doc.decoded.as_str())?;
-            if name == key { return Some(i); }
+            if name == key {
+                return Some(i);
+            }
             i = child.next;
         }
         None
@@ -202,10 +217,8 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
     pub fn read_in(bytes: &'t [u8], limits: Limits, alloc: A) -> Result<Self, Error> {
         let mut reader = Reader::new_in(bytes, limits, alloc.clone())?;
         let mut open: Vec<Open<A>, A> = Vec::new_in(alloc.clone());
-        let mut doc = Self {
-            slots: Slots { pages: Vec::new_in(alloc.clone()), len: 0 },
-            decoded: String::new_in(alloc),
-        };
+        let mut doc =
+            Self { slots: Slots { pages: Vec::new_in(alloc.clone()), len: 0 }, decoded: String::new_in(alloc) };
         let unfinished = Error { at: bytes.len(), what: What::End { expected: Expected::Value } };
         let mut key = None;
         let mut replace = None;
@@ -232,7 +245,8 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
                         let parent = open.pop().ok_or(unfinished)?;
                         let slot = doc.slots.get_mut(parent.slot).ok_or(unfinished)?;
                         slot.first = parent.first;
-                        slot.kind = if item.event == Event::EndMap { Kind::Map(parent.len) } else { Kind::List(parent.len) };
+                        slot.kind =
+                            if item.event == Event::EndMap { Kind::Map(parent.len) } else { Kind::List(parent.len) };
                         continue;
                     }
                     // Only Reader::next converts raw numbers to machine types.
@@ -267,16 +281,22 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
     pub fn get(&self, path: &str) -> Result<Option<Node<'_>>, pointer::PointerError> {
         let mut current = self.slots.get(0);
         for token in pointer::tokens(path)? {
-            let Some(slot) = current else { return Ok(None); };
+            let Some(slot) = current else {
+                return Ok(None);
+            };
             let mut first = slot.first;
             let mut children = core::iter::from_fn(|| {
-                if first == 0 { return None; }
+                if first == 0 {
+                    return None;
+                }
                 let child = self.slots.get(first)?;
                 first = child.next;
                 Some(child)
             });
             current = match slot.kind {
-                Kind::Map(_) => children.find(|child| child.key.and_then(|k| k.read(self.decoded.as_str())).is_some_and(|k| token.matches(k))),
+                Kind::Map(_) => children.find(|child| {
+                    child.key.and_then(|k| k.read(self.decoded.as_str())).is_some_and(|k| token.matches(k))
+                }),
                 Kind::List(_) => token.index().and_then(|i| children.nth(i)),
                 _ => None,
             };
@@ -308,7 +328,8 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
     /// Visit the root, then each child in insertion order, before its descendants.
     /// A map entry carries its decoded key. The root and list items have no key.
     pub fn nodes_in<'a, S: Allocator + 'a>(
-        &'a self, scratch: S,
+        &'a self,
+        scratch: S,
     ) -> impl Iterator<Item = (Option<&'a str>, Node<'a>)> + 'a {
         self.walk_in(scratch).filter_map(move |step| match step {
             Step::Value(slot) => {
@@ -320,11 +341,18 @@ impl<'t, A: Allocator + Clone> Document<'t, A> {
     }
 
     /// Write the tree with the requested key order and layout, preserving number spellings.
-    pub fn to_string_in<B: Allocator + Clone>(&self, options: WriteOptions, alloc: B) -> Result<String<B>, StreamError> {
+    pub fn to_string_in<B: Allocator + Clone>(
+        &self,
+        options: WriteOptions,
+        alloc: B,
+    ) -> Result<String<B>, StreamError> {
         let mut out = String::new_in(alloc.clone());
         let mut writer = Writer::with_options_in(&mut out, options, alloc.clone());
         for step in self.walk_in(alloc) {
-            let Step::Value(slot) = step else { writer.end()?; continue; };
+            let Step::Value(slot) = step else {
+                writer.end()?;
+                continue;
+            };
             // Decoded ranges were taken at both ends of a single append to
             // the string. Only borrowed input is already safe between quotes.
             if let Some(key) = slot.key {

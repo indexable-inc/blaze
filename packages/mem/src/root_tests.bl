@@ -13,11 +13,15 @@ use core::{
 use std::thread;
 
 use blaze_alloc_count::measure;
-use blaze_own::{Alloc, DropWith, LinearGuard, SharedSegs, cap::{Box, Vec}};
+use blaze_own::{
+    Alloc, DropWith, LinearGuard, SharedSegs,
+    cap::{Box, Vec},
+};
 
 use crate::{
-    MemError, Root, RootOpts, Tag, ok, page_size, some,
+    MemError, Root, RootOpts, Tag, ok, page_size,
     root::{CLASSES, GRAIN, LARGEST, MAX_ALIGN, class_align, class_of, class_size},
+    some,
 };
 
 /// Pair each test vector with its owning root for teardown, including on unwind.
@@ -143,7 +147,10 @@ fn a_vec_grown_to_a_mebibyte_and_dropped_leaves_nothing_live() {
         for i in 0..(1usize << 20) {
             with alloc = root.alloc() { bytes.push(i.to_le_bytes()[0]) };
         }
-        assert!(bytes.as_slice().iter().enumerate().all(|(i, &b)| b == i.to_le_bytes()[0]), "every byte kept through each growth");
+        assert!(
+            bytes.as_slice().iter().enumerate().all(|(i, &b)| b == i.to_le_bytes()[0]),
+            "every byte kept through each growth"
+        );
         let used = root.used();
         assert_eq!(used.live_blocks, 1);
         assert!(used.live_bytes >= 1 << 20, "{used:?}");
@@ -207,7 +214,10 @@ fn eight_threads_share_one_root() {
                         assert!(intact);
                     }
                 }
-                assert!(mine.as_slice().iter().enumerate().all(|(i, &v)| v == t * EACH + ok(u64::try_from(i))), "thread {t}'s values");
+                assert!(
+                    mine.as_slice().iter().enumerate().all(|(i, &v)| v == t * EACH + ok(u64::try_from(i))),
+                    "thread {t}'s values"
+                );
                 // One appender at a time: bounded, the others each hold it for 10,000 pushes.
                 let mut tries = 0u32;
                 loop {
@@ -252,7 +262,8 @@ fn a_root_dropped_with_a_live_block_names_it() {
 /// the reservation and what was wanted; it goes on giving what fits.
 #[test]
 fn a_full_reservation_is_a_typed_refusal_naming_it() {
-    let root = Root::new(RootOpts { reserve: 1 << 20, tag: Tag::Other, live_at_drop: crate::LiveAtDrop::Refused }).unwrap_or_else(|e| panic!("{e}"));
+    let root = Root::new(RootOpts { reserve: 1 << 20, tag: Tag::Other, live_at_drop: crate::LiveAtDrop::Refused })
+        .unwrap_or_else(|e| panic!("{e}"));
     assert!(root.refused_why().is_none());
     assert!(blaze_own::alloc_ref::Describe::refusal(&root).is_none(), "no refusal, no Full");
     let alloc = root.alloc();
@@ -334,7 +345,8 @@ fn the_same_calls_give_the_same_offsets() {
 /// its own pages for good, its handles `'static`, its counts still kept.
 #[test]
 fn a_leaked_root_gives_static_handles() {
-    let root = Root::new(RootOpts { reserve: 1 << 20, tag: Tag::Other, live_at_drop: crate::LiveAtDrop::Refused }).unwrap_or_else(|e| panic!("{e}"));
+    let root = Root::new(RootOpts { reserve: 1 << 20, tag: Tag::Other, live_at_drop: crate::LiveAtDrop::Refused })
+        .unwrap_or_else(|e| panic!("{e}"));
     let leaked: &'static Root = Root::leak(root).unwrap_or_else(|e| panic!("{e}"));
     let alloc: blaze_own::Alloc<'static> = leaked.alloc();
     let values = with alloc = alloc { Vec::<u32>::from_slice(&[1, 2, 3]) };
@@ -848,7 +860,8 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
     thread::scope(|scope| {
         for tid in 0..WORKERS {
             scope.spawn(move || {
-                let mut state = 0xA076_1D64_78BD_642Fu64 ^ (crate::tag::as_u64(tid) + 1).wrapping_mul(0xE703_7ED1_A0B4_28DBu64);
+                let mut state =
+                    0xA076_1D64_78BD_642Fu64 ^ (crate::tag::as_u64(tid) + 1).wrapping_mul(0xE703_7ED1_A0B4_28DBu64);
                 let mut next = || {
                     state ^= state << 13;
                     state ^= state >> 7;
@@ -856,9 +869,7 @@ fn dst_multithread_mixed_small_medium_large_churn_and_purge() {
                     state
                 };
                 let mut held = guarded_vec::<(core::ptr::NonNull<u8>, Layout, u8)>(Alloc::from(shared), 64);
-                let sizes = [
-                    16usize, 128, 512, 1024, 2048, 4096, 8192, 16384, 32 << 10, 128 << 10, 512 << 10, 1 << 20,
-                ];
+                let sizes = [16usize, 128, 512, 1024, 2048, 4096, 8192, 16384, 32 << 10, 128 << 10, 512 << 10, 1 << 20];
                 let aligns = [16usize, 64, 4096, MAX_ALIGN];
 
                 for step in 0..160usize {

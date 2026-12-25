@@ -177,11 +177,6 @@ pub mod flags;
 /// Deterministic fuel-accounting and cooperative-preemption pass for multi-tenant serverless LIR.
 pub mod fuel;
 pub mod func;
-/// The one generator of random LIR functions for tests (rule 30): the tier fuzzer's flat
-/// programs and the simplify passes' structured inputs, each drawn from a `blaze_sim` tape.
-/// For tests only. (Not `gen`: a reserved word in edition 2024.)
-#[cfg(not(target_os = "unknown"))]
-pub mod random;
 /// The trivial inliner (D98's first point): small loop-free bodies and `#[inline(always)]`
 /// spliced in front of the fast tier.
 pub mod inline;
@@ -202,6 +197,11 @@ pub mod persist;
 /// PGO site and body weight tables for guided inlining, LTO, and JIT tier-up.
 pub mod pgo;
 pub mod polyhedral;
+/// The one generator of random LIR functions for tests (rule 30): the tier fuzzer's flat
+/// programs and the simplify passes' structured inputs, each drawn from a `blaze_sim` tape.
+/// For tests only. (Not `gen`: a reserved word in edition 2024.)
+#[cfg(not(target_os = "unknown"))]
+pub mod random;
 /// Portable, content-addressed, join-semilattice `.blzpgo` (`BLZPGO01`) profile format.
 pub use blaze_portable_pgo as portable_pgo;
 /// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
@@ -218,33 +218,29 @@ pub mod ty;
 pub mod verify;
 
 pub use builder::{
-    BuildError, Builder, DataPosition, DefaultSink, Full, FuncSink, LirSink, Requests,
-    RequestsOnly, RequestsSink, Sink,
+    BuildError, Builder, DataPosition, DefaultSink, Full, FuncSink, LirSink, Requests, RequestsOnly, RequestsSink, Sink,
 };
-pub use func::PositionField;
 pub use flags::{AlgebraicLaws, AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
+pub use func::PositionField;
 pub use func::{Block, BlockKind, Func, Head, LirTables, LirTablesView, Value, View};
 pub use op::{
-    ALL_OPS, ConversionOp, End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, LegalOp, NonCpuOp,
-    Op, Operands, RayQueryKind, Res, SubgroupKind, TexSampleKind, gpu_barrier,
+    ALL_OPS, ConversionOp, End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, LegalOp, NonCpuOp, Op, Operands,
+    RayQueryKind, Res, SubgroupKind, TexSampleKind, gpu_barrier,
 };
 pub use parse::{ParseError, parse, parse_in};
 pub use print::print;
-pub use simplify::{
-    BvTranslationCert, BvTranslationVerdict, CertifiedParamProof, RewriteRuleReport,
-    cert_validate, certified_opt, validate_pass_bv_lrat, verify_optimizer_rewrite_suite,
-};
-pub use simplify::{
-    ALGEBRAIC_LAW_CERT_DOMAIN, AlgebraicLawTable, CallAlgebraicSpec, algebraic_law_cert_digest,
-    ParamProof, SemProofOutput, SemProofStats,
-    VtableMethodOffset, VtableSlotOffset,
-    aegraph, amac, apply_semantic_proofs, apply_semantic_proofs_auto, bce, bce_hoist,
-    coldsplit, coro_opt, devirt, escape, find_vtable_load_slot, gemm,
-    ifconv, jump_thread, licm, loopnest, mach_egraph, modulo_sched, prefetch, reg_budget,
-    rvsdg, sched, semproof, simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps,
-    unroll, unswitch, vectorize,
-};
 pub use simplify::validate;
+pub use simplify::{
+    ALGEBRAIC_LAW_CERT_DOMAIN, AlgebraicLawTable, CallAlgebraicSpec, ParamProof, SemProofOutput, SemProofStats,
+    VtableMethodOffset, VtableSlotOffset, aegraph, algebraic_law_cert_digest, amac, apply_semantic_proofs,
+    apply_semantic_proofs_auto, bce, bce_hoist, coldsplit, coro_opt, devirt, escape, find_vtable_load_slot, gemm,
+    ifconv, jump_thread, licm, loopnest, mach_egraph, modulo_sched, prefetch, reg_budget, rvsdg, sched, semproof,
+    simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps, unroll, unswitch, vectorize,
+};
+pub use simplify::{
+    BvTranslationCert, BvTranslationVerdict, CertifiedParamProof, RewriteRuleReport, cert_validate, certified_opt,
+    validate_pass_bv_lrat, verify_optimizer_rewrite_suite,
+};
 pub use ty::{AddrSpace, Scalar, Ty};
 pub use verify::{StreamVerifier, Verified, VerifiedFunc, VerifyError, verify, verify_in};
 

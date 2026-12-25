@@ -18,10 +18,10 @@ use blaze_units::Length;
 
 use crate::geom::{D3, narrow_f32, sub, tri_normal, unit, wide};
 use crate::ids::TriId;
-use crate::{item, slot};
 use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::plant::UvProjectPlant;
 use crate::vecs::{V, at, filled, len32, push, rows3};
+use crate::{item, slot};
 
 /// A principal local axis of a part.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,10 +61,7 @@ pub enum UvMode {
         gutter_px: u32,
     },
     /// Single planar projection perpendicular to `normal_axis` in metric units.
-    Planar {
-        normal_axis: UvAxis,
-        tile_size: Length,
-    },
+    Planar { normal_axis: UvAxis, tile_size: Length },
     /// Metric cylindrical wrap around `axis` with automatic seam splitting.
     Cylindrical {
         axis: UvAxis,
@@ -303,9 +300,8 @@ pub fn project_uvs_planted<'a>(
             }
         }
         let active = order.get_mut(..count).ok_or(bad_chart)?;
-        active.sort_unstable_by(|a, b| {
-            b.2.total_cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.0.cmp(&b.0))
-        });
+        active
+            .sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
 
         let try_pack = |scale: f64, pos: &mut [[f64; 2]; 6]| -> bool {
             let mut cx = 0.0f64;
@@ -402,8 +398,7 @@ pub fn project_uvs_planted<'a>(
     if view.tangents().is_none() {
         return Ok(projected);
     }
-    let tangents = crate::uv::compute_tangents(&projected.view(), opts.alloc, s)
-        .map_err(ProjectUvError::Tangents)?;
+    let tangents = crate::uv::compute_tangents(&projected.view(), opts.alloc, s).map_err(ProjectUvError::Tangents)?;
     let mut out = projected.into_vecs();
     blaze_own::replace_linear(&mut out.data.tangents, tangents).drop_with(opts.alloc);
     built(out).map_err(ProjectUvError::Built)
@@ -428,8 +423,7 @@ pub fn attach_tangents_planted<'a>(
         return Err(ProjectUvError::MissingUvs);
     }
     let mut out = MeshVecs::copy_from(view.columns(), opts.alloc)?;
-    let mut tangents = crate::uv::compute_tangents(view, opts.alloc, opts.scratch)
-        .map_err(ProjectUvError::Tangents)?;
+    let mut tangents = crate::uv::compute_tangents(view, opts.alloc, opts.scratch).map_err(ProjectUvError::Tangents)?;
     if plant.has(UvProjectPlant::FlipHandedness) {
         for [_, _, _, w] in tangents.iter_mut() {
             *w = -*w;
@@ -463,17 +457,13 @@ fn box_chart_uv(chart: u8, p: D3, grain: UvAxis) -> [f64; 2] {
     // Base right-handed (u, v) per signed face so tangent cross bitangent aligns with outward normal.
     let [x, y, z] = p;
     let (u, v, u_axis, v_axis) = match chart {
-        0 => (y, z, UvAxis::Y, UvAxis::Z),   // +X
-        1 => (-y, z, UvAxis::Y, UvAxis::Z),  // -X
-        2 => (-x, z, UvAxis::X, UvAxis::Z),  // +Y
-        3 => (x, z, UvAxis::X, UvAxis::Z),   // -Y
-        4 => (x, y, UvAxis::X, UvAxis::Y),   // +Z
-        _ => (x, -y, UvAxis::X, UvAxis::Y),  // -Z
+        0 => (y, z, UvAxis::Y, UvAxis::Z),  // +X
+        1 => (-y, z, UvAxis::Y, UvAxis::Z), // -X
+        2 => (-x, z, UvAxis::X, UvAxis::Z), // +Y
+        3 => (x, z, UvAxis::X, UvAxis::Z),  // -Y
+        4 => (x, y, UvAxis::X, UvAxis::Y),  // +Z
+        _ => (x, -y, UvAxis::X, UvAxis::Y), // -Z
     };
     // Rotate 90° in-plane when the caller's preferred grain axis is `v_axis` (keeping handedness!).
-    if grain == v_axis && grain != u_axis {
-        [v, -u]
-    } else {
-        [u, v]
-    }
+    if grain == v_axis && grain != u_axis { [v, -u] } else { [u, v] }
 }

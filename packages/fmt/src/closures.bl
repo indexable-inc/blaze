@@ -17,8 +17,7 @@ use crate::shape::Shape;
 use crate::source_map::SpanUtils;
 use crate::types::rewrite_bound_params;
 use crate::utils::{
-    NodeIdExt, first_line_width, format_coro, last_line_width, left_most_sub_expr, outer_attributes,
-    stmt_expr,
+    NodeIdExt, first_line_width, format_coro, last_line_width, left_most_sub_expr, outer_attributes, stmt_expr,
 };
 
 // This module is pretty messy because of the rules around closures and blocks:
@@ -46,16 +45,7 @@ pub(crate) fn rewrite_closure(
     debug!("rewrite_closure {:?}", body);
 
     let (prefix, extra_offset) = rewrite_closure_fn_decl(
-        binder,
-        constness,
-        capture,
-        coroutine_marker,
-        movability,
-        fn_decl,
-        body,
-        span,
-        context,
-        shape,
+        binder, constness, capture, coroutine_marker, movability, fn_decl, body, span, context, shape,
     )?;
     // 1 = space between `|...|` and body.
     let body_shape = shape.offset_left(extra_offset, span)?;
@@ -63,9 +53,7 @@ pub(crate) fn rewrite_closure(
     if let ast::ExprKind::Block(ref block, _) = body.kind {
         // The body of the closure is an empty block.
         if block.stmts.is_empty() && !block_contains_comment(context, block) {
-            return body
-                .rewrite_result(context, shape)
-                .map(|s| format!("{} {}", prefix, s));
+            return body.rewrite_result(context, shape).map(|s| format!("{} {}", prefix, s));
         }
 
         let result = match fn_decl.output {
@@ -104,11 +92,7 @@ fn try_rewrite_without_block(
     }
 }
 
-fn get_inner_expr<'a>(
-    expr: &'a ast::Expr,
-    prefix: &str,
-    context: &RewriteContext<'_>,
-) -> &'a ast::Expr {
+fn get_inner_expr<'a>(expr: &'a ast::Expr, prefix: &str, context: &RewriteContext<'_>) -> &'a ast::Expr {
     if let ast::ExprKind::Block(ref block, ref label) = expr.kind {
         if !needs_block(block, label, prefix, context) {
             // block.stmts.len() == 1 except with `|| {{}}`;
@@ -123,15 +107,8 @@ fn get_inner_expr<'a>(
 }
 
 // Figure out if a block is necessary.
-fn needs_block(
-    block: &ast::Block,
-    label: &Option<Label>,
-    prefix: &str,
-    context: &RewriteContext<'_>,
-) -> bool {
-    let has_attributes = block.stmts.first().map_or(false, |first_stmt| {
-        !get_attrs_from_stmt(first_stmt).is_empty()
-    });
+fn needs_block(block: &ast::Block, label: &Option<Label>, prefix: &str, context: &RewriteContext<'_>) -> bool {
+    let has_attributes = block.stmts.first().map_or(false, |first_stmt| !get_attrs_from_stmt(first_stmt).is_empty());
 
     is_unsafe_block(block)
         || block.stmts.len() > 1
@@ -153,14 +130,46 @@ fn veto_block(e: &ast::Expr) -> bool {
         | ast::ExprKind::Index(..)
         | ast::ExprKind::Range(..)
         | ast::ExprKind::Try(..) => true,
-        E::Array(..) | E::ConstBlock(..) | E::MethodCall(..) | E::Tup(..) | E::Unary(..)
-        | E::Move(..) | E::Lit(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..)
-        | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
-        | E::Use(..) | E::PrefixedBlock(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
-        | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
-        | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Yield(..)
-        | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..) | E::FormatArgs(..)
-        | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..) | E::Dummy => false,
+        E::Array(..)
+        | E::ConstBlock(..)
+        | E::MethodCall(..)
+        | E::Tup(..)
+        | E::Unary(..)
+        | E::Move(..)
+        | E::Lit(..)
+        | E::Let(..)
+        | E::If(..)
+        | E::While(..)
+        | E::ForLoop(..)
+        | E::Loop(..)
+        | E::Match(..)
+        | E::Closure(..)
+        | E::Block(..)
+        | E::Gen(..)
+        | E::Await(..)
+        | E::Use(..)
+        | E::PrefixedBlock(..)
+        | E::Underscore
+        | E::Path(..)
+        | E::AddrOf(..)
+        | E::Break(..)
+        | E::Continue(..)
+        | E::Ret(..)
+        | E::InlineAsm(..)
+        | E::OffsetOf(..)
+        | E::MacCall(..)
+        | E::Struct(..)
+        | E::Repeat(..)
+        | E::Paren(..)
+        | E::Yield(..)
+        | E::Yeet(..)
+        | E::Become(..)
+        | E::IncludedBytes(..)
+        | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..)
+        | E::Err(..)
+        | E::Dummy => false,
     }
 }
 
@@ -188,30 +197,14 @@ fn rewrite_closure_with_block(
         }],
         id: ast::NodeId::root(),
         rules: ast::BlockCheckMode::Default,
-        span: outer_attrs
-            .first()
-            .map(|attr| attr.span.to(body.span))
-            .unwrap_or(body.span),
+        span: outer_attrs.first().map(|attr| attr.span.to(body.span)).unwrap_or(body.span),
     };
-    let block = crate::expr::rewrite_block_with_visitor(
-        context,
-        "",
-        &block,
-        Some(&outer_attrs),
-        None,
-        shape,
-        false,
-    )?;
+    let block = crate::expr::rewrite_block_with_visitor(context, "", &block, Some(&outer_attrs), None, shape, false)?;
     Ok(format!("{prefix} {block}"))
 }
 
 // Rewrite closure with a single expression without wrapping its body with block.
-fn rewrite_closure_expr(
-    expr: &ast::Expr,
-    prefix: &str,
-    context: &RewriteContext<'_>,
-    shape: Shape,
-) -> RewriteResult {
+fn rewrite_closure_expr(expr: &ast::Expr, prefix: &str, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
     fn allow_multi_line(expr: &ast::Expr) -> bool {
         match expr.kind {
             ast::ExprKind::Match(..)
@@ -226,45 +219,61 @@ fn rewrite_closure_expr(
             | ast::ExprKind::Unary(_, ref expr)
             | ast::ExprKind::Cast(ref expr, _) => allow_multi_line(expr),
 
-            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-            | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::If(..)
-            | E::While(..) | E::ForLoop(..) | E::Closure(..) | E::Await(..) | E::Use(..)
-            | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
-            | E::Underscore | E::Path(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
-            | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Repeat(..) | E::Paren(..)
-            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
-            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            E::Array(..)
+            | E::ConstBlock(..)
+            | E::Call(..)
+            | E::MethodCall(..)
+            | E::Tup(..)
+            | E::Binary(..)
+            | E::Move(..)
+            | E::Lit(..)
+            | E::Type(..)
+            | E::Let(..)
+            | E::If(..)
+            | E::While(..)
+            | E::ForLoop(..)
+            | E::Closure(..)
+            | E::Await(..)
+            | E::Use(..)
+            | E::Assign(..)
+            | E::AssignOp(..)
+            | E::Field(..)
+            | E::Index(..)
+            | E::Range(..)
+            | E::Underscore
+            | E::Path(..)
+            | E::Break(..)
+            | E::Continue(..)
+            | E::Ret(..)
+            | E::InlineAsm(..)
+            | E::OffsetOf(..)
+            | E::MacCall(..)
+            | E::Repeat(..)
+            | E::Paren(..)
+            | E::Yield(..)
+            | E::Yeet(..)
+            | E::Become(..)
+            | E::IncludedBytes(..)
+            | E::FormatArgs(..)
+            | E::UnsafeBinderCast(..)
+            | E::GcaMacro(..)
+            | E::Err(..)
             | E::Dummy => false,
         }
     }
 
     // When rewriting closure's body without block, we require it to fit in a single line
     // unless it is a block-like expression or we are inside macro call.
-    let veto_multiline = (!allow_multi_line(expr) && !context.inside_macro())
-        || context.config.force_multiline_blocks();
+    let veto_multiline =
+        (!allow_multi_line(expr) && !context.inside_macro()) || context.config.force_multiline_blocks();
     expr.rewrite_result(context, shape)
-        .and_then(|rw| {
-            if veto_multiline && rw.contains('\n') {
-                Err(RewriteError::Unknown)
-            } else {
-                Ok(rw)
-            }
-        })
+        .and_then(|rw| if veto_multiline && rw.contains('\n') { Err(RewriteError::Unknown) } else { Ok(rw) })
         .map(|rw| format!("{} {}", prefix, rw))
 }
 
 // Rewrite closure whose body is block.
-fn rewrite_closure_block(
-    block: &ast::Expr,
-    prefix: &str,
-    context: &RewriteContext<'_>,
-    shape: Shape,
-) -> RewriteResult {
-    Ok(format!(
-        "{} {}",
-        prefix,
-        block.rewrite_result(context, shape)?
-    ))
+fn rewrite_closure_block(block: &ast::Expr, prefix: &str, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+    Ok(format!("{} {}", prefix, block.rewrite_result(context, shape)?))
 }
 
 // Return type is (prefix, extra_offset)
@@ -281,28 +290,17 @@ fn rewrite_closure_fn_decl(
     shape: Shape,
 ) -> Result<(String, usize), RewriteError> {
     let binder = match binder {
-        ast::ClosureBinder::For { generic_params, .. } if generic_params.is_empty() => {
-            "for<> ".to_owned()
-        }
+        ast::ClosureBinder::For { generic_params, .. } if generic_params.is_empty() => "for<> ".to_owned(),
         ast::ClosureBinder::For { generic_params, .. } => {
-            let lifetime_str =
-                rewrite_bound_params(context, shape, generic_params).unknown_error()?;
+            let lifetime_str = rewrite_bound_params(context, shape, generic_params).unknown_error()?;
             format!("for<{lifetime_str}> ")
         }
         ast::ClosureBinder::NotPresent => "".to_owned(),
     };
 
-    let const_ = if matches!(constness, ast::Const::Yes(_)) {
-        "const "
-    } else {
-        ""
-    };
+    let const_ = if matches!(constness, ast::Const::Yes(_)) { "const " } else { "" };
 
-    let immovable = if movability == ast::Movability::Static {
-        "static "
-    } else {
-        ""
-    };
+    let immovable = if movability == ast::Movability::Static { "static " } else { "" };
     let coro = coroutine_marker.map_or_default(format_coro);
     let capture_str = match capture {
         ast::CaptureBy::Value { .. } => "move ",
@@ -317,9 +315,7 @@ fn rewrite_closure_fn_decl(
     // 1 = |
     let param_offset = nested_shape.indent + 1;
     let param_shape = nested_shape.offset_left(1, span)?.visual_indent(0);
-    let mut ret_str = fn_decl
-        .output
-        .rewrite_return_type(context, param_shape, fn_decl.effects.is_some())?;
+    let mut ret_str = fn_decl.output.rewrite_return_type(context, param_shape, fn_decl.effects.is_some())?;
     if let Some(row) = &fn_decl.effects {
         ret_str = crate::comment::combine_strs_with_missing_comments(
             context,
@@ -347,22 +343,15 @@ fn rewrite_closure_fn_decl(
     // 1 = space between parameters and return type.
     let ret_width = first_line_width(&ret_str) + 1;
     let horizontal_budget = nested_shape.width.saturating_sub(ret_width);
-    let tactic = definitive_tactic(
-        &item_vec,
-        ListTactic::HorizontalVertical,
-        Separator::Comma,
-        horizontal_budget,
-    );
+    let tactic = definitive_tactic(&item_vec, ListTactic::HorizontalVertical, Separator::Comma, horizontal_budget);
     let param_shape = match tactic {
         DefinitiveListTactic::Horizontal => param_shape.sub_width(ret_width, span)?,
-        DefinitiveListTactic::Vertical
-        | DefinitiveListTactic::Mixed
-        | DefinitiveListTactic::SpecialMacro(_) => param_shape,
+        DefinitiveListTactic::Vertical | DefinitiveListTactic::Mixed | DefinitiveListTactic::SpecialMacro(_) => {
+            param_shape
+        }
     };
 
-    let fmt = ListFormatting::new(param_shape, context.config)
-        .tactic(tactic)
-        .preserve_newline(true);
+    let fmt = ListFormatting::new(param_shape, context.config).tactic(tactic).preserve_newline(true);
     let list_str = write_list(&item_vec, &fmt)?;
     let mut prefix = format!("{binder}{const_}{immovable}{coro}{capture_str}|{list_str}|");
 
@@ -383,11 +372,7 @@ fn rewrite_closure_fn_decl(
 
 // Rewriting closure which is placed at the end of the function call's arg.
 // Returns `None` if the reformatted closure 'looks bad'.
-pub(crate) fn rewrite_last_closure(
-    context: &RewriteContext<'_>,
-    expr: &ast::Expr,
-    shape: Shape,
-) -> RewriteResult {
+pub(crate) fn rewrite_last_closure(context: &RewriteContext<'_>, expr: &ast::Expr, shape: Shape) -> RewriteResult {
     debug!("rewrite_last_closure {:?}", expr);
 
     if let ast::ExprKind::Closure(ref closure) = expr.kind {
@@ -415,29 +400,59 @@ pub(crate) fn rewrite_last_closure(
             {
                 block.stmts.first().and_then(stmt_expr).unwrap_or(body)
             }
-            E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-            | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
-            | E::Type(..) | E::Let(..) | E::If(..) | E::While(..) | E::ForLoop(..) | E::Loop(..)
-            | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..)
-            | E::Use(..) | E::PrefixedBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..)
-            | E::Index(..) | E::Range(..) | E::Underscore | E::Path(..) | E::AddrOf(..)
-            | E::Break(..) | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
-            | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
-            | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
-            | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+            E::Array(..)
+            | E::ConstBlock(..)
+            | E::Call(..)
+            | E::MethodCall(..)
+            | E::Tup(..)
+            | E::Binary(..)
+            | E::Unary(..)
+            | E::Move(..)
+            | E::Lit(..)
+            | E::Cast(..)
+            | E::Type(..)
+            | E::Let(..)
+            | E::If(..)
+            | E::While(..)
+            | E::ForLoop(..)
+            | E::Loop(..)
+            | E::Match(..)
+            | E::Closure(..)
+            | E::Block(..)
+            | E::Gen(..)
+            | E::Await(..)
+            | E::Use(..)
+            | E::PrefixedBlock(..)
+            | E::Assign(..)
+            | E::AssignOp(..)
+            | E::Field(..)
+            | E::Index(..)
+            | E::Range(..)
+            | E::Underscore
+            | E::Path(..)
+            | E::AddrOf(..)
+            | E::Break(..)
+            | E::Continue(..)
+            | E::Ret(..)
+            | E::InlineAsm(..)
+            | E::OffsetOf(..)
+            | E::MacCall(..)
+            | E::Struct(..)
+            | E::Repeat(..)
+            | E::Paren(..)
+            | E::Try(..)
+            | E::Yield(..)
+            | E::Yeet(..)
+            | E::Become(..)
+            | E::IncludedBytes(..)
+            | E::FormatArgs(..)
+            | E::UnsafeBinderCast(..)
+            | E::GcaMacro(..)
+            | E::Err(..)
             | E::Dummy => body,
         };
         let (prefix, extra_offset) = rewrite_closure_fn_decl(
-            binder,
-            constness,
-            capture_clause,
-            coroutine_marker,
-            movability,
-            fn_decl,
-            body,
-            expr.span,
-            context,
-            shape,
+            binder, constness, capture_clause, coroutine_marker, movability, fn_decl, body, expr.span, context, shape,
         )?;
         // If the closure goes multi line before its body, do not overflow the closure.
         if prefix.contains('\n') {
@@ -448,33 +463,26 @@ pub(crate) fn rewrite_last_closure(
 
         // We force to use block for the body of the closure for certain kinds of expressions.
         if is_block_closure_forced(context, body) {
-            return rewrite_closure_with_block(body, &prefix, context, body_shape).map(
-                |body_str| {
-                    match fn_decl.output {
-                        ast::FnRetTy::Default(..) if body_str.lines().count() <= 7 => {
-                            // If the expression can fit in a single line, we need not force block
-                            // closure.  However, if the closure has a return type, then we must
-                            // keep the blocks.
-                            match rewrite_closure_expr(body, &prefix, context, shape) {
-                                Ok(single_line_body_str)
-                                    if !single_line_body_str.contains('\n') =>
-                                {
-                                    single_line_body_str
-                                }
-                                Ok(_) | Err(_) => body_str,
-                            }
+            return rewrite_closure_with_block(body, &prefix, context, body_shape).map(|body_str| {
+                match fn_decl.output {
+                    ast::FnRetTy::Default(..) if body_str.lines().count() <= 7 => {
+                        // If the expression can fit in a single line, we need not force block
+                        // closure.  However, if the closure has a return type, then we must
+                        // keep the blocks.
+                        match rewrite_closure_expr(body, &prefix, context, shape) {
+                            Ok(single_line_body_str) if !single_line_body_str.contains('\n') => single_line_body_str,
+                            Ok(_) | Err(_) => body_str,
                         }
-                        ast::FnRetTy::Default(_) | ast::FnRetTy::Ty(_) => body_str,
                     }
-                },
-            );
+                    ast::FnRetTy::Default(_) | ast::FnRetTy::Ty(_) => body_str,
+                }
+            });
         }
 
         // When overflowing the closure which consists of a single control flow expression,
         // force to use block if its condition uses multi line.
-        let is_multi_lined_cond = rewrite_cond(context, body, body_shape).map_or(false, |cond| {
-            cond.contains('\n') || cond.len() > body_shape.width
-        });
+        let is_multi_lined_cond = rewrite_cond(context, body, body_shape)
+            .map_or(false, |cond| cond.contains('\n') || cond.len() > body_shape.width);
         if is_multi_lined_cond {
             return rewrite_closure_with_block(body, &prefix, context, body_shape);
         }
@@ -496,11 +504,7 @@ pub(crate) fn args_have_many_closure(args: &[OverflowableItem<'_>]) -> bool {
 
 fn is_block_closure_forced(context: &RewriteContext<'_>, expr: &ast::Expr) -> bool {
     // If we are inside macro, we do not want to add or remove block from closure body.
-    if context.inside_macro() {
-        false
-    } else {
-        is_block_closure_forced_inner(expr, context.config.style_edition())
-    }
+    if context.inside_macro() { false } else { is_block_closure_forced_inner(expr, context.config.style_edition()) }
 }
 
 fn is_block_closure_forced_inner(expr: &ast::Expr, style_edition: StyleEdition) -> bool {
@@ -511,15 +515,49 @@ fn is_block_closure_forced_inner(expr: &ast::Expr, style_edition: StyleEdition) 
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Cast(ref expr, _) => is_block_closure_forced_inner(expr, style_edition),
-        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-        | E::Binary(..) | E::Move(..) | E::Lit(..) | E::Type(..) | E::Let(..) | E::Loop(..)
-        | E::Match(..) | E::Closure(..) | E::Block(..) | E::Gen(..) | E::Await(..) | E::Use(..)
-        | E::PrefixedBlock(..) | E::Assign(..) | E::AssignOp(..) | E::Field(..) | E::Index(..)
-        | E::Range(..) | E::Underscore | E::Path(..) | E::Break(..) | E::Continue(..)
-        | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..)
-        | E::Repeat(..) | E::Paren(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
-        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
-        | E::Err(..) | E::Dummy => false,
+        E::Array(..)
+        | E::ConstBlock(..)
+        | E::Call(..)
+        | E::MethodCall(..)
+        | E::Tup(..)
+        | E::Binary(..)
+        | E::Move(..)
+        | E::Lit(..)
+        | E::Type(..)
+        | E::Let(..)
+        | E::Loop(..)
+        | E::Match(..)
+        | E::Closure(..)
+        | E::Block(..)
+        | E::Gen(..)
+        | E::Await(..)
+        | E::Use(..)
+        | E::PrefixedBlock(..)
+        | E::Assign(..)
+        | E::AssignOp(..)
+        | E::Field(..)
+        | E::Index(..)
+        | E::Range(..)
+        | E::Underscore
+        | E::Path(..)
+        | E::Break(..)
+        | E::Continue(..)
+        | E::Ret(..)
+        | E::InlineAsm(..)
+        | E::OffsetOf(..)
+        | E::MacCall(..)
+        | E::Struct(..)
+        | E::Repeat(..)
+        | E::Paren(..)
+        | E::Yield(..)
+        | E::Yeet(..)
+        | E::Become(..)
+        | E::IncludedBytes(..)
+        | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..)
+        | E::Err(..)
+        | E::Dummy => false,
     }
 }
 
@@ -540,14 +578,48 @@ fn expr_requires_semi_to_be_stmt(e: &ast::Expr) -> bool {
         | ast::ExprKind::Loop(..)
         | ast::ExprKind::ForLoop(..)
         | ast::ExprKind::PrefixedBlock(..) => false,
-        E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
-        | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..) | E::Type(..)
-        | E::Let(..) | E::Closure(..) | E::Gen(..) | E::Await(..) | E::Use(..) | E::Assign(..)
-        | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
-        | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
-        | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)
-        | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
-        | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..)
-        | E::Err(..) | E::Dummy => true,
+        E::Array(..)
+        | E::ConstBlock(..)
+        | E::Call(..)
+        | E::MethodCall(..)
+        | E::Tup(..)
+        | E::Binary(..)
+        | E::Unary(..)
+        | E::Move(..)
+        | E::Lit(..)
+        | E::Cast(..)
+        | E::Type(..)
+        | E::Let(..)
+        | E::Closure(..)
+        | E::Gen(..)
+        | E::Await(..)
+        | E::Use(..)
+        | E::Assign(..)
+        | E::AssignOp(..)
+        | E::Field(..)
+        | E::Index(..)
+        | E::Range(..)
+        | E::Underscore
+        | E::Path(..)
+        | E::AddrOf(..)
+        | E::Break(..)
+        | E::Continue(..)
+        | E::Ret(..)
+        | E::InlineAsm(..)
+        | E::OffsetOf(..)
+        | E::MacCall(..)
+        | E::Struct(..)
+        | E::Repeat(..)
+        | E::Paren(..)
+        | E::Try(..)
+        | E::Yield(..)
+        | E::Yeet(..)
+        | E::Become(..)
+        | E::IncludedBytes(..)
+        | E::FormatArgs(..)
+        | E::UnsafeBinderCast(..)
+        | E::GcaMacro(..)
+        | E::Err(..)
+        | E::Dummy => true,
     }
 }

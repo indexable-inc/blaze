@@ -217,12 +217,19 @@ impl Fact {
         match self {
             Fact::Ring => ("ring", "5.1", "io_uring_setup(1, {0})"),
             Fact::RingOps => ("ring ops", "5.6", "io_uring_register(ring, IORING_REGISTER_PROBE, probe, 256)"),
-            Fact::RingWaitFlags => ("ring wait flags", "6.1",
-                "io_uring_setup(1, SUBMIT_ALL | R_DISABLED | SINGLE_ISSUER | DEFER_TASKRUN)"),
-            Fact::RingMemRegion => ("ring mem region", "6.13",
-                "io_uring_register(disabled ring, IORING_REGISTER_MEM_REGION, {64 KiB user region, WAIT_ARG}, 1)"),
-            Fact::RingFutex => ("ring futex", "6.7",
-                "a ring FUTEX_WAIT, prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_SET_SLOTS, 16, 0), futex(FUTEX_WAKE | PRIVATE, 1)"),
+            Fact::RingWaitFlags => {
+                ("ring wait flags", "6.1", "io_uring_setup(1, SUBMIT_ALL | R_DISABLED | SINGLE_ISSUER | DEFER_TASKRUN)")
+            }
+            Fact::RingMemRegion => (
+                "ring mem region",
+                "6.13",
+                "io_uring_register(disabled ring, IORING_REGISTER_MEM_REGION, {64 KiB user region, WAIT_ARG}, 1)",
+            ),
+            Fact::RingFutex => (
+                "ring futex",
+                "6.7",
+                "a ring FUTEX_WAIT, prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_SET_SLOTS, 16, 0), futex(FUTEX_WAKE | PRIVATE, 1)",
+            ),
             Fact::FutexWaitv => ("futex_waitv", "5.16", "futex_waitv(NULL, 0, 0, NULL, 0)"),
             Fact::CloseRange => ("close_range", "5.9", "close_range(~0, ~0 - 1, 0)"),
             Fact::Clone3 => ("clone3", "5.3", "clone3(NULL, 0)"),
@@ -1092,7 +1099,8 @@ impl ProbeRing {
         let tail = tail_word.load(Ordering::Acquire);
         let mut got = 0usize;
         while head != tail {
-            let at = raw::unsigned(self.cqes).saturating_add(raw::unsigned(head & self.cq_mask).saturating_mul(size_of::<Cqe>()));
+            let at = raw::unsigned(self.cqes)
+                .saturating_add(raw::unsigned(head & self.cq_mask).saturating_mul(size_of::<Cqe>()));
             if at.saturating_add(size_of::<Cqe>()) <= self.rings.len {
                 // SAFETY: the page base and checked CQ offset align every Cqe. This slot
                 // is in bounds and initialized by the acquired tail, and the kernel cannot
@@ -1221,7 +1229,15 @@ pub fn probe_ring() -> Result<RingFacts, ProbeError> {
     }
     close(ring).map_err(|errno| ProbeError { fact: Fact::Ring, answer: Answer::Errno(errno) })?;
     let (wait_ring_flags, mem_region) = probe_wait_ring()?;
-    Ok(RingFacts { state: RingState::Present, features: params.features, probed, known, ops, wait_ring_flags, mem_region })
+    Ok(RingFacts {
+        state: RingState::Present,
+        features: params.features,
+        probed,
+        known,
+        ops,
+        wait_ring_flags,
+        mem_region,
+    })
 }
 
 /// The wait ring's flags and its wait region: a throwaway ring with the flags and
@@ -1265,7 +1281,13 @@ fn probe_wait_ring() -> Result<(Presence, Presence), ProbeError> {
     // multiple of the page size, which the kernel pins until the ring closes below and which
     // is unmapped only after that. The ring is disabled: nothing can wait on it.
     let asked = unsafe {
-        raw::syscall4(nr::IO_URING_REGISTER, arg(ring.fd()), REGISTER_MEM_REGION, core::ptr::addr_of!(reg).expose_provenance(), 1)
+        raw::syscall4(
+            nr::IO_URING_REGISTER,
+            arg(ring.fd()),
+            REGISTER_MEM_REGION,
+            core::ptr::addr_of!(reg).expose_provenance(),
+            1,
+        )
     };
     let mem_region = match raw::check(asked) {
         Ok(_) => Ok(Presence::Present),
@@ -1458,8 +1480,16 @@ fn probe_calls() -> Result<(u16, u16), ProbeError> {
     // SAFETY: the name is a live empty string the kernel reads; without `AT_EMPTY_PATH` it
     // names nothing, and the reserved mask bit is refused, so the (null) buffer is never
     // written. Which refusal comes first differs by kernel; each listed one is presence.
-    let result =
-        unsafe { raw::syscall5(nr::STATX, none, const { crate::cstr_from_nul(b"\0") }.as_ptr().expose_provenance(), 0, STATX_RESERVED, 0) };
+    let result = unsafe {
+        raw::syscall5(
+            nr::STATX,
+            none,
+            const { crate::cstr_from_nul(b"\0") }.as_ptr().expose_provenance(),
+            0,
+            STATX_RESERVED,
+            0,
+        )
+    };
     set(STATX, answered(Fact::Statx, result, &[Errno::Inval, Errno::NoEnt, Errno::BadF, Errno::Fault])?);
     // SAFETY: unknown flags, then pid 0: refused with EINVAL; no descriptor is made.
     let result = unsafe { raw::syscall2(nr::PIDFD_OPEN, 0, UINT_ALL) };
@@ -1625,15 +1655,7 @@ impl KernelFacts {
             (3, 0) => Landlock::Denied,
             _ => return Err(FromParentError::Invalid { field: "landlock" }),
         };
-        let ring = RingFacts {
-            state,
-            features,
-            probed: flags & 1 != 0,
-            known,
-            ops,
-            wait_ring_flags,
-            mem_region,
-        };
+        let ring = RingFacts { state, features, probed: flags & 1 != 0, known, ops, wait_ring_flags, mem_region };
         Ok(KernelFacts { ring, calls, denied, ring_futex, landlock })
     }
 
@@ -1688,13 +1710,7 @@ impl KernelFacts {
         match fact {
             Fact::Ring => ring,
             Fact::RingOps if !ring.present() => ring,
-            Fact::RingOps => {
-                if self.ring.probed {
-                    Presence::Present
-                } else {
-                    Presence::Absent
-                }
-            }
+            Fact::RingOps => if self.ring.probed { Presence::Present } else { Presence::Absent },
             Fact::RingWaitFlags if !ring.present() => ring,
             Fact::RingWaitFlags => self.ring.wait_ring_flags,
             Fact::RingMemRegion if !ring.present() => ring,
@@ -1782,8 +1798,7 @@ impl core::fmt::Display for KernelFacts {
             (Presence::Present, Presence::Present) => "yes",
             (Presence::Denied, Presence::Absent | Presence::Present | Presence::Denied)
             | (Presence::Absent | Presence::Present, Presence::Denied) => "denied",
-            (Presence::Absent, Presence::Absent | Presence::Present)
-            | (Presence::Present, Presence::Absent) => "no",
+            (Presence::Absent, Presence::Absent | Presence::Present) | (Presence::Present, Presence::Absent) => "no",
         };
         write!(
             f,
@@ -1818,11 +1833,11 @@ impl core::fmt::Display for KernelFacts {
 /// profile line has every fact.
 #[cfg(test)]
 mod tests {
-    use crate::test_support::ok;
     use super::{
-        CALLS_ALL, CALL_FACTS, ENCODED, Errno, Fact, FromParentError, KernelFacts, Landlock, Presence,
-        RingFacts, RingFutex, RingState, VERSION,
+        CALL_FACTS, CALLS_ALL, ENCODED, Errno, Fact, FromParentError, KernelFacts, Landlock, Presence, RingFacts,
+        RingFutex, RingState, VERSION,
     };
+    use crate::test_support::ok;
     use std::string::ToString;
 
     #[test]
@@ -1846,7 +1861,10 @@ mod tests {
         wrong[1] = 9;
         assert_eq!(KernelFacts::from_parent(&wrong), Err(FromParentError::Invalid { field: "the ring's state" }));
         let line = facts.to_string();
-        for name in ["kernel: ring", "waitv", "close_range", "clone3", "openat2", "statx", "pidfd", "cachestat", "mseal", "landlock", "get_auxv", "ring mem region", "ring futex", "futex hash", "floor 6.0"] {
+        for name in [
+            "kernel: ring", "waitv", "close_range", "clone3", "openat2", "statx", "pidfd", "cachestat", "mseal",
+            "landlock", "get_auxv", "ring mem region", "ring futex", "futex hash", "floor 6.0",
+        ] {
             assert!(line.contains(name), "{line} lacks {name}");
         }
     }
@@ -1990,7 +2008,11 @@ mod tests {
         assert_eq!(KernelFacts::from_parent(&futex), Err(FromParentError::Invalid { field: "the ring futex" }));
         let mut landlock = bytes;
         landlock[48] = 3;
-        assert_eq!(KernelFacts::from_parent(&landlock), Err(FromParentError::Invalid { field: "landlock" }), "denied with an ABI");
+        assert_eq!(
+            KernelFacts::from_parent(&landlock),
+            Err(FromParentError::Invalid { field: "landlock" }),
+            "denied with an ABI"
+        );
         let mut sound_without_ring = [0u8; ENCODED];
         all.to_bytes(&mut sound_without_ring);
         sound_without_ring[47] = 2;

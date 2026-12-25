@@ -24,16 +24,14 @@ use blaze_sys::{
 };
 
 use super::{
-    ACCEPT_MULTISHOT, ASYNC_CANCEL_ALL, ASYNC_CANCEL_ANY, Batch, CQE_BUFFER_SHIFT, CQE_F_BUFFER,
-    CQE_F_MORE, CQE_F_NOTIF, Connection, FILE_INDEX_ALLOC, Fixed, Grown, INBOX, IORING_FSYNC_DATASYNC,
-    LETTING_GO, NOBODY, NOBODYS, OP_ACCEPT, OP_ASYNC_CANCEL, OP_CONNECT, OP_FSYNC, OP_POLL_ADD,
-    OP_READ, OP_RECV, OP_SEND, OP_SEND_ZC, OP_SHUTDOWN, OP_WRITE, RECV_BUFFER, RECV_BUFFERS,
-    RECV_GROUP, RECV_MULTISHOT, SPARES, SQE_BUFFER_SELECT, STARTS, Spawning, Sqe, Starting, Step,
-    Uring, Walker, Walking, Watching, conn_of, data, files, flushed, gone, kernel_addr, kill, link_of,
+    ACCEPT_MULTISHOT, ASYNC_CANCEL_ALL, ASYNC_CANCEL_ANY, Batch, CQE_BUFFER_SHIFT, CQE_F_BUFFER, CQE_F_MORE,
+    CQE_F_NOTIF, Connection, FILE_INDEX_ALLOC, Fixed, Grown, INBOX, IORING_FSYNC_DATASYNC, LETTING_GO, NOBODY, NOBODYS,
+    OP_ACCEPT, OP_ASYNC_CANCEL, OP_CONNECT, OP_FSYNC, OP_POLL_ADD, OP_READ, OP_RECV, OP_SEND, OP_SEND_ZC, OP_SHUTDOWN,
+    OP_WRITE, RECV_BUFFER, RECV_BUFFERS, RECV_GROUP, RECV_MULTISHOT, SPARES, SQE_BUFFER_SELECT, STARTS, Spawning, Sqe,
+    Starting, Step, Uring, Walker, Walking, Watching, conn_of, data, files, flushed, gone, kernel_addr, kill, link_of,
     of_data,
     ops::{
-        self, ABANDONED, Cold, DIRECT, FINISHED, Hot, Id, Kind, LINKS, PART, STDERR, STOPPING,
-        UNIX_PEER, ZERO_COPY,
+        self, ABANDONED, Cold, DIRECT, FINISHED, Hot, Id, Kind, LINKS, PART, STDERR, STOPPING, UNIX_PEER, ZERO_COPY,
     },
     told, unflushed, unkeep,
 };
@@ -140,8 +138,7 @@ fn retire(hot: &mut Hot, link: usize, flags: u32) -> bool {
 /// result of zero can be a byte count or a status, never a descriptor to close.
 fn returns_fd(hot: &Hot) -> bool {
     (hot.kind == Kind::Accept && hot.flags & UNIX_PEER != 0)
-        || (hot.phase == files::OPENING
-            && matches!(hot.kind, Kind::Open | Kind::Load | Kind::Clone | Kind::Map))
+        || (hot.phase == files::OPENING && matches!(hot.kind, Kind::Open | Kind::Load | Kind::Clone | Kind::Map))
 }
 
 /// Whether the request of `kind` is one on a path, or a close of a slot (`super::files`).
@@ -169,9 +166,9 @@ fn remaining_chain(sqes: &mut [Sqe], results: &[i32; LINKS]) -> usize {
     if n <= 1 {
         return n;
     }
-    let Some(start) = sqes.iter().position(|sqe| {
-        results.get(link_of(sqe.user_data)) == Some(&-i32::from(Errno::Intr.raw()))
-    }) else {
+    let Some(start) =
+        sqes.iter().position(|sqe| results.get(link_of(sqe.user_data)) == Some(&-i32::from(Errno::Intr.raw())))
+    else {
         return n;
     };
     sqes.copy_within(start.., 0);
@@ -239,21 +236,12 @@ impl Uring {
                 unkeep(&mut self.kept, Handle::from_bits(hot.of));
             }
             Kind::Close => {}
-            Kind::Load
-            | Kind::WriteAt
-            | Kind::Write
-            | Kind::Rename
-            | Kind::Open
-            | Kind::Remove
-            | Kind::Link
-            | Kind::Clone
-            | Kind::Map
-            | Kind::Stat => {
+            Kind::Load | Kind::WriteAt | Kind::Write | Kind::Rename | Kind::Open | Kind::Remove | Kind::Link
+            | Kind::Clone | Kind::Map | Kind::Stat => {
                 self.path_end(&hot, cold);
             }
             Kind::Watch => {
-                let Some(Watching { tree, buffer, mut flushes, .. }) =
-                    self.watchings.remove(Handle::from_bits(hot.of))
+                let Some(Watching { tree, buffer, mut flushes, .. }) = self.watchings.remove(Handle::from_bits(hot.of))
                 else {
                     return;
                 };
@@ -297,14 +285,11 @@ impl Uring {
             let count = remaining_chain(chain, &self.ops.cold(id).ok_or_else(invalid)?.results);
             return chain.get(..count).ok_or_else(invalid);
         }
-        let (cold, buf) =
-            (self.ops.cold(id).ok_or_else(invalid)?, self.ops.buf(id).ok_or_else(invalid)?);
+        let (cold, buf) = (self.ops.cold(id).ok_or_else(invalid)?, self.ops.buf(id).ok_or_else(invalid)?);
         let user_data = data(id, 0);
         // Previous zero-copy sends may still read the same allocation.
         let rest = || -> io::Result<(u64, u32)> {
-            let bytes = buf
-                .get(usize::try_from(hot.done).map_err(io::Error::other)?..)
-                .ok_or_else(invalid)?;
+            let bytes = buf.get(usize::try_from(hot.done).map_err(io::Error::other)?..).ok_or_else(invalid)?;
             Ok((kernel_addr(bytes.as_ptr()), u32::try_from(bytes.len()).unwrap_or(u32::MAX)))
         };
         let kept = || self.kept.get(Handle::from_bits(hot.of)).map(|it| it.fixed.target());
@@ -324,16 +309,7 @@ impl Uring {
             Kind::Append => {
                 let ((fd, flags), (addr, len)) = (kept().ok_or_else(invalid)?, rest()?);
                 // The file's position, which is its end: it is open for appending.
-                Sqe {
-                    opcode: OP_WRITE,
-                    flags,
-                    fd,
-                    off: u64::MAX,
-                    addr,
-                    len,
-                    user_data,
-                    ..Sqe::default()
-                }
+                Sqe { opcode: OP_WRITE, flags, fd, off: u64::MAX, addr, len, user_data, ..Sqe::default() }
             }
             Kind::Sync => {
                 let (fd, flags) = kept().ok_or_else(invalid)?;
@@ -348,11 +324,7 @@ impl Uring {
                 let (fd, flags) = kept().ok_or_else(invalid)?;
                 let (addr, len) = memory_of(cold);
                 let opcode = if hot.kind == Kind::ReadInto { OP_READ } else { OP_WRITE };
-                let ioprio = if hot.kind == Kind::ReadInto && hot.flags & ops::IDLE != 0 {
-                    IOPRIO_IDLE
-                } else {
-                    0
-                };
+                let ioprio = if hot.kind == Kind::ReadInto && hot.flags & ops::IDLE != 0 { IOPRIO_IDLE } else { 0 };
                 Sqe {
                     opcode,
                     flags,
@@ -360,16 +332,13 @@ impl Uring {
                     fd,
                     off: cold.at.checked_add(hot.done).ok_or_else(invalid)?,
                     addr: addr.checked_add(hot.done).ok_or_else(invalid)?,
-                    len: len
-                        .checked_sub(u32::try_from(hot.done).map_err(io::Error::other)?)
-                        .ok_or_else(invalid)?,
+                    len: len.checked_sub(u32::try_from(hot.done).map_err(io::Error::other)?).ok_or_else(invalid)?,
                     user_data,
                     ..Sqe::default()
                 }
             }
             Kind::Watch => {
-                let watching =
-                    self.watchings.get_mut(Handle::from_bits(hot.of)).ok_or_else(invalid)?;
+                let watching = self.watchings.get_mut(Handle::from_bits(hot.of)).ok_or_else(invalid)?;
                 Sqe {
                     opcode: OP_READ,
                     fd: watching.tree.raw(),
@@ -380,9 +349,7 @@ impl Uring {
                     ..Sqe::default()
                 }
             }
-            Kind::Cancel => {
-                Sqe { opcode: OP_ASYNC_CANCEL, fd: -1, addr: hot.of, user_data, ..Sqe::default() }
-            }
+            Kind::Cancel => Sqe { opcode: OP_ASYNC_CANCEL, fd: -1, addr: hot.of, user_data, ..Sqe::default() },
             Kind::Exit => {
                 let spawn = self.spawns.get(Handle::from_bits(hot.of)).ok_or_else(invalid)?;
                 Sqe {
@@ -418,15 +385,7 @@ impl Uring {
             }
             Kind::Input => {
                 let (addr, len) = rest()?;
-                Sqe {
-                    opcode: OP_WRITE,
-                    fd: raw(fd),
-                    off: u64::MAX,
-                    addr,
-                    len,
-                    user_data,
-                    ..Sqe::default()
-                }
+                Sqe { opcode: OP_WRITE, fd: raw(fd), off: u64::MAX, addr, len, user_data, ..Sqe::default() }
             }
             // A Unix listen's accept: into a descriptor of the process's table, close-on-exec,
             // so its peer's uid is read before it is put in a slot ([`UNIX_PEER`], `admitted`).
@@ -435,8 +394,7 @@ impl Uring {
                 // One shot: a failed table install can end this listener immediately
                 // without leaving the kernel accepting process descriptors for a stale id.
                 fd: self.listeners.get(Handle::from_bits(hot.of)).ok_or_else(invalid)?.fd(),
-                op_flags: u32::try_from(blaze_sys::posix::net::SOCK_CLOEXEC)
-                    .map_err(io::Error::other)?,
+                op_flags: u32::try_from(blaze_sys::posix::net::SOCK_CLOEXEC).map_err(io::Error::other)?,
                 // No file slot: the completion's result is the new descriptor.
                 splice_fd_in: 0,
                 user_data,
@@ -456,16 +414,14 @@ impl Uring {
                 ..Sqe::default()
             },
             Kind::Connect => {
-                let connecting =
-                    self.connectings.get(Handle::from_bits(hot.of)).ok_or_else(invalid)?;
+                let connecting = self.connectings.get(Handle::from_bits(hot.of)).ok_or_else(invalid)?;
                 let (fd, flags) = connecting.socket.as_ref().ok_or_else(invalid)?.target();
                 if hot.phase == CONNECT_POLL {
                     *first = Sqe {
                         opcode: OP_POLL_ADD,
                         flags,
                         fd,
-                        op_flags: u32::try_from(PollEvents::OUT.bits())
-                            .map_err(io::Error::other)?,
+                        op_flags: u32::try_from(PollEvents::OUT.bits()).map_err(io::Error::other)?,
                         user_data,
                         ..Sqe::default()
                     };
@@ -497,16 +453,7 @@ impl Uring {
             Kind::Send => {
                 let ((fd, flags), (addr, len)) = (socket().ok_or_else(invalid)?, rest()?);
                 let opcode = if hot.flags & ZERO_COPY != 0 { OP_SEND_ZC } else { OP_SEND };
-                Sqe {
-                    opcode,
-                    flags,
-                    fd,
-                    addr,
-                    len,
-                    op_flags: MsgFlags::NO_SIGNAL.bits(),
-                    user_data,
-                    ..Sqe::default()
-                }
+                Sqe { opcode, flags, fd, addr, len, op_flags: MsgFlags::NO_SIGNAL.bits(), user_data, ..Sqe::default() }
             }
             Kind::Shutdown => {
                 let (fd, flags) = socket().ok_or_else(invalid)?;
@@ -514,8 +461,7 @@ impl Uring {
                     opcode: OP_SHUTDOWN,
                     flags,
                     fd,
-                    len: u32::try_from(blaze_sys::posix::net::SHUT_RDWR)
-                        .map_err(io::Error::other)?,
+                    len: u32::try_from(blaze_sys::posix::net::SHUT_RDWR).map_err(io::Error::other)?,
                     user_data,
                     ..Sqe::default()
                 }
@@ -529,17 +475,8 @@ impl Uring {
                 user_data,
                 ..Sqe::default()
             },
-            Kind::WriteAt
-            | Kind::Write
-            | Kind::Rename
-            | Kind::Open
-            | Kind::Close
-            | Kind::Remove
-            | Kind::Link
-            | Kind::Clone
-            | Kind::Map
-            | Kind::Stat
-            | Kind::Load => return Err(invalid()),
+            Kind::WriteAt | Kind::Write | Kind::Rename | Kind::Open | Kind::Close | Kind::Remove | Kind::Link
+            | Kind::Clone | Kind::Map | Kind::Stat | Kind::Load => return Err(invalid()),
         };
         Ok(core::slice::from_ref(first))
     }
@@ -653,22 +590,9 @@ impl Uring {
                     let done = Done::unsent(Vec::new(), &why); // alloc: none, an empty `Vec`.
                     ready.push(Completion { tag: hot.tag, done });
                 }
-                Kind::Read
-                | Kind::Load
-                | Kind::Append
-                | Kind::WriteAt
-                | Kind::Sync
-                | Kind::Write
-                | Kind::Rename
-                | Kind::Remove
-                | Kind::Link
-                | Kind::Clone
-                | Kind::Map
-                | Kind::Stat
-                | Kind::Pressure
-                | Kind::Accept
-                | Kind::Connect
-                | Kind::Shutdown => ready.push(failed(hot.tag)),
+                Kind::Read | Kind::Load | Kind::Append | Kind::WriteAt | Kind::Sync | Kind::Write | Kind::Rename
+                | Kind::Remove | Kind::Link | Kind::Clone | Kind::Map | Kind::Stat | Kind::Pressure | Kind::Accept
+                | Kind::Connect | Kind::Shutdown => ready.push(failed(hot.tag)),
             }
         }
         // Each batched read in flight is told once: a part already in keeps how it went, and
@@ -885,13 +809,8 @@ impl Uring {
                 let Ok(read) = u32::try_from(done) else { return invalid_request() };
                 // The end of the file: nothing more, or, around the page cache, a read that
                 // ended short of a whole block (the next, at an unaligned offset, is refused).
-                let ended = res == 0
-                    || (hot.flags & DIRECT != 0 && u64::from(read) % crate::DIRECT_ALIGN != 0);
-                if read < len && !ended {
-                    Step::Again
-                } else {
-                    Step::Ends(Some(Done::ReadInto { len: read }))
-                }
+                let ended = res == 0 || (hot.flags & DIRECT != 0 && u64::from(read) % crate::DIRECT_ALIGN != 0);
+                if read < len && !ended { Step::Again } else { Step::Ends(Some(Done::ReadInto { len: read })) }
             }
             Kind::WriteFrom => {
                 if res < 0 {
@@ -915,22 +834,13 @@ impl Uring {
                 }
                 Step::Ends(Some(done))
             }
-            Kind::WriteAt
-            | Kind::Write
-            | Kind::Rename
-            | Kind::Open
-            | Kind::Close
-            | Kind::Remove
-            | Kind::Link
-            | Kind::Clone
-            | Kind::Map
-            | Kind::Stat
-            | Kind::Load => match self.path_step(id, link, res) {
+            Kind::WriteAt | Kind::Write | Kind::Rename | Kind::Open | Kind::Close | Kind::Remove | Kind::Link
+            | Kind::Clone | Kind::Map | Kind::Stat | Kind::Load => match self.path_step(id, link, res) {
                 Ok(step) => step,
                 // alloc: only malformed completion state needs a diagnostic.
-                Err(field) => Step::Ends(Some(Done::Failed(IoError(format!(
-                    "invalid io_uring path request: {field}"
-                ))))),
+                Err(field) => {
+                    Step::Ends(Some(Done::Failed(IoError(format!("invalid io_uring path request: {field}")))))
+                }
             },
             Kind::Watch => self.watched(hot, res),
             Kind::Pressure => self.pressed(id, hot, res),
@@ -947,9 +857,7 @@ impl Uring {
                 let spawn = Handle::from_bits(hot.of);
                 let stderr = hot.flags & STDERR != 0;
                 if res > 0 {
-                    let Some(bytes) =
-                        self.ops.buf(id).and_then(|buf| buf.get(..res.unsigned_abs().to_usize()))
-                    else {
+                    let Some(bytes) = self.ops.buf(id).and_then(|buf| buf.get(..res.unsigned_abs().to_usize())) else {
                         self.spoil(spawn, "pipe read exceeds its io_uring buffer".to_owned());
                         return Step::Ends(None);
                     };
@@ -1025,9 +933,7 @@ impl Uring {
                 Step::Ends(None)
             }
             Kind::Send => self.sent(id, hot, res, flags),
-            Kind::Shutdown if res < 0 && res != -i32::from(Errno::NotConn.raw()) => {
-                Step::Ends(failed(res))
-            }
+            Kind::Shutdown if res < 0 && res != -i32::from(Errno::NotConn.raw()) => Step::Ends(failed(res)),
             Kind::Shutdown => Step::Ends(Some(Done::HungUp)),
         }
     }
@@ -1053,10 +959,7 @@ impl Uring {
         };
         match res {
             // Interrupted or cancelled for a flush. Drain any pending flush before rearming.
-            _ if !*stopping
-                && (res == -i32::from(Errno::Canceled.raw())
-                    || res == -i32::from(Errno::Intr.raw())) =>
-            {
+            _ if !*stopping && (res == -i32::from(Errno::Canceled.raw()) || res == -i32::from(Errno::Intr.raw())) => {
                 flushed(ready, tag, tree, buffer, flushes, journal.as_ref());
                 Step::Again
             }
@@ -1110,9 +1013,7 @@ impl Uring {
                 Err(error) => {
                     self.listens.remove(&tag);
                     // alloc: an error.
-                    let why = format!(
-                        "putting an accepted connection in the ring's table of files: {error}"
-                    );
+                    let why = format!("putting an accepted connection in the ring's table of files: {error}");
                     return Step::Ends(Some(Done::Failed(IoError(why))));
                 }
             };
@@ -1183,10 +1084,8 @@ impl Uring {
         // result is a descriptor the kernel just made in this process's table, which nothing
         // else names: owning it here closes it exactly once.
         let fd = unsafe { OwnedFd::from_raw_fd(res) };
-        let listener = self
-            .listeners
-            .get(Handle::from_bits(hot.of))
-            .ok_or_else(|| io::Error::other("missing io_uring listener"))?;
+        let listener =
+            self.listeners.get(Handle::from_bits(hot.of)).ok_or_else(|| io::Error::other("missing io_uring listener"))?;
         let refused = listener.admit(blaze_sys::Fd::new(fd.as_raw_fd())).is_err();
         // The planted bug of `a_foreign_peer_is_closed_unread_on_the_ring`: the check left out.
         #[cfg(test)]
@@ -1383,8 +1282,7 @@ impl Uring {
             return Err(io::Error::other(format!("nothing is watched as {watch:?}")));
         };
         let waiting = self.waiting.contains(&id);
-        let hot =
-            self.ops.get(id).ok_or_else(|| io::Error::other("missing watch read during flush"))?;
+        let hot = self.ops.get(id).ok_or_else(|| io::Error::other("missing watch read during flush"))?;
         if hot.kind != Kind::Watch {
             // alloc: an error path.
             return Err(io::Error::other(format!(
@@ -1443,10 +1341,9 @@ impl Uring {
             Ok(walker) => match walker.inbox.try_send(Walking::Grow(tag, bits, grow)) {
                 Ok(()) => Ok(()),
                 Err(refused) => match refused.into_inner() {
-                    Walking::Grow(_, _, grow) => Err((
-                        grow,
-                        io::Error::other("the thread that walks inotify's watches has ended"),
-                    )),
+                    Walking::Grow(_, _, grow) => {
+                        Err((grow, io::Error::other("the thread that walks inotify's watches has ended")))
+                    }
                     Walking::Start(_, _) => {
                         self.fail_unsubmitted(&io::Error::other("wrong refused inotify request"));
                         return;
@@ -1511,11 +1408,7 @@ impl Uring {
     /// cancelled and the flushes answered as the cancel completes ([`flushed`]).
     pub(super) fn answer_flushes(&mut self, tag: Tag, handle: Handle<Watching>) {
         let Some(&id) = self.watches.get(&tag) else { return };
-        if self
-            .ops
-            .get(id)
-            .map_or(true, |hot| hot.kind != Kind::Watch || hot.of != handle.to_bits())
-        {
+        if self.ops.get(id).map_or(true, |hot| hot.kind != Kind::Watch || hot.of != handle.to_bits()) {
             return;
         }
         let waiting = self.waiting.contains(&id);
@@ -1586,21 +1479,13 @@ impl Uring {
         let of = spawn.to_bits();
         self.start(Hot::new(tag, Kind::Exit, of), ops::NO_BYTES, Cold::EMPTY);
         let buffer = self.buffer();
-        self.start(
-            Hot::new(tag, Kind::Output, of),
-            buffer,
-            Cold { fds: [Some(stdout), None], ..Cold::EMPTY },
-        );
+        self.start(Hot::new(tag, Kind::Output, of), buffer, Cold { fds: [Some(stdout), None], ..Cold::EMPTY });
         let buffer = self.buffer();
         let mut hot = Hot::new(tag, Kind::Output, of);
         hot.flags |= STDERR;
         self.start(hot, buffer, Cold { fds: [Some(stderr), None], ..Cold::EMPTY });
         if let Some(fd) = stdin {
-            self.start(
-                Hot::new(tag, Kind::Input, of),
-                input,
-                Cold { fds: [Some(fd), None], ..Cold::EMPTY },
-            );
+            self.start(Hot::new(tag, Kind::Input, of), input, Cold { fds: [Some(fd), None], ..Cold::EMPTY });
         }
         Ok(())
     }
@@ -1663,8 +1548,7 @@ impl Uring {
     /// Shuts `conn` both ways through the ring, its waiting receives answered empty, and lets
     /// it go once nothing in flight uses it.
     pub(super) fn hang_up(&mut self, conn: Conn, tag: Tag) -> io::Result<()> {
-        let connection =
-            self.conns.get_mut(conn_of(conn)).filter(|it| !it.hung).ok_or_else(|| gone(conn))?;
+        let connection = self.conns.get_mut(conn_of(conn)).filter(|it| !it.hung).ok_or_else(|| gone(conn))?;
         connection.hung = true;
         connection.inbox.clear();
         connection.users += 1;
@@ -1683,10 +1567,7 @@ impl Uring {
     /// reserved through startup and cancellation until the original watch actually ends.
     fn require_free_watch_tag(&self, tag: Tag) -> io::Result<()> {
         if self.starting.contains_key(&tag) || self.watches.contains_key(&tag) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("a watch already owns {tag:?}"),
-            ));
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("a watch already owns {tag:?}")));
         }
         Ok(())
     }
@@ -1724,9 +1605,7 @@ impl Uring {
         }
         // Bounded by `STARTS`, as the walks out are: never full here.
         if self.walker()?.inbox.try_send(Walking::Start(tag, walk)).is_err() {
-            return Err(io::Error::other(format!(
-                "watching {dir}: the thread that walks inotify starts has ended"
-            )));
+            return Err(io::Error::other(format!("watching {dir}: the thread that walks inotify starts has ended")));
         }
         self.starting.insert(tag, Starting { dir, first, flushes, stop: false });
         self.offloaded(tag);
@@ -1739,16 +1618,8 @@ impl Uring {
         let Starting { dir, first, flushes, .. } = start;
         let buffer = self.buffer();
         let journal = first.is_some().then_some(dir);
-        let watch = self.watchings.insert(Watching {
-            tree,
-            buffer,
-            stopping: false,
-            queued: false,
-            flushes,
-            journal,
-        });
-        let id =
-            self.start(Hot::new(tag, Kind::Watch, watch.to_bits()), ops::NO_BYTES, Cold::EMPTY);
+        let watch = self.watchings.insert(Watching { tree, buffer, stopping: false, queued: false, flushes, journal });
+        let id = self.start(Hot::new(tag, Kind::Watch, watch.to_bits()), ops::NO_BYTES, Cold::EMPTY);
         self.watches.insert(tag, id);
         if let Some(first) = first {
             self.ready.push(Completion { tag, done: first });
@@ -1772,8 +1643,7 @@ impl Uring {
             .read(true)
             .write(true)
             .custom_flags(
-                i32::try_from((OpenFlags::NONBLOCK | OpenFlags::CLOSE_ON_EXEC).bits())
-                    .map_err(io::Error::other)?,
+                i32::try_from((OpenFlags::NONBLOCK | OpenFlags::CLOSE_ON_EXEC).bits()).map_err(io::Error::other)?,
             )
             .open(&path)
             .map_err(|error| named(error, "opening the memory pressure file"))?;
@@ -1873,8 +1743,7 @@ impl Drop for Uring {
         self.load_waiting.clear();
         // Those the kernel holds nothing of: never handed to it, or every completion in.
         // alloc: drop, once.
-        let idle: Vec<Id> =
-            self.ops.iter().filter_map(|(id, hot)| (owed(hot) == 0).then_some(id)).collect();
+        let idle: Vec<Id> = self.ops.iter().filter_map(|(id, hot)| (owed(hot) == 0).then_some(id)).collect();
         for id in idle {
             self.ops.remove(id);
         }
@@ -1947,8 +1816,8 @@ mod completion_tests {
     use std::{io::Read as _, os::fd::IntoRawFd as _, os::unix::net::UnixStream};
 
     use super::{
-        ABANDONED, CQE_F_MORE, CQE_F_NOTIF, Cold, Errno, Hot, Kind, LINKS, Sqe, Step, Tag, UNIX_PEER,
-        Uring, ZERO_COPY, data, filled, ops, owed, remaining_chain, retire, returns_fd, spare_of,
+        ABANDONED, CQE_F_MORE, CQE_F_NOTIF, Cold, Errno, Hot, Kind, LINKS, Sqe, Step, Tag, UNIX_PEER, Uring, ZERO_COPY,
+        data, filled, ops, owed, remaining_chain, retire, returns_fd, spare_of,
     };
     use crate::{ok, some};
 

@@ -31,7 +31,6 @@
 //! - AppKit's internal ~0.3 ms skew between `trackingBeganDate` and the display-link reference
 //!   timestamp is not modelled (both use the `now` passed to the Began/first event).
 
-
 use blaze_math::{ceil, floor, sqrt};
 
 // ---------------------------------------------------------------------------------------------
@@ -227,10 +226,7 @@ impl Geometry {
     /// A flipped vertical list: document `content` tall inside a `clip` tall viewport.
     pub fn vertical(width: f64, clip: f64, content: f64, points_per_pixel: f64) -> Geometry {
         Geometry {
-            scrollable_frame: Rect {
-                origin: Vec2::ZERO,
-                size: Vec2::new(width, content.max(clip)),
-            },
+            scrollable_frame: Rect { origin: Vec2::ZERO, size: Vec2::new(width, content.max(clip)) },
             clip_size: Vec2::new(width, clip),
             points_per_pixel,
             flipped: true,
@@ -303,11 +299,7 @@ struct VelocityFilter1D {
 impl VelocityFilter1D {
     fn new() -> Self {
         // init: _maxAllowedVelocity = 0, _lastTimestamp = DBL_MAX, velocity = NaN.
-        VelocityFilter1D {
-            max_allowed: 0.0,
-            last_timestamp: f64::MAX,
-            velocity: f64::NAN,
-        }
+        VelocityFilter1D { max_allowed: 0.0, last_timestamp: f64::MAX, velocity: f64::NAN }
     }
     fn reset(&mut self) {
         self.last_timestamp = f64::MAX;
@@ -337,11 +329,7 @@ impl VelocityFilter1D {
     }
     /// `-[_NS1DVelocityFilter filteredVelocity]`.
     fn filtered(&self) -> f64 {
-        let v = if self.velocity.is_nan() {
-            0.0
-        } else {
-            self.velocity
-        };
+        let v = if self.velocity.is_nan() { 0.0 } else { self.velocity };
         if self.max_allowed == 0.0 {
             v
         } else if v.is_sign_negative() {
@@ -384,23 +372,11 @@ struct RubberbandFilter {
 /// `_NSStretchOfClipBoundsForDocumentFrame`: how far the clip rect at `p` lies outside the
 /// (expanded) document, per axis. Negative = before the start, positive = past the end
 /// (y sign inverted for unflipped views).
-fn stretch_of_clip_bounds(
-    p: Vec2,
-    clip: Vec2,
-    doc: Rect,
-    constrained: Vec2,
-    flipped: bool,
-) -> Vec2 {
-    let (ex, ew) = if doc.size.x > clip.x + EXPANDED_DOC_EPSILON {
-        (doc.origin.x, doc.size.x)
-    } else {
-        (constrained.x, clip.x)
-    };
-    let (ey, eh) = if doc.size.y > clip.y + EXPANDED_DOC_EPSILON {
-        (doc.origin.y, doc.size.y)
-    } else {
-        (constrained.y, clip.y)
-    };
+fn stretch_of_clip_bounds(p: Vec2, clip: Vec2, doc: Rect, constrained: Vec2, flipped: bool) -> Vec2 {
+    let (ex, ew) =
+        if doc.size.x > clip.x + EXPANDED_DOC_EPSILON { (doc.origin.x, doc.size.x) } else { (constrained.x, clip.x) };
+    let (ey, eh) =
+        if doc.size.y > clip.y + EXPANDED_DOC_EPSILON { (doc.origin.y, doc.size.y) } else { (constrained.y, clip.y) };
     // AppKit recovers each axis separately when the full intersection is empty.
     fn span(a0: f64, a1: f64, b0: f64, b1: f64) -> Option<(f64, f64)> {
         let lo = a0.max(b0);
@@ -413,28 +389,16 @@ fn stretch_of_clip_bounds(
         return Vec2::ZERO;
     }
     let (w, x) = if iw == 0.0 { (ew, ex) } else { (iw, ix) };
-    let sx = if p.x < x {
-        p.x - x
-    } else {
-        (p.x + clip.x) - (w + x)
-    };
+    let sx = if p.x < x { p.x - x } else { (p.x + clip.x) - (w + x) };
     let (h, y) = if ih == 0.0 { (eh, ey) } else { (ih, iy) };
-    let s = if p.y < y {
-        y - p.y
-    } else {
-        (h + y) - (p.y + clip.y)
-    };
+    let s = if p.y < y { y - p.y } else { (h + y) - (p.y + clip.y) };
     Vec2::new(sx, if flipped { -s } else { s })
 }
 
 /// Rebound-space offset whose hyperbolic stretch is `s` (+536..+596).
 fn inverse_stretch(s: f64, dim: f64, coeff: f64) -> f64 {
     let r = s.abs() / dim;
-    let mut f = if r < 1.0 {
-        1.0 / (1.0 - r) - 1.0
-    } else {
-        INVERSE_STRETCH_CAP
-    };
+    let mut f = if r < 1.0 { 1.0 / (1.0 - r) - 1.0 } else { INVERSE_STRETCH_CAP };
     if s < 0.0 {
         f = -f;
     }
@@ -492,20 +456,8 @@ impl RubberbandFilter {
         let mut ey = dy_in + self.overflow.y;
         self.overflow = Vec2::ZERO;
         let sgn = if self.flipped { -1.0 } else { 1.0 };
-        let (ppp, cw, ch, coeff, thr) = (
-            self.ppp,
-            self.clip.x,
-            self.clip.y,
-            self.coeff,
-            self.dampening,
-        );
-        let s = stretch_of_clip_bounds(
-            self.position,
-            self.clip,
-            self.doc,
-            self.constrained_origin,
-            self.flipped,
-        );
+        let (ppp, cw, ch, coeff, thr) = (self.ppp, self.clip.x, self.clip.y, self.coeff, self.dampening);
+        let s = stretch_of_clip_bounds(self.position, self.clip, self.doc, self.constrained_origin, self.flipped);
         let (sx, sy) = (s.x, s.y);
         let (asx, asy) = (sx.abs(), sy.abs());
         let mut stretched_x = asx >= ppp; // w22
@@ -625,35 +577,21 @@ impl RubberbandFilter {
                         // L896. Note the asymmetric `> 0` tests (AppKit behaviour, verified).
                         let w8 = asx >= ppp;
                         let w9 = if w8 || !will_x { w8 } else { ex > 0.0 };
-                        let y = if !(asy >= ppp) && will_y {
-                            ey > 0.0
-                        } else {
-                            stretched_y
-                        };
+                        let y = if !(asy >= ppp) && will_y { ey > 0.0 } else { stretched_y };
                         (w9, y)
                     }
                 }
             }
         };
         if run_x {
-            let u = if cw > 0.0 && coeff > 0.0 {
-                inverse_stretch(sx, cw, coeff)
-            } else {
-                DEGENERATE_REBOUND_SCALE * sx
-            };
+            let u =
+                if cw > 0.0 && coeff > 0.0 { inverse_stretch(sx, cw, coeff) } else { DEGENERATE_REBOUND_SCALE * sx };
             let up = u - ex;
-            let mut sp = if cw > 0.0 {
-                forward_stretch(up, cw, coeff)
-            } else {
-                up / DEGENERATE_REBOUND_SCALE
-            };
+            let mut sp = if cw > 0.0 { forward_stretch(up, cw, coeff) } else { up / DEGENERATE_REBOUND_SCALE };
             // Stretch is kept on whole points, rounded towards the direction of travel.
             sp = if ex > 0.0 { ceil(sp) } else { floor(sp) };
-            let upp = if cw > 0.0 && coeff > 0.0 {
-                inverse_stretch(sp, cw, coeff)
-            } else {
-                DEGENERATE_REBOUND_SCALE * sp
-            };
+            let upp =
+                if cw > 0.0 && coeff > 0.0 { inverse_stretch(sp, cw, coeff) } else { DEGENERATE_REBOUND_SCALE * sp };
             ex = sx - sp;
             self.overflow.x = upp - up;
             stretched_x = if asx >= ppp { true } else { ex.abs() > ppp };
@@ -666,17 +604,10 @@ impl RubberbandFilter {
                     let e = asy - thr;
                     if e > 0.0 {
                         let degenerate = ch.min(coeff) <= 0.0;
-                        let u = if degenerate {
-                            -DEGENERATE_REBOUND_SCALE * e
-                        } else {
-                            -inverse_stretch(e, ch, coeff)
-                        };
+                        let u = if degenerate { -DEGENERATE_REBOUND_SCALE * e } else { -inverse_stretch(e, ch, coeff) };
                         let up = u - ey;
-                        let mut sp = if ch > 0.0 {
-                            forward_stretch(up, ch, coeff)
-                        } else {
-                            up / DEGENERATE_REBOUND_SCALE
-                        };
+                        let mut sp =
+                            if ch > 0.0 { forward_stretch(up, ch, coeff) } else { up / DEGENERATE_REBOUND_SCALE };
                         sp = if ey > 0.0 { ceil(sp) } else { floor(sp) };
                         ey = thr + (sy + sp.abs());
                         o = if degenerate {
@@ -689,24 +620,13 @@ impl RubberbandFilter {
                 self.overflow.y = o;
             } else {
                 let degenerate = ch.min(coeff) <= 0.0;
-                let u = if degenerate {
-                    sy * DEGENERATE_REBOUND_SCALE
-                } else {
-                    inverse_stretch(sy, ch, coeff)
-                };
+                let u = if degenerate { sy * DEGENERATE_REBOUND_SCALE } else { inverse_stretch(sy, ch, coeff) };
                 let up = u - ey;
-                let mut sp = if ch > 0.0 {
-                    forward_stretch(up, ch, coeff)
-                } else {
-                    up / DEGENERATE_REBOUND_SCALE
-                };
+                let mut sp = if ch > 0.0 { forward_stretch(up, ch, coeff) } else { up / DEGENERATE_REBOUND_SCALE };
                 sp = if ey > 0.0 { ceil(sp) } else { floor(sp) };
                 ey = sy - sp;
-                self.overflow.y = if degenerate {
-                    sp * DEGENERATE_REBOUND_SCALE - up
-                } else {
-                    inverse_stretch(sp, ch, coeff) - up
-                };
+                self.overflow.y =
+                    if degenerate { sp * DEGENERATE_REBOUND_SCALE - up } else { inverse_stretch(sp, ch, coeff) - up };
             }
             stretched_y = if asy >= ppp { true } else { ey.abs() > ppp };
         }
@@ -716,11 +636,7 @@ impl RubberbandFilter {
         if ey == 0.0 && dy_in != 0.0 {
             vel_y = 0.0;
         }
-        let vel_x = if ex == 0.0 && dx_in != 0.0 {
-            -0.0
-        } else {
-            -velocity.x
-        };
+        let vel_x = if ex == 0.0 && dx_in != 0.0 { -0.0 } else { -velocity.x };
         let dy_out = if self.flipped { -ey } else { ey };
         let vel_y = if self.flipped { -vel_y } else { vel_y };
         self.position.x -= ex;
@@ -900,11 +816,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                 AxisModePolicy::Predominant => AxisFilterMode::Dominant,
                 AxisModePolicy::Free => AxisFilterMode::Both,
                 AxisModePolicy::LockToFirstEvent => {
-                    if d.y.abs() >= d.x.abs() {
-                        AxisFilterMode::VerticalOnly
-                    } else {
-                        AxisFilterMode::HorizontalOnly
-                    }
+                    if d.y.abs() >= d.x.abs() { AxisFilterMode::VerticalOnly } else { AxisFilterMode::HorizontalOnly }
                 }
             };
             self.rubberband.allow_x = self.geometry.allows_horizontal_stretching;
@@ -919,10 +831,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
             (Vec2::ZERO, Phase::Ended, Phase::None)
         } else {
             (
-                Vec2::new(
-                    ev.delta.x * self.geometry.line_scroll.x,
-                    ev.delta.y * self.geometry.line_scroll.y,
-                ),
+                Vec2::new(ev.delta.x * self.geometry.line_scroll.x, ev.delta.y * self.geometry.line_scroll.y),
                 Phase::None,
                 ev.momentum_phase,
             )
@@ -931,25 +840,15 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
     }
 
     /// `-[NSScrollingAnimator scrollWithDelta:timestamp:phase:momentumPhase:]`.
-    fn scroll_with_delta(
-        &mut self,
-        delta: Vec2,
-        timestamp: f64,
-        phase: Phase,
-        momentum_phase: Phase,
-        now: f64,
-    ) {
+    fn scroll_with_delta(&mut self, delta: Vec2, timestamp: f64, phase: Phase, momentum_phase: Phase, now: f64) {
         if momentum_phase != Phase::None {
             // OS momentum events never move the view. Ended/Cancelled may stop AppKit's coast.
             if matches!(momentum_phase, Phase::Ended | Phase::Cancelled) {
                 if let Some(calc) = &self.momentum {
                     let iv = calc.initial_velocity();
                     let speed = sqrt(iv.x * iv.x + iv.y * iv.y).abs();
-                    let threshold = if speed > ACCELERATED_MOMENTUM_SPEED {
-                        MIN_ACCELERATED_STOPPABLE_VELOCITY
-                    } else {
-                        0.0
-                    };
+                    let threshold =
+                        if speed > ACCELERATED_MOMENTUM_SPEED { MIN_ACCELERATED_STOPPABLE_VELOCITY } else { 0.0 };
                     if self.last_filtered_velocity.y.abs() >= threshold
                         || self.last_filtered_velocity.x.abs() >= threshold
                     {
@@ -973,11 +872,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                     AxisFilterMode::HorizontalOnly => Vec2::new(delta.x, 0.0),
                     AxisFilterMode::VerticalOnly => Vec2::new(0.0, delta.y),
                     AxisFilterMode::Dominant => {
-                        if delta.y.abs() < delta.x.abs() {
-                            Vec2::new(delta.x, 0.0)
-                        } else {
-                            Vec2::new(0.0, delta.y)
-                        }
+                        if delta.y.abs() < delta.x.abs() { Vec2::new(delta.x, 0.0) } else { Vec2::new(0.0, delta.y) }
                     }
                 };
                 self.vel_x.add(d.x, timestamp);
@@ -987,10 +882,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
             Phase::Ended => {
                 self.vel_x.reset_if_out_of_date(timestamp);
                 self.vel_y.reset_if_out_of_date(timestamp);
-                (
-                    Vec2::ZERO,
-                    Vec2::new(self.vel_x.filtered(), self.vel_y.filtered()),
-                )
+                (Vec2::ZERO, Vec2::new(self.vel_x.filtered(), self.vel_y.filtered()))
             }
             Phase::Stationary | Phase::Cancelled | Phase::MayBegin => {
                 self.vel_x.reset();
@@ -1027,12 +919,8 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
     fn update_state(&mut self, event: Event, now: f64) {
         use Event::*;
         match (self.state, event) {
-            (State::Idle, GestureChanged) | (State::MayBegin, GestureChanged) => {
-                self.start_tracking_gesture(now)
-            }
-            (State::Idle, Discrete) | (State::MayBegin, Discrete) => {
-                self.start_tracking_discrete(now)
-            }
+            (State::Idle, GestureChanged) | (State::MayBegin, GestureChanged) => self.start_tracking_gesture(now),
+            (State::Idle, Discrete) | (State::MayBegin, Discrete) => self.start_tracking_discrete(now),
             (State::Idle, GestureMayBegin) => self.state = State::MayBegin, // _trackMayBegin
             (State::Idle, GestureEnded | Cancel | MouseExited | AnimationComplete) => {}
             (State::MayBegin, GestureEnded | Cancel | MouseExited) => self.reset(), // _cancelTrackingGestureScroll
@@ -1073,9 +961,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                 self.state = State::Idle;
                 self.tracking_ended();
             }
-            (State::PhysicalDiscrete, Discrete) => {
-                self.discrete_deadline = Some(now + DISCRETE_SCROLL_TIMEOUT)
-            }
+            (State::PhysicalDiscrete, Discrete) => self.discrete_deadline = Some(now + DISCRETE_SCROLL_TIMEOUT),
             (State::PhysicalDiscrete, GestureMayBegin | Cancel | MouseExited | AnimationComplete) => {}
 
             (State::Animating, GestureMayBegin) => {
@@ -1240,16 +1126,8 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                 if d == Vec2::ZERO {
                     // Keep the previous filtered velocity per axis unless the event velocity
                     // on that axis is exactly zero (+456..+492, +1652).
-                    let vx = if v.x == 0.0 {
-                        0.0
-                    } else {
-                        self.last_filtered_velocity.x
-                    };
-                    let vy = if v.y == 0.0 {
-                        0.0
-                    } else {
-                        self.last_filtered_velocity.y
-                    };
+                    let vx = if v.x == 0.0 { 0.0 } else { self.last_filtered_velocity.x };
+                    let vy = if v.y == 0.0 { 0.0 } else { self.last_filtered_velocity.y };
                     (Vec2::ZERO, Vec2::new(vx, vy))
                 } else {
                     let g = self.geometry;
@@ -1265,10 +1143,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
                     } else {
                         self.rubberband.add_delta(d, v);
                     }
-                    (
-                        self.rubberband.filtered_delta,
-                        self.rubberband.filtered_velocity,
-                    )
+                    (self.rubberband.filtered_delta, self.rubberband.filtered_velocity)
                 }
             }
             State::Animating => {
@@ -1310,14 +1185,9 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
             // current offset with the speed it had at the last frame (+704..+1508).
             let iv = calc.initial_velocity();
             let n = iv.x * iv.x + iv.y * iv.y;
-            let dir = if n > 0.0 {
-                Vec2::new(iv.x / sqrt(n), iv.y / sqrt(n))
-            } else {
-                Vec2::ZERO
-            };
-            let speed = calc.velocity_after_duration(
-                self.last_known_momentum_timestamp - self.momentum_start_timestamp,
-            );
+            let dir = if n > 0.0 { Vec2::new(iv.x / sqrt(n), iv.y / sqrt(n)) } else { Vec2::ZERO };
+            let speed =
+                calc.velocity_after_duration(self.last_known_momentum_timestamp - self.momentum_start_timestamp);
             let new_calc = self.make_momentum(offset, Vec2::new(dir.x * speed, dir.y * speed));
             self.last_known_scroll_offset = offset;
             self.last_known_content_frame = frame;
@@ -1337,18 +1207,9 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
         self.last_known_scroll_offset = target;
         let iv = calc.initial_velocity();
         let n = iv.x * iv.x + iv.y * iv.y;
-        let dir = if n > 0.0 {
-            Vec2::new(iv.x / sqrt(n), iv.y / sqrt(n))
-        } else {
-            Vec2::ZERO
-        };
+        let dir = if n > 0.0 { Vec2::new(iv.x / sqrt(n), iv.y / sqrt(n)) } else { Vec2::ZERO };
         self.last_known_momentum_timestamp = t;
-        (
-            Vec2::new(target.x - offset.x, target.y - offset.y),
-            Vec2::new(speed * dir.x, speed * dir.y),
-            done,
-            speed,
-        )
+        (Vec2::new(target.x - offset.x, target.y - offset.y), Vec2::new(speed * dir.x, speed * dir.y), done, speed)
     }
 
     /// Handler block of `_advanceTimeWithDisplayLink:`: skip a zero delta, otherwise move the
@@ -1365,11 +1226,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
         let px = (target.x - self.origin.x) / ppp;
         let py = (target.y - self.origin.y) / ppp;
         let ax = align_ceil(px);
-        let ay = if self.geometry.flipped {
-            align_floor(py)
-        } else {
-            align_ceil(py)
-        };
+        let ay = if self.geometry.flipped { align_floor(py) } else { align_ceil(py) };
         self.origin = Vec2::new(self.origin.x + ax * ppp, self.origin.y + ay * ppp);
     }
 }
@@ -1378,24 +1235,15 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
 /// next pixel.
 fn align_floor(v: f64) -> f64 {
     let c = ceil(v);
-    if c - v < BACKING_ALIGN_TOLERANCE {
-        c
-    } else {
-        floor(v)
-    }
+    if c - v < BACKING_ALIGN_TOLERANCE { c } else { floor(v) }
 }
 
 /// Inward alignment of the x edge: ceil, unless within 1/256 px of the previous pixel.
 fn align_ceil(v: f64) -> f64 {
     let f = floor(v);
-    if v - f < BACKING_ALIGN_TOLERANCE {
-        f
-    } else {
-        ceil(v)
-    }
+    if v - f < BACKING_ALIGN_TOLERANCE { f } else { ceil(v) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Tests: recorded AppKit oracle traces
 // ---------------------------------------------------------------------------------------------
-

@@ -214,12 +214,18 @@ unsafe extern "C" {
     /// `int posix_spawnattr_setsigdefault(posix_spawnattr_t *, const sigset_t *)` (spawn.h).
     /// replaces libc::posix_spawnattr_setsigdefault
     #[blaze::limit(panic, alloc, trusted = "POSIX posix_spawnattr_setsigdefault C call")]
-    pub fn posix_spawnattr_setsigdefault(attr: *mut posix_spawnattr_t, signals: *const crate::posix::signal::sigset_t) -> c_int;
+    pub fn posix_spawnattr_setsigdefault(
+        attr: *mut posix_spawnattr_t,
+        signals: *const crate::posix::signal::sigset_t,
+    ) -> c_int;
 
     /// `int posix_spawnattr_setsigmask(posix_spawnattr_t *, const sigset_t *)` (spawn.h).
     /// replaces libc::posix_spawnattr_setsigmask
     #[blaze::limit(panic, alloc, trusted = "POSIX posix_spawnattr_setsigmask C call")]
-    pub fn posix_spawnattr_setsigmask(attr: *mut posix_spawnattr_t, mask: *const crate::posix::signal::sigset_t) -> c_int;
+    pub fn posix_spawnattr_setsigmask(
+        attr: *mut posix_spawnattr_t,
+        mask: *const crate::posix::signal::sigset_t,
+    ) -> c_int;
 
     /// `int posix_spawn_file_actions_init(posix_spawn_file_actions_t *)` (spawn.h).
     /// replaces libc::posix_spawn_file_actions_init
@@ -235,7 +241,11 @@ unsafe extern "C" {
     /// (spawn.h): the child's `newfd` is this process's `fd`.
     /// replaces libc::posix_spawn_file_actions_adddup2
     #[blaze::limit(panic, alloc, trusted = "POSIX posix_spawn_file_actions_adddup2 C call")]
-    pub fn posix_spawn_file_actions_adddup2(actions: *mut posix_spawn_file_actions_t, fd: c_int, new_fd: c_int) -> c_int;
+    pub fn posix_spawn_file_actions_adddup2(
+        actions: *mut posix_spawn_file_actions_t,
+        fd: c_int,
+        new_fd: c_int,
+    ) -> c_int;
 }
 
 /// A `posix_spawn_file_actions_t`, initialized, destroyed when dropped: a spawn's descriptor
@@ -358,12 +368,9 @@ pub use crate::macos::cold::_NSGetEnviron;
 /// run arbitrary registered `pthread_atfork` handlers.
 #[cfg_attr(target_os = "linux", blaze::limit(panic, alloc))]
 #[blaze::may(panic, alloc)]
-pub fn fork_atomic_swap(
-    target: &core::sync::atomic::AtomicUsize,
-    new: usize,
-) -> Result<(usize, usize), crate::Errno> {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+pub fn fork_atomic_swap(target: &core::sync::atomic::AtomicUsize, new: usize) -> Result<(usize, usize), crate::Errno> {
     use crate::posix::{io as sys_io, proc as sys_proc, signal as sys_sig};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     const WORD: usize = core::mem::size_of::<usize>();
     const LEN: usize = WORD * 2;

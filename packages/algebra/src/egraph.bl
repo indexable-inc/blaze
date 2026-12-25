@@ -10,10 +10,7 @@ use core::alloc::Allocator;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Erased, LinearGuard, cap::Vec, replace_linear, swap_linear};
 
-use crate::{
-    AlgebraError, ExprGraph, ExprId, Op, VarId, canonical_f64_bits, det_tanh, u32_to_usize,
-    usize_to_u32,
-};
+use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, canonical_f64_bits, det_tanh, u32_to_usize, usize_to_u32};
 
 /// E-class identifier inside an [`EGraph`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -71,11 +68,7 @@ pub enum CostModel {
 impl ENode {
     #[inline]
     fn as_const(self) -> Option<f64> {
-        if let Self::Const(b) = self {
-            Some(f64::from_bits(b))
-        } else {
-            None
-        }
+        if let Self::Const(b) = self { Some(f64::from_bits(b)) } else { None }
     }
 
     #[inline]
@@ -130,12 +123,7 @@ pub struct SimplifyOpts {
 
 impl Default for SimplifyOpts {
     fn default() -> Self {
-        Self {
-            max_iters: 12,
-            max_enodes: 4_096,
-            mode: RewriteMode::FastMath,
-            cost_model: CostModel::Balanced,
-        }
+        Self { max_iters: 12, max_enodes: 4_096, mode: RewriteMode::FastMath, cost_model: CostModel::Balanced }
     }
 }
 
@@ -183,11 +171,7 @@ impl<A: Allocator + Copy> EGraph<A> {
         Self {
             parent: Vec::new(),
             classes: Vec::new(),
-            hashcons: Map::new(MapOpts {
-                hasher: FixedState,
-                alloc: alloc,
-                capacity: None,
-            }),
+            hashcons: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
             const_val: Vec::new(),
             total_enodes: 0,
             alloc,
@@ -298,9 +282,7 @@ impl<A: Allocator + Copy> EGraph<A> {
     pub fn union(&mut self, a: EClassId, b: EClassId) -> bool {
         let ra = self.find_mut(a);
         let rb = self.find_mut(b);
-        if ra == rb || self.parent.get(u32_to_usize(ra.0)).is_none()
-            || self.parent.get(u32_to_usize(rb.0)).is_none()
-        {
+        if ra == rb || self.parent.get(u32_to_usize(ra.0)).is_none() || self.parent.get(u32_to_usize(rb.0)).is_none() {
             return false;
         }
         let (keep, merge) = if ra.0 < rb.0 { (ra, rb) } else { (rb, ra) };
@@ -312,11 +294,7 @@ impl<A: Allocator + Copy> EGraph<A> {
         let Some(keep_len) = self.classes.get(keep_idx).map(Vec::len) else { return false };
         let Some(merge_len) = self.classes.get(merge_idx).map(Vec::len) else { return false };
         // Reserve in the eventual destination while both lists still belong to the graph.
-        let (grow_idx, add_len) = if keep_len < merge_len {
-            (merge_idx, keep_len)
-        } else {
-            (keep_idx, merge_len)
-        };
+        let (grow_idx, add_len) = if keep_len < merge_len { (merge_idx, keep_len) } else { (keep_idx, merge_len) };
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
             let Some(grow) = self.classes.get_mut_at(grow_idx) else { return false };
@@ -420,11 +398,8 @@ impl<A: Allocator + Copy> EGraph<A> {
     }
 
     /// Run one equality-saturation rewrite pass over all live e-classes.
-    fn saturate_once(
-        &mut self,
-        opts: SimplifyOpts,
-        budget: &mut RewriteBudget,
-    ) -> Result<bool, AlgebraError> using alloc: Alloc<'_> {
+    fn saturate_once(&mut self, opts: SimplifyOpts, budget: &mut RewriteBudget) -> Result<bool, AlgebraError>
+    using alloc: Alloc<'_> {
         let SimplifyOpts { max_enodes, mode, cost_model, .. } = opts;
         let fast = mode == RewriteMode::FastMath;
         let fuse_fma = fast && matches!(cost_model, CostModel::CpuFma | CostModel::GpuTranscendental);
@@ -645,10 +620,12 @@ impl<A: Allocator + Copy> EGraph<A> {
                                         budget.charge(1)?;
                                         if let Some(ENode::Mul(k2, y)) = self.class_node(rb, bi) {
                                             if self.find(k1) == self.find(k2) {
-                                                let Some(diff_xy) = self.add_bounded(ENode::Sub(x, y), max_enodes) else {
+                                                let Some(diff_xy) = self.add_bounded(ENode::Sub(x, y), max_enodes)
+                                                else {
                                                     break 'classes;
                                                 };
-                                                let Some(fac) = self.add_bounded(ENode::Mul(k1, diff_xy), max_enodes) else {
+                                                let Some(fac) = self.add_bounded(ENode::Mul(k1, diff_xy), max_enodes)
+                                                else {
                                                     break 'classes;
                                                 };
                                                 queue(me, fac);
@@ -870,9 +847,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                         }
                     }
                     ENode::Fma(a, b, c) => {
-                        if let (Some(ca), Some(cb), Some(cc)) =
-                            (self.const_of(a), self.const_of(b), self.const_of(c))
-                        {
+                        if let (Some(ca), Some(cb), Some(cc)) = (self.const_of(a), self.const_of(b), self.const_of(c)) {
                             let Some(v) = self.add_const_bounded(blaze_math::mul_add(ca, cb, cc), max_enodes) else {
                                 break 'classes;
                             };
@@ -896,12 +871,7 @@ impl<A: Allocator + Copy> EGraph<A> {
         Ok(any)
     }
 
-    fn is_sin_cos_pair(
-        &self,
-        p1: EClassId,
-        p2: EClassId,
-        budget: &mut RewriteBudget,
-    ) -> Result<bool, AlgebraError> {
+    fn is_sin_cos_pair(&self, p1: EClassId, p2: EClassId, budget: &mut RewriteBudget) -> Result<bool, AlgebraError> {
         let r1 = self.find(p1);
         let r2 = self.find(p2);
         for &n1 in self.class_nodes(r1).iter() {
@@ -918,13 +888,13 @@ impl<A: Allocator + Copy> EGraph<A> {
     }
 
     /// Compute minimum tree-cost e-node for every live e-class via Bellman-Ford relaxation.
-    fn compute_best(&self, model: CostModel, best: &mut [Option<ENode>]) -> Result<(), AlgebraError> using alloc: Alloc<'_> {
+    fn compute_best(&self, model: CostModel, best: &mut [Option<ENode>]) -> Result<(), AlgebraError>
+    using alloc: Alloc<'_> {
         let n = self.classes.len();
         let inf = u32::MAX / 4;
         let mut costs = crate::filled_table(n, inf)?;
-        let cost_of = |costs: &[u32], id: EClassId| -> u32 {
-            costs.get(u32_to_usize(self.find(id).0)).copied().unwrap_or(inf)
-        };
+        let cost_of =
+            |costs: &[u32], id: EClassId| -> u32 { costs.get(u32_to_usize(self.find(id).0)).copied().unwrap_or(inf) };
         let mut changed = true;
         let mut guard = 0usize;
         while changed && guard < 64 {
@@ -951,8 +921,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                         | ENode::Sub(a, b)
                         | ENode::Mul(a, b)
                         | ENode::Div(a, b)
-                        | ENode::Pow(a, b) => cost_of(costs.as_slice(), a)
-                            .saturating_add(cost_of(costs.as_slice(), b)),
+                        | ENode::Pow(a, b) => cost_of(costs.as_slice(), a).saturating_add(cost_of(costs.as_slice(), b)),
                         ENode::Select(c, t, e) | ENode::Fma(c, t, e) => cost_of(costs.as_slice(), c)
                             .saturating_add(cost_of(costs.as_slice(), t))
                             .saturating_add(cost_of(costs.as_slice(), e)),
@@ -1149,9 +1118,8 @@ pub fn expr_cost_with<A: Allocator + Copy>(
     with alloc = storage.handle() {
         let mut memo = crate::filled_table(n, None)?;
         let dummy = EClassId(0);
-        let get_c = |memo: &[Option<u32>], e: ExprId| -> u32 {
-            memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(0)
-        };
+        let get_c =
+            |memo: &[Option<u32>], e: ExprId| -> u32 { memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(0) };
         let mut stack = Vec::new();
         stack.push((root, false));
         while let Some((id, ready)) = stack.pop() {
@@ -1176,11 +1144,7 @@ pub fn expr_cost_with<A: Allocator + Copy>(
                         stack.push((a, false));
                         continue;
                     }
-                    Op::Add(a, b)
-                    | Op::Sub(a, b)
-                    | Op::Mul(a, b)
-                    | Op::Div(a, b)
-                    | Op::Pow(a, b) => {
+                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                         stack.push((id, true));
                         stack.push((b, false));
                         stack.push((a, false));
@@ -1226,13 +1190,9 @@ pub fn expr_cost_with<A: Allocator + Copy>(
                 | Op::Sqrt(a)
                 | Op::Tanh(a)
                 | Op::Abs(a) => base.saturating_add(get_c(memo.as_slice(), a)),
-                Op::Add(a, b)
-                | Op::Sub(a, b)
-                | Op::Mul(a, b)
-                | Op::Div(a, b)
-                | Op::Pow(a, b) => base
-                    .saturating_add(get_c(memo.as_slice(), a))
-                    .saturating_add(get_c(memo.as_slice(), b)),
+                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
+                    base.saturating_add(get_c(memo.as_slice(), a)).saturating_add(get_c(memo.as_slice(), b))
+                }
                 Op::Select(c, t, e) | Op::Fma(c, t, e) => base
                     .saturating_add(get_c(memo.as_slice(), c))
                     .saturating_add(get_c(memo.as_slice(), t))
@@ -1279,11 +1239,7 @@ fn insert_expr<A: Allocator + Copy>(
                     stack.push((a, false));
                     continue;
                 }
-                Op::Add(a, b)
-                | Op::Sub(a, b)
-                | Op::Mul(a, b)
-                | Op::Div(a, b)
-                | Op::Pow(a, b) => {
+                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                     stack.push((id, true));
                     stack.push((b, false));
                     stack.push((a, false));
@@ -1302,26 +1258,11 @@ fn insert_expr<A: Allocator + Copy>(
             Op::Const(b) => eg.add(ENode::Const(b)),
             Op::Var(v) => eg.add(ENode::Var(v)),
             Op::Neg(a) => eg.add(ENode::Neg(get_cid(memo.as_slice(), a))),
-            Op::Add(a, b) => eg.add(ENode::Add(
-                get_cid(memo.as_slice(), a),
-                get_cid(memo.as_slice(), b),
-            )),
-            Op::Sub(a, b) => eg.add(ENode::Sub(
-                get_cid(memo.as_slice(), a),
-                get_cid(memo.as_slice(), b),
-            )),
-            Op::Mul(a, b) => eg.add(ENode::Mul(
-                get_cid(memo.as_slice(), a),
-                get_cid(memo.as_slice(), b),
-            )),
-            Op::Div(a, b) => eg.add(ENode::Div(
-                get_cid(memo.as_slice(), a),
-                get_cid(memo.as_slice(), b),
-            )),
-            Op::Pow(a, b) => eg.add(ENode::Pow(
-                get_cid(memo.as_slice(), a),
-                get_cid(memo.as_slice(), b),
-            )),
+            Op::Add(a, b) => eg.add(ENode::Add(get_cid(memo.as_slice(), a), get_cid(memo.as_slice(), b))),
+            Op::Sub(a, b) => eg.add(ENode::Sub(get_cid(memo.as_slice(), a), get_cid(memo.as_slice(), b))),
+            Op::Mul(a, b) => eg.add(ENode::Mul(get_cid(memo.as_slice(), a), get_cid(memo.as_slice(), b))),
+            Op::Div(a, b) => eg.add(ENode::Div(get_cid(memo.as_slice(), a), get_cid(memo.as_slice(), b))),
+            Op::Pow(a, b) => eg.add(ENode::Pow(get_cid(memo.as_slice(), a), get_cid(memo.as_slice(), b))),
             Op::Sin(a) => eg.add(ENode::Sin(get_cid(memo.as_slice(), a))),
             Op::Cos(a) => eg.add(ENode::Cos(get_cid(memo.as_slice(), a))),
             Op::Tan(a) => eg.add(ENode::Tan(get_cid(memo.as_slice(), a))),
@@ -1377,19 +1318,25 @@ impl PatNode {
     pub(crate) fn children(self) -> [Option<usize>; 3] {
         match self {
             Self::Var(_) | Self::Const(_) => [None; 3],
-            Self::Neg(a) | Self::Sin(a) | Self::Cos(a) | Self::Tan(a) | Self::Exp(a)
-            | Self::Ln(a) | Self::Sqrt(a) | Self::Tanh(a) | Self::Abs(a) => [Some(a), None, None],
-            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b)
-            | Self::Pow(a, b) => [Some(a), Some(b), None],
+            Self::Neg(a)
+            | Self::Sin(a)
+            | Self::Cos(a)
+            | Self::Tan(a)
+            | Self::Exp(a)
+            | Self::Ln(a)
+            | Self::Sqrt(a)
+            | Self::Tanh(a)
+            | Self::Abs(a) => [Some(a), None, None],
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b) | Self::Pow(a, b) => {
+                [Some(a), Some(b), None]
+            }
             Self::Fma(a, b, c) => [Some(a), Some(b), Some(c)],
         }
     }
 
     /// Every traversal step must decrease the pattern index, even on cyclic e-classes.
     pub(crate) fn is_postorder(pat: &[Self]) -> bool {
-        pat.iter().enumerate().all(|(idx, node)| {
-            node.children().into_iter().flatten().all(|child| child < idx)
-        })
+        pat.iter().enumerate().all(|(idx, node)| node.children().into_iter().flatten().all(|child| child < idx))
     }
 
     #[inline]
@@ -1428,8 +1375,8 @@ impl RewriteBudget {
     }
 
     fn charge(&mut self, amount: usize) -> Result<(), AlgebraError> {
-        self.remaining = self.remaining.checked_sub(amount)
-            .ok_or(AlgebraError::SaturationBoundHit { limit: self.limit })?;
+        self.remaining =
+            self.remaining.checked_sub(amount).ok_or(AlgebraError::SaturationBoundHit { limit: self.limit })?;
         Ok(())
     }
 }
@@ -1498,10 +1445,21 @@ impl<A: Allocator + Copy> EGraph<A> {
                         goal_pool.truncate(base);
                     }
                 }
-                PatNode::Neg(_) | PatNode::Sin(_) | PatNode::Cos(_) | PatNode::Tan(_)
-                | PatNode::Exp(_) | PatNode::Ln(_) | PatNode::Sqrt(_) | PatNode::Tanh(_)
-                | PatNode::Abs(_) | PatNode::Add(..) | PatNode::Sub(..) | PatNode::Mul(..)
-                | PatNode::Div(..) | PatNode::Pow(..) | PatNode::Fma(..) => {
+                PatNode::Neg(_)
+                | PatNode::Sin(_)
+                | PatNode::Cos(_)
+                | PatNode::Tan(_)
+                | PatNode::Exp(_)
+                | PatNode::Ln(_)
+                | PatNode::Sqrt(_)
+                | PatNode::Tanh(_)
+                | PatNode::Abs(_)
+                | PatNode::Add(..)
+                | PatNode::Sub(..)
+                | PatNode::Mul(..)
+                | PatNode::Div(..)
+                | PatNode::Pow(..)
+                | PatNode::Fma(..) => {
                     let node_pat = pnode;
                     budget.charge(rem)?;
                     scratch.clear();
@@ -1514,23 +1472,25 @@ impl<A: Allocator + Copy> EGraph<A> {
                     for &enode in self.class_nodes(cid).iter().rev() {
                         budget.charge(1)?;
                         if let (PatNode::Neg(pa), ENode::Neg(ea))
-                            | (PatNode::Sin(pa), ENode::Sin(ea))
-                            | (PatNode::Cos(pa), ENode::Cos(ea))
-                            | (PatNode::Tan(pa), ENode::Tan(ea))
-                            | (PatNode::Exp(pa), ENode::Exp(ea))
-                            | (PatNode::Ln(pa), ENode::Ln(ea))
-                            | (PatNode::Sqrt(pa), ENode::Sqrt(ea))
-                            | (PatNode::Tanh(pa), ENode::Tanh(ea))
-                            | (PatNode::Abs(pa), ENode::Abs(ea)) = (node_pat, enode) {
+                        | (PatNode::Sin(pa), ENode::Sin(ea))
+                        | (PatNode::Cos(pa), ENode::Cos(ea))
+                        | (PatNode::Tan(pa), ENode::Tan(ea))
+                        | (PatNode::Exp(pa), ENode::Exp(ea))
+                        | (PatNode::Ln(pa), ENode::Ln(ea))
+                        | (PatNode::Sqrt(pa), ENode::Sqrt(ea))
+                        | (PatNode::Tanh(pa), ENode::Tanh(ea))
+                        | (PatNode::Abs(pa), ENode::Abs(ea)) = (node_pat, enode)
+                        {
                             budget.charge(rem)?;
                             goal_pool.extend_from_slice(scratch.as_slice());
                             goal_pool.push((pa, ea));
                             work.push((cur_subst, rem + 1));
                         } else if let (PatNode::Add(pa, pb), ENode::Add(ea, eb))
-                            | (PatNode::Sub(pa, pb), ENode::Sub(ea, eb))
-                            | (PatNode::Mul(pa, pb), ENode::Mul(ea, eb))
-                            | (PatNode::Div(pa, pb), ENode::Div(ea, eb))
-                            | (PatNode::Pow(pa, pb), ENode::Pow(ea, eb)) = (node_pat, enode) {
+                        | (PatNode::Sub(pa, pb), ENode::Sub(ea, eb))
+                        | (PatNode::Mul(pa, pb), ENode::Mul(ea, eb))
+                        | (PatNode::Div(pa, pb), ENode::Div(ea, eb))
+                        | (PatNode::Pow(pa, pb), ENode::Pow(ea, eb)) = (node_pat, enode)
+                        {
                             budget.charge(rem)?;
                             goal_pool.extend_from_slice(scratch.as_slice());
                             goal_pool.push((pb, eb));
@@ -1581,26 +1541,21 @@ impl<A: Allocator + Copy> EGraph<A> {
                 PatNode::Var(v) => subst.get(usize::from(v)).copied().flatten()?,
                 PatNode::Const(bits) => self.add(ENode::Const(bits)),
                 PatNode::Neg(a) => self.add(ENode::Neg(results.get(a).copied().flatten()?)),
-                PatNode::Add(a, b) => self.add(ENode::Add(
-                    results.get(a).copied().flatten()?,
-                    results.get(b).copied().flatten()?,
-                )),
-                PatNode::Sub(a, b) => self.add(ENode::Sub(
-                    results.get(a).copied().flatten()?,
-                    results.get(b).copied().flatten()?,
-                )),
-                PatNode::Mul(a, b) => self.add(ENode::Mul(
-                    results.get(a).copied().flatten()?,
-                    results.get(b).copied().flatten()?,
-                )),
-                PatNode::Div(a, b) => self.add(ENode::Div(
-                    results.get(a).copied().flatten()?,
-                    results.get(b).copied().flatten()?,
-                )),
-                PatNode::Pow(a, b) => self.add(ENode::Pow(
-                    results.get(a).copied().flatten()?,
-                    results.get(b).copied().flatten()?,
-                )),
+                PatNode::Add(a, b) => {
+                    self.add(ENode::Add(results.get(a).copied().flatten()?, results.get(b).copied().flatten()?))
+                }
+                PatNode::Sub(a, b) => {
+                    self.add(ENode::Sub(results.get(a).copied().flatten()?, results.get(b).copied().flatten()?))
+                }
+                PatNode::Mul(a, b) => {
+                    self.add(ENode::Mul(results.get(a).copied().flatten()?, results.get(b).copied().flatten()?))
+                }
+                PatNode::Div(a, b) => {
+                    self.add(ENode::Div(results.get(a).copied().flatten()?, results.get(b).copied().flatten()?))
+                }
+                PatNode::Pow(a, b) => {
+                    self.add(ENode::Pow(results.get(a).copied().flatten()?, results.get(b).copied().flatten()?))
+                }
                 PatNode::Sin(a) => self.add(ENode::Sin(results.get(a).copied().flatten()?)),
                 PatNode::Cos(a) => self.add(ENode::Cos(results.get(a).copied().flatten()?)),
                 PatNode::Tan(a) => self.add(ENode::Tan(results.get(a).copied().flatten()?)),
@@ -1639,8 +1594,10 @@ impl<A: Allocator + Copy> EGraph<A> {
                 break;
             }
             budget.charge(rule.lhs.len().saturating_add(rule.rhs.len()))?;
-            if rule.lhs.is_empty() || rule.rhs.is_empty()
-                || !PatNode::is_postorder(rule.lhs) || !PatNode::is_postorder(rule.rhs)
+            if rule.lhs.is_empty()
+                || rule.rhs.is_empty()
+                || !PatNode::is_postorder(rule.lhs)
+                || !PatNode::is_postorder(rule.rhs)
             {
                 continue;
             }
@@ -1664,9 +1621,9 @@ impl<A: Allocator + Copy> EGraph<A> {
                         break;
                     }
                     budget.charge(rule.rhs.len())?;
-                    if let Some(rhs_cid) = self.instantiate_pat(
-                        rule.rhs, rhs_root, subst, results.as_mut_slice(), max_enodes,
-                    ) {
+                    if let Some(rhs_cid) =
+                        self.instantiate_pat(rule.rhs, rhs_root, subst, results.as_mut_slice(), max_enodes)
+                    {
                         pending.push((me, rhs_cid));
                     }
                 }
@@ -1686,10 +1643,7 @@ impl<A: Allocator + Copy> EGraph<A> {
 }
 
 /// Simplify `root` using bounded e-graph equality saturation with default options.
-pub fn simplify<A: Allocator + Copy>(
-    g: &mut ExprGraph<A>,
-    root: ExprId,
-) -> Result<ExprId, AlgebraError> {
+pub fn simplify<A: Allocator + Copy>(g: &mut ExprGraph<A>, root: ExprId) -> Result<ExprId, AlgebraError> {
     let (id, _) = simplify_with_rules(g, root, SimplifyOpts::default(), &[])?;
     Ok(id)
 }
@@ -1744,9 +1698,20 @@ pub fn simplify_with_rules<A: Allocator + Copy>(
                 ENode::Div(_, b) => eg.const_of(b) == Some(0.0),
                 ENode::Ln(a) => eg.const_of(a).is_some_and(|v| v <= 0.0),
                 ENode::Sqrt(a) => eg.const_of(a).is_some_and(|v| v < 0.0),
-                ENode::Var(_) | ENode::Neg(_) | ENode::Add(..) | ENode::Sub(..) | ENode::Mul(..)
-                | ENode::Pow(..) | ENode::Sin(_) | ENode::Cos(_) | ENode::Tan(_) | ENode::Exp(_)
-                | ENode::Tanh(_) | ENode::Abs(_) | ENode::Select(..) | ENode::Fma(..) => false,
+                ENode::Var(_)
+                | ENode::Neg(_)
+                | ENode::Add(..)
+                | ENode::Sub(..)
+                | ENode::Mul(..)
+                | ENode::Pow(..)
+                | ENode::Sin(_)
+                | ENode::Cos(_)
+                | ENode::Tan(_)
+                | ENode::Exp(_)
+                | ENode::Tanh(_)
+                | ENode::Abs(_)
+                | ENode::Select(..)
+                | ENode::Fma(..) => false,
             })
         });
         let extracted = if invalid {
@@ -1761,14 +1726,6 @@ pub fn simplify_with_rules<A: Allocator + Copy>(
         let chosen = if cost_after <= cost_before { extracted } else { root };
         let final_cost = cost_after.min(cost_before);
 
-        Ok((
-            chosen,
-            SimplifyStats {
-                iterations,
-                total_enodes: eg.total_enodes,
-                cost_before,
-                cost_after: final_cost,
-            },
-        ))
+        Ok((chosen, SimplifyStats { iterations, total_enodes: eg.total_enodes, cost_before, cost_after: final_cost }))
     }
 }

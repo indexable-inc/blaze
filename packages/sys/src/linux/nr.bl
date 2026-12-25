@@ -638,11 +638,11 @@ mod x86_64_only {
     ];
 }
 
-#[cfg(target_arch = "x86_64")]
-pub use x86_64_only::{CREAT, LINK, MKDIR, OPEN, RENAME, RMDIR, UNLINK};
 /// Every x86-64-only call with its name and number (x86-64 only).
 #[cfg(target_arch = "x86_64")]
 pub use x86_64_only::TABLE as X86_64_ONLY;
+#[cfg(target_arch = "x86_64")]
+pub use x86_64_only::{CREAT, LINK, MKDIR, OPEN, RENAME, RMDIR, UNLINK};
 
 /// The x86-64-only rows are the x86-64 header's `__NR_*` numbers.
 #[cfg(all(test, target_arch = "x86_64"))]

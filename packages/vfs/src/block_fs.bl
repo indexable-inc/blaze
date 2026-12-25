@@ -34,13 +34,11 @@ use core::fmt;
 use blaze_bytes::le;
 use blaze_int::Int as _;
 
+use crate::{DirEntry, FileKind, FileMeta, FileSystem, FsError, MAX_NAME_LEN, ReadOnlyFileSystem, VfsPath};
 use blaze_digest::{BLAKE3_LEN, Blake3};
 use blaze_storage::{
-    BLOCK_SIZE, Block4K, BlockDriver, BlockVol, DEFAULT_VOLUME_BLOCKS, IoBatch, Lba, StorageError,
-    write_u16_le, write_u32_le, write_u64_le,
-};
-use crate::{
-    DirEntry, FileKind, FileMeta, FileSystem, FsError, MAX_NAME_LEN, ReadOnlyFileSystem, VfsPath,
+    BLOCK_SIZE, Block4K, BlockDriver, BlockVol, DEFAULT_VOLUME_BLOCKS, IoBatch, Lba, StorageError, write_u16_le,
+    write_u32_le, write_u64_le,
 };
 
 // ============================================================================
@@ -343,19 +341,8 @@ impl Inode {
             *slot = le::get_u64(src, 48 + i * 8).ok_or(FsError::Corrupt("inode direct ptr"))?;
         }
         let indirect = le::get_u64(src, 144).ok_or(FsError::Corrupt("inode indirect ptr"))?;
-        let double_indirect =
-            le::get_u64(src, 152).ok_or(FsError::Corrupt("inode double indirect ptr"))?;
-        Ok(Self {
-            id,
-            kind,
-            size_bytes,
-            created_ns,
-            modified_ns,
-            generation,
-            direct,
-            indirect,
-            double_indirect,
-        })
+        let double_indirect = le::get_u64(src, 152).ok_or(FsError::Corrupt("inode double indirect ptr"))?;
+        Ok(Self { id, kind, size_bytes, created_ns, modified_ns, generation, direct, indirect, double_indirect })
     }
 }
 
@@ -413,15 +400,13 @@ fn verify_superblock(expected_slot: Lba, blk: &Block4K) -> Result<Superblock, Fs
         return Err(FsError::Corrupt("unsupported superblock version"));
     }
     let txg = le::get_u64(raw, 16).ok_or(FsError::Corrupt("superblock txg"))?;
-    let trailer_txg = le::get_u64(raw, SUPERBLOCK_TRAILER_TXG_OFF)
-        .ok_or(FsError::Corrupt("superblock trailer txg"))?;
+    let trailer_txg = le::get_u64(raw, SUPERBLOCK_TRAILER_TXG_OFF).ok_or(FsError::Corrupt("superblock trailer txg"))?;
     if txg == 0 || txg != trailer_txg {
         return Err(FsError::Corrupt("torn superblock txg"));
     }
     let header_csum = raw.get(80..112).ok_or(FsError::Corrupt("superblock header checksum"))?;
-    let trailer_csum = raw
-        .get(SUPERBLOCK_TRAILER_CSUM_OFF..BLOCK_SIZE)
-        .ok_or(FsError::Corrupt("superblock trailer checksum"))?;
+    let trailer_csum =
+        raw.get(SUPERBLOCK_TRAILER_CSUM_OFF..BLOCK_SIZE).ok_or(FsError::Corrupt("superblock trailer checksum"))?;
     if header_csum != trailer_csum {
         return Err(FsError::Corrupt("torn superblock checksum mirror"));
     }
@@ -436,8 +421,7 @@ fn verify_superblock(expected_slot: Lba, blk: &Block4K) -> Result<Superblock, Fs
     if Lba(txg & 1) != expected_slot {
         return Err(FsError::Corrupt("superblock txg parity mismatch"));
     }
-    let inode_table_root_pba =
-        Lba(le::get_u64(raw, 24).ok_or(FsError::Corrupt("inode_table_root_pba"))?);
+    let inode_table_root_pba = Lba(le::get_u64(raw, 24).ok_or(FsError::Corrupt("inode_table_root_pba"))?);
     let free_bitmap_pba = Lba(le::get_u64(raw, 32).ok_or(FsError::Corrupt("free_bitmap_pba"))?);
     let next_ino = le::get_u64(raw, 40).ok_or(FsError::Corrupt("next_ino"))?;
     let total_blocks = le::get_u64(raw, 48).ok_or(FsError::Corrupt("total_blocks"))?;
@@ -458,15 +442,7 @@ fn verify_superblock(expected_slot: Lba, blk: &Block4K) -> Result<Superblock, Fs
         return Err(FsError::Corrupt("superblock root PBA out of bounds"));
     }
 
-    Ok(Superblock {
-        txg,
-        inode_table_root_pba,
-        free_bitmap_pba,
-        next_ino,
-        total_blocks,
-        used_blocks,
-        root_ino,
-    })
+    Ok(Superblock { txg, inode_table_root_pba, free_bitmap_pba, next_ino, total_blocks, used_blocks, root_ino })
 }
 
 fn compute_block_checksum(raw: &[u8; BLOCK_SIZE]) -> [u8; BLAKE3_LEN] {
@@ -507,19 +483,14 @@ fn encode_block(kind: BlockKind, lba: Lba, txg: u64, payload: &[u8]) -> Result<B
     Ok(blk)
 }
 
-fn verify_block(
-    expected_lba: Lba,
-    expected_kind: BlockKind,
-    blk: &Block4K,
-) -> Result<&[u8], FsError> {
+fn verify_block(expected_lba: Lba, expected_kind: BlockKind, blk: &Block4K) -> Result<&[u8], FsError> {
     let raw = blk.as_bytes();
     let magic = le::get_u32(raw, 0).ok_or(FsError::Corrupt("block magic"))?;
     if magic != BLOCK_MAGIC {
         return Err(FsError::Corrupt("invalid block magic"));
     }
     let header_csum = raw.get(32..64).ok_or(FsError::Corrupt("block header checksum"))?;
-    let trailer_csum =
-        raw.get(BLOCK_TRAILER_OFFSET..BLOCK_SIZE).ok_or(FsError::Corrupt("block trailer"))?;
+    let trailer_csum = raw.get(BLOCK_TRAILER_OFFSET..BLOCK_SIZE).ok_or(FsError::Corrupt("block trailer"))?;
     if header_csum != trailer_csum {
         return Err(FsError::Corrupt("torn block checksum mirror"));
     }
@@ -537,8 +508,7 @@ fn verify_block(
         return Err(FsError::Corrupt("unexpected block kind"));
     }
     let payload_len_u64 = le::get_u64(raw, 24).ok_or(FsError::Corrupt("block payload len"))?;
-    let payload_len =
-        usize::try_from(payload_len_u64).map_err(|_| FsError::Corrupt("block payload overflow"))?;
+    let payload_len = usize::try_from(payload_len_u64).map_err(|_| FsError::Corrupt("block payload overflow"))?;
     if payload_len > BLOCK_PAYLOAD_LEN {
         return Err(FsError::Corrupt("block payload length out of bounds"));
     }
@@ -585,9 +555,8 @@ fn decode_inode_leaf(payload: &[u8]) -> Result<[Inode; INODES_PER_LEAF], FsError
     }
     let mut out = [Inode::EMPTY; INODES_PER_LEAF];
     for (i, slot) in out.iter_mut().enumerate() {
-        let slice = payload
-            .get(i * INODE_WIRE_LEN..(i + 1) * INODE_WIRE_LEN)
-            .ok_or(FsError::Corrupt("inode leaf slot"))?;
+        let slice =
+            payload.get(i * INODE_WIRE_LEN..(i + 1) * INODE_WIRE_LEN).ok_or(FsError::Corrupt("inode leaf slot"))?;
         *slot = Inode::decode(slice)?;
     }
     Ok(out)
@@ -597,9 +566,8 @@ fn decode_inode_leaf(payload: &[u8]) -> Result<[Inode; INODES_PER_LEAF], FsError
 /// O(log N) binary search without deserializing every entry.
 fn encode_dir_stream(entries: &[(String, InodeId)]) -> Result<Vec<u8>, FsError> {
     let count_u32 = u32::try_from(entries.len()).map_err(|_| FsError::FileTooLarge)?;
-    let header_len = 8usize
-        .checked_add(entries.len().checked_mul(4).ok_or(FsError::FileTooLarge)?)
-        .ok_or(FsError::FileTooLarge)?;
+    let header_len =
+        8usize.checked_add(entries.len().checked_mul(4).ok_or(FsError::FileTooLarge)?).ok_or(FsError::FileTooLarge)?;
 
     let mut records_len = 0usize;
     for (name, _) in entries {
@@ -636,27 +604,19 @@ fn encode_dir_stream(entries: &[(String, InodeId)]) -> Result<Vec<u8>, FsError> 
     Ok(out)
 }
 
-fn read_dir_record(
-    stream: &[u8],
-    header_len: usize,
-    idx: usize,
-) -> Result<(&str, InodeId), FsError> {
-    let rel_off = usize::try_from(
-        le::get_u32(stream, 8 + idx * 4).ok_or(FsError::Corrupt("dir offset entry"))?,
-    )
-    .map_err(|_| FsError::Corrupt("dir offset overflow"))?;
+fn read_dir_record(stream: &[u8], header_len: usize, idx: usize) -> Result<(&str, InodeId), FsError> {
+    let rel_off = usize::try_from(le::get_u32(stream, 8 + idx * 4).ok_or(FsError::Corrupt("dir offset entry"))?)
+        .map_err(|_| FsError::Corrupt("dir offset overflow"))?;
     let abs = header_len.checked_add(rel_off).ok_or(FsError::Corrupt("dir offset overflow"))?;
     let ino = InodeId(le::get_u64(stream, abs).ok_or(FsError::Corrupt("dir entry ino"))?);
     if ino.0 == 0 || ino.0 >= MAX_INODE_ID {
         return Err(FsError::Corrupt("dir entry invalid inode id"));
     }
-    let name_len =
-        usize::from(le::get_u16(stream, abs + 8).ok_or(FsError::Corrupt("dir entry name_len"))?);
+    let name_len = usize::from(le::get_u16(stream, abs + 8).ok_or(FsError::Corrupt("dir entry name_len"))?);
     if name_len == 0 || name_len > MAX_NAME_LEN {
         return Err(FsError::Corrupt("dir entry invalid name_len"));
     }
-    let name_bytes =
-        stream.get(abs + 10..abs + 10 + name_len).ok_or(FsError::Corrupt("dir entry truncated"))?;
+    let name_bytes = stream.get(abs + 10..abs + 10 + name_len).ok_or(FsError::Corrupt("dir entry truncated"))?;
     let name = core::str::from_utf8(name_bytes).map_err(|_| FsError::Corrupt("dir entry UTF-8"))?;
     if name.as_bytes().contains(&b'/')
         || name.as_bytes().contains(&b'\\')
@@ -676,9 +636,9 @@ fn lookup_in_dir_stream(stream: &[u8], target: &str) -> Result<Option<InodeId>, 
     }
     let count = usize::try_from(le::get_u32(stream, 0).ok_or(FsError::Corrupt("dir count"))?)
         .map_err(|_| FsError::Corrupt("dir count overflow"))?;
-    let header_len =
-        8usize.checked_add(count.checked_mul(4).ok_or(FsError::Corrupt("dir header overflow"))?)
-            .ok_or(FsError::Corrupt("dir header overflow"))?;
+    let header_len = 8usize
+        .checked_add(count.checked_mul(4).ok_or(FsError::Corrupt("dir header overflow"))?)
+        .ok_or(FsError::Corrupt("dir header overflow"))?;
     if header_len > stream.len() {
         return Err(FsError::Corrupt("directory offset table exceeds stream"));
     }
@@ -703,9 +663,9 @@ fn decode_dir_stream(stream: &[u8]) -> Result<Vec<(String, InodeId)>, FsError> {
     }
     let count = usize::try_from(le::get_u32(stream, 0).ok_or(FsError::Corrupt("dir count"))?)
         .map_err(|_| FsError::Corrupt("dir count overflow"))?;
-    let header_len =
-        8usize.checked_add(count.checked_mul(4).ok_or(FsError::Corrupt("dir header overflow"))?)
-            .ok_or(FsError::Corrupt("dir header overflow"))?;
+    let header_len = 8usize
+        .checked_add(count.checked_mul(4).ok_or(FsError::Corrupt("dir header overflow"))?)
+        .ok_or(FsError::Corrupt("dir header overflow"))?;
     if header_len > stream.len() {
         return Err(FsError::Corrupt("directory offset table exceeds stream"));
     }
@@ -741,15 +701,12 @@ impl From<StorageError> for FsError {
             StorageError::TableFull => FsError::OutOfSpace,
             StorageError::PayloadTooLarge { .. } => FsError::FileTooLarge,
             StorageError::InvalidKeyLen { .. } => FsError::Corrupt("invalid storage key length"),
-            StorageError::InvalidSlot { slot, .. } => {
-                FsError::Io(alloc::format!("invalid storage DMA slot {slot}"))
-            }
+            StorageError::InvalidSlot { slot, .. } => FsError::Io(alloc::format!("invalid storage DMA slot {slot}")),
             StorageError::UnexpectedPageKind { .. } => FsError::Corrupt("unexpected storage page kind"),
             StorageError::ReadOnly => FsError::ReadOnly,
-            StorageError::IoError { lba, op, errno } => FsError::Io(alloc::format!(
-                "block driver {op:?} failed at LBA {} (errno={errno})",
-                lba.as_u64()
-            )),
+            StorageError::IoError { lba, op, errno } => {
+                FsError::Io(alloc::format!("block driver {op:?} failed at LBA {} (errno={errno})", lba.as_u64()))
+            }
         }
     }
 }
@@ -870,12 +827,7 @@ impl FsTx {
         })
     }
 
-    fn read_verified_block<D: BlockDriver>(
-        &self,
-        driver: &D,
-        lba: Lba,
-        kind: BlockKind,
-    ) -> Result<Block4K, FsError> {
+    fn read_verified_block<D: BlockDriver>(&self, driver: &D, lba: Lba, kind: BlockKind) -> Result<Block4K, FsError> {
         if lba.as_u64() < FIRST_DATA_LBA || lba.as_u64() >= self.total_blocks {
             return Err(FsError::Corrupt("block LBA out of volume bounds"));
         }
@@ -889,12 +841,7 @@ impl FsTx {
         Ok(blk)
     }
 
-    fn stage_cow_replace(
-        &mut self,
-        old_lba: Lba,
-        kind: BlockKind,
-        payload: &[u8],
-    ) -> Result<Lba, FsError> {
+    fn stage_cow_replace(&mut self, old_lba: Lba, kind: BlockKind, payload: &[u8]) -> Result<Lba, FsError> {
         let target_lba = if old_lba.as_u64() != 0 && self.staged.contains_key(&old_lba) {
             old_lba
         } else {
@@ -920,11 +867,7 @@ impl FsTx {
         }
     }
 
-    fn load_leaf<D: BlockDriver>(
-        &self,
-        driver: &D,
-        leaf_idx: usize,
-    ) -> Result<[Inode; INODES_PER_LEAF], FsError> {
+    fn load_leaf<D: BlockDriver>(&self, driver: &D, leaf_idx: usize) -> Result<[Inode; INODES_PER_LEAF], FsError> {
         if let Some(&leaf) = self.dirty_leaves.get(&leaf_idx) {
             return Ok(leaf);
         }
@@ -1003,12 +946,7 @@ impl FsTx {
         decode_u64_table::<INDIRECT_PTRS>(payload)
     }
 
-    fn get_logical_block_pba<D: BlockDriver>(
-        &self,
-        driver: &D,
-        inode: &Inode,
-        block_idx: u64,
-    ) -> Result<u64, FsError> {
+    fn get_logical_block_pba<D: BlockDriver>(&self, driver: &D, inode: &Inode, block_idx: u64) -> Result<u64, FsError> {
         let direct_u64 = DIRECT_PTRS.widen_to::<u64>();
         let ind_u64 = INDIRECT_PTRS.widen_to::<u64>();
         if block_idx < direct_u64 {
@@ -1033,18 +971,13 @@ impl FsTx {
         if inode.double_indirect == 0 {
             return Ok(0);
         }
-        let outer_ptrs = self.read_u64_table_block(
-            driver,
-            Lba(inode.double_indirect),
-            BlockKind::DoubleIndirect,
-        )?;
+        let outer_ptrs = self.read_u64_table_block(driver, Lba(inode.double_indirect), BlockKind::DoubleIndirect)?;
         let oi = usize::try_from(outer_idx).map_err(|_| FsError::FileTooLarge)?;
         let inner_pba = outer_ptrs.get(oi).copied().unwrap_or(0);
         if inner_pba == 0 {
             return Ok(0);
         }
-        let inner_ptrs =
-            self.read_u64_table_block(driver, Lba(inner_pba), BlockKind::Indirect)?;
+        let inner_ptrs = self.read_u64_table_block(driver, Lba(inner_pba), BlockKind::Indirect)?;
         let ii = usize::try_from(inner_idx).map_err(|_| FsError::FileTooLarge)?;
         Ok(inner_ptrs.get(ii).copied().unwrap_or(0))
     }
@@ -1077,8 +1010,7 @@ impl FsTx {
                 *slot = new_pba;
             }
             let raw = encode_u64_table(&ptrs);
-            let updated =
-                self.stage_cow_replace(Lba(inode.indirect), BlockKind::Indirect, &raw)?;
+            let updated = self.stage_cow_replace(Lba(inode.indirect), BlockKind::Indirect, &raw)?;
             inode.indirect = updated.as_u64();
             return Ok(());
         }
@@ -1094,11 +1026,7 @@ impl FsTx {
         let mut outer_ptrs = if inode.double_indirect == 0 {
             [0u64; INDIRECT_PTRS]
         } else {
-            self.read_u64_table_block(
-                driver,
-                Lba(inode.double_indirect),
-                BlockKind::DoubleIndirect,
-            )?
+            self.read_u64_table_block(driver, Lba(inode.double_indirect), BlockKind::DoubleIndirect)?
         };
         let old_inner_pba = outer_ptrs.get(oi).copied().unwrap_or(0);
         let mut inner_ptrs = if old_inner_pba == 0 {
@@ -1110,27 +1038,17 @@ impl FsTx {
             *slot = new_pba;
         }
         let inner_raw = encode_u64_table(&inner_ptrs);
-        let new_inner_lba =
-            self.stage_cow_replace(Lba(old_inner_pba), BlockKind::Indirect, &inner_raw)?;
+        let new_inner_lba = self.stage_cow_replace(Lba(old_inner_pba), BlockKind::Indirect, &inner_raw)?;
         if let Some(slot) = outer_ptrs.get_mut(oi) {
             *slot = new_inner_lba.as_u64();
         }
         let outer_raw = encode_u64_table(&outer_ptrs);
-        let new_outer_lba = self.stage_cow_replace(
-            Lba(inode.double_indirect),
-            BlockKind::DoubleIndirect,
-            &outer_raw,
-        )?;
+        let new_outer_lba = self.stage_cow_replace(Lba(inode.double_indirect), BlockKind::DoubleIndirect, &outer_raw)?;
         inode.double_indirect = new_outer_lba.as_u64();
         Ok(())
     }
 
-    fn read_inode_all<D: BlockDriver>(
-        &self,
-        driver: &D,
-        inode: &Inode,
-        kind: BlockKind,
-    ) -> Result<Vec<u8>, FsError> {
+    fn read_inode_all<D: BlockDriver>(&self, driver: &D, inode: &Inode, kind: BlockKind) -> Result<Vec<u8>, FsError> {
         let total = usize::try_from(inode.size_bytes).map_err(|_| FsError::FileTooLarge)?;
         let mut out = Vec::new();
         out.try_reserve_exact(total).map_err(|_| FsError::OutOfSpace)?;
@@ -1144,9 +1062,7 @@ impl FsTx {
                 let blk = self.read_verified_block(driver, Lba(pba), kind)?;
                 let payload = verify_block(Lba(pba), kind, &blk)?;
                 let copy_len = chunk_len.min(payload.len());
-                if let (Some(dst), Some(src)) =
-                    (out.get_mut(off..off + copy_len), payload.get(..copy_len))
-                {
+                if let (Some(dst), Some(src)) = (out.get_mut(off..off + copy_len), payload.get(..copy_len)) {
                     dst.copy_from_slice(src);
                 }
             }
@@ -1177,8 +1093,7 @@ impl FsTx {
         let mut cur_off = offset;
         while written < data.len() {
             let block_idx = cur_off / BLOCK_PAYLOAD_U64;
-            let in_block =
-                usize::try_from(cur_off % BLOCK_PAYLOAD_U64).map_err(|_| FsError::FileTooLarge)?;
+            let in_block = usize::try_from(cur_off % BLOCK_PAYLOAD_U64).map_err(|_| FsError::FileTooLarge)?;
             let chunk_len = (BLOCK_PAYLOAD_LEN - in_block).min(data.len() - written);
 
             let old_pba = self.get_logical_block_pba(driver, inode, block_idx)?;
@@ -1221,10 +1136,8 @@ impl FsTx {
             return Err(FsError::FileTooLarge);
         }
         if new_size < inode.size_bytes {
-            let keep_blocks = new_size / BLOCK_PAYLOAD_U64
-                + u64::from(new_size % BLOCK_PAYLOAD_U64 != 0);
-            let tail_rem =
-                usize::try_from(new_size % BLOCK_PAYLOAD_U64).map_err(|_| FsError::FileTooLarge)?;
+            let keep_blocks = new_size / BLOCK_PAYLOAD_U64 + u64::from(new_size % BLOCK_PAYLOAD_U64 != 0);
+            let tail_rem = usize::try_from(new_size % BLOCK_PAYLOAD_U64).map_err(|_| FsError::FileTooLarge)?;
             if tail_rem > 0 && keep_blocks > 0 {
                 let last_idx = keep_blocks - 1;
                 let old_pba = self.get_logical_block_pba(driver, inode, last_idx)?;
@@ -1266,8 +1179,7 @@ impl FsTx {
         }
 
         if inode.indirect != 0 {
-            let mut ptrs =
-                self.read_u64_table_block(driver, Lba(inode.indirect), BlockKind::Indirect)?;
+            let mut ptrs = self.read_u64_table_block(driver, Lba(inode.indirect), BlockKind::Indirect)?;
             let mut any_left = false;
             let mut changed = false;
             for (i, slot) in ptrs.iter_mut().enumerate() {
@@ -1289,18 +1201,14 @@ impl FsTx {
                 self.free_lba(old_ind);
             } else if changed {
                 let raw = encode_u64_table(&ptrs);
-                let updated =
-                    self.stage_cow_replace(Lba(inode.indirect), BlockKind::Indirect, &raw)?;
+                let updated = self.stage_cow_replace(Lba(inode.indirect), BlockKind::Indirect, &raw)?;
                 inode.indirect = updated.as_u64();
             }
         }
 
         if inode.double_indirect != 0 {
-            let mut outer_ptrs = self.read_u64_table_block(
-                driver,
-                Lba(inode.double_indirect),
-                BlockKind::DoubleIndirect,
-            )?;
+            let mut outer_ptrs =
+                self.read_u64_table_block(driver, Lba(inode.double_indirect), BlockKind::DoubleIndirect)?;
             let mut any_outer_left = false;
             let mut outer_changed = false;
             let double_base = direct_u64 + ind_u64;
@@ -1316,8 +1224,7 @@ impl FsTx {
                     continue;
                 }
                 let old_inner_lba = Lba(*outer_slot);
-                let mut inner_ptrs =
-                    self.read_u64_table_block(driver, old_inner_lba, BlockKind::Indirect)?;
+                let mut inner_ptrs = self.read_u64_table_block(driver, old_inner_lba, BlockKind::Indirect)?;
                 let mut any_inner_left = false;
                 let mut inner_changed = false;
                 for (ii, inner_slot) in inner_ptrs.iter_mut().enumerate() {
@@ -1341,8 +1248,7 @@ impl FsTx {
                     any_outer_left = true;
                     if inner_changed {
                         let raw = encode_u64_table(&inner_ptrs);
-                        let updated =
-                            self.stage_cow_replace(old_inner_lba, BlockKind::Indirect, &raw)?;
+                        let updated = self.stage_cow_replace(old_inner_lba, BlockKind::Indirect, &raw)?;
                         *outer_slot = updated.as_u64();
                         outer_changed = true;
                     }
@@ -1355,11 +1261,7 @@ impl FsTx {
                 self.free_lba(old_dbl);
             } else if outer_changed {
                 let raw = encode_u64_table(&outer_ptrs);
-                let updated = self.stage_cow_replace(
-                    Lba(inode.double_indirect),
-                    BlockKind::DoubleIndirect,
-                    &raw,
-                )?;
+                let updated = self.stage_cow_replace(Lba(inode.double_indirect), BlockKind::DoubleIndirect, &raw)?;
                 inode.double_indirect = updated.as_u64();
             }
         }
@@ -1406,11 +1308,7 @@ impl FsTx {
         self.replace_inode_stream(driver, dir_inode, BlockKind::DirBlock, &stream)
     }
 
-    fn resolve_path<D: BlockDriver>(
-        &self,
-        driver: &D,
-        path: VfsPath<'_>,
-    ) -> Result<InodeId, FsError> {
+    fn resolve_path<D: BlockDriver>(&self, driver: &D, path: VfsPath<'_>) -> Result<InodeId, FsError> {
         let mut cur = ROOT_INODE_ID;
         for seg in path.segments() {
             let inode = self.require_inode(driver, cur)?;
@@ -1423,11 +1321,7 @@ impl FsTx {
         Ok(cur)
     }
 
-    fn resolve_parent<'a, D: BlockDriver>(
-        &self,
-        driver: &D,
-        path: VfsPath<'a>,
-    ) -> Result<(InodeId, &'a str), FsError> {
+    fn resolve_parent<'a, D: BlockDriver>(&self, driver: &D, path: VfsPath<'a>) -> Result<(InodeId, &'a str), FsError> {
         let Some(parent) = path.parent() else {
             return Err(FsError::InvalidOperation("root has no parent"));
         };
@@ -1442,11 +1336,7 @@ impl FsTx {
         Ok((parent_id, name))
     }
 
-    fn destroy_inode_subtree<D: BlockDriver>(
-        &mut self,
-        driver: &D,
-        root_id: InodeId,
-    ) -> Result<(), FsError> {
+    fn destroy_inode_subtree<D: BlockDriver>(&mut self, driver: &D, root_id: InodeId) -> Result<(), FsError> {
         let mut stack = Vec::new();
         stack.push(root_id);
         while let Some(id) = stack.pop() {
@@ -1465,12 +1355,10 @@ impl FsTx {
 
     fn finalize(mut self) -> Result<PreparedFsCommit, FsError> {
         // 1. Flush all modified InodeLeaf blocks (reclaiming empty leaves).
-        let leaves: Vec<(usize, [Inode; INODES_PER_LEAF])> =
-            self.dirty_leaves.into_iter().collect();
+        let leaves: Vec<(usize, [Inode; INODES_PER_LEAF])> = self.dirty_leaves.into_iter().collect();
         self.dirty_leaves = BTreeMap::new();
         for (leaf_idx, leaf_inodes) in leaves {
-            let old_leaf_pba =
-                *self.inode_root.get(leaf_idx).ok_or(FsError::Corrupt("inode leaf index"))?;
+            let old_leaf_pba = *self.inode_root.get(leaf_idx).ok_or(FsError::Corrupt("inode leaf index"))?;
             let all_empty = leaf_inodes.iter().all(Inode::is_empty);
             if all_empty {
                 if old_leaf_pba != 0 {
@@ -1481,8 +1369,7 @@ impl FsTx {
                 }
             } else {
                 let raw = encode_inode_leaf(&leaf_inodes);
-                let new_leaf_lba =
-                    self.stage_cow_replace(Lba(old_leaf_pba), BlockKind::InodeLeaf, &raw)?;
+                let new_leaf_lba = self.stage_cow_replace(Lba(old_leaf_pba), BlockKind::InodeLeaf, &raw)?;
                 if let Some(slot) = self.inode_root.get_mut(leaf_idx) {
                     *slot = new_leaf_lba.as_u64();
                 }
@@ -1491,8 +1378,7 @@ impl FsTx {
 
         // 2. Flush updated InodeRoot block.
         let root_raw = encode_u64_table(&self.inode_root);
-        let new_inode_root_lba =
-            self.stage_cow_replace(self.old_inode_root_pba, BlockKind::InodeRoot, &root_raw)?;
+        let new_inode_root_lba = self.stage_cow_replace(self.old_inode_root_pba, BlockKind::InodeRoot, &root_raw)?;
 
         // 3. Allocate fresh FreeBitmap block and compute exact `next_bitmap`.
         let new_bitmap_lba = alloc_free_block(&mut self.alloc_bitmap, self.total_blocks)?;
@@ -1579,8 +1465,7 @@ impl<D: BlockDriver> BlockFs<D> {
         let free_bitmap_lba = alloc_free_block(&mut bitmap, total_blocks)?;
 
         let empty_dir_stream = encode_dir_stream(&[])?;
-        let root_dir_blk =
-            encode_block(BlockKind::DirBlock, root_dir_lba, txg, &empty_dir_stream)?;
+        let root_dir_blk = encode_block(BlockKind::DirBlock, root_dir_lba, txg, &empty_dir_stream)?;
 
         let mut root_inode = Inode::EMPTY;
         root_inode.id = ROOT_INODE_ID;
@@ -1599,8 +1484,7 @@ impl<D: BlockDriver> BlockFs<D> {
         let mut inode_root = [0u64; INODE_ROOT_LEAVES];
         inode_root[0] = inode_leaf_lba.as_u64();
         let inode_root_raw = encode_u64_table(&inode_root);
-        let inode_root_blk =
-            encode_block(BlockKind::InodeRoot, inode_root_lba, txg, &inode_root_raw)?;
+        let inode_root_blk = encode_block(BlockKind::InodeRoot, inode_root_lba, txg, &inode_root_raw)?;
 
         let used_blocks = bitmap_count_ones(&bitmap);
         let bm_raw = encode_u64_table(&bitmap);
@@ -1630,8 +1514,7 @@ impl<D: BlockDriver> BlockFs<D> {
             w.push_write(free_bitmap_lba, 3).map_err(|_| FsError::OutOfSpace)?;
         }
         let mut slots = [root_dir_blk, leaf0_blk, inode_root_blk, bm_blk];
-        let done = driver
-            .execute_batch(vol.submit_batch(&batch), &mut slots)?;
+        let done = driver.execute_batch(vol.submit_batch(&batch), &mut slots)?;
         if done.completed != 4 {
             return Err(FsError::Io(String::from("short metadata write batch during format")));
         }
@@ -1648,8 +1531,7 @@ impl<D: BlockDriver> BlockFs<D> {
             w.push_write(sb_lba, 1).map_err(|_| FsError::OutOfSpace)?;
         }
         let mut sb_slots = [Block4K::ZERO, sb_blk];
-        let sb_done = driver
-            .execute_batch(vol.submit_batch(&sb_batch), &mut sb_slots)?;
+        let sb_done = driver.execute_batch(vol.submit_batch(&sb_batch), &mut sb_slots)?;
         if sb_done.completed != 2 {
             return Err(FsError::Io(String::from("short superblock write batch during format")));
         }
@@ -1707,20 +1589,13 @@ impl<D: BlockDriver> BlockFs<D> {
         // Never silently roll back past an intact higher-`txg` superblock if its referenced tree
         // is corrupt (Rule 3: surface media corruption or barrier violations loudly).
         let superblock = match (sb_a, sb_b) {
-            (Some(a), Some(b)) => {
-                if a.txg >= b.txg {
-                    a
-                } else {
-                    b
-                }
-            }
+            (Some(a), Some(b)) => if a.txg >= b.txg { a } else { b },
             (Some(a), None) => a,
             (None, Some(b)) => b,
             (None, None) => return Err(FsError::Corrupt("neither superblock slot is valid")),
         };
 
-        let (used_bitmap, inode_root) =
-            Self::validate_mount_candidate(&driver, cap, superblock)?;
+        let (used_bitmap, inode_root) = Self::validate_mount_candidate(&driver, cap, superblock)?;
         Ok(Self {
             driver,
             read_only,
@@ -1743,8 +1618,7 @@ impl<D: BlockDriver> BlockFs<D> {
         }
 
         let mut bm_blk = Block4K::ZERO;
-        driver
-            .read_block(superblock.free_bitmap_pba, &mut bm_blk)?;
+        driver.read_block(superblock.free_bitmap_pba, &mut bm_blk)?;
         let bm_payload = verify_block(superblock.free_bitmap_pba, BlockKind::FreeBitmap, &bm_blk)?;
         let used_bitmap = decode_u64_table::<BITMAP_WORDS>(bm_payload)?;
         if bitmap_count_ones(&used_bitmap) != superblock.used_blocks {
@@ -1759,10 +1633,8 @@ impl<D: BlockDriver> BlockFs<D> {
         }
 
         let mut ir_blk = Block4K::ZERO;
-        driver
-            .read_block(superblock.inode_table_root_pba, &mut ir_blk)?;
-        let ir_payload =
-            verify_block(superblock.inode_table_root_pba, BlockKind::InodeRoot, &ir_blk)?;
+        driver.read_block(superblock.inode_table_root_pba, &mut ir_blk)?;
+        let ir_payload = verify_block(superblock.inode_table_root_pba, BlockKind::InodeRoot, &ir_blk)?;
         let inode_root = decode_u64_table::<INODE_ROOT_LEAVES>(ir_payload)?;
 
         // Verify root directory inode is present, properly addressed, and has kind `Dir`.
@@ -1849,10 +1721,8 @@ impl<D: BlockDriver> BlockFs<D> {
         mark(&mut reachable, self.superblock.free_bitmap_pba)?;
 
         let mut ir_blk = Block4K::ZERO;
-        self.driver
-            .read_block(self.superblock.inode_table_root_pba, &mut ir_blk)?;
-        let ir_payload =
-            verify_block(self.superblock.inode_table_root_pba, BlockKind::InodeRoot, &ir_blk)?;
+        self.driver.read_block(self.superblock.inode_table_root_pba, &mut ir_blk)?;
+        let ir_payload = verify_block(self.superblock.inode_table_root_pba, BlockKind::InodeRoot, &ir_blk)?;
         let disk_inode_root = decode_u64_table::<INODE_ROOT_LEAVES>(ir_payload)?;
         if disk_inode_root != self.inode_root {
             return Err(FsError::Corrupt("audit: on-disk inode root disagrees with cached root"));
@@ -1860,10 +1730,8 @@ impl<D: BlockDriver> BlockFs<D> {
         verified_blocks += 1;
 
         let mut bm_blk = Block4K::ZERO;
-        self.driver
-            .read_block(self.superblock.free_bitmap_pba, &mut bm_blk)?;
-        let bm_payload =
-            verify_block(self.superblock.free_bitmap_pba, BlockKind::FreeBitmap, &bm_blk)?;
+        self.driver.read_block(self.superblock.free_bitmap_pba, &mut bm_blk)?;
+        let bm_payload = verify_block(self.superblock.free_bitmap_pba, BlockKind::FreeBitmap, &bm_blk)?;
         let disk_bitmap = decode_u64_table::<BITMAP_WORDS>(bm_payload)?;
         if disk_bitmap != self.used_bitmap {
             return Err(FsError::Corrupt("audit: on-disk bitmap disagrees with cached bitmap"));
@@ -1919,8 +1787,8 @@ impl<D: BlockDriver> BlockFs<D> {
                 }
             };
 
-            let keep_blocks = inode.size_bytes / BLOCK_PAYLOAD_U64
-                + u64::from(inode.size_bytes % BLOCK_PAYLOAD_U64 != 0);
+            let keep_blocks =
+                inode.size_bytes / BLOCK_PAYLOAD_U64 + u64::from(inode.size_bytes % BLOCK_PAYLOAD_U64 != 0);
             let direct_u64 = DIRECT_PTRS.widen_to::<u64>();
             let ind_u64 = INDIRECT_PTRS.widen_to::<u64>();
 
@@ -1985,9 +1853,7 @@ impl<D: BlockDriver> BlockFs<D> {
                     for (ii, &pba) in inner_ptrs.iter().enumerate() {
                         if pba != 0 {
                             if group_start + ii.widen_to::<u64>() >= keep_blocks {
-                                return Err(FsError::Corrupt(
-                                    "audit: double-indirect extent beyond EOF",
-                                ));
+                                return Err(FsError::Corrupt("audit: double-indirect extent beyond EOF"));
                             }
                             let lba = Lba(pba);
                             mark(&mut reachable, lba)?;
@@ -2044,12 +1910,7 @@ impl<D: BlockDriver> BlockFs<D> {
 
     // ---- Read-only internal helpers (zero writes to `self.driver`) ----
 
-    fn read_block_checked_ro(
-        &self,
-        lba: Lba,
-        kind: BlockKind,
-        dst: &mut Block4K,
-    ) -> Result<(), FsError> {
+    fn read_block_checked_ro(&self, lba: Lba, kind: BlockKind, dst: &mut Block4K) -> Result<(), FsError> {
         if lba.as_u64() < FIRST_DATA_LBA || lba.as_u64() >= self.superblock.total_blocks {
             return Err(FsError::Corrupt("block LBA out of volume bounds"));
         }
@@ -2078,11 +1939,7 @@ impl<D: BlockDriver> BlockFs<D> {
         Ok(inode)
     }
 
-    fn read_u64_table_ro(
-        &self,
-        lba: Lba,
-        kind: BlockKind,
-    ) -> Result<[u64; INDIRECT_PTRS], FsError> {
+    fn read_u64_table_ro(&self, lba: Lba, kind: BlockKind) -> Result<[u64; INDIRECT_PTRS], FsError> {
         let mut blk = Block4K::ZERO;
         self.read_block_checked_ro(lba, kind, &mut blk)?;
         let payload = verify_block(lba, kind, &blk)?;
@@ -2114,8 +1971,7 @@ impl<D: BlockDriver> BlockFs<D> {
         if inode.double_indirect == 0 {
             return Ok(0);
         }
-        let outer_ptrs =
-            self.read_u64_table_ro(Lba(inode.double_indirect), BlockKind::DoubleIndirect)?;
+        let outer_ptrs = self.read_u64_table_ro(Lba(inode.double_indirect), BlockKind::DoubleIndirect)?;
         let oi = usize::try_from(outer_idx).map_err(|_| FsError::FileTooLarge)?;
         let inner_pba = outer_ptrs.get(oi).copied().unwrap_or(0);
         if inner_pba == 0 {
@@ -2141,9 +1997,7 @@ impl<D: BlockDriver> BlockFs<D> {
                 self.read_block_checked_ro(Lba(pba), kind, &mut blk)?;
                 let payload = verify_block(Lba(pba), kind, &blk)?;
                 let copy_len = chunk_len.min(payload.len());
-                if let (Some(dst), Some(src)) =
-                    (out.get_mut(off..off + copy_len), payload.get(..copy_len))
-                {
+                if let (Some(dst), Some(src)) = (out.get_mut(off..off + copy_len), payload.get(..copy_len)) {
                     dst.copy_from_slice(src);
                 }
             }
@@ -2172,9 +2026,7 @@ impl<D: BlockDriver> BlockFs<D> {
             return Err(FsError::ReadOnly);
         }
         if self.poisoned {
-            return Err(FsError::Io(String::from(
-                "filesystem requires remount after ambiguous commit failure",
-            )));
+            return Err(FsError::Io(String::from("filesystem requires remount after ambiguous commit failure")));
         }
         Ok(())
     }
@@ -2208,9 +2060,7 @@ impl<D: BlockDriver> BlockFs<D> {
                 }
             }
             let slice = slots.get_mut(..chunk_len).unwrap_or(&mut []);
-            let done = self
-                .driver
-                .execute_batch(vol.submit_batch(&batch), slice)?;
+            let done = self.driver.execute_batch(vol.submit_batch(&batch), slice)?;
             if done.completed != expected_u16 {
                 return Err(FsError::Io(String::from("short data/metadata write batch")));
             }
@@ -2231,14 +2081,13 @@ impl<D: BlockDriver> BlockFs<D> {
         // Once publication starts, any write or sync failure leaves platter state ambiguous, so
         // poison this mount to forbid further writes until a clean `BlockFs::open` recovery.
         let mut sb_batch = IoBatch::<1>::new();
-        sb_batch
-            .writer()
-            .push_write(prepared.sb_lba, 0)
-            .map_err(|err| {
-                FsError::Io(alloc::format!(
-                    "superblock batch full at LBA {} (capacity {})", prepared.sb_lba.as_u64(), err.capacity
-                ))
-            })?;
+        sb_batch.writer().push_write(prepared.sb_lba, 0).map_err(|err| {
+            FsError::Io(alloc::format!(
+                "superblock batch full at LBA {} (capacity {})",
+                prepared.sb_lba.as_u64(),
+                err.capacity
+            ))
+        })?;
         let mut sb_slots = [prepared.sb_block];
         match self.driver.execute_batch(vol.submit_batch(&sb_batch), &mut sb_slots) {
             Ok(done) if done.completed == 1 => {}
@@ -2319,8 +2168,7 @@ impl<D: BlockDriver> ReadOnlyFileSystem for BlockFs<D> {
 
         while read_done < to_read {
             let block_idx = cur_off / BLOCK_PAYLOAD_U64;
-            let in_block =
-                usize::try_from(cur_off % BLOCK_PAYLOAD_U64).map_err(|_| FsError::FileTooLarge)?;
+            let in_block = usize::try_from(cur_off % BLOCK_PAYLOAD_U64).map_err(|_| FsError::FileTooLarge)?;
             let chunk = (BLOCK_PAYLOAD_LEN - in_block).min(to_read - read_done);
 
             let pba = self.lookup_logical_pba_ro(&inode, block_idx)?;
@@ -2376,12 +2224,7 @@ impl<D: BlockDriver> ReadOnlyFileSystem for BlockFs<D> {
 }
 
 impl<D: BlockDriver> FileSystem for BlockFs<D> {
-    fn write_file(
-        &mut self,
-        path: VfsPath<'_>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, FsError> {
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         self.ensure_writable()?;
         if path.is_root() {
             return Err(FsError::IsADirectory);
@@ -2543,9 +2386,8 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
             let mut parent_inode = tx.require_inode(driver, parent_id)?;
             let mut entries = tx.read_dir_entries(driver, &parent_inode)?;
 
-            let pos = entries
-                .binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes()))
-                .map_err(|_| FsError::NotFound)?;
+            let pos =
+                entries.binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes())).map_err(|_| FsError::NotFound)?;
             let child_id = entries.get(pos).ok_or(FsError::NotFound)?.1;
             let mut child = tx.require_inode(driver, child_id)?;
             if child.kind != InodeKind::File {
@@ -2571,9 +2413,8 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
             let mut parent_inode = tx.require_inode(driver, parent_id)?;
             let mut entries = tx.read_dir_entries(driver, &parent_inode)?;
 
-            let pos = entries
-                .binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes()))
-                .map_err(|_| FsError::NotFound)?;
+            let pos =
+                entries.binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes())).map_err(|_| FsError::NotFound)?;
             let child_id = entries.get(pos).ok_or(FsError::NotFound)?.1;
             let mut child = tx.require_inode(driver, child_id)?;
             if child.kind != InodeKind::Dir {
@@ -2603,9 +2444,8 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
             let mut parent_inode = tx.require_inode(driver, parent_id)?;
             let mut entries = tx.read_dir_entries(driver, &parent_inode)?;
 
-            let pos = entries
-                .binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes()))
-                .map_err(|_| FsError::NotFound)?;
+            let pos =
+                entries.binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes())).map_err(|_| FsError::NotFound)?;
             let child_id = entries.get(pos).ok_or(FsError::NotFound)?.1;
             let child = tx.require_inode(driver, child_id)?;
             if child.kind != InodeKind::Dir {
@@ -2626,9 +2466,7 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
             return Err(FsError::InvalidOperation("cannot rename root directory"));
         }
         if to.is_descendant_of(from) {
-            return Err(FsError::InvalidOperation(
-                "cannot rename directory into its own descendant",
-            ));
+            return Err(FsError::InvalidOperation("cannot rename directory into its own descendant"));
         }
         if from == to {
             let _ = self.stat(from)?;
@@ -2649,9 +2487,7 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
             let moving_inode = tx.require_inode(driver, moving_id)?;
 
             if from_parent_id == to_parent_id {
-                let replaced_id = match from_entries
-                    .binary_search_by(|(n, _)| n.as_bytes().cmp(to_name.as_bytes()))
-                {
+                let replaced_id = match from_entries.binary_search_by(|(n, _)| n.as_bytes().cmp(to_name.as_bytes())) {
                     Ok(to_pos) => {
                         let entry = from_entries.get_mut(to_pos).ok_or(FsError::NotFound)?;
                         let existing_id = entry.1;
@@ -2669,8 +2505,7 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
                     tx.free_blocks_from(driver, &mut existing_inode, 0)?;
                     tx.clear_inode(driver, existing_id)?;
                 } else {
-                    let insert_pos = match from_entries
-                        .binary_search_by(|(n, _)| n.as_bytes().cmp(to_name.as_bytes()))
+                    let insert_pos = match from_entries.binary_search_by(|(n, _)| n.as_bytes().cmp(to_name.as_bytes()))
                     {
                         Ok(p) | Err(p) => p,
                     };
@@ -2683,9 +2518,7 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
                 let mut to_parent = tx.require_inode(driver, to_parent_id)?;
                 let mut to_entries = tx.read_dir_entries(driver, &to_parent)?;
 
-                let replaced_id = match to_entries
-                    .binary_search_by(|(n, _)| n.as_bytes().cmp(to_name.as_bytes()))
-                {
+                let replaced_id = match to_entries.binary_search_by(|(n, _)| n.as_bytes().cmp(to_name.as_bytes())) {
                     Ok(to_pos) => {
                         let existing_id = to_entries.get(to_pos).ok_or(FsError::NotFound)?.1;
                         let existing_inode = tx.require_inode(driver, existing_id)?;
@@ -2758,11 +2591,11 @@ mod tests {
     use blaze_sim::{Broke, Config};
 
     use super::{BLOCK_PAYLOAD_U64, BlockFs, BlockFsPlant, DIRECT_PTRS, INDIRECT_PTRS};
-    use blaze_storage::{
-        BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, IoOp, Lba,
-        SimBlockVol, StorageError,
-    };
     use crate::{FileKind, FileSystem, FsError, MemFs, ReadOnlyFileSystem, VfsPath, VfsPathBuf};
+    use blaze_storage::{
+        BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, IoOp, Lba, SimBlockVol,
+        StorageError,
+    };
 
     /// Heap-backed `BlockDriver` for multi-megabyte dense file & double-indirect extent tests
     /// without consuming thread stack space.
@@ -2806,19 +2639,15 @@ mod tests {
                     }
                     IoOp::Write { lba, slot } => {
                         let num_slots = slots.len();
-                        let src = slots
-                            .get(usize::from(slot))
-                            .ok_or(StorageError::InvalidSlot { slot, slots: num_slots })?;
-                        let idx =
-                            usize::try_from(lba.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
+                        let src =
+                            slots.get(usize::from(slot)).ok_or(StorageError::InvalidSlot { slot, slots: num_slots })?;
+                        let idx = usize::try_from(lba.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
                         let dst = self.blocks.get_mut(idx).ok_or(StorageError::OutOfBounds)?;
                         *dst = *src;
                     }
                     IoOp::Trim { start, count } => {
-                        let start_idx = usize::try_from(start.as_u64())
-                            .map_err(|_| StorageError::OutOfBounds)?;
-                        let count_usize = usize::try_from(count)
-                            .map_err(|_| StorageError::OutOfBounds)?;
+                        let start_idx = usize::try_from(start.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
+                        let count_usize = usize::try_from(count).map_err(|_| StorageError::OutOfBounds)?;
                         for i in 0..count_usize {
                             if let Some(dst) = self.blocks.get_mut(start_idx + i) {
                                 *dst = Block4K::ZERO;
@@ -2838,10 +2667,8 @@ mod tests {
 
         fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError> {
             let (start, count) = req.into_parts();
-            let start_idx =
-                usize::try_from(start.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
-            let count_usize =
-                usize::try_from(count).map_err(|_| StorageError::OutOfBounds)?;
+            let start_idx = usize::try_from(start.as_u64()).map_err(|_| StorageError::OutOfBounds)?;
+            let count_usize = usize::try_from(count).map_err(|_| StorageError::OutOfBounds)?;
             for i in 0..count_usize {
                 if let Some(dst) = self.blocks.get_mut(start_idx + i) {
                     *dst = Block4K::ZERO;
@@ -2941,9 +2768,7 @@ mod tests {
         }
     }
 
-    impl<const BLOCKS: usize, const UNSYNCED: usize> BlockDriver
-        for CrashSimDriver<BLOCKS, UNSYNCED>
-    {
+    impl<const BLOCKS: usize, const UNSYNCED: usize> BlockDriver for CrashSimDriver<BLOCKS, UNSYNCED> {
         fn capacity_blocks(&self) -> u64 {
             self.sim.capacity_blocks()
         }
@@ -3008,9 +2833,7 @@ mod tests {
 
     /// Recursively snapshots an entire filesystem tree into a canonical sorted map of
     /// `(path -> None for dir | Some(bytes) for file)` for oracle equivalence comparison.
-    fn snapshot_tree<F: ReadOnlyFileSystem>(
-        fs: &F,
-    ) -> Result<BTreeMap<String, Option<Vec<u8>>>, FsError> {
+    fn snapshot_tree<F: ReadOnlyFileSystem>(fs: &F) -> Result<BTreeMap<String, Option<Vec<u8>>>, FsError> {
         let mut out = BTreeMap::new();
         let mut stack = Vec::new();
         stack.push(VfsPathBuf::root());
@@ -3048,10 +2871,7 @@ mod tests {
         assert_eq!(hole_buf, [0u8; 64]);
 
         let mut tail_buf = [0u8; 11];
-        assert_eq!(
-            tiny_fs.read_file(p("sparse.bin"), sparse_off, &mut tail_buf).expect("read tail"),
-            11
-        );
+        assert_eq!(tiny_fs.read_file(p("sparse.bin"), sparse_off, &mut tail_buf).expect("read tail"), 11);
         assert_eq!(&tail_buf, b"tail-marker");
         let _ = tiny_fs.audit_invariants().expect("sparse audit");
 
@@ -3106,9 +2926,7 @@ mod tests {
         let txg_v1 = fs.superblock().txg;
 
         // Crash mid-superblock-write while committing `v2` (BEFORE Phase 5 trims `v1`'s blocks!).
-        fs.driver_mut()
-            .expect("writable")
-            .arm(CrashTrigger::BeforePostSbSync { crash_seed: 1234 });
+        fs.driver_mut().expect("writable").arm(CrashTrigger::BeforePostSbSync { crash_seed: 1234 });
         let write_v2 = fs.write_all(p("a.txt"), b"v2");
         assert!(write_v2.is_err(), "mid-superblock crash must fail commit");
         // Poisoned mount must refuse further writes until cleanly remounted!
@@ -3160,8 +2978,7 @@ mod tests {
                 let op = tape.int_in(0..=6u64, "op");
                 let crash_mode = tape.int_in(0..=4u64, "crash_mode");
                 let crash_seed = tape.next_u64("crash_seed");
-                let name_idx =
-                    usize::try_from(tape.int_in(0..=5u64, "name")).unwrap_or(0);
+                let name_idx = usize::try_from(tape.int_in(0..=5u64, "name")).unwrap_or(0);
                 let path_str = NAMES[name_idx];
                 let path = p(path_str);
 
@@ -3207,8 +3024,7 @@ mod tests {
                     }
                     4 => (fs.remove_file(path), model_after.remove_file(path)),
                     5 => {
-                        let dst_idx =
-                            usize::try_from(tape.int_in(0..=5u64, "dst")).unwrap_or(0);
+                        let dst_idx = usize::try_from(tape.int_in(0..=5u64, "dst")).unwrap_or(0);
                         let dst = p(NAMES[dst_idx]);
                         (fs.rename(path, dst), model_after.rename(path, dst))
                     }
@@ -3243,8 +3059,7 @@ mod tests {
                     // Crash occurred: remount BOTH read-only AND read-write from the crashed disk!
                     let drv_after = fs.into_driver();
                     let ro_drv = ReadOnlyBlockDriver { inner: &drv_after };
-                    let ro_fs = BlockFs::open_read_only(ro_drv)
-                        .expect("read-only recovery after crash must succeed");
+                    let ro_fs = BlockFs::open_read_only(ro_drv).expect("read-only recovery after crash must succeed");
                     let ro_snap = snapshot_tree(&ro_fs).expect("ro snap after crash");
                     let _ = ro_fs.audit_invariants().expect("ro audit after crash");
                     drop(ro_fs);
@@ -3260,10 +3075,7 @@ mod tests {
                     // Strict phase-exact crash durability assertions:
                     match trigger {
                         CrashTrigger::MidDataBatch { .. } | CrashTrigger::BeforePreSbSync { .. } => {
-                            assert!(
-                                is_before,
-                                "step {step}: pre-superblock crash must recover exact prior state"
-                            );
+                            assert!(is_before, "step {step}: pre-superblock crash must recover exact prior state");
                         }
                         CrashTrigger::BeforePostSbSync { .. } => {
                             assert!(
@@ -3275,10 +3087,7 @@ mod tests {
                             }
                         }
                         CrashTrigger::BeforeTrim { .. } => {
-                            assert!(
-                                is_after,
-                                "step {step}: post-sync pre-trim crash must keep committed state"
-                            );
+                            assert!(is_after, "step {step}: post-sync pre-trim crash must keep committed state");
                             model = model_after;
                         }
                         CrashTrigger::None => unreachable!("crash fired with trigger None"),
@@ -3300,8 +3109,8 @@ mod tests {
             |tape, plant| {
                 let mut drv = CrashSimDriver::<96, 48>::new();
                 drv.arm(CrashTrigger::None);
-                let mut fs = BlockFs::format_with_plant(drv, plant)
-                    .map_err(|e| Broke::Oracle(format!("format failed: {e}")))?;
+                let mut fs =
+                    BlockFs::format_with_plant(drv, plant).map_err(|e| Broke::Oracle(format!("format failed: {e}")))?;
 
                 let seed = tape.next_u64("crash_seed");
                 let payload_len = usize::try_from(tape.int_in(16..=200u64, "len")).unwrap_or(64);
@@ -3320,22 +3129,15 @@ mod tests {
                 }
 
                 let drv_after = fs.into_driver();
-                let recovered = BlockFs::open(drv_after)
-                    .map_err(|e| Broke::Oracle(format!("recovery failed: {e}")))?;
-                let _ = recovered
-                    .audit_invariants()
-                    .map_err(|e| Broke::Oracle(format!("audit failed: {e}")))?;
-                let snap = snapshot_tree(&recovered)
-                    .map_err(|e| Broke::Oracle(format!("tree read failed: {e}")))?;
+                let recovered = BlockFs::open(drv_after).map_err(|e| Broke::Oracle(format!("recovery failed: {e}")))?;
+                let _ = recovered.audit_invariants().map_err(|e| Broke::Oracle(format!("audit failed: {e}")))?;
+                let snap = snapshot_tree(&recovered).map_err(|e| Broke::Oracle(format!("tree read failed: {e}")))?;
 
                 let empty_ok = snap.is_empty();
-                let full_ok = snap.len() == 1
-                    && snap.get("atomic.bin").and_then(|v| v.as_deref())
-                        == Some(payload.as_slice());
+                let full_ok =
+                    snap.len() == 1 && snap.get("atomic.bin").and_then(|v| v.as_deref()) == Some(payload.as_slice());
                 if !empty_ok && !full_ok {
-                    return Err(Broke::Oracle(format!(
-                        "recovered neither empty nor complete file: {snap:?}"
-                    )));
+                    return Err(Broke::Oracle(format!("recovered neither empty nor complete file: {snap:?}")));
                 }
                 Ok(())
             },

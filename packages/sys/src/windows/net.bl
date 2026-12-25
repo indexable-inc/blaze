@@ -36,9 +36,8 @@ pub type SEND_RECV_FLAGS = i32;
 /// passes `None` and takes completions from the port.
 ///
 /// replaces windows_sys::Win32::Networking::WinSock::LPWSAOVERLAPPED_COMPLETION_ROUTINE
-pub type LPWSAOVERLAPPED_COMPLETION_ROUTINE = Option<
-    unsafe extern "system" fn(dwerror: u32, cbtransferred: u32, lpoverlapped: *mut OVERLAPPED, dwflags: u32),
->;
+pub type LPWSAOVERLAPPED_COMPLETION_ROUTINE =
+    Option<unsafe extern "system" fn(dwerror: u32, cbtransferred: u32, lpoverlapped: *mut OVERLAPPED, dwflags: u32)>;
 /// `LPFN_CONNECTEX` (mswsock.h): `ConnectEx`, which Winsock hands out per socket through
 /// `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER, WSAID_CONNECTEX)`.
 /// Use only with the supplying provider. Keep the send data and unique `OVERLAPPED`

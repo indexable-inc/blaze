@@ -49,7 +49,10 @@ fn btree_matches_std_through_a_handle() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code, and leaks on purpose; its clean half is `vec_matches_std_through_a_handle`")]
+#[cfg_attr(
+    miri,
+    ignore = "a planted bug: tests the oracle, not unsafe code, and leaks on purpose; its clean half is `vec_matches_std_through_a_handle`"
+)]
 fn the_oracle_catches_a_handle_whose_grow_allocates() {
     let run = |tape: &Tape, p: Plant| plant::with(p, || through(|_, alloc| vec_case_in(tape, alloc)));
     blaze_sim::control(cases(300), Plant::Clean, Plant::HandleGrowAllocates, "differs from the model", run);
@@ -119,7 +122,11 @@ fn vec_try_forms_fail_cleanly_through_a_handle() -> Result<(), Broke> {
             let value = Box::try_new_in(n, alloc)?;
             step(&mut v, boxed_values, |v| {
                 v.try_push(value).map_err(|refused| {
-                    if *refused.value == n { Why::from(refused) } else { Why::Changed(String::from("another value came back")) }
+                    if *refused.value == n {
+                        Why::from(refused)
+                    } else {
+                        Why::Changed(String::from("another value came back"))
+                    }
                 })
             })?;
         }

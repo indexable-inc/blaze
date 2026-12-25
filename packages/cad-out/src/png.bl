@@ -15,11 +15,11 @@
 
 #![blaze::limit(io)]
 
+use crate::sink::Bytes;
 use blaze_deflate::{Crc32, DeflateError, Level, MAX_RATIO, unzlib, zlib};
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
-use crate::sink::Bytes;
 
 use crate::Limits;
 use crate::plant::PngPlant;
@@ -187,10 +187,8 @@ impl<P: Planted<PngPlant>> Chunks<'_, '_, P> {
     /// A chunk: length, type, data, CRC of type and data.
     fn put(&mut self, kind: &[u8; 4], data: &[u8]) -> Result<(), PngError> {
         // At most `MOST_IDAT` bytes (13 for IHDR): below `2^31`.
-        let len: u32 = crate::checked_int(data.len(), PngError::Length {
-            want: MOST_IDAT.widen_to::<u64>(),
-            got: data.len(),
-        })?;
+        let len: u32 =
+            crate::checked_int(data.len(), PngError::Length { want: MOST_IDAT.widen_to::<u64>(), got: data.len() })?;
         self.out.raw(&len.to_be_bytes());
         self.out.raw(kind);
         self.out.raw(data);

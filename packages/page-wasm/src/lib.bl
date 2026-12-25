@@ -14,7 +14,7 @@ fn stop(_: &core::panic::PanicInfo<'_>) -> ! {
 
 type Sheet = cloth::Sheet<'static>;
 type Surface(sheet: Sheet, picture: display::Picture, margin: display::Margin)
-type Page<T, const N:usize>(state:T, store:own::Erased<&'static own::Inline<N>>, pool:own::Inline<N>)
+type Page<T, const N: usize>(state: T, store: own::Erased<&'static own::Inline<N>>, pool: own::Inline<N>)
 
 static LIVE: core::sync::atomic::AtomicPtr<Surface> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 const RELAXED: core::sync::atomic::Ordering = core::sync::atomic::Ordering::Relaxed;
@@ -22,34 +22,48 @@ const PAGE_BYTES: usize = 65536;
 
 /// Reserve stable, disjoint storage for the state and its allocator.
 /// The caller initializes T before taking any reference to it.
-fn reserve<T, const N:usize>() -> Option<(*mut T,own::Alloc<'static>)> {
-    let needed = core::mem::size_of::<Page<T,N>>().div_ceil(PAGE_BYTES);
+fn reserve<T, const N: usize>() -> Option<(*mut T, own::Alloc<'static>)> {
+    let needed = core::mem::size_of::<Page<T, N>>().div_ceil(PAGE_BYTES);
     let pages = core::arch::wasm32::memory_grow::<0>(needed);
-    if pages == usize::MAX { return None; }
-    let page = (pages * PAGE_BYTES) as *mut Page<T,N>;
+    if pages == usize::MAX {
+        return None;
+    }
+    let page = (pages * PAGE_BYTES) as *mut Page<T, N>;
     // SAFETY: the fresh region holds an aligned Page. Only take the addresses
     // of fields until they are initialized. All-zero bytes are a valid empty
     // Inline (a zero cursor and an array of MaybeUninit bytes).
-    let slot = unsafe(ptr) { &raw mut (*page).state };
-    let store = unsafe(ptr) { &raw mut (*page).store };
-    let buffer = unsafe(ptr) { &raw const (*page).pool };
-    let pool = unsafe(ptr) { &*buffer };
-    unsafe(contract) { store.write(own::Erased::new(pool)); }
-    let alloc = unsafe(ptr) { (*store).handle() };
-    Some((slot,alloc))
+    let slot = unsafe (ptr) { &raw mut (*page).state };
+    let store = unsafe (ptr) { &raw mut (*page).store };
+    let buffer = unsafe (ptr) { &raw const (*page).pool };
+    let pool = unsafe (ptr) { &*buffer };
+    unsafe (contract) {
+        store.write(own::Erased::new(pool));
+    }
+    let alloc = unsafe (ptr) { (*store).handle() };
+    Some((slot, alloc))
 }
 
 /// A failed allocation leaves the instance unusable and returns zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn new_sheet(coarse: u32, n: usize) -> usize {
     // Non-shared WebAssembly memory and no imports keep exports from overlapping.
-    if !LIVE.load(RELAXED).is_null() { return 0; }
-    let Some((slot,alloc)) = reserve::<Surface,8388608>() else { return 0; };
+    if !LIVE.load(RELAXED).is_null() {
+        return 0;
+    }
+    let Some((slot, alloc)) = reserve::<Surface, 8388608>() else {
+        return 0;
+    };
     let linen = if coarse != 0 { cloth::COARSE } else { cloth::FINE };
-    let Ok(sheet) = cloth::hang(linen, n.clamp(1, 8), alloc) else { return 0; };
-    let Ok(picture) = display::reserve(sheet.corners.len(), alloc) else { return 0; };
+    let Ok(sheet) = cloth::hang(linen, n.clamp(1, 8), alloc) else {
+        return 0;
+    };
+    let Ok(picture) = display::reserve(sheet.corners.len(), alloc) else {
+        return 0;
+    };
     // SAFETY: publish only after the sheet and frame storage have been initialized.
-    unsafe(contract) { slot.write(Surface { sheet, picture, margin: display::Margin::default() }); }
+    unsafe (contract) {
+        slot.write(Surface { sheet, picture, margin: display::Margin::default() });
+    }
     LIVE.store(slot, RELAXED);
     slot as usize
 }
@@ -60,11 +74,13 @@ fn access<R>(h: usize, move run: impl FnOnce(&mut Sheet) -> R) -> R {
 
 fn surface<R>(h: usize, move run: impl FnOnce(&mut Surface) -> R) -> R {
     let slot = LIVE.load(RELAXED);
-    if h == 0 || h != slot as usize { core::arch::wasm32::unreachable(); }
+    if h == 0 || h != slot as usize {
+        core::arch::wasm32::unreachable();
+    }
     // SAFETY: the slot came from new_sheet. Its address is unavailable while
     // borrowed and the borrow cannot escape through the result.
     LIVE.store(core::ptr::null_mut(), RELAXED);
-    let result = run(unsafe(ptr) { &mut *slot });
+    let result = run(unsafe (ptr) { &mut *slot });
     LIVE.store(slot, RELAXED);
     result
 }
@@ -78,7 +94,9 @@ pub extern "C" fn step(h: usize, steps: usize, wind: f64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn count(h: usize) -> usize { access(h, |s| s.at.len()) }
+pub extern "C" fn count(h: usize) -> usize {
+    access(h, |s| s.at.len())
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn again(h: usize, n: usize) {
@@ -91,7 +109,9 @@ pub extern "C" fn again(h: usize, n: usize) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pin(h: usize, n: usize) {
-    if torn(h) != 0 { again(h, n); } else {
+    if torn(h) != 0 {
+        again(h, n);
+    } else {
         access(h, |s| {
             s.pin(n.clamp(1, 8));
             s.look();
@@ -104,14 +124,26 @@ pub extern "C" fn pin(h: usize, n: usize) {
 pub extern "C" fn hit(h: usize, x: f64, y: f64) -> u32 {
     access(h, |s| {
         let p = math::Vec2::new(x, y);
-        if s.pin_at(p).is_some() { 2 } else if s.find(p).is_some() { 1 } else { 0 }
+        if s.pin_at(p).is_some() {
+            2
+        } else if s.find(p).is_some() {
+            1
+        } else {
+            0
+        }
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn grab(h: usize, x: f64, y: f64) -> u32 {
     access(h, |s| {
-        if !s.grab(math::Vec2::new(x, y)) { 0 } else if s.carried.is_some() { 2 } else { 1 }
+        if !s.grab(math::Vec2::new(x, y)) {
+            0
+        } else if s.carried.is_some() {
+            2
+        } else {
+            1
+        }
     })
 }
 
@@ -121,7 +153,9 @@ pub extern "C" fn drag(h: usize, x: f64, y: f64, side: f64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn release(h: usize) { access(h, |s| s.let_go()); }
+pub extern "C" fn release(h: usize) {
+    access(h, |s| s.let_go());
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn brush(h: usize, x: f64, y: f64, dx: f64, dy: f64) {
@@ -130,7 +164,9 @@ pub extern "C" fn brush(h: usize, x: f64, y: f64, dx: f64, dy: f64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cut(h: usize, x: f64, y: f64, u: f64, v: f64) {
-    if x == u && y == v { return; }
+    if x == u && y == v {
+        return;
+    }
     access(h, |s| {
         s.cut(math::Vec2::new(x, y), math::Vec2::new(u, v));
         s.look();
@@ -138,31 +174,49 @@ pub extern "C" fn cut(h: usize, x: f64, y: f64, u: f64, v: f64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn look(h: usize) { access(h, |s| s.look()); }
+pub extern "C" fn look(h: usize) {
+    access(h, |s| s.look());
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pin_count(h: usize) -> usize { access(h, |s| s.pins.len()) }
+pub extern "C" fn pin_count(h: usize) -> usize {
+    access(h, |s| s.pins.len())
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pin_x(h: usize, i: usize) -> f64 { access(h, |s| s.pins[i].at.x) }
+pub extern "C" fn pin_x(h: usize, i: usize) -> f64 {
+    access(h, |s| s.pins[i].at.x)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pin_y(h: usize, i: usize) -> f64 { access(h, |s| s.pins[i].at.y) }
+pub extern "C" fn pin_y(h: usize, i: usize) -> f64 {
+    access(h, |s| s.pins[i].at.y)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pin_z(h: usize, i: usize) -> f64 { access(h, |s| s.pins[i].at.z) }
+pub extern "C" fn pin_z(h: usize, i: usize) -> f64 {
+    access(h, |s| s.pins[i].at.z)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn torn(h: usize) -> u32 { access(h, |s| u32::from(s.torn)) }
+pub extern "C" fn torn(h: usize) -> u32 {
+    access(h, |s| u32::from(s.torn))
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn stretch(h: usize) -> f64 { access(h, |s| s.stretch) }
+pub extern "C" fn stretch(h: usize) -> f64 {
+    access(h, |s| s.stretch)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rush(h: usize) -> f64 { access(h, |s| s.rush) }
+pub extern "C" fn rush(h: usize) -> f64 {
+    access(h, |s| s.rush)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rip(h: usize) -> f64 { access(h, |s| s.rip) }
+pub extern "C" fn rip(h: usize) -> f64 {
+    access(h, |s| s.rip)
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn take_rip(h: usize) -> f64 {
@@ -176,26 +230,40 @@ pub extern "C" fn take_rip(h: usize) -> f64 {
 // The host reads count points. Position and normal are triples of f64, flat
 // coordinates are pairs of f64 in metres, depth is f64 and raw is one byte.
 #[unsafe(no_mangle)]
-pub extern "C" fn positions(h: usize) -> usize { access(h, |s| s.at.as_ptr() as usize) }
+pub extern "C" fn positions(h: usize) -> usize {
+    access(h, |s| s.at.as_ptr() as usize)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn normals(h: usize) -> usize { access(h, |s| s.facing.as_ptr() as usize) }
+pub extern "C" fn normals(h: usize) -> usize {
+    access(h, |s| s.facing.as_ptr() as usize)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn uv(h: usize) -> usize { access(h, |s| s.flat.as_ptr() as usize) }
+pub extern "C" fn uv(h: usize) -> usize {
+    access(h, |s| s.flat.as_ptr() as usize)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn depth(h: usize) -> usize { access(h, |s| s.depth.as_ptr() as usize) }
+pub extern "C" fn depth(h: usize) -> usize {
+    access(h, |s| s.depth.as_ptr() as usize)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn raw(h: usize) -> usize { access(h, |s| s.raw.as_ptr() as usize) }
+pub extern "C" fn raw(h: usize) -> usize {
+    access(h, |s| s.raw.as_ptr() as usize)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn triangle_count(h: usize) -> usize { access(h, |s| s.corners.len()) }
+pub extern "C" fn triangle_count(h: usize) -> usize {
+    access(h, |s| s.corners.len())
+}
 
 /// Three 32-bit point numbers per triangle.
 #[unsafe(no_mangle)]
-pub extern "C" fn corners(h: usize) -> usize { access(h, |s| s.corners.as_ptr() as usize) }
+pub extern "C" fn corners(h: usize) -> usize {
+    access(h, |s| s.corners.as_ptr() as usize)
+}
 
 /// Extra canvas on each side of the stage, in units of its height.
 #[unsafe(no_mangle)]
@@ -211,7 +279,9 @@ pub extern "C" fn coarse(window: f64, screen: f64) -> u32 {
 /// Projection and shadow targets. Read the fifteen floats before drawing.
 #[unsafe(no_mangle)]
 pub extern "C" fn cloth_layout(h: usize, dt: f64, width: f64, height: f64, density: f64) -> usize {
-    if !(width > 0.0 && height > 0.0 && density > 0.0) { return 0; }
+    if !(width > 0.0 && height > 0.0 && density > 0.0) {
+        return 0;
+    }
     let extra = room(h, dt, width / height);
     surface(h, |s| s.margin.layout(width, height, density, extra, app::scale()))
 }
@@ -226,13 +296,16 @@ pub extern "C" fn draw(h: usize) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vertex_count(h: usize) -> usize { surface(h, |s| s.picture.len()) }
+pub extern "C" fn vertex_count(h: usize) -> usize {
+    surface(h, |s| s.picture.len())
+}
 
 /// Read the seven passes after draw, before the next call to the module.
 #[unsafe(no_mangle)]
 pub extern "C" fn cloth_passes(h: usize, dark: u32) -> usize {
     surface(h, |s| {
-        s.margin.draws = display::layout::passes(s.margin.projection, s.sheet.corners.len()*3, s.picture.len(), dark!=0);
+        s.margin.draws =
+            display::layout::passes(s.margin.projection, s.sheet.corners.len() * 3, s.picture.len(), dark != 0);
         s.margin.draws.as_ptr() as usize
     })
 }

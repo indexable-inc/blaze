@@ -14,9 +14,9 @@ use core::{alloc::Allocator, fmt};
 use blaze_cbor::{Decoder, Event, Limits, array, boolean, int, null, text, uint};
 use blaze_data::Int;
 use blaze_int::{Cast, idx};
-use blaze_safety::IntNarrowExt;
 use blaze_meter::{Bytes, Grouped, Ns};
 use blaze_own::{String, Vec, format_in};
+use blaze_safety::IntNarrowExt;
 
 use blaze_profile_advice::{
     Advice, Category, EffectSummary, ProfileSummary, Severity, SiteSummary, SpanSummary, WaitSummary, analyze_in,
@@ -24,8 +24,8 @@ use blaze_profile_advice::{
 };
 use blaze_telemetry::{
     BUCKETS, Dist, Level, Report,
-    encode_dist,
     custom::{CustomMetric, CustomRecorder, CustomSnapshot, JitStats, Mark, MetricKind, ProfileControl},
+    encode_dist,
 };
 
 /// Wire protocol version for [`RpcRequest`] and [`RpcResponse`].
@@ -239,14 +239,17 @@ impl<A: Allocator> PartialEq for RpcRequest<A> {
             (RpcRequest::ListSnapshots { limit: l1 }, RpcRequest::ListSnapshots { limit: l2 }) => l1 == l2,
             (RpcRequest::GetSnapshot { id: i1 }, RpcRequest::GetSnapshot { id: i2 }) => i1 == i2,
             (RpcRequest::Analyze { id: i1 }, RpcRequest::Analyze { id: i2 }) => i1 == i2,
+            (RpcRequest::Annotate { tag: t1, note: n1 }, RpcRequest::Annotate { tag: t2, note: n2 }) => {
+                t1 == t2 && n1 == n2
+            }
             (
-                RpcRequest::Annotate { tag: t1, note: n1 },
-                RpcRequest::Annotate { tag: t2, note: n2 },
-            ) => t1 == t2 && n1 == n2,
-            (
-                RpcRequest::Status | RpcRequest::SetProfiling { .. } | RpcRequest::Snapshot { .. }
-                | RpcRequest::ListSnapshots { .. } | RpcRequest::GetSnapshot { .. }
-                | RpcRequest::Analyze { .. } | RpcRequest::Annotate { .. },
+                RpcRequest::Status
+                | RpcRequest::SetProfiling { .. }
+                | RpcRequest::Snapshot { .. }
+                | RpcRequest::ListSnapshots { .. }
+                | RpcRequest::GetSnapshot { .. }
+                | RpcRequest::Analyze { .. }
+                | RpcRequest::Annotate { .. },
                 _,
             ) => false,
         }
@@ -336,14 +339,17 @@ impl<A: Allocator> PartialEq for RpcResponse<A> {
                 RpcResponse::Analysis { snapshot_id: i2, advice: a2 },
             ) => i1 == i2 && a1.as_slice() == a2.as_slice(),
             (RpcResponse::Annotated { at_ns: a }, RpcResponse::Annotated { at_ns: b }) => a == b,
+            (RpcResponse::Error { code: c1, message: m1 }, RpcResponse::Error { code: c2, message: m2 }) => {
+                c1 == c2 && m1 == m2
+            }
             (
-                RpcResponse::Error { code: c1, message: m1 },
-                RpcResponse::Error { code: c2, message: m2 },
-            ) => c1 == c2 && m1 == m2,
-            (
-                RpcResponse::Status(_) | RpcResponse::ProfilingSet { .. } | RpcResponse::Snapshot(_)
-                | RpcResponse::Snapshots(_) | RpcResponse::Analysis { .. }
-                | RpcResponse::Annotated { .. } | RpcResponse::Error { .. },
+                RpcResponse::Status(_)
+                | RpcResponse::ProfilingSet { .. }
+                | RpcResponse::Snapshot(_)
+                | RpcResponse::Snapshots(_)
+                | RpcResponse::Analysis { .. }
+                | RpcResponse::Annotated { .. }
+                | RpcResponse::Error { .. },
                 _,
             ) => false,
         }
@@ -362,10 +368,8 @@ pub fn encode_frame_in<A: Allocator>(payload: &[u8], alloc: A) -> Result<Vec<u8,
     if payload.len() > MAX_RPC_FRAME_BYTES {
         return Err(RpcError::FrameTooLarge { len: payload.len(), max: MAX_RPC_FRAME_BYTES });
     }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| RpcError::FrameTooLarge {
-        len: payload.len(),
-        max: MAX_RPC_FRAME_BYTES,
-    })?;
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| RpcError::FrameTooLarge { len: payload.len(), max: MAX_RPC_FRAME_BYTES })?;
     let mut out = Vec::with_capacity_in(4 + payload.len(), alloc);
     out.extend_from_slice(&len_u32.to_be_bytes());
     out.extend_from_slice(payload);
@@ -686,20 +690,14 @@ impl<'a, A: Allocator> CborDec<'a, A> {
     fn next_event(&mut self) -> Result<Event<'a>, RpcError> {
         match self.dec.next()? {
             Some(item) => Ok(item.event),
-            None => Err(RpcError::Cbor(blaze_cbor::Error {
-                at: self.dec.at(),
-                why: blaze_cbor::why::END_AT_VALUE,
-            })),
+            None => Err(RpcError::Cbor(blaze_cbor::Error { at: self.dec.at(), why: blaze_cbor::why::END_AT_VALUE })),
         }
     }
 
     fn finish(&mut self) -> Result<(), RpcError> {
         match self.dec.next()? {
             None => Ok(()),
-            Some(item) => Err(RpcError::Cbor(blaze_cbor::Error {
-                at: item.at,
-                why: blaze_cbor::why::BYTES_AFTER,
-            })),
+            Some(item) => Err(RpcError::Cbor(blaze_cbor::Error { at: item.at, why: blaze_cbor::why::BYTES_AFTER })),
         }
     }
 
@@ -1298,7 +1296,13 @@ pub fn format_snapshot_text_into<A: Allocator>(snap: &StoredSnapshot<A>, out: &m
     for m in s.custom.metrics.iter() {
         match m.kind {
             MetricKind::Counter => {
-                writeln!(out, "  metric {} (counter): sum {} ({} updates)", m.name.as_str(), Grouped(m.sum), Grouped(m.count))?;
+                writeln!(
+                    out,
+                    "  metric {} (counter): sum {} ({} updates)",
+                    m.name.as_str(),
+                    Grouped(m.sum),
+                    Grouped(m.count)
+                )?;
             }
             MetricKind::Gauge => {
                 writeln!(out, "  metric {} (gauge): {}", m.name.as_str(), m.last)?;
@@ -1384,7 +1388,11 @@ fn write_jit_json(out: &mut impl fmt::Write, jit: Option<JitStats>) -> fmt::Resu
 
 /// Format a [`StoredSnapshot`] as strict RFC 8259 JSON for agents and `jq` without serde.
 pub fn format_snapshot_json_into<A: Allocator>(snap: &StoredSnapshot<A>, out: &mut impl fmt::Write) -> fmt::Result {
-    write!(out, "{{\"version\":{},\"id\":{},\"captured_unix_secs\":{},\"meta\":{{\"pid\":{},\"program\":", SNAPSHOT_VERSION, snap.id, snap.captured_unix_secs, snap.meta.pid)?;
+    write!(
+        out,
+        "{{\"version\":{},\"id\":{},\"captured_unix_secs\":{},\"meta\":{{\"pid\":{},\"program\":",
+        SNAPSHOT_VERSION, snap.id, snap.captured_unix_secs, snap.meta.pid
+    )?;
     write_json_str(out, snap.meta.program.as_str())?;
     out.write_str(",\"mode\":")?;
     write_json_str(out, snap.meta.mode.name())?;
@@ -1637,11 +1645,7 @@ impl<A: Allocator + Copy> RpcAgent<A> {
                 if reset {
                     self.recorder.reset();
                 }
-                let advice = if include_advice {
-                    analyze_in(&summary, self.alloc)
-                } else {
-                    Vec::new_in(self.alloc)
-                };
+                let advice = if include_advice { analyze_in(&summary, self.alloc) } else { Vec::new_in(self.alloc) };
                 let id = self.next_id;
                 self.next_id = self.next_id.wrapping_add(1).max(1);
                 let snap = StoredSnapshot {
@@ -1880,10 +1884,7 @@ mod tests {
         );
 
         // Truncated payload refused.
-        assert_eq!(
-            decode_frame_prefix(&[0, 0, 0, 8, 1, 2, 3]),
-            Err(RpcError::TruncatedPayload { have: 3, need: 8 })
-        );
+        assert_eq!(decode_frame_prefix(&[0, 0, 0, 8, 1, 2, 3]), Err(RpcError::TruncatedPayload { have: 3, need: 8 }));
 
         // Trailing bytes & bad versions & bad tags refused.
         fn status_req<A: Allocator>(_alloc: A) -> RpcRequest<A> {
@@ -1916,7 +1917,8 @@ mod tests {
         let report = sample_report(alloc);
 
         // 1. Status
-        let RpcResponse::Status(st) = agent.handle_request(sample_meta(alloc), 100, 10_000, None, RpcRequest::Status) else {
+        let RpcResponse::Status(st) = agent.handle_request(sample_meta(alloc), 100, 10_000, None, RpcRequest::Status)
+        else {
             panic!("expected Status");
         };
         assert!(!st.profiling_enabled);
@@ -1976,13 +1978,9 @@ mod tests {
         assert!(snap.advice.iter().any(|a| a.category == Category::CriticalPath));
 
         // 5. ListSnapshots
-        let RpcResponse::Snapshots(list) = agent.handle_request(
-            sample_meta(alloc),
-            104,
-            1_100_000,
-            None,
-            RpcRequest::ListSnapshots { limit: 10 },
-        ) else {
+        let RpcResponse::Snapshots(list) =
+            agent.handle_request(sample_meta(alloc), 104, 1_100_000, None, RpcRequest::ListSnapshots { limit: 10 })
+        else {
             panic!("expected Snapshots");
         };
         assert_eq!(list.len(), 1);
@@ -1990,48 +1988,32 @@ mod tests {
         assert!(list[0].top_advice.is_some());
 
         // 6. GetSnapshot (found + missing)
-        let RpcResponse::Snapshot(fetched) = agent.handle_request(
-            sample_meta(alloc),
-            105,
-            1_200_000,
-            None,
-            RpcRequest::GetSnapshot { id: 1 },
-        ) else {
+        let RpcResponse::Snapshot(fetched) =
+            agent.handle_request(sample_meta(alloc), 105, 1_200_000, None, RpcRequest::GetSnapshot { id: 1 })
+        else {
             panic!("expected Snapshot");
         };
         assert_eq!(fetched, snap);
 
-        let RpcResponse::Error { code, .. } = agent.handle_request(
-            sample_meta(alloc),
-            105,
-            1_200_000,
-            None,
-            RpcRequest::GetSnapshot { id: 999 },
-        ) else {
+        let RpcResponse::Error { code, .. } =
+            agent.handle_request(sample_meta(alloc), 105, 1_200_000, None, RpcRequest::GetSnapshot { id: 999 })
+        else {
             panic!("expected Error");
         };
         assert_eq!(code, ERR_NOT_FOUND);
 
         // 7. Analyze (explicit id and latest)
-        let RpcResponse::Analysis { snapshot_id, advice } = agent.handle_request(
-            sample_meta(alloc),
-            106,
-            1_300_000,
-            None,
-            RpcRequest::Analyze { id: Some(1) },
-        ) else {
+        let RpcResponse::Analysis { snapshot_id, advice } =
+            agent.handle_request(sample_meta(alloc), 106, 1_300_000, None, RpcRequest::Analyze { id: Some(1) })
+        else {
             panic!("expected Analysis");
         };
         assert_eq!(snapshot_id, 1);
         assert!(!advice.is_empty());
 
-        let RpcResponse::Analysis { snapshot_id: latest_id, advice: latest_advice } = agent.handle_request(
-            sample_meta(alloc),
-            107,
-            1_400_000,
-            None,
-            RpcRequest::Analyze { id: None },
-        ) else {
+        let RpcResponse::Analysis { snapshot_id: latest_id, advice: latest_advice } =
+            agent.handle_request(sample_meta(alloc), 107, 1_400_000, None, RpcRequest::Analyze { id: None })
+        else {
             panic!("expected Analysis for latest");
         };
         assert_eq!(latest_id, 1);

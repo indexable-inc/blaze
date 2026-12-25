@@ -89,12 +89,7 @@ fn fits(sizes: &RangeInclusive<usize>, (least, most): Window) -> bool {
 /// A size in both `sizes` and `window` (which [`fits`] said meet), at most [`EDGE_SPAN`] past
 /// the least of them; calm is that least.
 #[cfg(feature = "edge-first")]
-fn length(
-    tape: &Tape,
-    sizes: &RangeInclusive<usize>,
-    (least, most): Window,
-    label: &'static str,
-) -> usize {
+fn length(tape: &Tape, sizes: &RangeInclusive<usize>, (least, most): Window, label: &'static str) -> usize {
     let from = (*sizes.start()).max(least);
     let to = (*sizes.end()).min(most).min(from.saturating_add(EDGE_SPAN));
     tape.int_in(from..=to, label)
@@ -248,10 +243,7 @@ fn write_utf8(tape: &Tape, mut left: usize, label: &'static str, out: &mut impl 
     while left > 0 {
         let fitting = EDGE_CHARS.iter().filter(|c| c.len_utf8() <= left).count();
         let pick = tape.index(fitting, label);
-        let c = EDGE_CHARS
-            .iter()
-            .filter(|c| c.len_utf8() <= left)
-            .nth(pick)?;
+        let c = EDGE_CHARS.iter().filter(|c| c.len_utf8() <= left).nth(pick)?;
         let mut buf = [0u8; 4];
         out.extend(c.encode_utf8(&mut buf).bytes());
         left -= c.len_utf8();
@@ -270,9 +262,8 @@ fn write_utf8(tape: &Tape, mut left: usize, label: &'static str, out: &mut impl 
 /// whose case folding changes the length (`ß` uppercases to "SS", `İ` lowercases to "i̇").
 #[cfg(feature = "edge-first")]
 pub(crate) const EDGE_CHARS: [char; 21] = [
-    '\0', '\t', '\n', '\r', '\u{7F}', '\u{80}', '\u{7FF}', '\u{800}', '\u{FFFF}', '\u{10000}',
-    '\u{D7FF}', '\u{E000}', '\u{10FFFF}', '\u{FEFF}', '\u{301}', '\u{200D}', '\u{202E}', '\u{85}',
-    '\u{2028}', '\u{DF}', '\u{130}',
+    '\0', '\t', '\n', '\r', '\u{7F}', '\u{80}', '\u{7FF}', '\u{800}', '\u{FFFF}', '\u{10000}', '\u{D7FF}', '\u{E000}',
+    '\u{10FFFF}', '\u{FEFF}', '\u{301}', '\u{200D}', '\u{202E}', '\u{85}', '\u{2028}', '\u{DF}', '\u{130}',
 ];
 
 /// An edge character, or `None` for the plain draw.
@@ -287,12 +278,8 @@ pub(crate) fn char(tape: &Tape, label: &'static str) -> Option<char> {
 
 /// One text in composed and decomposed form, as `[composed, base, combining mark]`: é, Å, ñ, ö.
 #[cfg(feature = "edge-first")]
-pub(crate) const COMPOSED: [[char; 3]; 4] = [
-    ['\u{E9}', 'e', '\u{301}'],
-    ['\u{C5}', 'A', '\u{30A}'],
-    ['\u{F1}', 'n', '\u{303}'],
-    ['\u{F6}', 'o', '\u{308}'],
-];
+pub(crate) const COMPOSED: [[char; 3]; 4] =
+    [['\u{E9}', 'e', '\u{301}'], ['\u{C5}', 'A', '\u{30A}'], ['\u{F1}', 'n', '\u{303}'], ['\u{F6}', 'o', '\u{308}']];
 
 /// The shapes of an edge text.
 #[cfg(feature = "edge-first")]
@@ -375,8 +362,7 @@ impl FromShape {
 
 /// The table of `text_from`, the simplest first.
 #[cfg(feature = "edge-first")]
-pub(crate) const FROM_SHAPES: [FromShape; 3] =
-    [FromShape::Empty, FromShape::Repeated, FromShape::Ends];
+pub(crate) const FROM_SHAPES: [FromShape; 3] = [FromShape::Empty, FromShape::Repeated, FromShape::Ends];
 
 /// An edge text of `alphabet`'s characters (`count` of them, at least one), of a count in
 /// `sizes`, written to `out`, and its entry of [`FROM_SHAPES`]; `None` (and nothing written)
@@ -534,13 +520,7 @@ fn write_plain(tape: &Tape, count: usize, label: &'static str, out: &mut impl Fn
 /// more when `extra % 3` is not 0 are never more than `chars`, and the total is
 /// `chars + extra = bytes`.
 #[cfg(feature = "edge-first")]
-fn write_sized(
-    tape: &Tape,
-    chars: usize,
-    bytes: usize,
-    label: &'static str,
-    out: &mut impl FnMut(char),
-) {
+fn write_sized(tape: &Tape, chars: usize, bytes: usize, label: &'static str, out: &mut impl FnMut(char)) {
     let extra = bytes - chars;
     let four = extra / 3;
     let rest = extra % 3;
@@ -660,12 +640,7 @@ impl Width for f64 {
     }
 
     fn nan(negative: bool, signalling: bool) -> f64 {
-        f64::from_bits(
-            (u64::from(negative) << 63)
-                | 0x7FF0_0000_0000_0000
-                | (u64::from(!signalling) << 51)
-                | 1,
-        )
+        f64::from_bits((u64::from(negative) << 63) | 0x7FF0_0000_0000_0000 | (u64::from(!signalling) << 51) | 1)
     }
 
     fn up(self) -> f64 {
@@ -707,9 +682,7 @@ impl Width for f32 {
     }
 
     fn nan(negative: bool, signalling: bool) -> f32 {
-        f32::from_bits(
-            (u32::from(negative) << 31) | 0x7F80_0000 | (u32::from(!signalling) << 22) | 1,
-        )
+        f32::from_bits((u32::from(negative) << 31) | 0x7F80_0000 | (u32::from(!signalling) << 22) | 1)
     }
 
     fn up(self) -> f32 {

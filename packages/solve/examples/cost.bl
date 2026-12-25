@@ -57,7 +57,15 @@ fn clone_goal(tys: &mut TestTys, t: blaze_solve::term::Ty) -> Pred {
     Pred::Trait { trait_: def_of("trait", "Clone"), args, polarity: Polarity::Positive }
 }
 
-fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Clause], preds: &[Pred], cold: bool, alloc: Alloc<'_>) {
+fn goals_per_sec(
+    label: &str,
+    w: &World,
+    tys: &mut TestTys,
+    env_clauses: &[Clause],
+    preds: &[Pred],
+    cold: bool,
+    alloc: Alloc<'_>,
+) {
     let mut reads = OVec::new_in(alloc);
     let mut solver = Solver::new_in(alloc);
     let env = must_ok(solver.env(tys, w, env_clauses, &mut reads), "env");
@@ -115,12 +123,7 @@ fn fulfill<S: Strategy>(label: &str, n: u32, alloc: Alloc<'_>) -> u64 {
     let t0 = Instant::now();
     must_ok(f.select(&mut solver, &mut s.tys, &s.world, TypingMode::Analysis, &mut reads), "select");
     let dt = t0.elapsed().as_secs_f64();
-    println!(
-        "{label:<40} {:>10.1} ms  evaluations {:>9}  pending after {}",
-        dt * 1e3,
-        f.evaluations,
-        f.pending()
-    );
+    println!("{label:<40} {:>10.1} ms  evaluations {:>9}  pending after {}", dt * 1e3, f.evaluations, f.pending());
     f.evaluations
 }
 
@@ -170,10 +173,7 @@ fn prefilter_cost(len: u32, alloc: Alloc<'_>) {
         println!("prefilter bucket {len}: SIMD time below clock resolution");
         return;
     }
-    println!(
-        "prefilter bucket {len:>5}: scalar {s:>9.1} ns, simd {v:>9.1} ns, {:>5.1}x  ({survivors} survive)",
-        s / v
-    );
+    println!("prefilter bucket {len:>5}: scalar {s:>9.1} ns, simd {v:>9.1} ns, {:>5.1}x  ({survivors} survive)", s / v);
 }
 
 fn main() {
@@ -189,7 +189,12 @@ fn main() {
     let w = world();
     let mut tys = TestTys::new();
     // Ground: 200 goals cycling through eight depths, each needing d+1 impl steps cold.
-    let ground: Vec<Pred> = (0..200).map(|d| { let t = nested(&mut tys, d % 8); clone_goal(&mut tys, t) }).collect();
+    let ground: Vec<Pred> = (0..200)
+        .map(|d| {
+            let t = nested(&mut tys, d % 8);
+            clone_goal(&mut tys, t)
+        })
+        .collect();
     goals_per_sec("ground, cold (fresh solver per goal)", &w, &mut tys, &[], &ground, true, alloc);
     goals_per_sec("ground, warm (canonical cache)", &w, &mut tys, &[], &ground, false, alloc);
     // Generic: `Vec^d<T>: Clone` with `T: Clone` in the env.
@@ -230,5 +235,8 @@ fn main() {
 #[test]
 fn cost_report() {
     main();
-    assert!(std::env::var_os("BLAZE_SOLVE_COST_SHOW").is_none(), "the cost report above (BLAZE_SOLVE_COST_SHOW is set)");
+    assert!(
+        std::env::var_os("BLAZE_SOLVE_COST_SHOW").is_none(),
+        "the cost report above (BLAZE_SOLVE_COST_SHOW is set)"
+    );
 }

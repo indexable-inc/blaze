@@ -127,7 +127,11 @@ impl Input {
                 Ok(read) => return read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    self.failures.push(format!("jq: error: Could not read {}: {}", self.name.as_deref().unwrap_or("<stdin>"), why(&error)));
+                    self.failures.push(format!(
+                        "jq: error: Could not read {}: {}",
+                        self.name.as_deref().unwrap_or("<stdin>"),
+                        why(&error)
+                    ));
                     self.open = None;
                 }
             }

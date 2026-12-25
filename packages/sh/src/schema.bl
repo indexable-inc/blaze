@@ -119,18 +119,24 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
         }
         Value::Output(out) => {
             root_count = 5;
-            let _ = write!(
-                Writer(&mut summary, alloc),
-                "output · exit {} · {} B stdout",
-                out.exit_code,
-                out.stdout_len()
-            );
+            let _ =
+                write!(Writer(&mut summary, alloc), "output · exit {} · {} B stdout", out.exit_code, out.stdout_len());
             profile_output_fields(out, "", 0, &mut rows);
         }
-        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-        | Value::CellPath(_) | Value::Error(_) => {
+        Value::Nothing
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::String(_)
+        | Value::Path { .. }
+        | Value::Size(_)
+        | Value::Duration(_)
+        | Value::Date(_)
+        | Value::Range(_)
+        | Value::Binary(_)
+        | Value::Closure(_)
+        | Value::CellPath(_)
+        | Value::Error(_) => {
             let scalar = value;
             root_count = 1;
             let mut val_preview = String::new();
@@ -158,9 +164,7 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
     }
 
     let mut cols = PVec::new(alloc);
-    for name in [
-        "path", "name", "depth", "type", "pattern", "present", "total", "unique", "sample", "hist",
-    ] {
+    for name in ["path", "name", "depth", "type", "pattern", "present", "total", "unique", "sample", "hist"] {
         cols.push(Rc::from_str_in(name, alloc));
     }
     let mut table = Table::new(cols, alloc);
@@ -202,12 +206,8 @@ fn push_child_path(parent: &str, key: &str) -> String using alloc: Alloc<'_> {
     p
 }
 
-fn profile_record_fields<'a>(
-    rec: &Record<'a>,
-    parent_path: &str,
-    depth: usize,
-    rows: &mut Vec<FieldRow>,
-) using alloc: Alloc<'a> {
+fn profile_record_fields<'a>(rec: &Record<'a>, parent_path: &str, depth: usize, rows: &mut Vec<FieldRow>)
+using alloc: Alloc<'a> {
     if depth >= MAX_DEPTH {
         return;
     }
@@ -267,10 +267,7 @@ fn profile_record_fields<'a>(
             }
             Value::List(items) => {
                 let is_record_list = !items.is_empty()
-                    && items
-                        .iter()
-                        .take(32)
-                        .all(|it| matches!(it, Value::Record(_) | Value::Nothing))
+                    && items.iter().take(32).all(|it| matches!(it, Value::Record(_) | Value::Nothing))
                     && items.iter().take(32).any(|it| matches!(it, Value::Record(_)));
                 if is_record_list {
                     let mut ty = String::new();
@@ -329,10 +326,20 @@ fn profile_record_fields<'a>(
                 profile_output_fields(out, path.as_str(), depth + 1, rows);
                 path.free();
             }
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_) => {
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Path { .. }
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
+            | Value::Error(_) => {
                 let scalar = v;
                 let mut sample = String::new();
                 let mut pat = String::new();
@@ -366,20 +373,15 @@ fn profile_record_fields<'a>(
     }
 }
 
-fn profile_table_columns<'a>(
-    tbl: &Table<'a>,
-    parent_path: &str,
-    depth: usize,
-    rows: &mut Vec<FieldRow>,
-) using alloc: Alloc<'a> {
+fn profile_table_columns<'a>(tbl: &Table<'a>, parent_path: &str, depth: usize, rows: &mut Vec<FieldRow>)
+using alloc: Alloc<'a> {
     if depth >= MAX_DEPTH {
         return;
     }
     let total = tbl.nrows();
     let scan_n = total.min(MAX_SAMPLE_ROWS);
-    for (name, col) in tbl.columns.iter().zip(tbl.cols.iter())
-        .take(MAX_FIELDS)
-        .filter(|(name, _)| name.len() <= MAX_KEY_BYTES)
+    for (name, col) in
+        tbl.columns.iter().zip(tbl.cols.iter()).take(MAX_FIELDS).filter(|(name, _)| name.len() <= MAX_KEY_BYTES)
     {
         if rows.len() >= MAX_FIELDS {
             break;
@@ -392,13 +394,7 @@ fn profile_table_columns<'a>(
                 samples.push(v.share());
             }
         }
-        let row = profile_value_series(
-            path.as_str(),
-            col_name,
-            depth,
-            samples.as_slice(),
-            total,
-        );
+        let row = profile_value_series(path.as_str(), col_name, depth, samples.as_slice(), total);
         rows.push(row);
 
         // If the column contains nested records, also profile one level deeper!
@@ -420,17 +416,10 @@ fn profile_table_columns<'a>(
     }
 }
 
-fn profile_list_root<'a>(
-    items: &PVec<'a, Value<'a>>,
-    parent_path: &str,
-    depth: usize,
-    rows: &mut Vec<FieldRow>,
-) using alloc: Alloc<'a> {
+fn profile_list_root<'a>(items: &PVec<'a, Value<'a>>, parent_path: &str, depth: usize, rows: &mut Vec<FieldRow>)
+using alloc: Alloc<'a> {
     let is_record_list = !items.is_empty()
-        && items
-            .iter()
-            .take(64)
-            .all(|it| matches!(it, Value::Record(_) | Value::Nothing))
+        && items.iter().take(64).all(|it| matches!(it, Value::Record(_) | Value::Nothing))
         && items.iter().take(64).any(|it| matches!(it, Value::Record(_)));
     if is_record_list {
         profile_list_of_records(items, parent_path, depth, rows);
@@ -448,12 +437,8 @@ fn profile_list_root<'a>(
     samples.free();
 }
 
-fn profile_list_of_records<'a>(
-    items: &PVec<'a, Value<'a>>,
-    parent_path: &str,
-    depth: usize,
-    rows: &mut Vec<FieldRow>,
-) using alloc: Alloc<'a> {
+fn profile_list_of_records<'a>(items: &PVec<'a, Value<'a>>, parent_path: &str, depth: usize, rows: &mut Vec<FieldRow>)
+using alloc: Alloc<'a> {
     if depth >= MAX_DEPTH || rows.len() >= MAX_FIELDS {
         return;
     }
@@ -488,13 +473,7 @@ fn profile_list_of_records<'a>(
             };
             samples.push(v);
         }
-        rows.push(profile_value_series(
-            path.as_str(),
-            k,
-            depth,
-            samples.as_slice(),
-            total,
-        ));
+        rows.push(profile_value_series(path.as_str(), k, depth, samples.as_slice(), total));
         samples.free();
         path.free();
     }
@@ -577,13 +556,8 @@ fn profile_output_fields<'a>(
     });
 }
 
-fn profile_value_series<'a>(
-    path: &str,
-    name: &str,
-    depth: usize,
-    samples: &[Value<'a>],
-    total: usize,
-) -> FieldRow using alloc: Alloc<'_> {
+fn profile_value_series<'a>(path: &str, name: &str, depth: usize, samples: &[Value<'a>], total: usize) -> FieldRow
+using alloc: Alloc<'_> {
     let mut present = 0usize;
     let mut primary_ty: Option<&'static str> = None;
     let mut mixed_types = false;
@@ -637,8 +611,7 @@ fn profile_value_series<'a>(
         }
 
         match v {
-            Value::Int(n) | Value::Size(crate::value::Bytes(n))
-            | Value::Duration(crate::value::Nanos(n)) => {
+            Value::Int(n) | Value::Size(crate::value::Bytes(n)) | Value::Duration(crate::value::Nanos(n)) => {
                 int_min = int_min.min(*n);
                 int_max = int_max.max(*n);
                 int_sum += i128::from(*n);
@@ -704,9 +677,18 @@ fn profile_value_series<'a>(
                     first_list_sample = Some(v);
                 }
             }
-            Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::Path { .. }
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-            | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Float(_)
+            | Value::Path { .. }
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Output(_)
+            | Value::Record(_)
+            | Value::Table(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
             | Value::Error(_) => {}
         }
 
@@ -756,17 +738,11 @@ fn profile_value_series<'a>(
         distinct.push(entry);
     }
     counts.free();
-    distinct.as_mut_slice().sort_unstable_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-    });
+    distinct.as_mut_slice().sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     // Infer semantic pattern label
     let mut pattern = String::new();
-    let unique_count = if distinct_overflow {
-        present
-    } else {
-        distinct.len()
-    };
+    let unique_count = if distinct_overflow { present } else { distinct.len() };
     let threshold = (str_count * 7 + 9) / 10; // >= 70%
     if present > 0 && !distinct_overflow && distinct.len() == 1 && present >= 2 {
         if str_count > 0 && fmt_url >= threshold {
@@ -861,9 +837,7 @@ fn profile_value_series<'a>(
     let mut sample = String::new();
     if present == 0 {
         sample.push_str("all null");
-    } else if !mixed_types && !nums.is_empty()
-        && matches!(primary_ty, Some("int" | "float" | "size" | "duration"))
-    {
+    } else if !mixed_types && !nums.is_empty() && matches!(primary_ty, Some("int" | "float" | "size" | "duration")) {
         let count = nums.len().round_to::<f64>();
         let mean = if primary_ty == Some("int") {
             int_sum.round_to::<f64>() / count
@@ -1012,10 +986,7 @@ fn preview_cell(v: &Value<'_>, max_chars: usize, out: &mut String) using alloc: 
             return;
         }
     }
-    let mut preview = Preview {
-        writer: Writer(out, alloc),
-        remaining: max_chars.saturating_add(1),
-    };
+    let mut preview = Preview { writer: Writer(out, alloc), remaining: max_chars.saturating_add(1) };
     if v.format_cell(&mut preview).is_err() && preview.remaining > 0 {
         out.push('…');
     }
@@ -1039,20 +1010,28 @@ fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut String) u
             }
             out.push(']');
         }
-        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-            | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
-            | Value::Error(_) => {
+        Value::Nothing
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::String(_)
+        | Value::Path { .. }
+        | Value::Size(_)
+        | Value::Duration(_)
+        | Value::Date(_)
+        | Value::Range(_)
+        | Value::Binary(_)
+        | Value::Output(_)
+        | Value::Record(_)
+        | Value::Table(_)
+        | Value::Closure(_)
+        | Value::CellPath(_)
+        | Value::Error(_) => {
             preview_cell(v, max_chars, out);
         }
     }
     if out.chars().count() > max_chars {
-        let cut = out
-            .char_indices()
-            .nth(max_chars.saturating_sub(1))
-            .map(|(i, _)| i)
-            .unwrap_or(out.len());
+        let cut = out.char_indices().nth(max_chars.saturating_sub(1)).map(|(i, _)| i).unwrap_or(out.len());
         out.truncate(cut);
         out.push('…');
     }
@@ -1084,8 +1063,7 @@ fn is_semver(s: &str) -> bool {
     let s = s.strip_prefix('v').unwrap_or(s);
     let core = s.split(['-', '+']).next().unwrap_or(s);
     let mut parts = core.split('.');
-    let (Some(a), Some(b), Some(c), None) = (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let (Some(a), Some(b), Some(c), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return false;
     };
     !a.is_empty()
@@ -1115,17 +1093,17 @@ fn is_hex_hash(s: &str) -> bool {
 fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
-        && b.iter().enumerate().all(|(i, &c)| {
-            if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
-        })
+        && b.iter().enumerate().all(
+            |(i, &c)| {
+                if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
+            },
+        )
 }
 
 fn is_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 10
-        && b.iter().take(10).enumerate().all(|(i, &c)| {
-            if matches!(i, 4 | 7) { c == b'-' } else { c.is_ascii_digit() }
-        })
+        && b.iter().take(10).enumerate().all(|(i, &c)| if matches!(i, 4 | 7) { c == b'-' } else { c.is_ascii_digit() })
 }
 
 fn is_email(s: &str) -> bool {
@@ -1156,8 +1134,5 @@ fn common_char_prefix_len(a: &str, b: &str) -> usize {
 }
 
 fn truncate_prefix_display(s: &str, max_chars: usize) -> &str {
-    s.char_indices()
-        .nth(max_chars)
-        .and_then(|(i, _)| s.get(..i))
-        .unwrap_or(s)
+    s.char_indices().nth(max_chars).and_then(|(i, _)| s.get(..i)).unwrap_or(s)
 }

@@ -35,7 +35,9 @@ const MAX_STEPS: usize = 14;
 type Motion(prepared: usize, remaining: usize, left: f64)
 
 impl Motion {
-    fn active(self) -> bool { self.prepared < SETTLE || self.remaining > 0 }
+    fn active(self) -> bool {
+        self.prepared < SETTLE || self.remaining > 0
+    }
 
     /// Spend at most one picture of idle time. Return true once ready.
     fn settle(mut self, mut sheet: Sheet) -> bool {
@@ -59,7 +61,9 @@ impl Motion {
             self.settle(mut sheet);
             return;
         }
-        if !continuous && self.remaining == 0 { return; }
+        if !continuous && self.remaining == 0 {
+            return;
+        }
         self.left = (self.left + elapsed.clamp(0.0, 0.034)).min(0.036);
         let steps = ((self.left / STEP) as usize).min(MAX_STEPS);
         self.left -= steps as f64 * STEP;
@@ -89,8 +93,12 @@ const COARSE: Linen = Linen(wide: 44, tall: 39);
 
 impl Linen {
     /// From one thread to the next.
-    fn gap(self) -> f64 { WIDTH / (self.wide - 1) as f64 }
-    fn long(self) -> f64 { self.gap() * (self.tall - 1) as f64 }
+    fn gap(self) -> f64 {
+        WIDTH / (self.wide - 1) as f64
+    }
+    fn long(self) -> f64 {
+        self.gap() * (self.tall - 1) as f64
+    }
 }
 
 /// From point `a` to point `b`. It gives way by `stiff`, from 0 to 1. `tired` counts the pictures in which it was pulled too far.
@@ -168,7 +176,9 @@ fn hang<'a>(linen: Linen, pins: usize, alloc: own::Alloc<'a>) -> Sheet<'a> ! own
     let most = linen.wide * linen.tall * 2;
     let corners = (linen.wide - 1) * (linen.tall - 1) * 2;
     let mut sheet = Sheet {
-        linen, wind: 0.0, time: 0.0,
+        linen,
+        wind: 0.0,
+        time: 0.0,
         at: own::Vec::try_with_capacity_in(most, alloc)?,
         was: own::Vec::try_with_capacity_in(most, alloc)?,
         push: own::Vec::try_with_capacity_in(most, alloc)?,
@@ -188,8 +198,15 @@ fn hang<'a>(linen: Linen, pins: usize, alloc: own::Alloc<'a>) -> Sheet<'a> ! own
         pins: own::Vec::try_with_capacity_in(8, alloc)?,
         pinned: own::Vec::try_with_capacity_in(128, alloc)?,
         grip: own::Vec::try_with_capacity_in(128, alloc)?,
-        hand: math::Vec2::ZERO, goal: math::Vec2::ZERO,
-        far: false, carried: None, torn: false, stretch: 1.0, rush: 0.0, rip: 0.0, turn: false,
+        hand: math::Vec2::ZERO,
+        goal: math::Vec2::ZERO,
+        far: false,
+        carried: None,
+        torn: false,
+        stretch: 1.0,
+        rush: 0.0,
+        rip: 0.0,
+        turn: false,
         grid: xpbd::Grid::new(most, alloc)?,
         near: own::Vec::try_with_capacity_in(160_000, alloc)?,
         around: tear::Around::new(most, corners * 3, alloc)?,

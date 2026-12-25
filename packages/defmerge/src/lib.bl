@@ -8,17 +8,9 @@ type Kind = syntax::SyntaxKind;
 type Node = syntax::SyntaxNode;
 
 #[derive(Debug, PartialEq, Eq)]
-pub type Error {
-    Parse |
-    Range |
-    Ambiguous |
-    Scratch
-}
+pub type Error { Parse | Range | Ambiguous | Scratch }
 
-pub type File<'a>(
-    source: &'a str,
-    root: Node,
-)
+pub type File<'a>(source: &'a str, root: Node)
 
 pub fn read(source: &str, extensions: syntax::Extensions) -> Result<File<'_>, Error> {
     let parsed = syntax::SourceFile::parse_shared_with(source, syntax::Edition::CURRENT, extensions);
@@ -37,10 +29,7 @@ pub type Definition<'a>(
     members: Option<Node>,
 )
 
-pub type Scope<'a, 'm>(
-    pub items: own::Vec<Definition<'a>, own::Alloc<'m>>,
-    pub tail: &'a str,
-)
+pub type Scope<'a, 'm>(pub items: own::Vec<Definition<'a>, own::Alloc<'m>>, pub tail: &'a str)
 
 fn span<'a>(source: &'a str, node: &Node) -> Result<&'a str, Error> {
     let range = node.text_range();
@@ -48,8 +37,7 @@ fn span<'a>(source: &'a str, node: &Node) -> Result<&'a str, Error> {
 }
 
 fn list(node: &Node) -> bool {
-    node.kind() == Kind::ITEM_LIST || node.kind() == Kind::ASSOC_ITEM_LIST
-        || node.kind() == Kind::EXTERN_ITEM_LIST
+    node.kind() == Kind::ITEM_LIST || node.kind() == Kind::ASSOC_ITEM_LIST || node.kind() == Kind::EXTERN_ITEM_LIST
 }
 
 impl<'a> File<'a> {
@@ -59,9 +47,7 @@ impl<'a> File<'a> {
 }
 
 impl<'a> Definition<'a> {
-    pub fn members<'m>(self) -> Result<Option<Scope<'a, 'm>>, Error>
-        using alloc: own::Alloc<'m>
-    {
+    pub fn members<'m>(self) -> Result<Option<Scope<'a, 'm>>, Error> using alloc: own::Alloc<'m> {
         match &self.members {
             None => Ok(None),
             Some(node) => Ok(Some(split(self.source, node)?)),
@@ -69,9 +55,7 @@ impl<'a> Definition<'a> {
     }
 }
 
-fn split<'a, 'm>(source: &'a str, root: &Node) -> Result<Scope<'a, 'm>, Error>
-    using alloc: own::Alloc<'m>
-{
+fn split<'a, 'm>(source: &'a str, root: &Node) -> Result<Scope<'a, 'm>, Error> using alloc: own::Alloc<'m> {
     let mut items = own::Vec::new_in(alloc);
     let mut at = usize::from(root.text_range().start());
     for node in root.children() {
@@ -101,11 +85,7 @@ fn split<'a, 'm>(source: &'a str, root: &Node) -> Result<Scope<'a, 'm>, Error>
 /// Positions are local to the two scopes. An insertion shifts positions
 /// without necessarily changing the relative order of surviving definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Change(
-    pub before: Option<usize>,
-    pub after: Option<usize>,
-    pub edited: bool,
-)
+pub type Change(pub before: Option<usize>, pub after: Option<usize>, pub edited: bool)
 
 fn locate(items: &[Definition<'_>], key: &Definition<'_>) -> Result<Option<usize>, Error> {
     let mut found = None;
@@ -122,9 +102,7 @@ fn locate(items: &[Definition<'_>], key: &Definition<'_>) -> Result<Option<usize
 
 /// Reject ambiguous sibling keys before publishing any events. Compare
 /// tails separately as scope text, including files containing only comments.
-pub fn compare(old: &[Definition<'_>], new: &[Definition<'_>], mut emit: impl FnMut(Change))
-    -> Result<(), Error>
-{
+pub fn compare(old: &[Definition<'_>], new: &[Definition<'_>], mut emit: impl FnMut(Change)) -> Result<(), Error> {
     for side in [old, new] {
         for item in side {
             locate(side, item)?;

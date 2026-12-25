@@ -45,7 +45,4 @@ pub fn width(want: Want, inputs: usize, sizes: &[Size]) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Size {
-    Known(u64)
-    | Unknown
-}
+pub type Size { Known(u64) | Unknown }

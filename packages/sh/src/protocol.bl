@@ -62,32 +62,15 @@ pub enum FsOp<'a> {
 /// Effect requested by the sans-IO shell machine.
 #[derive(Clone, Debug)]
 pub enum Request<'a> {
-    ReadDir {
-        path: Scoped<'a, String>,
-        show_hidden: bool,
-    },
-    Stat {
-        path: Scoped<'a, String>,
-    },
-    ReadFile {
-        path: Scoped<'a, String>,
-    },
-    WriteFile {
-        path: Scoped<'a, String>,
-        bytes: Scoped<'a, Vec<u8>>,
-        append: bool,
-    },
+    ReadDir { path: Scoped<'a, String>, show_hidden: bool },
+    Stat { path: Scoped<'a, String> },
+    ReadFile { path: Scoped<'a, String> },
+    WriteFile { path: Scoped<'a, String>, bytes: Scoped<'a, Vec<u8>>, append: bool },
     FsOp(FsOp<'a>),
-    ChangeDir {
-        path: Scoped<'a, String>,
-    },
-    Which {
-        name: Scoped<'a, String>,
-    },
+    ChangeDir { path: Scoped<'a, String> },
+    Which { name: Scoped<'a, String> },
     Now,
-    Sleep {
-        duration: Nanos,
-    },
+    Sleep { duration: Nanos },
     SysInfo,
     ProcessList,
     SpawnExternal {
@@ -109,9 +92,7 @@ pub enum Request<'a> {
         cwd: Scoped<'a, String>,
     },
     /// Request the host to fork the active session branch (returned as branch name/id).
-    ForkSession {
-        label: Option<Scoped<'a, String>>,
-    },
+    ForkSession { label: Option<Scoped<'a, String>> },
 }
 
 /// Entry returned by [`Answer::DirEntries`].
@@ -210,9 +191,7 @@ impl ExternalOutcome {
     pub const fn exit_code(self) -> i32 {
         match self {
             ExternalOutcome::Exited(code) => code,
-            ExternalOutcome::Signaled(signal) | ExternalOutcome::Cancelled { signal } => {
-                signal.saturating_add(128)
-            }
+            ExternalOutcome::Signaled(signal) | ExternalOutcome::Cancelled { signal } => signal.saturating_add(128),
             ExternalOutcome::DeadlinePassed { .. } => 124,
             ExternalOutcome::SpawnFailed { .. } => 127,
             ExternalOutcome::AttachedToTerminal => 0,

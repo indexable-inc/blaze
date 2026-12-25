@@ -43,7 +43,9 @@ pub type GhChecks = harness_proto::peek::GhChecks<H>;
 /// text that goes into the query, so a ref cannot change what it asks.
 fn owner_name(repo: &str) -> Option<(&str, &str)> {
     let (o, n) = repo.split_once('/')?;
-    let ok = |s: &str| !s.is_empty() && s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let ok = |s: &str| {
+        !s.is_empty() && s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
     (ok(o) && ok(n)).then_some((o, n))
 }
 
@@ -120,7 +122,9 @@ pub fn parse(refs: &[GhRef], aliases: &[Option<Alias>], bad: &[(usize, String)],
             if let Some((_, why)) = bad.iter().find(|(b, _)| *b == j) {
                 return GhItem::failed(r, proto::text(why, a));
             }
-            let Some(Some(at)) = aliases.get(j) else { return GhItem::failed(r, proto::text(&format!("{name}: not asked"), a)) };
+            let Some(Some(at)) = aliases.get(j) else {
+                return GhItem::failed(r, proto::text(&format!("{name}: not asked"), a))
+            };
             let node = ans.k("data").k(&at.repo).k(&at.item);
             if let Some(n) = node.get().filter(|v| v.as_map().is_some()) {
                 return item(r, n, a);
@@ -173,7 +177,10 @@ fn item(r: &GhRef, n: &Value, a: H) -> GhItem {
     it.deletions = j.k("deletions").u64().unwrap_or(0);
     it.body = proto::text(cut(j.k("body").str().unwrap_or_default(), BODY_MAX), a);
     if state.is_none() {
-        it.error = proto::text(&format!("{}#{}: GitHub gave a state this does not know ({})", r.repo.as_str(), r.n, j.k("state").text(a)), a);
+        it.error = proto::text(
+            &format!("{}#{}: GitHub gave a state this does not know ({})", r.repo.as_str(), r.n, j.k("state").text(a)),
+            a,
+        );
     }
     it
 }
@@ -253,8 +260,9 @@ pub fn status(refs: &[GhRef], fresh: bool, a: H) -> err::Result<List<GhItem>> {
 fn fetch(refs: &[GhRef], a: H) -> Vec<GhItem> {
     let (doc, aliases, bad) = query(refs);
     let body = json::line(&value!(in a; { "query": doc }), a);
-    let fail_all =
-        |why: &str| -> Vec<GhItem> { refs.iter().map(|r| GhItem::failed(r, proto::text(&format!("{}#{}: {why}", r.repo, r.n), a))).collect() };
+    let fail_all = |why: &str| -> Vec<GhItem> {
+        refs.iter().map(|r| GhItem::failed(r, proto::text(&format!("{}#{}: {why}", r.repo, r.n), a))).collect()
+    };
     if aliases.iter().all(Option::is_none) {
         return parse(refs, &aliases, &bad, &Value::Null, a);
     }
@@ -270,7 +278,10 @@ fn fetch(refs: &[GhRef], a: H) -> Vec<GhItem> {
         Ok(_) | Err(_) => {
             let err = String::from_utf8_lossy(&run.stderr);
             let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
-            fail_all(&format!("gh api graphql failed (exit {}): {line}", run.code.map_or("signal".to_owned(), |c| c.to_string())))
+            fail_all(&format!(
+                "gh api graphql failed (exit {}): {line}",
+                run.code.map_or("signal".to_owned(), |c| c.to_string())
+            ))
         }
     }
 }
@@ -285,7 +296,9 @@ pub fn checks_query(r: &GhRef) -> Result<String, String> {
     if r.kind != GhKind::Pr {
         return Err(format!("{}#{}: an issue has no checks", r.repo, r.n));
     }
-    let Some((o, n)) = owner_name(&r.repo) else { return Err(format!("{}#{}: not a GitHub repository (owner/name)", r.repo, r.n)) };
+    let Some((o, n)) = owner_name(&r.repo) else {
+        return Err(format!("{}#{}: not a GitHub repository (owner/name)", r.repo, r.n))
+    };
     Ok(format!(
         "query {{ repository(owner: \"{o}\", name: \"{n}\") {{ pullRequest(number: {}) {{ commits(last: 1) {{ nodes {{ commit {{ \
          statusCheckRollup {{ contexts(first: {CHECKS_MAX}) {{ totalCount nodes {{ __typename \
@@ -309,52 +322,50 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
     let contexts = pr.k("commits").k("nodes").i(0).k("commit").k("statusCheckRollup").k("contexts");
     let s = |n: J<'_>, k: &str| proto::text(n.k(k).str().unwrap_or_default(), a);
     let mut checks = List::new_in(a);
-    checks.extend(contexts
-        .k("nodes")
-        .items()
-        .take(CHECKS_MAX)
-        .filter_map(|n| match n.k("__typename").str()? {
-            "CheckRun" => {
-                let state = match (n.k("status").str()?, n.k("conclusion").str()) {
-                    ("COMPLETED", Some("SUCCESS")) => GhCheckState::Passed,
-                    ("COMPLETED", Some("NEUTRAL" | "SKIPPED" | "STALE")) => GhCheckState::Skipped,
-                    ("COMPLETED", Some(_) | None) => GhCheckState::Failed,
-                    ("IN_PROGRESS", Some(_) | None) => GhCheckState::Running,
-                    (_, Some(_) | None) => GhCheckState::Queued,
-                };
-                let step = (state == GhCheckState::Running)
-                    .then(|| n.k("steps").k("nodes").items().find(|st| st.k("status").is("IN_PROGRESS")).map(|st| s(st, "name")))
-                    .flatten()
-                    .unwrap_or_else(|| Str::new_in(a));
-                Some(GhCheck {
-                    name: s(n, "name"),
-                    state,
-                    workflow: s(n.k("checkSuite").k("workflowRun").k("workflow"), "name"),
-                    step,
-                    started: unix(n.k("startedAt").str().unwrap_or_default()),
-                    completed: unix(n.k("completedAt").str().unwrap_or_default()),
-                    url: s(n, "detailsUrl"),
+    checks.extend(contexts.k("nodes").items().take(CHECKS_MAX).filter_map(|n| match n.k("__typename").str()? {
+        "CheckRun" => {
+            let state = match (n.k("status").str()?, n.k("conclusion").str()) {
+                ("COMPLETED", Some("SUCCESS")) => GhCheckState::Passed,
+                ("COMPLETED", Some("NEUTRAL" | "SKIPPED" | "STALE")) => GhCheckState::Skipped,
+                ("COMPLETED", Some(_) | None) => GhCheckState::Failed,
+                ("IN_PROGRESS", Some(_) | None) => GhCheckState::Running,
+                (_, Some(_) | None) => GhCheckState::Queued,
+            };
+            let step = (state == GhCheckState::Running)
+                .then(|| {
+                    n.k("steps").k("nodes").items().find(|st| st.k("status").is("IN_PROGRESS")).map(|st| s(st, "name"))
                 })
-            }
-            "StatusContext" => {
-                let state = match n.k("state").str()? {
-                    "SUCCESS" => GhCheckState::Passed,
-                    "FAILURE" | "ERROR" => GhCheckState::Failed,
-                    "PENDING" => GhCheckState::Running,
-                    _ => GhCheckState::Queued,
-                };
-                Some(GhCheck {
-                    name: s(n, "context"),
-                    state,
-                    workflow: Str::new_in(a),
-                    step: Str::new_in(a),
-                    started: unix(n.k("createdAt").str().unwrap_or_default()),
-                    completed: 0,
-                    url: s(n, "targetUrl"),
-                })
-            }
-            _ => None,
-        }));
+                .flatten()
+                .unwrap_or_else(|| Str::new_in(a));
+            Some(GhCheck {
+                name: s(n, "name"),
+                state,
+                workflow: s(n.k("checkSuite").k("workflowRun").k("workflow"), "name"),
+                step,
+                started: unix(n.k("startedAt").str().unwrap_or_default()),
+                completed: unix(n.k("completedAt").str().unwrap_or_default()),
+                url: s(n, "detailsUrl"),
+            })
+        }
+        "StatusContext" => {
+            let state = match n.k("state").str()? {
+                "SUCCESS" => GhCheckState::Passed,
+                "FAILURE" | "ERROR" => GhCheckState::Failed,
+                "PENDING" => GhCheckState::Running,
+                _ => GhCheckState::Queued,
+            };
+            Some(GhCheck {
+                name: s(n, "context"),
+                state,
+                workflow: Str::new_in(a),
+                step: Str::new_in(a),
+                started: unix(n.k("createdAt").str().unwrap_or_default()),
+                completed: 0,
+                url: s(n, "targetUrl"),
+            })
+        }
+        _ => None,
+    }));
     let total = contexts.k("totalCount").u64().unwrap_or(0).max(u64::try_from(checks.len()).unwrap_or(u64::MAX));
     GhChecks { checks, total, ..GhChecks::of(r, a) }
 }
@@ -363,13 +374,20 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
 #[must_use]
 pub fn unix(s: &str) -> i64 {
     let b = s.as_bytes();
-    if b.len() < 20 || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || b.get(10) != Some(&b'T')
-        || b.get(13) != Some(&b':') || b.get(16) != Some(&b':') || !s.ends_with('Z')
+    if b.len() < 20
+        || b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || b.get(10) != Some(&b'T')
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+        || !s.ends_with('Z')
     {
         return 0;
     }
     let num = |r: core::ops::Range<usize>| s.get(r).and_then(|t| t.parse::<i64>().ok());
-    let (Some(y), Some(m), Some(d), Some(hh), Some(mm), Some(ss)) = (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16), num(17..19)) else {
+    let (Some(y), Some(m), Some(d), Some(hh), Some(mm), Some(ss)) =
+        (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16), num(17..19))
+    else {
         return 0;
     };
     // Days from 1970-01-01 to y-m-d in the proleptic Gregorian calendar (Howard Hinnant's days_from_civil).
@@ -419,7 +437,10 @@ fn fetch_checks(r: &GhRef, a: H) -> GhChecks {
             let err = String::from_utf8_lossy(&run.stderr);
             let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output");
             let code = run.code.map_or("signal".to_owned(), |c| c.to_string());
-            GhChecks::failed(r, proto::text(&format!("{}#{}: gh api graphql failed (exit {code}): {line}", r.repo, r.n), a))
+            GhChecks::failed(
+                r,
+                proto::text(&format!("{}#{}: gh api graphql failed (exit {code}): {line}", r.repo, r.n), a),
+            )
         }
     }
 }
@@ -436,26 +457,32 @@ pub struct Ran {
 pub fn run_bounded(mut cmd: Command, input: &[u8], wait: Duration, what: &str) -> Result<Ran, String> {
     use std::os::unix::process::CommandExt;
     let exec = crate::daemon::PTY_EXEC.lock();
-    let child = cmd
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("{what}: not installed") } else { format!("{what}: {e}") })?;
+    let child =
+        cmd.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(
+            |e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("{what}: not installed")
+                } else {
+                    format!("{what}: {e}")
+                }
+            },
+        )?;
     drop(exec);
     let mut child = crate::daemon::WatchedChild(Box::new(child));
     let mut stdin = child.0.stdin.take().ok_or_else(|| format!("{what}: no stdin pipe"))?;
     let stdout = child.0.stdout.take().ok_or_else(|| format!("{what}: no stdout pipe"))?;
     let stderr = child.0.stderr.take().ok_or_else(|| format!("{what}: no stderr pipe"))?;
     let input = input.to_vec(); // alloc: the request body, handed to the writer thread
-    let writer = std::thread::Builder::new().spawn(move || stdin.write_all(&input))
+    let writer = std::thread::Builder::new()
+        .spawn(move || stdin.write_all(&input))
         .map_err(|e| format!("{what}: starting stdin writer: {e}"))?;
     let read = |r: Box<dyn Read + Send>, stream: &str| {
-        std::thread::Builder::new().spawn(move || {
-            let mut buf = Vec::new(); // alloc: the child's output, returned
-            r.take(OUT_MAX).read_to_end(&mut buf).map(|_| buf)
-        }).map_err(|e| format!("{what}: starting {stream} reader: {e}"))
+        std::thread::Builder::new()
+            .spawn(move || {
+                let mut buf = Vec::new(); // alloc: the child's output, returned
+                r.take(OUT_MAX).read_to_end(&mut buf).map(|_| buf)
+            })
+            .map_err(|e| format!("{what}: starting {stream} reader: {e}"))
     };
     let out = read(Box::new(stdout), "stdout")?;
     let err = read(Box::new(stderr), "stderr")?;
@@ -485,9 +512,13 @@ pub fn run_bounded(mut cmd: Command, input: &[u8], wait: Duration, what: &str) -
             return Err(format!("{what}: writing stdin: {e}"));
         }
     }
-    let stdout = out.join().map_err(|p| format!("{what}: stdout reader panicked: {}", err::panic_text(&*p)))?
+    let stdout = out
+        .join()
+        .map_err(|p| format!("{what}: stdout reader panicked: {}", err::panic_text(&*p)))?
         .map_err(|e| format!("{what}: reading stdout: {e}"))?;
-    let stderr = err.join().map_err(|p| format!("{what}: stderr reader panicked: {}", err::panic_text(&*p)))?
+    let stderr = err
+        .join()
+        .map_err(|p| format!("{what}: stderr reader panicked: {}", err::panic_text(&*p)))?
         .map_err(|e| format!("{what}: reading stderr: {e}"))?;
     Ok(Ran { stdout, stderr, code })
 }
@@ -549,7 +580,10 @@ mod tests {
             ]
         });
         let items = parse(&refs, &aliases, &bad, &answer, a());
-        assert_eq!((items[0].state, items[0].ci, items[0].author.as_str()), (Some(GhState::Open), Some(GhCi::Failure), "ana"));
+        assert_eq!(
+            (items[0].state, items[0].ci, items[0].author.as_str()),
+            (Some(GhState::Open), Some(GhCi::Failure), "ana")
+        );
         assert_eq!((items[1].state, items[1].ci), (Some(GhState::Draft), None));
         assert_eq!(items[2].state, Some(GhState::NotPlanned));
         assert_eq!(items[3].state, None);
@@ -559,7 +593,8 @@ mod tests {
         let none = parse(&refs[..1], &aliases[..1], &[], &Value::Null, a());
         assert_eq!((none[0].state, none[0].error.as_str()), (None, "o/a#1: GitHub's answer has no such pull request"));
         // A refused query (no data, an error on no ref's path) names GitHub's reason, not a missing pull request.
-        let refused = value!(in a(); {"errors": [{"path": ["fragment Is"], "message": "Fragment Is was defined, but not used"}]});
+        let refused =
+            value!(in a(); {"errors": [{"path": ["fragment Is"], "message": "Fragment Is was defined, but not used"}]});
         let r = parse(&refs[..1], &aliases[..1], &[], &refused, a());
         assert_eq!(r[0].error.as_str(), "o/a#1: Fragment Is was defined, but not used");
     }
@@ -571,34 +606,53 @@ mod tests {
         let r = pr("indexable-inc/blaze", 1872);
         let doc = checks_query(&r)?;
         assert!(doc.contains("repository(owner: \"indexable-inc\", name: \"blaze\") { pullRequest(number: 1872)"));
-        assert!(doc.contains(&format!("contexts(first: {CHECKS_MAX})")) && doc.contains(&format!("steps(first: {STEPS_MAX})")));
+        assert!(
+            doc.contains(&format!("contexts(first: {CHECKS_MAX})"))
+                && doc.contains(&format!("steps(first: {STEPS_MAX})"))
+        );
         assert!(checks_query(&issue("o/a", 1)).is_err());
         assert!(checks_query(&pr("x\"){evil}", 2)).is_err());
         let answer = value!(in a(); {"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
-            "totalCount": 60,
-            "nodes": [
-                {"__typename": "CheckRun", "name": "Analyze (rust)", "status": "IN_PROGRESS", "conclusion": null,
-                 "startedAt": "2026-11-07T00:15:34Z", "completedAt": null,
-                 "detailsUrl": "https://github.com/o/a/actions/runs/1/job/2", "checkSuite": {"workflowRun": {"workflow": {"name": "CodeQL"}}},
-                 "steps": {"nodes": [{"name": "Set up job", "status": "COMPLETED"}, {"name": "Perform CodeQL Analysis", "status": "IN_PROGRESS"}]}},
-                {"__typename": "CheckRun", "name": "tango", "status": "QUEUED", "conclusion": null, "startedAt": "2026-11-07T00:15:34Z",
-                 "completedAt": null, "detailsUrl": "u", "checkSuite": {"workflowRun": null}, "steps": {"nodes": []}},
-                {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "CANCELLED", "startedAt": null,
-                 "completedAt": null, "detailsUrl": "", "checkSuite": null, "steps": {"nodes": []}},
-                {"__typename": "CheckRun", "name": "CodeQL", "status": "COMPLETED", "conclusion": "NEUTRAL", "startedAt": null,
-                 "completedAt": null, "detailsUrl": "", "checkSuite": null, "steps": {"nodes": []}},
-                {"__typename": "StatusContext", "context": "ci/ext", "state": "PENDING", "targetUrl": "t", "createdAt": "1970-01-01T00:01:00Z"}
-            ]}}}}]}}}}});
+        "totalCount": 60,
+        "nodes": [
+            {"__typename": "CheckRun", "name": "Analyze (rust)", "status": "IN_PROGRESS", "conclusion": null,
+             "startedAt": "2026-11-07T00:15:34Z", "completedAt": null,
+             "detailsUrl": "https://github.com/o/a/actions/runs/1/job/2", "checkSuite": {"workflowRun": {"workflow": {"name": "CodeQL"}}},
+             "steps": {"nodes": [{"name": "Set up job", "status": "COMPLETED"}, {"name": "Perform CodeQL Analysis", "status": "IN_PROGRESS"}]}},
+            {"__typename": "CheckRun", "name": "tango", "status": "QUEUED", "conclusion": null, "startedAt": "2026-11-07T00:15:34Z",
+             "completedAt": null, "detailsUrl": "u", "checkSuite": {"workflowRun": null}, "steps": {"nodes": []}},
+            {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "CANCELLED", "startedAt": null,
+             "completedAt": null, "detailsUrl": "", "checkSuite": null, "steps": {"nodes": []}},
+            {"__typename": "CheckRun", "name": "CodeQL", "status": "COMPLETED", "conclusion": "NEUTRAL", "startedAt": null,
+             "completedAt": null, "detailsUrl": "", "checkSuite": null, "steps": {"nodes": []}},
+            {"__typename": "StatusContext", "context": "ci/ext", "state": "PENDING", "targetUrl": "t", "createdAt": "1970-01-01T00:01:00Z"}
+        ]}}}}]}}}}});
         let c = parse_checks(&r, &answer, a());
         assert_eq!((c.total, c.checks.len(), c.error.as_str()), (60, 5, ""));
         let [run, queued, _, _, status] = c.checks.as_slice() else { return Err("expected five checks".to_owned()) };
-        assert_eq!((run.state, run.step.as_str(), run.workflow.as_str()), (GhCheckState::Running, "Perform CodeQL Analysis", "CodeQL"));
+        assert_eq!(
+            (run.state, run.step.as_str(), run.workflow.as_str()),
+            (GhCheckState::Running, "Perform CodeQL Analysis", "CodeQL")
+        );
         assert_eq!((run.started, run.completed), (1_794_010_534, 0));
         let states: Vec<GhCheckState> = c.checks.iter().map(|c| c.state).collect();
-        assert_eq!(states, [GhCheckState::Running, GhCheckState::Queued, GhCheckState::Failed, GhCheckState::Skipped, GhCheckState::Running]);
+        assert_eq!(
+            states,
+            [
+                GhCheckState::Running,
+                GhCheckState::Queued,
+                GhCheckState::Failed,
+                GhCheckState::Skipped,
+                GhCheckState::Running
+            ]
+        );
         assert_eq!((queued.step.as_str(), status.name.as_str(), status.started), ("", "ci/ext", 60));
         assert!(c.unfinished());
-        let gone = parse_checks(&r, &value!(in a(); {"data": {"repository": {"pullRequest": null}}, "errors": [{"message": "Could not resolve"}]}), a());
+        let gone = parse_checks(
+            &r,
+            &value!(in a(); {"data": {"repository": {"pullRequest": null}}, "errors": [{"message": "Could not resolve"}]}),
+            a(),
+        );
         assert_eq!(gone.error.as_str(), "indexable-inc/blaze#1872: Could not resolve");
         Ok(())
     }

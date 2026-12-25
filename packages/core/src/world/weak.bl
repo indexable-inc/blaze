@@ -81,7 +81,7 @@
 
 use blaze_own::{cap::Vec, replace_linear};
 
-use super::threads::{Woke, WORLD_ALLOC};
+use super::threads::{WORLD_ALLOC, Woke};
 use crate::atomic::Ordering;
 
 /// A thread: 0 the program alone, 1 and 2 a run's.
@@ -376,11 +376,8 @@ impl World {
             return Err(Refusal::NotACell);
         };
         let place = insert_at(msgs, at, Msg { id, value, view: View::from_entries(&[]), glued: false });
-        let mut published = if releases(order) {
-            View::from_entries(&view.entries)
-        } else {
-            View::from_entries(&[(cell, id)])
-        };
+        let mut published =
+            if releases(order) { View::from_entries(&view.entries) } else { View::from_entries(&[(cell, id)]) };
         join_view(&self.cells, &mut published, extra);
         let Some(msgs) = self.cells.get_mut_at(cell) else {
             return Err(Refusal::NoMessage);

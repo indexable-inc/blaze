@@ -57,8 +57,8 @@ use blaze_own::{String, Vec};
 use blaze_text::Writes as _;
 
 use super::{Grant, Granting, Kind, LaunchAlloc, Manifest, Param, Want, same};
-use blaze_net::Net;
 use crate::spec::Scope;
+use blaze_net::Net;
 
 /// How a parameter takes its grants: its form in the manifest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,7 +113,11 @@ pub(crate) const fn same_kind(a: Kind, b: Kind) -> bool {
         (Kind::Dir { write: x }, Kind::Dir { write: y }) => x == y,
         (Kind::Whole(x), Kind::Whole(y)) => same(x, y),
         (Kind::Dir { .. } | Kind::Whole(_), _) => false,
-        (Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net | Kind::Env, _) => same(a.name(), b.name()),
+        (
+            Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net
+            | Kind::Env,
+            _,
+        ) => same(a.name(), b.name()),
     }
 }
 
@@ -122,12 +126,20 @@ pub(crate) const fn same_kind(a: Kind, b: Kind) -> bool {
 pub const fn maybe_form(form: Form, kind: Kind) -> Form {
     match form {
         Form::One => {}
-        Form::Optional => panic!("blaze_grant::grant: `Maybe<Maybe<..>>` is refused: a grant is optional once; write `Maybe<G>`"),
-        Form::OneOf(_) => panic!("blaze_grant::grant: `Maybe<OneOf<..>>` is refused: a form inside another does not compose; take the alternatives as `OneOf` and the absence as a `Maybe` parameter of its own"),
-        Form::Many => panic!("blaze_grant::grant: `Maybe<Many<..>>` is refused: a `Many` already allows zero grants; write `Many<G>`"),
+        Form::Optional => {
+            panic!("blaze_grant::grant: `Maybe<Maybe<..>>` is refused: a grant is optional once; write `Maybe<G>`")
+        }
+        Form::OneOf(_) => panic!(
+            "blaze_grant::grant: `Maybe<OneOf<..>>` is refused: a form inside another does not compose; take the alternatives as `OneOf` and the absence as a `Maybe` parameter of its own"
+        ),
+        Form::Many => panic!(
+            "blaze_grant::grant: `Maybe<Many<..>>` is refused: a `Many` already allows zero grants; write `Many<G>`"
+        ),
     }
     if kind.fills_itself() {
-        panic!("blaze_grant::grant: a `Maybe` of a kind that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it is always there; take it plain");
+        panic!(
+            "blaze_grant::grant: a `Maybe` of a kind that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it is always there; take it plain"
+        );
     }
     Form::Optional
 }
@@ -135,10 +147,14 @@ pub const fn maybe_form(form: Form, kind: Kind) -> Form {
 /// The form of `Many<G>`.
 pub const fn many_form(form: Form, kind: Kind) -> Form {
     if !matches!(form, Form::One) {
-        panic!("blaze_grant::grant: `Many<Maybe<..>>`, `Many<OneOf<..>>` and `Many<Many<..>>` are refused: a form inside another does not compose; write `Many<G>` of a plain capability");
+        panic!(
+            "blaze_grant::grant: `Many<Maybe<..>>`, `Many<OneOf<..>>` and `Many<Many<..>>` are refused: a form inside another does not compose; write `Many<G>` of a plain capability"
+        );
     }
     if kind.fills_itself() {
-        panic!("blaze_grant::grant: a `Many` of a kind that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it takes no grant, so there is nothing to have many of");
+        panic!(
+            "blaze_grant::grant: a `Many` of a kind that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it takes no grant, so there is nothing to have many of"
+        );
     }
     Form::Many
 }
@@ -148,18 +164,26 @@ pub const fn one_of_form(kinds: &'static [Kind], forms: &[Form]) -> Form {
     let mut at = 0;
     while at < kinds.len() {
         if !matches!(forms[at], Form::One) {
-            panic!("blaze_grant::grant: a `OneOf` alternative that is a `Maybe`, `OneOf` or `Many` is refused: a form inside another does not compose; each alternative is a plain capability");
+            panic!(
+                "blaze_grant::grant: a `OneOf` alternative that is a `Maybe`, `OneOf` or `Many` is refused: a form inside another does not compose; each alternative is a plain capability"
+            );
         }
         if kinds[at].fills_itself() {
-            panic!("blaze_grant::grant: a `OneOf` alternative that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it is always chosen, so the alternatives after it never are");
+            panic!(
+                "blaze_grant::grant: a `OneOf` alternative that fills itself (`Out`, `In`, `Args`, `Clock`, `Mem`, `Spec`) is refused: it is always chosen, so the alternatives after it never are"
+            );
         }
         let mut before = 0;
         while before < at {
             if same_kind(kinds[before], kinds[at]) {
-                panic!("blaze_grant::grant: a `OneOf` with two alternatives of one kind is refused: no grant tells them apart");
+                panic!(
+                    "blaze_grant::grant: a `OneOf` with two alternatives of one kind is refused: no grant tells them apart"
+                );
             }
             if matches!(kinds[before], Kind::Dir { write: false }) && matches!(kinds[at], Kind::Dir { write: true }) {
-                panic!("blaze_grant::grant: a `OneOf` with `Dir<ReadWrite>` after `Dir<ReadOnly>` is refused: the read-only one takes every folder grant first, so the other is never chosen; write `OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>` (write if granted, else read)");
+                panic!(
+                    "blaze_grant::grant: a `OneOf` with `Dir<ReadWrite>` after `Dir<ReadOnly>` is refused: the read-only one takes every folder grant first, so the other is never chosen; write `OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>` (write if granted, else read)"
+                );
             }
             before += 1;
         }
@@ -408,7 +432,9 @@ fn member_said(member: &str, kind: Kind, want: &Want, alloc: LaunchAlloc) -> Str
     said.str("`").str(member).str("`: ");
     match want {
         Want::NoGrant => said.str("no grant"),
-        Want::WrongKind { given } => said.str("granted a `").str(given).str("`, and it takes a `").str(kind.name()).str("`"),
+        Want::WrongKind { given } => {
+            said.str("granted a `").str(given).str("`, and it takes a `").str(kind.name()).str("`")
+        }
         Want::Widens => said.str("granted read only, and it writes"),
         Want::NotOffered(missing) => said.str("this host offers no `").str(missing.capability).str("`"),
         Want::NotBuilt(what) => said.str("its `").str(what).str("` is not built yet"),
@@ -447,7 +473,9 @@ fn directed(from: &Granting<'_>, listen: bool) -> Result<Net, Want> {
         Scope::Net { listen: given, .. } if *given == listen => <Net as Grant>::grant(from),
         Scope::Net { listen: true, .. } => Err(Want::WrongKind { given: "net (listen)" }),
         Scope::Net { .. } => Err(Want::WrongKind { given: "net (connect)" }),
-        Scope::Dir { .. } | Scope::Env { .. } | Scope::Whole { .. } => Err(Want::WrongKind { given: scope.kind_name() }),
+        Scope::Dir { .. } | Scope::Env { .. } | Scope::Whole { .. } => {
+            Err(Want::WrongKind { given: scope.kind_name() })
+        }
     }
 }
 
@@ -522,7 +550,8 @@ pub(crate) fn write_shape<A: Allocator + Clone>(param: &Param, map: &mut Map<A>,
                     Kind::Whole(capability) => {
                         alternative.insert(key("capability"), Value::Text(key(capability)));
                     }
-                    Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net | Kind::Env => {}
+                    Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap
+                    | Kind::Net | Kind::Env => {}
                 }
                 alternatives.push(Value::Map(alternative));
             }
@@ -542,7 +571,8 @@ pub const fn prefix(kind: Kind) -> &'static str {
         Kind::Dir { write: true } => "dir",
         Kind::Dir { write: false } => "read",
         Kind::Whole(capability) => capability,
-        Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net | Kind::Env => kind.name(),
+        Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net
+        | Kind::Env => kind.name(),
     }
 }
 
@@ -604,7 +634,9 @@ pub fn scope_of<A: Allocator + Clone>(
             }
             Ok(Scope::Env { names })
         }
-        Kind::Whole(capability) if value == "whole" => Ok(Scope::Whole { capability: String::from_str_in(capability, alloc), device: None }),
+        Kind::Whole(capability) if value == "whole" => {
+            Ok(Scope::Whole { capability: String::from_str_in(capability, alloc), device: None })
+        }
         Kind::Whole(capability) if super::narrows_to_device(capability) => {
             let device = value.strip_prefix("device:").ok_or(bad.clone())?;
             if blaze_name::refused(device).is_some() {
@@ -614,7 +646,9 @@ pub fn scope_of<A: Allocator + Clone>(
             let device = Some(String::from_str_in(device, alloc.clone()));
             Ok(Scope::Whole { capability: String::from_str_in(capability, alloc), device })
         }
-        Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap => Err(GrantArgError::FillsItself),
+        Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap => {
+            Err(GrantArgError::FillsItself)
+        }
         Kind::Whole(_) => Err(bad),
     }
 }
@@ -630,4 +664,3 @@ pub(crate) fn none_of_fix(name: &str, kinds: &[Kind], out: &mut String<LaunchAll
         out.str("`--grant ").str(name).str("=").str(prefix(*kind)).str(":").str(kind.scope_form()).str("`");
     }
 }
-

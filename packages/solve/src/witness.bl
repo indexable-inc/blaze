@@ -357,7 +357,9 @@ impl<'a> Trace<'a> {
             self.dropped = self.dropped.saturating_add(1);
             return;
         }
-        with alloc = self.columns.1 { self.columns.0.goals.push(TracedGoal { input, trait_, args, frames: 1, cands: 0, cands_dropped: 0 }) };
+        with alloc = self.columns.1 {
+            self.columns.0.goals.push(TracedGoal { input, trait_, args, frames: 1, cands: 0, cands_dropped: 0 })
+        };
     }
 
     /// Candidate `choice` of a frame for `input` met `fate` (nothing when `input` is not followed).

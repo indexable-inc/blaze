@@ -4,9 +4,10 @@ use blaze_ids::ContentId;
 use blaze_own::testing::TestHeap;
 
 use super::{
-    AegraphOpts, AlgebraicLawTable, CallAlgebraicSpec, aegraph_optimize_with_laws,
-    algebraic_law_cert_digest, defined_param, reassociate_with_laws, simplify_with_laws,
+    AegraphOpts, AlgebraicLawTable, CallAlgebraicSpec, aegraph_optimize_with_laws, algebraic_law_cert_digest,
+    defined_param,
     reassoc::reassociate,
+    reassociate_with_laws, simplify_with_laws,
     sound_tests::must_ok,
     validate::{ValidationOpts, validate_equivalence},
 };
@@ -52,7 +53,10 @@ fn rewrite(before: &Func<TestHeap>) -> Func<TestHeap> {
     let after = must_ok(reassociate(before.view(), TestHeap));
     must_ok(verify(after.view()));
     let report = crate::simplify::validate::test_report(validate_equivalence(
-        before.view(), after.view(), ValidationOpts::default_fast(), TestHeap,
+        before.view(),
+        after.view(),
+        ValidationOpts::default_fast(),
+        TestHeap,
     ));
     assert!(report.is_valid(), "{:?}", &*report);
     after
@@ -334,8 +338,7 @@ pub(super) fn bound<'a>(view: View<'a>, rows: &'a [CallAlgebraicSpec]) -> Algebr
 fn spec_for(callee: ContentId, laws: AlgebraicLaws) -> CallAlgebraicSpec {
     let witness = [5; 32];
     let cert = algebraic_law_cert_digest(callee, laws, Some(17), witness);
-    must_ok(CallAlgebraicSpec::verified(callee, laws, Some(17), witness, cert)
-        .ok_or("valid proof rejected"))
+    must_ok(CallAlgebraicSpec::verified(callee, laws, Some(17), witness, cert).ok_or("valid proof rejected"))
 }
 
 pub(super) fn call_spec(laws: AlgebraicLaws) -> CallAlgebraicSpec {
@@ -500,7 +503,10 @@ fn binary_folds_require_the_verified_side_and_constant() {
             assert_eq!(print(direct_view), print(input.view()));
         }
         let out = must_ok(aegraph_optimize_with_laws(
-            input.view(), AegraphOpts::new(true), bound(input.view(), &specs), alloc,
+            input.view(),
+            AegraphOpts::new(true),
+            bound(input.view(), &specs),
+            alloc,
         ));
         let view = out.func.view();
         must_ok(verify(view));
@@ -620,7 +626,10 @@ fn aegraph_orders_a_binary_call_only_with_commutativity_and_purity() {
         let input = must_ok(b.finish_checked());
         let specs = [call_spec(laws)];
         let out = must_ok(aegraph_optimize_with_laws(
-            input.view(), AegraphOpts::new(true), bound(input.view(), &specs), heap.alloc(),
+            input.view(),
+            AegraphOpts::new(true),
+            bound(input.view(), &specs),
+            heap.alloc(),
         ));
         let view = out.func.view();
         must_ok(verify(view));
@@ -642,7 +651,10 @@ fn aegraph_merges_reversed_calls_only_for_the_verified_callee() {
     for (callee, laws, expected) in [(CALLEE, ac, 1), (CALLEE, assoc, 2), (OTHER, ac, 2)] {
         let specs = [spec_for(callee, laws)];
         let out = must_ok(aegraph_optimize_with_laws(
-            input.view(), AegraphOpts::new(true), bound(input.view(), &specs), heap.alloc(),
+            input.view(),
+            AegraphOpts::new(true),
+            bound(input.view(), &specs),
+            heap.alloc(),
         ));
         let view = out.func.view();
         must_ok(verify(view));
@@ -654,9 +666,8 @@ fn aegraph_merges_reversed_calls_only_for_the_verified_callee() {
 fn simplify_uses_the_callers_laws_for_external_calls() {
     let input = call_chain(Flags::PURE);
     let specs = [call_spec(AlgebraicLaws::ASSOCIATIVE | AlgebraicLaws::COMMUTATIVE)];
-    let out = must_ok(simplify_with_laws(
-        input.view(), ROOT, &External, TRIVIAL, AlgebraicLawTable::new(&specs), TestHeap,
-    ));
+    let out =
+        must_ok(simplify_with_laws(input.view(), ROOT, &External, TRIVIAL, AlgebraicLawTable::new(&specs), TestHeap));
     assert_eq!(balanced_leaves(out.func().view()), [0, 1, 2, 3].map(Value));
 }
 
@@ -673,9 +684,7 @@ fn identical_reference_slots_in_different_bodies_do_not_share_laws() {
         assert_eq!(print(view), print(unchanged.view()));
     }
     // Even byte-identical LIR can have different targets in the two roots.
-    let out = must_ok(simplify_with_laws(
-        first.view(), SECOND_ROOT, &External, TRIVIAL, table, TestHeap,
-    ));
+    let out = must_ok(simplify_with_laws(first.view(), SECOND_ROOT, &External, TRIVIAL, table, TestHeap));
     assert_eq!(print(first.view()), print(out.func().view()));
 }
 
@@ -693,9 +702,8 @@ fn simplify_folds_verified_call_and_preserves_unverified_duplicates() {
     b.ret(&[result]);
     let input = must_ok(b.finish_checked());
     let rows = [call_spec(AlgebraicLaws::IDEMPOTENT), spec_for(OTHER, AlgebraicLaws::NONE)];
-    let out = must_ok(simplify_with_laws(
-        input.view(), ROOT, &External, TRIVIAL, AlgebraicLawTable::new(&rows), TestHeap,
-    ));
+    let out =
+        must_ok(simplify_with_laws(input.view(), ROOT, &External, TRIVIAL, AlgebraicLawTable::new(&rows), TestHeap));
     let view = out.func().view();
     must_ok(verify(view));
     let mut calls = 0;
@@ -732,16 +740,18 @@ fn commutative_calls_fold_one_sided_identities_in_one_pass() {
         assert!(!(0..view.len()).any(|i| view.op(i) == Op::Call));
 
         let first = must_ok(aegraph_optimize_with_laws(
-            input.view(), AegraphOpts::new(true), bound(input.view(), &rows), heap.alloc(),
+            input.view(),
+            AegraphOpts::new(true),
+            bound(input.view(), &rows),
+            heap.alloc(),
         ));
         assert!(first.stats.rewrites > 0);
         let view = first.func.view();
         must_ok(verify(view));
         assert_eq!(returned(view, Block(0)), x);
         assert!(!(0..view.len()).any(|i| view.op(i) == Op::Call));
-        let second = must_ok(aegraph_optimize_with_laws(
-            view, AegraphOpts::new(true), bound(view, &rows), heap.alloc(),
-        ));
+        let second =
+            must_ok(aegraph_optimize_with_laws(view, AegraphOpts::new(true), bound(view, &rows), heap.alloc()));
         assert_eq!(second.stats.rewrites, 0);
         assert_eq!(print(view), print(second.func.view()));
     }
@@ -760,16 +770,18 @@ fn associative_idempotent_calls_reach_a_fixed_point_in_one_pass() {
         let input = must_ok(b.finish_checked());
         let rows = [call_spec(laws)];
         let first = must_ok(aegraph_optimize_with_laws(
-            input.view(), AegraphOpts::new(true), bound(input.view(), &rows), heap.alloc(),
+            input.view(),
+            AegraphOpts::new(true),
+            bound(input.view(), &rows),
+            heap.alloc(),
         ));
         assert!(first.stats.rewrites > 0);
         let view = first.func.view();
         must_ok(verify(view));
         assert_eq!(call_args(view, returned(view, Block(0)), Flags::PURE), [x, y]);
         assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Call).count(), 1);
-        let second = must_ok(aegraph_optimize_with_laws(
-            view, AegraphOpts::new(true), bound(view, &rows), heap.alloc(),
-        ));
+        let second =
+            must_ok(aegraph_optimize_with_laws(view, AegraphOpts::new(true), bound(view, &rows), heap.alloc()));
         assert_eq!(second.stats.rewrites, 0);
         assert_eq!(print(view), print(second.func.view()));
     }
@@ -793,7 +805,10 @@ fn associative_idempotent_calls_collapse_repeated_words_in_one_pass() {
         b.ret(&[root]);
         let input = must_ok(b.finish_checked());
         let first = must_ok(aegraph_optimize_with_laws(
-            input.view(), AegraphOpts::new(true), bound(input.view(), &rows), heap.alloc(),
+            input.view(),
+            AegraphOpts::new(true),
+            bound(input.view(), &rows),
+            heap.alloc(),
         ));
         assert!(first.stats.rewrites > 0);
         assert_eq!(Ok(first.stats.insts_after), u32::try_from(first.func.ops.len()));
@@ -801,9 +816,8 @@ fn associative_idempotent_calls_collapse_repeated_words_in_one_pass() {
         must_ok(verify(view));
         assert_eq!(call_args(view, returned(view, Block(0)), Flags::PURE), [x, y]);
         assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Call).count(), 1);
-        let second = must_ok(aegraph_optimize_with_laws(
-            view, AegraphOpts::new(true), bound(view, &rows), heap.alloc(),
-        ));
+        let second =
+            must_ok(aegraph_optimize_with_laws(view, AegraphOpts::new(true), bound(view, &rows), heap.alloc()));
         assert_eq!(second.stats.rewrites, 0);
         assert_eq!(print(view), print(second.func.view()));
     }
@@ -868,16 +882,19 @@ fn balanced_call_trees_are_fixed_points() {
             let view = input.view();
             let first = must_ok(reassociate_with_laws(view, bound(view, &rows), TestHeap));
             assert_ne!(print(view), print(first.view()));
-            assert!(must_ok(super::reassoc::try_reassociate_with_laws(
-                first.view(), bound(first.view(), &rows), TestHeap,
-            )).is_none());
-            let out = must_ok(aegraph_optimize_with_laws(
-                view, AegraphOpts::new(true), bound(view, &rows), heap.alloc(),
-            ));
+            assert!(
+                must_ok(super::reassoc::try_reassociate_with_laws(first.view(), bound(first.view(), &rows), TestHeap,))
+                    .is_none()
+            );
+            let out =
+                must_ok(aegraph_optimize_with_laws(view, AegraphOpts::new(true), bound(view, &rows), heap.alloc()));
             assert!(out.stats.rewrites > 0);
             let balanced = out.func.view();
             let second = must_ok(aegraph_optimize_with_laws(
-                balanced, AegraphOpts::new(true), bound(balanced, &rows), heap.alloc(),
+                balanced,
+                AegraphOpts::new(true),
+                bound(balanced, &rows),
+                heap.alloc(),
             ));
             assert_eq!(second.stats.rewrites, 0);
             assert_eq!(print(balanced), print(second.func.view()));

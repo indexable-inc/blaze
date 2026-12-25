@@ -30,14 +30,20 @@ use blaze_core::{
 
 // The parent module imports `Arc` for the shared budget.
 use super::{Addr, Allowed, Arc, Conn, HostPort, Listener, Net, NetError, NetKind, NetOp, error, options, unexpected};
-use blaze_budget::Budget;
-use blaze_stop::Unfinished;
 use crate::Plant;
-use blaze_runtime::{cx::Cx, io::{Ends, Io}};
+use blaze_budget::Budget;
+use blaze_runtime::{
+    cx::Cx,
+    io::{Ends, Io},
+};
+use blaze_stop::Unfinished;
 
 /// Whether `allowed` reaches `peer` for a datagram: any, or only a UDP host whose address
 /// is `peer`.
-#[blaze::limit(panic, trusted = "HostPort::socket_addr only calls str::strip_prefix(char) whose char::encode_utf8 into [u8; 4] never panics")]
+#[blaze::limit(
+    panic,
+    trusted = "HostPort::socket_addr only calls str::strip_prefix(char) whose char::encode_utf8 into [u8; 4] never panics"
+)]
 #[blaze::limit(alloc, block)]
 fn reaches(allowed: &Allowed, peer: SocketAddr) -> bool {
     match allowed {

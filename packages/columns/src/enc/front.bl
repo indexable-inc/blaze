@@ -228,8 +228,8 @@ impl<'a> FrontView<'a> {
         let data_len = blaze_int::idx(read32(bytes, 9, "a front-coded column's buckets' size")?);
         let buckets = super::groups(count, BUCKET);
         let data_at = HEADER + 4 * buckets;
-        let size = data_at.checked_add(data_len)
-            .ok_or(corrupt("a front-coded column's size exceeds the address space", 9))?;
+        let size =
+            data_at.checked_add(data_len).ok_or(corrupt("a front-coded column's size exceeds the address space", 9))?;
         if bytes.len() < size {
             return Err(corrupt("a front-coded column shorter than its header says", bytes.len()));
         }
@@ -237,8 +237,11 @@ impl<'a> FrontView<'a> {
             return Err(corrupt("bytes after the column", size));
         }
         let offsets = bytes.get(HEADER..data_at).ok_or(corrupt("truncated offsets", HEADER))?;
-        let starts = blaze_own::pod::cast_slice::<u8, [u8; 4]>(offsets)
-            .map_err(|cause| EncError::Table { what: "bucket offsets", at: HEADER, cause })?;
+        let starts = blaze_own::pod::cast_slice::<u8, [u8; 4]>(offsets).map_err(|cause| EncError::Table {
+            what: "bucket offsets",
+            at: HEADER,
+            cause,
+        })?;
         let data = bytes.get(data_at..).ok_or(corrupt("missing buckets", data_at))?;
         let view = FrontView { count, longest, starts, data };
         if count == 0 && data_len != 0 {
@@ -271,7 +274,8 @@ impl<'a> FrontView<'a> {
                 }
                 let rest = &data[at..at + rest_len];
                 if k == 0 {
-                    if b != 0 && parts.iter().flat_map(|part| part.iter()).cmp(rest.iter()) != core::cmp::Ordering::Less {
+                    if b != 0 && parts.iter().flat_map(|part| part.iter()).cmp(rest.iter()) != core::cmp::Ordering::Less
+                    {
                         return Err(corrupt("a bucket out of order", data_at + at));
                     }
                     parts.fill(&[]);
@@ -367,11 +371,12 @@ impl<'a> FrontView<'a> {
         for entry in entries.iter().take(k + 1).rev() {
             if entry.shared < end {
                 let len = end - entry.shared;
-                let rest = self.data.get(entry.rest_at..entry.rest_at + len)
+                let rest = self
+                    .data
+                    .get(entry.rest_at..entry.rest_at + len)
                     .ok_or(EncError::Corrupt { what: "truncated string suffix", at: entry.rest_at })?;
                 let have = buf.len();
-                buf.get_mut(entry.shared..end).ok_or(EncError::Buffer { index: i, need, have })?
-                    .copy_from_slice(rest);
+                buf.get_mut(entry.shared..end).ok_or(EncError::Buffer { index: i, need, have })?.copy_from_slice(rest);
                 end = entry.shared;
             }
             if end == 0 {
@@ -572,13 +577,22 @@ mod tests {
     fn the_writer_refuses_an_unsorted_or_repeated_string_by_index() {
         let mut out = buffer();
         let unsorted: [&[u8]; 2] = [b"b", b"a"];
-        assert_eq!(with alloc = global() { encode_front(&unsorted, &mut out) }, Err(FrontError::NotIncreasing { index: 1, duplicate: false }));
+        assert_eq!(
+            with alloc = global() { encode_front(&unsorted, &mut out) },
+            Err(FrontError::NotIncreasing { index: 1, duplicate: false })
+        );
         let repeated: [&[u8]; 3] = [b"a", b"b", b"b"];
-        assert_eq!(with alloc = global() { encode_front(&repeated, &mut out) }, Err(FrontError::NotIncreasing { index: 2, duplicate: true }));
+        assert_eq!(
+            with alloc = global() { encode_front(&repeated, &mut out) },
+            Err(FrontError::NotIncreasing { index: 2, duplicate: true })
+        );
         let owned: Vec<Vec<u8>> = (0..=BUCKET).map(|i| vec![b'a' + u8::try_from(i).unwrap_or(0)]).collect();
         let mut across: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         across.swap(BUCKET - 1, BUCKET);
-        assert_eq!(with alloc = global() { encode_front(&across, &mut out) }, Err(FrontError::NotIncreasing { index: BUCKET, duplicate: false }));
+        assert_eq!(
+            with alloc = global() { encode_front(&across, &mut out) },
+            Err(FrontError::NotIncreasing { index: BUCKET, duplicate: false })
+        );
     }
 
     #[test]

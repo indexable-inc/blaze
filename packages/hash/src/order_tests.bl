@@ -15,9 +15,7 @@ use std::{
 
 use blaze_sim::{Config, Tape};
 
-use crate::{
-    BuildKeyHasher, ByHash, HashMap, IndexMap, IndexSet, KeyedMap, KeyedSet, OrderMap, SipKey,
-};
+use crate::{BuildKeyHasher, ByHash, HashMap, IndexMap, IndexSet, KeyedMap, KeyedSet, OrderMap, SipKey};
 
 /// The global heap, each allocation counted.
 #[derive(Clone)]
@@ -211,8 +209,7 @@ fn a_table_with_room_allocates_only_when_made() {
     let count = Cell::new(0);
     let mut map: HashMap<u32, u32, Counted<'_>> = HashMap::with_capacity_in(N, Counted(&count));
     assert_eq!(count.get(), 1, "a hash map with room");
-    let mut ordered: IndexMap<u32, u32, Counted<'_>> =
-        IndexMap::with_capacity_in(N, Counted(&count));
+    let mut ordered: IndexMap<u32, u32, Counted<'_>> = IndexMap::with_capacity_in(N, Counted(&count));
     assert_eq!(count.get(), 3, "an ordered map with room: its entries and its table");
     for i in 0..bounded::<u32>(N) {
         map.insert(i, i);
@@ -305,11 +302,7 @@ fn insertion_order_is_the_same_under_any_hasher_and_in_another_process() {
         };
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find_map(|it| it.split("order:").nth(1));
-        assert_eq!(
-            line.map(str::trim),
-            Some(expected.to_string().as_str()),
-            "the other process's order, from: {text}"
-        );
+        assert_eq!(line.map(str::trim), Some(expected.to_string().as_str()), "the other process's order, from: {text}");
     }
 }
 
@@ -319,10 +312,8 @@ fn insertion_order_is_the_same_under_any_hasher_and_in_another_process() {
 /// place them differently. A keyed table is made only with its key.
 #[test]
 fn a_keyed_table_spreads_keys_picked_to_collide() {
-    let picked: Vec<[u64; 2]> =
-        (0..if cfg!(miri) { 256 } else { 4096u64 }).map(|it| [0x5eed, it]).collect(); // alloc: a test's keys
-    let known: crate::HashSet<u64, Global> =
-        picked.iter().map(|it| BuildKeyHasher::default().hash_one(it)).collect(); // alloc: a test's set
+    let picked: Vec<[u64; 2]> = (0..if cfg!(miri) { 256 } else { 4096u64 }).map(|it| [0x5eed, it]).collect(); // alloc: a test's keys
+    let known: crate::HashSet<u64, Global> = picked.iter().map(|it| BuildKeyHasher::default().hash_one(it)).collect(); // alloc: a test's set
     assert_eq!(known.len(), 1, "every picked key has one hash under the known hasher");
     let (one, two) = (SipKey::random(), SipKey::random());
     let spread: crate::HashSet<u64, Global> = picked.iter().map(|it| one.hash_one(it)).collect(); // alloc: a test's set
@@ -373,10 +364,12 @@ fn collections_cost() {
 
     let sum = |get: &dyn Fn(u32) -> u32| ids.iter().map(|&it| u64::from(get(it))).sum::<u64>();
     let look_hash = median(|| sum(&|it| hash[&it]));
-    let look_ours = median(|| sum(&|it| match ours.get(&it) {
-        Some(&value) => value,
-        None => panic!("missing id {it}"),
-    }));
+    let look_ours = median(|| {
+        sum(&|it| match ours.get(&it) {
+            Some(&value) => value,
+            None => panic!("missing id {it}"),
+        })
+    });
     println!("hash + lookup of 1M u32 ids: IndexMap {look_ours:.1} ns, HashMap {look_hash:.1} ns");
 
     let walk_hash = median(|| hash.values().map(|&it| u64::from(it)).sum());

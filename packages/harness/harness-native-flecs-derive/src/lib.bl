@@ -47,9 +47,8 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
             // Opaque field readers form references, so every field must have
             // its natural alignment even when nested inside another recipe.
             for attr in di.attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
-                let repr = attr.parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )?;
+                let repr =
+                    attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)?;
                 if repr.iter().any(|item| item.path().is_ident("packed")) {
                     return Err(syn::Error::new_spanned(attr, "reflected fields require natural alignment"));
                 }
@@ -90,15 +89,17 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
             let mut width = quote!(0);
             let mut repr_ty = syn::Ident::new("isize", name.span());
             for attr in di.attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
-                let repr = attr.parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )?;
+                let repr =
+                    attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)?;
                 for item in repr {
                     if let Some(id) = item.path().get_ident() {
                         if matches!(id.to_string().as_str(), "u128" | "i128") {
                             return Err(syn::Error::new_spanned(id, "reflected enum tags must fit in 64 bits"));
                         }
-                        if matches!(id.to_string().as_str(), "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "usize" | "isize") {
+                        if matches!(
+                            id.to_string().as_str(),
+                            "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "usize" | "isize"
+                        ) {
                             width = quote!(::core::mem::size_of::<::core::primitive::#id>());
                             repr_ty = id.clone();
                         }
@@ -119,7 +120,9 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                 let tag = match repr.as_str() {
                     "i64" => raw,
                     "u64" => quote!(#raw.cast_signed()),
-                    "usize" => quote!(#p::Cast::<::core::primitive::usize, ::core::primitive::u64>::widen(#raw).cast_signed()),
+                    "usize" => {
+                        quote!(#p::Cast::<::core::primitive::usize, ::core::primitive::u64>::widen(#raw).cast_signed())
+                    }
                     _ => quote!(#p::Cast::<::core::primitive::#repr_ty, ::core::primitive::i64>::widen(#raw)),
                 };
                 enum_tags.push((vi.to_string(), tag));
@@ -143,7 +146,8 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                 .variants
                 .iter()
                 .map(|v| {
-                    let tys: Vec<String> = v.fields.iter().map(|f| f.ty.clone()).map(|t| quote!(#t).to_string()).collect();
+                    let tys: Vec<String> =
+                        v.fields.iter().map(|f| f.ty.clone()).map(|t| quote!(#t).to_string()).collect();
                     format!("{}({})", v.ident, tys.join(", "))
                 })
                 .collect();
@@ -159,15 +163,20 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                         arms.push(quote!(#name::#vi => (#i, ::core::ptr::null())));
                     }
                     Fields::Unnamed(f) if f.unnamed.len() == 1 => {
-                        let field = f.unnamed.first().ok_or_else(|| syn::Error::new_spanned(v, "missing variant payload"))?;
+                        let field =
+                            f.unnamed.first().ok_or_else(|| syn::Error::new_spanned(v, "missing variant payload"))?;
                         let ty = &field.ty;
                         proof.push(quote!(#p::layout_proof::<#ty>()?;));
                         described.push(quote!(#p::Variant { name: #n, data: ::core::option::Option::Some(<#ty as #p::Layout>::RECIPE) }));
                         arms.push(quote!(#name::#vi(x) => (#i, ::core::ptr::from_ref(x).cast())));
                     }
                     Fields::Named(f) if f.named.len() == 1 => {
-                        let payload = f.named.first().ok_or_else(|| syn::Error::new_spanned(v, "missing variant payload"))?;
-                        let field = payload.ident.as_ref().ok_or_else(|| syn::Error::new_spanned(payload, "missing field name"))?;
+                        let payload =
+                            f.named.first().ok_or_else(|| syn::Error::new_spanned(v, "missing variant payload"))?;
+                        let field = payload
+                            .ident
+                            .as_ref()
+                            .ok_or_else(|| syn::Error::new_spanned(payload, "missing field name"))?;
                         let ty = &payload.ty;
                         proof.push(quote!(#p::layout_proof::<#ty>()?;));
                         described.push(quote!(#p::Variant { name: #n, data: ::core::option::Option::Some(<#ty as #p::Layout>::RECIPE) }));
@@ -204,7 +213,9 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                 serialize: #p::serialize::<#name>,
             })
         }
-        Data::Union(_) => return Err(syn::Error::new_spanned(name, "a harness-native-flecs layout type cannot be a union")),
+        Data::Union(_) => {
+            return Err(syn::Error::new_spanned(name, "a harness-native-flecs layout type cannot be a union"))
+        }
     };
     let golden = golden::emit(di, &proc_macro::Span::call_site().file(), enum_tags)?;
     Ok(quote! {

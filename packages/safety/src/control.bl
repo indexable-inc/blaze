@@ -71,10 +71,7 @@ impl<'a, T, K: PartialEq, F: FnMut(&'a T) -> K> KeyRuns<'a, T, K, F> {
 }
 
 /// Group a slice by key without copying elements or allocating.
-pub fn key_runs<'a, T, K: PartialEq, F: FnMut(&'a T) -> K>(
-    slice: &'a [T],
-    key: F,
-) -> KeyRuns<'a, T, K, F> {
+pub fn key_runs<'a, T, K: PartialEq, F: FnMut(&'a T) -> K>(slice: &'a [T], key: F) -> KeyRuns<'a, T, K, F> {
     KeyRuns::new(slice, key)
 }
 

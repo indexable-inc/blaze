@@ -1,54 +1,66 @@
 //! The bow fitting moves in all six axes. The anchor falls in world space,
 //! can drag across the bed and only pulls on the hull through the cable.
-use math::{Mat3,Vec3};
-use crate::anchor::{CATHEAD,STOW};
+use crate::anchor::{CATHEAD, STOW};
+use math::{Mat3, Vec3};
 
 const SEABED: f64 = -9.0;
-const BED: f64 = SEABED+2.76; // Height of the eye with the flukes on the bottom.
+const BED: f64 = SEABED + 2.76; // Height of the eye with the flukes on the bottom.
 const PAID: f64 = 28.0;
 const MASS: f64 = 580000.0;
 const LINK: f64 = 0.22;
 
 #[derive(Default)]
 type Mooring(
-    down:bool, length:f64, brake:f64, eye:Vec3, velocity:Vec3, bottom:bool,
-    sag:f64, pull:f64, pitch:physics::Motion, roll:physics::Motion,
+    down: bool,
+    length: f64,
+    brake: f64,
+    eye: Vec3,
+    velocity: Vec3,
+    bottom: bool,
+    sag: f64,
+    pull: f64,
+    pitch: physics::Motion,
+    roll: physics::Motion,
 )
 
 impl crate::Voyage<'_> {
     fn axes(self) -> Mat3 {
-        let (s,c) = math::sin_cos(self.heading+crate::voyage::COURSE);
-        let (sp,cp) = math::sin_cos(self.pitch.x);
-        let (sr,cr) = math::sin_cos(self.roll.x);
-        Mat3::rotation_z(s,c).mul(&Mat3::rotation_y(-sp,cp)).mul(&Mat3::rotation_x(sr,cr))
+        let (s, c) = math::sin_cos(self.heading + crate::voyage::COURSE);
+        let (sp, cp) = math::sin_cos(self.pitch.x);
+        let (sr, cr) = math::sin_cos(self.roll.x);
+        Mat3::rotation_z(s, c).mul(&Mat3::rotation_y(-sp, cp)).mul(&Mat3::rotation_x(sr, cr))
     }
 
-    fn origin3(self) -> Vec3 { Vec3::new(self.east,self.north,self.lift.x) }
+    fn origin3(self) -> Vec3 {
+        Vec3::new(self.east, self.north, self.lift.x)
+    }
 
-    fn mooring_force(mut self, dt:f64) -> Vec3 {
-        if !self.mooring.down && self.mooring.length == 0.0 { return Vec3::ZERO; }
+    fn mooring_force(mut self, dt: f64) -> Vec3 {
+        if !self.mooring.down && self.mooring.length == 0.0 {
+            return Vec3::ZERO;
+        }
         let axes = self.axes();
         let bow = axes.apply(Vec3::from_array(CATHEAD));
         let origin = self.origin3();
-        let (s,c) = math::sin_cos(self.heading+crate::voyage::COURSE);
-        let omega = Vec3::new(c*self.roll.v+s*self.pitch.v,s*self.roll.v-c*self.pitch.v,self.rate);
-        let motion = Vec3::new(c*self.speed-s*self.leeway,s*self.speed+c*self.leeway,self.lift.v);
-        let velocity = motion+omega.cross(bow);
-        let force = self.mooring.step(origin+bow,velocity,axes,dt);
+        let (s, c) = math::sin_cos(self.heading + crate::voyage::COURSE);
+        let omega = Vec3::new(c * self.roll.v + s * self.pitch.v, s * self.roll.v - c * self.pitch.v, self.rate);
+        let motion = Vec3::new(c * self.speed - s * self.leeway, s * self.speed + c * self.leeway, self.lift.v);
+        let velocity = motion + omega.cross(bow);
+        let force = self.mooring.step(origin + bow, velocity, axes, dt);
         // Moment about the centre of mass. The roll radius of gyration
         // is smaller than the longitudinal and vertical radii.
-        let mass = MASS+self.flood.mass();
-        let moment = axes.transpose().apply(bow.cross(force))*(dt/mass);
-        self.rate += moment.z/105.0;
+        let mass = MASS + self.flood.mass();
+        let moment = axes.transpose().apply(bow.cross(force)) * (dt / mass);
+        self.rate += moment.z / 105.0;
         if !self.fixed_hull {
-            self.pitch.v -= moment.y/105.0;
-            self.roll.v += moment.x/14.0;
-            self.lift.v += force.z*dt/mass;
+            self.pitch.v -= moment.y / 105.0;
+            self.roll.v += moment.x / 14.0;
+            self.lift.v += force.z * dt / mass;
         }
-        Vec3::new(c*force.x+s*force.y,c*force.y-s*force.x,force.z)*(1.0/mass)
+        Vec3::new(c * force.x + s * force.y, c * force.y - s * force.x, force.z) * (1.0 / mass)
     }
 
-    fn cable(self, out:&mut impl core::fmt::Write, still:bool) -> core::fmt::Result {
+    fn cable(self, out: &mut impl core::fmt::Write, still: bool) -> core::fmt::Result {
         let a = &self.mooring;
         let axes = self.axes();
         let mut eye = Vec3::from_array(crate::anchor::HUNG);
@@ -56,122 +68,131 @@ impl crate::Voyage<'_> {
         let mut sag = 0.0;
         let mut release = 0.0;
         if still && a.down {
-            let span = self.lift.x+axes.apply(top).z-BED;
-            eye = top-axes.transpose().apply(Vec3::new(0.0,0.0,span));
+            let span = self.lift.x + axes.apply(top).z - BED;
+            eye = top - axes.transpose().apply(Vec3::new(0.0, 0.0, span));
             release = 1.0;
-        } else if !still && a.length>0.0 {
-            let (swing,payout) = crate::anchor::handling(a.length);
+        } else if !still && a.length > 0.0 {
+            let (swing, payout) = crate::anchor::handling(a.length);
             release = swing;
-            let world = axes.transpose().apply(a.eye-self.origin3());
+            let world = axes.transpose().apply(a.eye - self.origin3());
             // Guide the stock straight down past the rail before it
             // follows the horizontal drift of the falling tether.
-            let drift = crate::storm::ramp(5.2,8.0,a.length);
-            let delta = world-eye;
-            eye += Vec3::new(delta.x*drift,delta.y*drift,delta.z*payout);
-            sag = a.sag*payout;
+            let drift = crate::storm::ramp(5.2, 8.0, a.length);
+            let delta = world - eye;
+            eye += Vec3::new(delta.x * drift, delta.y * drift, delta.z * payout);
+            sag = a.sag * payout;
         }
-        let links = (math::ceil(((eye-top).length()+sag)* (1.0/LINK)) as u32).clamp(1,144);
-        let count = crate::anchor::BODY + links*crate::anchor::LINK;
-        write!(out,r#""scope":[{},{},{},{}],"cable":[{},{},{},{}],"iron":{},"#,
-            eye.x,eye.y,eye.z,sag,links,release,a.pitch.x,a.roll.x,count)
+        let links = (math::ceil(((eye - top).length() + sag) * (1.0 / LINK)) as u32).clamp(1, 144);
+        let count = crate::anchor::BODY + links * crate::anchor::LINK;
+        write!(
+            out,
+            r#""scope":[{},{},{},{}],"cable":[{},{},{},{}],"iron":{},"#,
+            eye.x, eye.y, eye.z, sag, links, release, a.pitch.x, a.roll.x, count
+        )
     }
 }
 
 impl Mooring {
-    fn step(mut self, top:Vec3, velocity:Vec3, axes:Mat3, dt:f64) -> Vec3 {
-        let home = Vec3::from_array(STOW)-Vec3::from_array(CATHEAD);
+    fn step(mut self, top: Vec3, velocity: Vec3, axes: Mat3, dt: f64) -> Vec3 {
+        let home = Vec3::from_array(STOW) - Vec3::from_array(CATHEAD);
         let short = home.length();
-        if self.length==0.0 {
+        if self.length == 0.0 {
             self.length = short;
-            self.eye = top+axes.apply(home);
+            self.eye = top + axes.apply(home);
             self.velocity = velocity;
         }
         let rate = if self.down { 5.4 } else { -2.7 };
-        let next = (self.length+rate*dt).clamp(short,PAID);
-        let payout = (next-self.length)/dt;
+        let next = (self.length + rate * dt).clamp(short, PAID);
+        let payout = (next - self.length) / dt;
         self.length = next;
-        if !self.down && next<=short {
+        if !self.down && next <= short {
             self = Self::default();
             return Vec3::ZERO;
         }
-        self.brake = crate::storm::ramp(short,14.0,next);
-        if !self.down { self.bottom = false; }
+        self.brake = crate::storm::ramp(short, 14.0, next);
+        if !self.down {
+            self.bottom = false;
+        }
         if !self.bottom {
             // A submerged fluke sees buoyancy and quadratic drag.
-            let wet = crate::storm::ramp(2.76,0.0,self.eye.z);
-            self.velocity.z -= (9.81-1.3*wet)*dt;
-            self.velocity = self.velocity*(1.0/(1.0+dt*wet*0.23*self.velocity.length()));
-            self.eye += self.velocity*dt;
-            if self.eye.z<=BED && self.down {
+            let wet = crate::storm::ramp(2.76, 0.0, self.eye.z);
+            self.velocity.z -= (9.81 - 1.3 * wet) * dt;
+            self.velocity = self.velocity * (1.0 / (1.0 + dt * wet * 0.23 * self.velocity.length()));
+            self.eye += self.velocity * dt;
+            if self.eye.z <= BED && self.down {
                 self.eye.z = BED;
                 self.velocity = Vec3::ZERO;
                 self.bottom = true;
             }
         }
-        let delta = self.eye-top;
+        let delta = self.eye - top;
         let distance = delta.length().max(0.0001);
-        let direction = delta*(1.0/distance);
-        let radial = (self.velocity-velocity).dot(direction)-payout;
-        let horizontal = math::sqrt((1.0-direction.z*direction.z).max(0.0));
-        let chain = physics::tether::Tether(stiffness:1600000.0,damping:410000.0,
-            weight:185.0*horizontal,limit:920000.0);
-        let action = chain.sample(next,distance,radial);
-        self.sag = (action.sag*horizontal).min(5.0);
+        let direction = delta * (1.0 / distance);
+        let radial = (self.velocity - velocity).dot(direction) - payout;
+        let horizontal = math::sqrt((1.0 - direction.z * direction.z).max(0.0));
+        let chain = physics::tether::Tether(
+            stiffness: 1600000.0,
+            damping: 410000.0,
+            weight: 185.0 * horizontal,
+            limit: 920000.0,
+        );
+        let action = chain.sample(next, distance, radial);
+        self.sag = (action.sag * horizontal).min(5.0);
         self.pull = action.tension;
         if self.bottom {
             // A buried anchor holds up to the soil limit, then ploughs
             // along the bed. Excess travel cannot stretch rigid links.
-            let slip = (action.extension-0.55).max(0.0)/horizontal.max(0.1);
-            self.eye.x -= direction.x*slip;
-            self.eye.y -= direction.y*slip;
+            let slip = (action.extension - 0.55).max(0.0) / horizontal.max(0.1);
+            self.eye.x -= direction.x * slip;
+            self.eye.y -= direction.y * slip;
         } else {
-            if action.extension>0.0 {
-                self.eye -= direction*action.extension;
-                self.velocity -= direction*radial.max(0.0);
+            if action.extension > 0.0 {
+                self.eye -= direction * action.extension;
+                self.velocity -= direction * radial.max(0.0);
             }
             self.eye.z = self.eye.z.max(BED);
             self.pull = self.pull.min(38000.0);
         }
         let tilt = if self.bottom { 0.62 } else { 0.24 };
         let axis = axes.transpose().apply(direction);
-        self.pitch.spring(-axis.x*tilt,28.0,6.2,dt);
-        self.roll.spring(axis.y*tilt,28.0,6.2,dt);
-        direction*self.pull
+        self.pitch.spring(-axis.x * tilt, 28.0, 6.2, dt);
+        self.roll.spring(axis.y * tilt, 28.0, 6.2, dt);
+        direction * self.pull
     }
 }
 
 #[test]
 fn lowering_takes_load_and_weighing_returns_the_eye() {
     let mut ship = crate::test_voyage();
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    ship.advance(0.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
     let speed = ship.speed;
     ship.mooring.down = true;
-    let mut peak:f64 = 0.0;
+    let mut peak: f64 = 0.0;
     for tick in 1..=1200 {
-        ship.advance(tick as f64/60.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+        ship.advance(tick as f64 / 60.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
         peak = peak.max(ship.mooring.pull);
-        assert!(ship.heading.is_finite() && ship.mooring.eye.z>=BED);
+        assert!(ship.heading.is_finite() && ship.mooring.eye.z >= BED);
     }
-    assert!(ship.mooring.bottom && ship.mooring.length==PAID);
-    assert!(peak>100000.0 && peak<=920000.0);
-    assert!(ship.speed < speed*0.25);
+    assert!(ship.mooring.bottom && ship.mooring.length == PAID);
+    assert!(peak > 100000.0 && peak <= 920000.0);
+    assert!(ship.speed < speed * 0.25);
     ship.mooring.down = false;
     for tick in 1201..=2100 {
-        ship.advance(tick as f64/60.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+        ship.advance(tick as f64 / 60.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
     }
-    assert_eq!(ship.mooring.length,0.0);
-    assert_eq!(ship.mooring.pull,0.0);
-    assert!(ship.speed>1.0);
+    assert_eq!(ship.mooring.length, 0.0);
+    assert_eq!(ship.mooring.pull, 0.0);
+    assert!(ship.speed > 1.0);
 }
 
 #[test]
 fn no_chain_motion_on_second_view_or_still_frame() {
     let mut ship = crate::test_voyage();
     ship.mooring.down = true;
-    ship.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
-    ship.advance(0.1,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    ship.advance(0.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
+    ship.advance(0.1, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
     let a = ship.mooring.eye;
-    ship.advance(0.1,18.0,0.0,0,false,0.0,0.0,false).unwrap();
-    ship.advance(0.2,18.0,0.0,0,false,0.0,0.0,true).unwrap();
-    assert_eq!(a,ship.mooring.eye);
+    ship.advance(0.1, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
+    ship.advance(0.2, 18.0, 0.0, 0, false, 0.0, 0.0, true).unwrap();
+    assert_eq!(a, ship.mooring.eye);
 }

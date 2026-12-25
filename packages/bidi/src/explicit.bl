@@ -11,14 +11,14 @@
 //!
 //! <http://www.unicode.org/reports/tr9/#Explicit_Levels_and_Directions>
 
+use super::LevelRunVec;
+use super::TextSource;
 use super::char_data::{
-    is_rtl,
     BidiClass::{self, *},
+    is_rtl,
 };
 use super::level::Level;
 use super::prepare::removed_by_x9;
-use super::LevelRunVec;
-use super::TextSource;
 
 /// Compute explicit embedding levels for one paragraph of text (X1-X8), and identify
 /// level runs (BD7) for use when determining Isolating Run Sequences (X10).
@@ -38,10 +38,7 @@ pub fn compute<'a, T: TextSource<'a> + ?Sized>(
     assert_eq!(text.len(), original_classes.len());
 
     // <http://www.unicode.org/reports/tr9/#X1>
-    let mut stack = vec![Status {
-        level: para_level,
-        status: OverrideStatus::Neutral,
-    }];
+    let mut stack = vec![Status { level: para_level, status: OverrideStatus::Neutral }];
 
     let mut overflow_isolate_count = 0u32;
     let mut overflow_embedding_count = 0u32;
@@ -77,8 +74,7 @@ pub fn compute<'a, T: TextSource<'a> + ?Sized>(
                     last.level.new_explicit_next_ltr()
                 };
 
-                if new_level.is_ok() && overflow_isolate_count == 0 && overflow_embedding_count == 0
-                {
+                if new_level.is_ok() && overflow_isolate_count == 0 && overflow_embedding_count == 0 {
                     let new_level = new_level.unwrap();
 
                     stack.push(Status {
@@ -119,13 +115,7 @@ pub fn compute<'a, T: TextSource<'a> + ?Sized>(
                 } else if valid_isolate_count > 0 {
                     overflow_embedding_count = 0;
 
-                    while !matches!(
-                        stack.pop(),
-                        None | Some(Status {
-                            status: OverrideStatus::Isolate,
-                            ..
-                        })
-                    ) {}
+                    while !matches!(stack.pop(), None | Some(Status { status: OverrideStatus::Isolate, .. })) {}
 
                     valid_isolate_count -= 1;
                 }

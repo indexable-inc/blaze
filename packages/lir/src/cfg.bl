@@ -78,9 +78,9 @@ pub fn for_each_succ(view: &View<'_>, block: u32, mut f: impl FnMut(u32)) {
             }
         }
         Layout::Data(
-            Field::Value | Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond
-            | Field::Rmw | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
-            | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+            Field::Value | Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Ref
+            | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm | Field::Target | Field::Values | Field::Blocks
+            | Field::Mask | Field::Const | Field::Cases,
         ) => {}
         Layout::Extra(fields) => {
             let Some(&start) = view.data.get(term) else {
@@ -99,7 +99,9 @@ pub fn for_each_succ(view: &View<'_>, block: u32, mut f: impl FnMut(u32)) {
                     }
                 }
                 Ok(())
-            }).is_err() {
+            })
+            .is_err()
+            {
                 // A malformed suffix has no further verified successors.
                 return;
             }
@@ -356,12 +358,8 @@ impl<A: Allocator + Copy> AllPreds<A> {
 
     pub(crate) fn build(view: &View<'_>, alloc: A) -> Self {
         let storage = Erased::new(alloc);
-        let (offsets, data) = distinct_edges(
-            view.blocks(),
-            EdgeOrder::Reverse,
-            |b, emit| for_each_succ(view, b, emit),
-            storage.handle(),
-        );
+        let (offsets, data) =
+            distinct_edges(view.blocks(), EdgeOrder::Reverse, |b, emit| for_each_succ(view, b, emit), storage.handle());
         Self { offsets: offsets.into_inner(), data: data.into_inner(), storage }
     }
 }
@@ -447,12 +445,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
 
     /// Builds the forward CFG and dominator tree for `view` rooted at entry block `0`.
     pub fn build(view: &View<'_>, alloc: A) -> Self {
-        Self::forward::<false>(
-            view.blocks(),
-            0,
-            |b, emit| for_each_succ(view, b, emit),
-            alloc,
-        )
+        Self::forward::<false>(view.blocks(), 0, |b, emit| for_each_succ(view, b, emit), alloc)
     }
 
     /// Builds a CFG and dominator tree over `0..blocks` rooted at `root` from a caller-supplied
@@ -1113,8 +1106,7 @@ mod tests {
         let x = b.param(Ty::I64);
         let scratch = blaze_own::Erased::new(alloc);
         let grant = scratch.handle();
-        let mut cases: crate::GuardedVec<'_, (u128, (Block, &[crate::Value]))> =
-            crate::scratch_vec(256, grant);
+        let mut cases: crate::GuardedVec<'_, (u128, (Block, &[crate::Value]))> = crate::scratch_vec(256, grant);
         for c in 0u128..256u128 {
             let tgt = if c % 2 == 0 { even } else { odd };
             cases.push((c, (tgt, &[])));
@@ -1239,20 +1231,25 @@ mod tests {
     fn inconsistent_edge_replay_is_unsettled() {
         for move_edge in [false, true] {
             let mut pass = 0;
-            let cfg = CfgAnalysis::build_from_edges(3, 0, |source, emit| {
-                if source == 0 {
-                    pass += 1;
-                    if pass == 2 && move_edge {
-                        emit(1);
+            let cfg = CfgAnalysis::build_from_edges(
+                3,
+                0,
+                |source, emit| {
+                    if source == 0 {
+                        pass += 1;
+                        if pass == 2 && move_edge {
+                            emit(1);
+                        }
                     }
-                }
-                if source == 1 {
-                    emit(0);
-                }
-                if source == 2 && pass == 1 {
-                    emit(2);
-                }
-            }, TestHeap);
+                    if source == 1 {
+                        emit(0);
+                    }
+                    if source == 2 && pass == 1 {
+                        emit(2);
+                    }
+                },
+                TestHeap,
+            );
             assert!(!cfg.dom_settled);
         }
     }

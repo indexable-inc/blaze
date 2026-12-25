@@ -16,8 +16,7 @@ use crate::model::{ActorKind, DocId, DocInput, DocKind, Edge, FieldKind, SignalE
 use crate::narrow;
 use crate::normalize::{ScriptKind, dominant_script_from_counts, for_each_token};
 use crate::signals::{
-    DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, SignalLedger, decay_factor,
-    query_signature,
+    DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, SignalLedger, decay_factor, query_signature,
 };
 
 /// Default Reciprocal Rank Fusion smoothing constant $k$.
@@ -305,10 +304,7 @@ impl SearchResponse {
     }
 
     /// Formats the search response as compact LLM-first `blaze-tab` text.
-    pub fn format_tab<'a>(
-        &self,
-        alloc: Alloc<'a>,
-    ) -> Result<String<Alloc<'a>>, blaze_tab::WriteError<Alloc<'a>>> {
+    pub fn format_tab<'a>(&self, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, blaze_tab::WriteError<Alloc<'a>>> {
         let value = Value::from_in(self, alloc);
         blaze_tab::write_pretty(&value, alloc)
     }
@@ -320,13 +316,7 @@ impl SearchResponse {
 
     /// Formats a human- and LLM-readable `--explain` report detailing every signal contribution.
     pub fn format_explain(&self, out: &mut impl fmt::Write) -> fmt::Result {
-        writeln!(
-            out,
-            "matched={} returned={} elapsed_us={}",
-            self.total_matched,
-            self.hits.len(),
-            self.elapsed_us
-        )?;
+        writeln!(out, "matched={} returned={} elapsed_us={}", self.total_matched, self.hits.len(), self.elapsed_us)?;
         for (rank, hit) in (1usize..).zip(self.hits.iter()) {
             let b = hit.breakdown;
             write!(
@@ -548,9 +538,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let existing = self.doc_by_uri(input.uri);
         let doc_id = match existing {
             Some(id) => id,
-            None => DocId(
-                u32::try_from(self.index.docs.len()).map_err(IndexError::DocumentIndex)?,
-            ),
+            None => DocId(u32::try_from(self.index.docs.len()).map_err(IndexError::DocumentIndex)?),
         };
         let initial_terms = self.index.terms.len();
         // Tokenize all fields into per-term per-field counts and track dominant script.
@@ -642,10 +630,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 };
                 // Each pair is unique and both IDs fit in u32. Neither list contains
                 // this pair yet, so each length is strictly below 2^32.
-                let doc_slot = u32::try_from(rec.indexed_terms.len())
-                    .map_err(IndexError::TermIndex)?;
-                let slot = u32::try_from(list.len())
-                    .map_err(IndexError::DocumentIndex)?;
+                let doc_slot = u32::try_from(rec.indexed_terms.len()).map_err(IndexError::TermIndex)?;
+                let slot = u32::try_from(list.len()).map_err(IndexError::DocumentIndex)?;
                 with alloc = owner.handle() {
                     rec.indexed_terms.push((term_id, slot));
                     list.push(Posting { doc_id, field_tf, doc_slot });
@@ -691,10 +677,9 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             } else {
                 index.doc_ids.try_reserve(1).map_err(IndexError::Allocation)?;
                 index.docs.try_reserve(1).map_err(IndexError::Allocation)?;
-                let namespace = cap::String::try_from_str(input.namespace)
-                    .map_err(IndexError::Allocation)?;
-                let indexed_terms = cap::Vec::<(u32, u32)>::try_with_capacity(terms.len())
-                    .map_err(IndexError::Allocation)?;
+                let namespace = cap::String::try_from_str(input.namespace).map_err(IndexError::Allocation)?;
+                let indexed_terms =
+                    cap::Vec::<(u32, u32)>::try_with_capacity(terms.len()).map_err(IndexError::Allocation)?;
                 let uri = cap::String::try_from_str(input.uri).map_err(IndexError::Allocation)?;
                 index.doc_ids.insert(uri, id);
                 index.docs.push(DocRecord {
@@ -734,13 +719,11 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             }
             list.remove_swap(index);
             if let Some(moved) = list.get(index) {
-                let doc_slot = usize::try_from(moved.doc_slot)
-                    .map_err(IndexError::TermIndex)?;
+                let doc_slot = usize::try_from(moved.doc_slot).map_err(IndexError::TermIndex)?;
                 let Some(moved_rec) = self.index.docs.get_mut_at(moved.doc_id.index()) else {
                     return Err(IndexError::DocumentIdsExhausted);
                 };
-                let backlink = moved_rec.indexed_terms.get_mut(doc_slot)
-                    .ok_or(IndexError::TermIdsExhausted)?;
+                let backlink = moved_rec.indexed_terms.get_mut(doc_slot).ok_or(IndexError::TermIdsExhausted)?;
                 backlink.1 = slot;
             }
         }
@@ -785,14 +768,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
     /// Records a live query-document thumbs-up/down vote in the ledger.
     #[inline]
-    pub fn record_vote(
-        &mut self,
-        ts_ms: u64,
-        actor: ActorKind,
-        query: &str,
-        doc_id: DocId,
-        up: bool,
-    ) {
+    pub fn record_vote(&mut self, ts_ms: u64, actor: ActorKind, query: &str, doc_id: DocId, up: bool) {
         self.ledger.record_vote(ts_ms, actor, query, doc_id, up);
     }
 
@@ -873,8 +849,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         };
         let authority = if personalized { ranks.as_slice() } else { self.graph.authority.as_slice() };
         let owner = Erased::new(&self.index.alloc);
-        BrandedAlloc::scope(&self.index.alloc, |cx| {
-            with alloc = owner.handle() { self.rank(query, authority, cx, &output) }
+        BrandedAlloc::scope(&self.index.alloc, |cx| with alloc = owner.handle() {
+            self.rank(query, authority, cx, &output)
         })
     }
 
@@ -888,17 +864,9 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     ) -> SearchResponse using alloc: Alloc<'_> {
         let doc_count = self.index.docs.len();
         let single_branch = [QueryBranch::new(query.text, None, 1.0)];
-        let branches: &[QueryBranch<'_>] = if !query.branches.is_empty() {
-            query.branches
-        } else {
-            &single_branch
-        };
+        let branches: &[QueryBranch<'_>] = if !query.branches.is_empty() { query.branches } else { &single_branch };
 
-        let rrf_k = if query.rrf_k.is_finite() && query.rrf_k > 0.0 {
-            query.rrf_k
-        } else {
-            DEFAULT_RRF_K
-        };
+        let rrf_k = if query.rrf_k.is_finite() && query.rrf_k > 0.0 { query.rrf_k } else { DEFAULT_RRF_K };
 
         // Precompute average field lengths across corpus.
         let n_f64 = doc_count.round_to::<f64>();
@@ -987,8 +955,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                         let norm = 1.0 - BM25_B + BM25_B * (dl / avg_dl);
                         weighted_tf += fk.weight() * (f32::from(tf) / norm);
                     }
-                    let term_score =
-                        idf * (weighted_tf * (BM25_K1 + 1.0)) / (weighted_tf + BM25_K1);
+                    let term_score = idf * (weighted_tf * (BM25_K1 + 1.0)) / (weighted_tf + BM25_K1);
 
                     *branch_scores.entry(posting.doc_id).or_insert(0.0) += term_score;
 
@@ -1005,9 +972,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             for (&doc_id, &score) in branch_scores.iter() {
                 ranked.push(cx, (doc_id, score));
             }
-            ranked.sort_unstable_by(|a, b| {
-                cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0))
-            });
+            ranked.sort_unstable_by(|a, b| cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
 
             for (&(doc_id, bm25f), rank) in ranked.iter().zip(1u64..=u64::MAX) {
                 let rank_one = rank.round_to::<f64>();
@@ -1043,9 +1008,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     ranked.push(cx, (doc_id, cand.external_raw));
                 }
             }
-            ranked.sort_unstable_by(|a, b| {
-                cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0))
-            });
+            ranked.sort_unstable_by(|a, b| cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
             for (&(doc_id, score), rank) in ranked.iter().zip(1u64..=u64::MAX) {
                 if let Some(cand) = candidates.get_mut(&doc_id) {
                     let rank = rank.round_to::<f64>();
@@ -1060,10 +1023,10 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
         if let Some(scorer) = query.external_scorer {
             // A callback can observe call order even through an immutable Fn.
-            let mut ordered = LinearGuard::new(
-                BrandedVec::with_capacity_in(cx, candidates.len().min(MAX_INITIAL_ROWS)),
-                |v| v.drop_with(cx),
-            );
+            let mut ordered =
+                LinearGuard::new(BrandedVec::with_capacity_in(cx, candidates.len().min(MAX_INITIAL_ROWS)), |v| {
+                    v.drop_with(cx)
+                });
             for (&doc_id, cand) in candidates.iter_mut() {
                 ordered.push(cx, (doc_id, cand));
             }
@@ -1102,7 +1065,16 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         }
 
         with alloc = *output {
-            self.respond(query, authority_slice, rrf_k, &candidates, &query_sigs, &kind_counts, &script_counts, &ns_counts)
+            self.respond(
+                query,
+                authority_slice,
+                rrf_k,
+                &candidates,
+                &query_sigs,
+                &kind_counts,
+                &script_counts,
+                &ns_counts,
+            )
         }
     }
 
@@ -1130,21 +1102,13 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             };
 
             let pr = authority_slice.get(doc_id.index()).copied().unwrap_or(1.0);
-            let raw_frecency =
-                self.ledger
-                    .frecency_score(doc_id, query.now_ms, query.frecency_half_life_ms);
+            let raw_frecency = self.ledger.frecency_score(doc_id, query.now_ms, query.frecency_half_life_ms);
             let mut raw_navboost = 0.0f32;
             for &sig in query_sigs.iter() {
-                raw_navboost += self.ledger.navboost_score(
-                    sig,
-                    doc_id,
-                    query.now_ms,
-                    query.navboost_half_life_ms,
-                );
+                raw_navboost += self.ledger.navboost_score(sig, doc_id, query.now_ms, query.navboost_half_life_ms);
             }
             raw_navboost = raw_navboost.clamp(-5.0, 5.0);
-            let raw_recency =
-                decay_factor(rec.updated_ms, query.now_ms, query.recency_half_life_ms);
+            let raw_recency = decay_factor(rec.updated_ms, query.now_ms, query.recency_half_life_ms);
 
             // Wide products prevent finite branch and signal weights overflowing
             // before the log or cancelling in the sum as infinity - infinity.
@@ -1158,9 +1122,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             let navboost_vote = weighted(w.navboost_vote, f64::from(raw_navboost));
             let recency = weighted(w.recency, f64::from(raw_recency));
             let external = weighted(w.external, f64::from(cand.external_raw));
-            let total = narrow(
-                lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
-            );
+            let total = narrow(lexical + rrf + graph_authority + frecency + navboost_vote + recency + external);
             // Signed zero and underflow must tie by document ID.
             let total = if total.is_normal() { total } else { 0.0 };
 
@@ -1193,9 +1155,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
         }
 
-        scored.sort_unstable_by(|a, b| {
-            cmp_f32_desc(a.score, b.score).then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
+        scored.sort_unstable_by(|a, b| cmp_f32_desc(a.score, b.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
         // Truncating the backing vector alone would leak each discarded hit's strings.
         while scored.len() > query.limit {
             scored.pop().drop_with(alloc);
@@ -1205,21 +1165,14 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             DocKind::ALL.iter().map(|k| (k.as_str(), kind_counts.get(k.index()).copied().unwrap_or(0))),
         );
         let top_scripts = build_enum_facets(
-            ScriptKind::ALL
-                .iter()
-                .map(|s| (s.as_str(), script_counts.get(s.index()).copied().unwrap_or(0))),
+            ScriptKind::ALL.iter().map(|s| (s.as_str(), script_counts.get(s.index()).copied().unwrap_or(0))),
         );
-        let mut top_namespaces =
-            cap::Vec::with_capacity(ns_counts.len().min(MAX_INITIAL_ROWS));
+        let mut top_namespaces = cap::Vec::with_capacity(ns_counts.len().min(MAX_INITIAL_ROWS));
         for (&ns, &count) in ns_counts.iter() {
-            top_namespaces.push(FacetCount {
-                label: cap::String::from_str(ns),
-                count,
-            });
+            top_namespaces.push(FacetCount { label: cap::String::from_str(ns), count });
         }
-        top_namespaces.sort_unstable_by(|a, b| {
-            b.count.cmp(&a.count).then_with(|| a.label.as_str().cmp(b.label.as_str()))
-        });
+        top_namespaces
+            .sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.as_str().cmp(b.label.as_str())));
 
         SearchResponse {
             hits: scored,
@@ -1230,21 +1183,14 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     }
 }
 
-fn build_enum_facets<'a>(
-    items: impl Iterator<Item = (&'a str, usize)>,
-) -> cap::Vec<FacetCount> using alloc: Alloc<'_> {
+fn build_enum_facets<'a>(items: impl Iterator<Item = (&'a str, usize)>) -> cap::Vec<FacetCount> using alloc: Alloc<'_> {
     let mut out = cap::Vec::new();
     for (label, count) in items {
         if count > 0 {
-            out.push(FacetCount {
-                label: cap::String::from_str(label),
-                count,
-            });
+            out.push(FacetCount { label: cap::String::from_str(label), count });
         }
     }
-    out.sort_unstable_by(|a, b| {
-        b.count.cmp(&a.count).then_with(|| a.label.as_str().cmp(b.label.as_str()))
-    });
+    out.sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.as_str().cmp(b.label.as_str())));
     out
 }
 

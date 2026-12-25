@@ -29,11 +29,13 @@ pub struct ParseOptions {
 impl ParseOptions {
     /// Standard search regex defaults (`dot_all = false`, `case_insensitive = false`,
     /// `multi_line = false`).
-    pub const DEFAULT: Self = Self { dot_all: false, case_insensitive: false, multi_line: false, one_line: false, longest: false };
+    pub const DEFAULT: Self =
+        Self { dot_all: false, case_insensitive: false, multi_line: false, one_line: false, longest: false };
 
     /// Full-string pattern matching defaults (`dot_all = true` so `re".*"` covers all UTF-8
     /// strings including newlines).
-    pub const DOT_ALL: Self = Self { dot_all: true, case_insensitive: false, multi_line: false, one_line: false, longest: false };
+    pub const DOT_ALL: Self =
+        Self { dot_all: true, case_insensitive: false, multi_line: false, one_line: false, longest: false };
 }
 
 /// Active inline regex flags.
@@ -97,37 +99,14 @@ pub struct NamedCapture {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Node {
     Empty,
-    Literal {
-        ch: char,
-        case_insensitive: bool,
-    },
-    AnyChar {
-        dot_all: bool,
-    },
-    Class {
-        range_start: u32,
-        range_len: u32,
-        negated: bool,
-    },
+    Literal { ch: char, case_insensitive: bool },
+    AnyChar { dot_all: bool },
+    Class { range_start: u32, range_len: u32, negated: bool },
     Anchor(AnchorKind),
-    Concat {
-        children_start: u32,
-        children_len: u32,
-    },
-    Alt {
-        children_start: u32,
-        children_len: u32,
-    },
-    Capture {
-        group: u32,
-        inner: NodeId,
-    },
-    Repeat {
-        inner: NodeId,
-        min: u32,
-        max: Option<u32>,
-        greedy: bool,
-    },
+    Concat { children_start: u32, children_len: u32 },
+    Alt { children_start: u32, children_len: u32 },
+    Capture { group: u32, inner: NodeId },
+    Repeat { inner: NodeId, min: u32, max: Option<u32>, greedy: bool },
 }
 
 /// Flat arena-allocated regex AST.
@@ -270,10 +249,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
     // ranges for two bytes, and ASCII case folding adds at most two per atom.
     let limit = limits.most_pattern_bytes.min(crate::MAX_PATTERN_BYTES);
     if pattern.len() > limit {
-        return Err(RegexError::new(
-            0,
-            RegexErrorKind::PatternTooLarge { bytes: pattern.len(), limit },
-        ));
+        return Err(RegexError::new(0, RegexErrorKind::PatternTooLarge { bytes: pattern.len(), limit }));
     }
 
     let scratch = Erased::new(&storage);
@@ -344,25 +320,15 @@ fn parse_with_stacks<A: Allocator + Copy>(
                         }
                         // Lookahead `(?=...)` / `(?!...)` is non-regular.
                         Some('=' | '!') => {
-                            return Err(RegexError::new(
-                                offset,
-                                RegexErrorKind::LookaroundNotRegular,
-                            ));
+                            return Err(RegexError::new(offset, RegexErrorKind::LookaroundNotRegular));
                         }
                         // `(?<...)`: lookbehind `(?<=...)` / `(?<!...)` OR named capture `(?<name>...)`.
                         Some('<') => {
                             let _ = cursor.next_char();
                             if matches!(cursor.peek(), Some('=' | '!')) {
-                                return Err(RegexError::new(
-                                    offset,
-                                    RegexErrorKind::LookaroundNotRegular,
-                                ));
+                                return Err(RegexError::new(offset, RegexErrorKind::LookaroundNotRegular));
                             }
-                            let group_u32 = next_capture_group(
-                                &mut explicit_captures,
-                                offset,
-                                limits.most_captures,
-                            )?;
+                            let group_u32 = next_capture_group(&mut explicit_captures, offset, limits.most_captures)?;
                             parse_capture_name(
                                 &mut cursor,
                                 offset,
@@ -386,11 +352,7 @@ fn parse_with_stacks<A: Allocator + Copy>(
                         Some('P') if cursor.peek_second() == Some('<') => {
                             let _ = cursor.next_char();
                             let _ = cursor.next_char();
-                            let group_u32 = next_capture_group(
-                                &mut explicit_captures,
-                                offset,
-                                limits.most_captures,
-                            )?;
+                            let group_u32 = next_capture_group(&mut explicit_captures, offset, limits.most_captures)?;
                             parse_capture_name(
                                 &mut cursor,
                                 offset,
@@ -411,8 +373,7 @@ fn parse_with_stacks<A: Allocator + Copy>(
                                 .map_err(|r| RegexError::alloc(r.why))?;
                         }
                         Some(_) | None => {
-                            let (new_flags, scoped) =
-                                parse_inline_flags(&mut cursor, offset, flags, plant)?;
+                            let (new_flags, scoped) = parse_inline_flags(&mut cursor, offset, flags, plant)?;
                             flags = new_flags;
                             if scoped {
                                 frames
@@ -431,8 +392,7 @@ fn parse_with_stacks<A: Allocator + Copy>(
                         }
                     }
                 } else {
-                    let group_u32 =
-                        next_capture_group(&mut explicit_captures, offset, limits.most_captures)?;
+                    let group_u32 = next_capture_group(&mut explicit_captures, offset, limits.most_captures)?;
                     frames
                         .try_push(GroupFrame {
                             open_offset: offset,
@@ -452,21 +412,9 @@ fn parse_with_stacks<A: Allocator + Copy>(
                 let Some(frame) = frames.pop() else {
                     return Err(RegexError::new(offset, RegexErrorKind::UnexpectedCloseParen));
                 };
-                let branch = finish_sequence(
-                    &mut nodes,
-                    &mut children,
-                    &mut seq_stack,
-                    frame.seq_start,
-                    offset,
-                )?;
+                let branch = finish_sequence(&mut nodes, &mut children, &mut seq_stack, frame.seq_start, offset)?;
                 alt_stack.try_push(branch).map_err(|r| RegexError::alloc(r.why))?;
-                let inner = finish_alternation(
-                    &mut nodes,
-                    &mut children,
-                    &mut alt_stack,
-                    frame.alt_start,
-                    offset,
-                )?;
+                let inner = finish_alternation(&mut nodes, &mut children, &mut alt_stack, frame.alt_start, offset)?;
                 let group_node = match frame.capture_group {
                     Some(group) => push_node(&mut nodes, Node::Capture { group, inner }, offset)?,
                     None => inner,
@@ -481,13 +429,7 @@ fn parse_with_stacks<A: Allocator + Copy>(
                 let Some(frame) = frames.last_mut() else {
                     return Err(RegexError::new(offset, RegexErrorKind::UnexpectedCloseParen));
                 };
-                let branch = finish_sequence(
-                    &mut nodes,
-                    &mut children,
-                    &mut seq_stack,
-                    frame.seq_start,
-                    offset,
-                )?;
+                let branch = finish_sequence(&mut nodes, &mut children, &mut seq_stack, frame.seq_start, offset)?;
                 alt_stack.try_push(branch).map_err(|r| RegexError::alloc(r.why))?;
                 frame.can_quantify = false;
             }
@@ -496,43 +438,21 @@ fn parse_with_stacks<A: Allocator + Copy>(
                 push_atom(&mut frames, &mut seq_stack, id)?;
             }
             '^' => {
-                let kind = if flags.multi_line {
-                    AnchorKind::StartLine
-                } else {
-                    AnchorKind::StartText
-                };
+                let kind = if flags.multi_line { AnchorKind::StartLine } else { AnchorKind::StartText };
                 let id = push_node(&mut nodes, Node::Anchor(kind), offset)?;
                 push_atom(&mut frames, &mut seq_stack, id)?;
             }
             '$' => {
-                let kind = if flags.multi_line {
-                    AnchorKind::EndLine
-                } else {
-                    AnchorKind::EndText
-                };
+                let kind = if flags.multi_line { AnchorKind::EndLine } else { AnchorKind::EndText };
                 let id = push_node(&mut nodes, Node::Anchor(kind), offset)?;
                 push_atom(&mut frames, &mut seq_stack, id)?;
             }
             '[' => {
-                let id = parse_char_class(
-                    &mut cursor,
-                    offset,
-                    flags,
-                    &mut nodes,
-                    &mut ranges,
-                    plant,
-                )?;
+                let id = parse_char_class(&mut cursor, offset, flags, &mut nodes, &mut ranges, plant)?;
                 push_atom(&mut frames, &mut seq_stack, id)?;
             }
             '\\' => {
-                let id = parse_escape_outside(
-                    &mut cursor,
-                    offset,
-                    flags,
-                    &mut nodes,
-                    &mut ranges,
-                    plant,
-                )?;
+                let id = parse_escape_outside(&mut cursor, offset, flags, &mut nodes, &mut ranges, plant)?;
                 push_atom(&mut frames, &mut seq_stack, id)?;
             }
             '*' | '+' | '?' => {
@@ -551,11 +471,7 @@ fn parse_with_stacks<A: Allocator + Copy>(
             '\n' if flags.one_line => return Err(RegexError::new(offset, RegexErrorKind::NewlineInLine)),
             other => {
                 let ci = flags.case_insensitive && plant != RegexPlant::IgnoreCaseFlag;
-                let id = push_node(
-                    &mut nodes,
-                    Node::Literal { ch: other, case_insensitive: ci },
-                    offset,
-                )?;
+                let id = push_node(&mut nodes, Node::Literal { ch: other, case_insensitive: ci }, offset)?;
                 push_atom(&mut frames, &mut seq_stack, id)?;
             }
         }
@@ -574,21 +490,9 @@ fn parse_with_stacks<A: Allocator + Copy>(
         alt_start: 0,
         can_quantify: false,
     });
-    let final_branch = finish_sequence(
-        &mut nodes,
-        &mut children,
-        &mut seq_stack,
-        root_frame.seq_start,
-        pattern.len(),
-    )?;
+    let final_branch = finish_sequence(&mut nodes, &mut children, &mut seq_stack, root_frame.seq_start, pattern.len())?;
     alt_stack.try_push(final_branch).map_err(|r| RegexError::alloc(r.why))?;
-    let root = finish_alternation(
-        &mut nodes,
-        &mut children,
-        &mut alt_stack,
-        root_frame.alt_start,
-        pattern.len(),
-    )?;
+    let root = finish_alternation(&mut nodes, &mut children, &mut alt_stack, root_frame.alt_start, pattern.len())?;
 
     Ok(Ast {
         nodes,
@@ -603,11 +507,7 @@ fn parse_with_stacks<A: Allocator + Copy>(
     })
 }
 
-fn next_capture_group(
-    explicit_captures: &mut usize,
-    offset: usize,
-    limit: usize,
-) -> Result<u32, RegexError> {
+fn next_capture_group(explicit_captures: &mut usize, offset: usize, limit: usize) -> Result<u32, RegexError> {
     *explicit_captures = explicit_captures.saturating_add(1);
     if *explicit_captures > limit {
         return Err(RegexError::new(offset, RegexErrorKind::TooManyCaptures { limit }));
@@ -636,11 +536,8 @@ fn parse_capture_name<'p, A: Allocator>(
             closed = true;
             break;
         }
-        let valid = if len == 0 {
-            ch.is_ascii_alphabetic() || ch == '_'
-        } else {
-            ch.is_ascii_alphanumeric() || ch == '_'
-        };
+        let valid =
+            if len == 0 { ch.is_ascii_alphabetic() || ch == '_' } else { ch.is_ascii_alphanumeric() || ch == '_' };
         if !valid {
             return Err(RegexError::new(off, RegexErrorKind::InvalidCaptureName));
         }
@@ -660,15 +557,11 @@ fn parse_capture_name<'p, A: Allocator>(
         return Err(RegexError::new(open_offset, RegexErrorKind::DuplicateCaptureName));
     }
 
-    let (Ok(name_start), Ok(name_len)) =
-        (u32::try_from(capture_names.len()), u32::try_from(name.len()))
-    else {
+    let (Ok(name_start), Ok(name_len)) = (u32::try_from(capture_names.len()), u32::try_from(name.len())) else {
         return Err(RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName));
     };
     capture_names.try_push_str(name).map_err(RegexError::alloc)?;
-    named_captures
-        .try_push(NamedCapture { group, name_start, name_len })
-        .map_err(|r| RegexError::alloc(r.why))?;
+    named_captures.try_push(NamedCapture { group, name_start, name_len }).map_err(|r| RegexError::alloc(r.why))?;
     Ok(())
 }
 
@@ -680,11 +573,7 @@ fn ast_index(value: usize, offset: usize) -> Result<u32, RegexError> {
     Ok(index)
 }
 
-fn push_node<A: Allocator>(
-    nodes: &mut Vec<Node, A>,
-    node: Node,
-    offset: usize,
-) -> Result<NodeId, RegexError> {
+fn push_node<A: Allocator>(nodes: &mut Vec<Node, A>, node: Node, offset: usize) -> Result<NodeId, RegexError> {
     let id = ast_index(nodes.len(), offset)?;
     nodes.try_push(node).map_err(|r| RegexError::alloc(r.why))?;
     Ok(NodeId(id))
@@ -840,10 +729,7 @@ fn parse_counted_repeat(
     let limit = limits.most_repeat.min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
     let repeat_count = |count: usize| {
         let Ok(value) = u32::try_from(count) else {
-            return Err(RegexError::new(
-                open_offset,
-                RegexErrorKind::RepeatTooLarge { count, limit },
-            ));
+            return Err(RegexError::new(open_offset, RegexErrorKind::RepeatTooLarge { count, limit }));
         };
         Ok(value)
     };
@@ -872,11 +758,7 @@ fn parse_counted_repeat(
     Ok((min_u32, max_opt, greedy))
 }
 
-fn parse_decimal_digits(
-    cursor: &mut Cursor<'_>,
-    offset: usize,
-    limit: usize,
-) -> Result<usize, RegexError> {
+fn parse_decimal_digits(cursor: &mut Cursor<'_>, offset: usize, limit: usize) -> Result<usize, RegexError> {
     let mut value = 0usize;
     let mut count = 0usize;
     while let Some(ch) = cursor.peek() {
@@ -888,14 +770,9 @@ fn parse_decimal_digits(
         value = value
             .checked_mul(10)
             .and_then(|v| v.checked_add(digit))
-            .ok_or_else(|| {
-                RegexError::new(offset, RegexErrorKind::RepeatTooLarge { count: usize::MAX, limit })
-            })?;
+            .ok_or_else(|| RegexError::new(offset, RegexErrorKind::RepeatTooLarge { count: usize::MAX, limit }))?;
         if value > limit {
-            return Err(RegexError::new(
-                offset,
-                RegexErrorKind::RepeatTooLarge { count: value, limit },
-            ));
+            return Err(RegexError::new(offset, RegexErrorKind::RepeatTooLarge { count: value, limit }));
         }
         count = count.saturating_add(1);
     }
@@ -966,11 +843,7 @@ fn make_shorthand_node<A: Allocator>(
     push_node(nodes, Node::Class { range_start, range_len, negated: false }, offset)
 }
 
-fn parse_char_escape_body(
-    cursor: &mut Cursor<'_>,
-    esc_offset: usize,
-    ch: char,
-) -> Result<char, RegexError> {
+fn parse_char_escape_body(cursor: &mut Cursor<'_>, esc_offset: usize, ch: char) -> Result<char, RegexError> {
     match ch {
         'n' => Ok('\n'),
         'r' => Ok('\r'),
@@ -993,8 +866,7 @@ fn parse_hex_escape(cursor: &mut Cursor<'_>, esc_offset: usize) -> Result<char, 
                 if digits == 0 {
                     return Err(RegexError::new(esc_offset, RegexErrorKind::InvalidEscape));
                 }
-                return char::from_u32(val)
-                    .ok_or_else(|| RegexError::new(esc_offset, RegexErrorKind::InvalidEscape));
+                return char::from_u32(val).ok_or_else(|| RegexError::new(esc_offset, RegexErrorKind::InvalidEscape));
             }
             let Some(hex) = hex_value(ch) else {
                 return Err(RegexError::new(esc_offset, RegexErrorKind::InvalidEscape));
@@ -1202,34 +1074,22 @@ fn push_char_range<A: Allocator>(
     let low_hi = hi.min('z');
     if low_lo <= low_hi {
         ranges
-            .try_push(CharRange {
-                start: low_lo.to_ascii_uppercase(),
-                end: low_hi.to_ascii_uppercase(),
-            })
+            .try_push(CharRange { start: low_lo.to_ascii_uppercase(), end: low_hi.to_ascii_uppercase() })
             .map_err(|r| RegexError::alloc(r.why))?;
     }
     let up_lo = lo.max('A');
     let up_hi = hi.min('Z');
     if up_lo <= up_hi {
         ranges
-            .try_push(CharRange {
-                start: up_lo.to_ascii_lowercase(),
-                end: up_hi.to_ascii_lowercase(),
-            })
+            .try_push(CharRange { start: up_lo.to_ascii_lowercase(), end: up_hi.to_ascii_lowercase() })
             .map_err(|r| RegexError::alloc(r.why))?;
     }
     Ok(())
 }
 
-fn push_shorthand_ranges<A: Allocator>(
-    kind: Shorthand,
-    ranges: &mut Vec<CharRange, A>,
-) -> Result<(), RegexError> {
+fn push_shorthand_ranges<A: Allocator>(kind: Shorthand, ranges: &mut Vec<CharRange, A>) -> Result<(), RegexError> {
     const DIGIT: &[CharRange] = &[CharRange { start: '0', end: '9' }];
-    const NOT_DIGIT: &[CharRange] = &[
-        CharRange { start: '\0', end: '/' },
-        CharRange { start: ':', end: char::MAX },
-    ];
+    const NOT_DIGIT: &[CharRange] = &[CharRange { start: '\0', end: '/' }, CharRange { start: ':', end: char::MAX }];
     const WORD: &[CharRange] = &[
         CharRange { start: '0', end: '9' },
         CharRange { start: 'A', end: 'Z' },
@@ -1243,10 +1103,7 @@ fn push_shorthand_ranges<A: Allocator>(
         CharRange { start: '`', end: '`' },
         CharRange { start: '{', end: char::MAX },
     ];
-    const SPACE: &[CharRange] = &[
-        CharRange { start: '\t', end: '\r' },
-        CharRange { start: ' ', end: ' ' },
-    ];
+    const SPACE: &[CharRange] = &[CharRange { start: '\t', end: '\r' }, CharRange { start: ' ', end: ' ' }];
     const NOT_SPACE: &[CharRange] = &[
         CharRange { start: '\0', end: '\x08' },
         CharRange { start: '\x0E', end: '\x1F' },

@@ -42,9 +42,9 @@ pub fn disc_coverage(distance: f32, radius: f32, pixel: f32) -> f32 {
 /// Unit-height radial bump with zero slope at the rim. Pass coordinates
 /// scaled by the two radii to shape an elliptical patch.
 #[gpu::helper]
-pub fn mound(x:f32, y:f32) -> f32 {
-    let k:f32 = (1.0-x*x-y*y).max(0.0);
-    return k*k;
+pub fn mound(x: f32, y: f32) -> f32 {
+    let k: f32 = (1.0 - x * x - y * y).max(0.0);
+    return k * k;
 }
 
 #[gpu::helper]
@@ -74,8 +74,15 @@ pub fn contact_coverage(gaps: Vec4, f: Vec2, slope: Vec2, bias: f32, falloff: Ve
 pub fn emit_wgsl(out: &mut dyn core::fmt::Write) -> core::fmt::Result {
     let module = gpu::emit::ShaderModule {
         structs: &[],
-        helpers: &[stripe::IR, stripe_area::IR, repeating_stripe::IR, disc_coverage::IR, mound::IR,
-            contact_blocker::IR, contact_coverage::IR],
+        helpers: &[
+            stripe::IR,
+            stripe_area::IR,
+            repeating_stripe::IR,
+            disc_coverage::IR,
+            mound::IR,
+            contact_blocker::IR,
+            contact_coverage::IR,
+        ],
         entries: &[],
     };
     gpu::emit::emit_wgsl_pipeline(&module, out)

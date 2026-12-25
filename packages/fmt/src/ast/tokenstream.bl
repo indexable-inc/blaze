@@ -6,9 +6,9 @@
 //! A `TokenStream` is, roughly speaking, a sequence of [`TokenTree`]s,
 //! which are themselves a single [`Token`] or a `Delimited` subsequence of tokens.
 
-use std::borrow::Cow;
 use core::hash::Hash;
 use core::mem;
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use crate::ast::token::{self, Delimiter, Token, TokenKind};
@@ -34,8 +34,9 @@ impl TokenTree {
                     && tts.len() == tts2.len()
                     && tts.iter().zip(tts2.iter()).all(|(a, b)| a.eq_unspanned(b))
             }
-            (TokenTree::Token(..), TokenTree::Delimited(..))
-            | (TokenTree::Delimited(..), TokenTree::Token(..)) => false,
+            (TokenTree::Token(..), TokenTree::Delimited(..)) | (TokenTree::Delimited(..), TokenTree::Token(..)) => {
+                false
+            }
         }
     }
 
@@ -149,11 +150,7 @@ impl blaze_own::Share for TokenStream {}
 
 impl TokenStream {
     pub fn new(tts: Vec<TokenTree>) -> TokenStream {
-        if tts.is_empty() {
-            TokenStream::default()
-        } else {
-            TokenStream(Arc::new(tts))
-        }
+        if tts.is_empty() { TokenStream::default() } else { TokenStream(Arc::new(tts)) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -245,20 +242,10 @@ impl TokenStream {
         while let Some((pos, ts)) = iter.next() {
             if let Some((_, next)) = iter.peek() {
                 let sp = match (&ts, &next) {
-                    (
-                        _,
-                        TokenTree::Token(
-                            Token {
-                                kind: token::Comma, ..
-                            },
-                            _,
-                        ),
-                    ) => continue,
-                    (
-                        TokenTree::Token(token_left, Spacing::Alone),
-                        TokenTree::Token(token_right, _),
-                    ) if (token_left.is_non_reserved_ident() || token_left.is_lit())
-                        && (token_right.is_non_reserved_ident() || token_right.is_lit()) =>
+                    (_, TokenTree::Token(Token { kind: token::Comma, .. }, _)) => continue,
+                    (TokenTree::Token(token_left, Spacing::Alone), TokenTree::Token(token_right, _))
+                        if (token_left.is_non_reserved_ident() || token_left.is_lit())
+                            && (token_right.is_non_reserved_ident() || token_right.is_lit()) =>
                     {
                         token_left.span
                     }
@@ -333,10 +320,7 @@ struct TokenTreeCursor {
 impl TokenTreeCursor {
     #[inline]
     fn new(stream: TokenStream) -> Self {
-        TokenTreeCursor {
-            stream,
-            next_idx: 0,
-        }
+        TokenTreeCursor { stream, next_idx: 0 }
     }
 
     /// Gets the current token tree, or `None` before the first bump.
@@ -392,10 +376,7 @@ pub struct TokenCursor {
 impl TokenCursor {
     #[inline]
     pub fn new(stream: TokenStream) -> Self {
-        TokenCursor {
-            curr: TokenTreeCursor::new(stream),
-            stack: vec![],
-        }
+        TokenCursor { curr: TokenTreeCursor::new(stream), stack: vec![] }
     }
 
     /// Gets the next token and advances the cursor by one.
@@ -420,7 +401,10 @@ impl TokenCursor {
     /// Clones the enclosing delimiter, or the outer stream's EOF marker at top level.
     #[inline]
     pub fn clone_enclosing_delim(&self) -> TokenTree {
-        self.stack.last().and_then(TokenTreeCursor::curr).cloned()
+        self.stack
+            .last()
+            .and_then(TokenTreeCursor::curr)
+            .cloned()
             .unwrap_or_else(|| TokenTree::token_alone(token::Eof, DUMMY_SP))
     }
 
@@ -464,10 +448,7 @@ impl TokenCursor {
                         self.curr.bump(); // move past the `Delimited`
                         self.stack.push(mem::replace(&mut self.curr, trees));
                         if !delim.skip() {
-                            return (
-                                Token::new(delim.as_open_token_kind(), sp.open),
-                                spacing.open,
-                            );
+                            return (Token::new(delim.as_open_token_kind(), sp.open), spacing.open);
                         }
                         // No open delimiter to return; continue on to the next iteration.
                     }
@@ -480,10 +461,7 @@ impl TokenCursor {
                 };
                 self.curr = parent;
                 if !delim.skip() {
-                    return (
-                        Token::new(delim.as_close_token_kind(), span.close),
-                        spacing.close,
-                    );
+                    return (Token::new(delim.as_close_token_kind(), span.close), spacing.close);
                 }
                 // No close delimiter to return; continue on to the next iteration.
             } else {
@@ -505,10 +483,7 @@ pub struct DelimSpan {
 
 impl DelimSpan {
     pub fn from_single(sp: Span) -> Self {
-        DelimSpan {
-            open: sp,
-            close: sp,
-        }
+        DelimSpan { open: sp, close: sp }
     }
 
     pub fn from_pair(open: Span, close: Span) -> Self {

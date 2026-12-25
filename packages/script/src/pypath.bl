@@ -11,11 +11,8 @@ pub fn normpath(path: &str) -> String {
     if path.is_empty() {
         return ".".to_owned();
     }
-    let slashes = if path.starts_with("//") && !path.starts_with("///") {
-        2
-    } else {
-        usize::from(path.starts_with('/'))
-    };
+    let slashes =
+        if path.starts_with("//") && !path.starts_with("///") { 2 } else { usize::from(path.starts_with('/')) };
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         if part.is_empty() || part == "." {
@@ -153,12 +150,13 @@ enum Token<'a> {
 }
 
 fn accepts(run: &[Token<'_>], name: &[char]) -> bool {
-    run.len() <= name.len() && run.iter().zip(name).all(|(token, c)| match token {
-        Token::Star => false,
-        Token::Any => true,
-        Token::Literal(literal) => literal == c,
-        Token::Class(class) => class.holds(*c),
-    })
+    run.len() <= name.len()
+        && run.iter().zip(name).all(|(token, c)| match token {
+            Token::Star => false,
+            Token::Any => true,
+            Token::Literal(literal) => literal == c,
+            Token::Class(class) => class.holds(*c),
+        })
 }
 
 /// A `[...]` of a pattern: its characters and ranges, whether a `!` negates it, and the
@@ -236,7 +234,8 @@ pub fn glob(pattern: &str) -> Vec<String> {
                 }
             } else {
                 let path = join(&dir, base);
-                let there = if dirs_only { Path::new(&path).is_dir() } else { Path::new(&path).symlink_metadata().is_ok() };
+                let there =
+                    if dirs_only { Path::new(&path).is_dir() } else { Path::new(&path).symlink_metadata().is_ok() };
                 if there {
                     out.push(path);
                 }
@@ -317,7 +316,15 @@ mod tests {
         assert_eq!(relpath("/a/b", "/a/c/d"), "../../b");
         assert_eq!(join("a", "/b"), "/b");
         assert_eq!(join("a/", "b"), "a/b");
-        for (path, said) in [("", "."), (".", "."), ("./a//b/", "a/b"), ("a/./../b", "a/../b"), ("//x", "//x"), ("///x", "/x"), ("/", "/")] {
+        for (path, said) in [
+            ("", "."),
+            (".", "."),
+            ("./a//b/", "a/b"),
+            ("a/./../b", "a/../b"),
+            ("//x", "//x"),
+            ("///x", "/x"),
+            ("/", "/"),
+        ] {
             assert_eq!(pure_path(path), said, "{path:?}");
         }
     }

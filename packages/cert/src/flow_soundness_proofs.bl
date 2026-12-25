@@ -47,9 +47,7 @@ use crate::report::{
     and_all, failed_report, format_counterexample, lookup_bv, or_all, prove_invariant, seal_and_audit_bv_proof,
 };
 
-use crate::bv_lrat::{
-    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, PredId, prove_bv,
-};
+use crate::bv_lrat::{BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, PredId, prove_bv};
 use crate::coind_cegis::{CoindVerdict, TransitionSystem, prove_coinductive_invariant};
 use crate::pcc::VerifiedArtifact;
 
@@ -183,12 +181,7 @@ fn const_proj_well_formed(b: &mut BvBuilder<'_>, p: ConstProjSym, len: BvId, c1:
 /// - `Ci(offset, min_len, from_end=true)`:  `cell == len - offset`
 /// - `Sub(from, to, from_end=false)`:       `from <=u cell && cell <u to`
 /// - `Sub(from, to, from_end=true)`:        `from <=u cell && cell <u (len - to)`
-fn const_proj_contains_cell(
-    b: &mut BvBuilder<'_>,
-    p: ConstProjSym,
-    len: BvId,
-    cell: BvId,
-) -> PredId {
+fn const_proj_contains_cell(b: &mut BvBuilder<'_>, p: ConstProjSym, len: BvId, cell: BvId) -> PredId {
     let in_ci_start = b.cmp(BvCmp::Eq, cell, p.a);
     let len_sub_a = b.bv_bin(BvBinOp::Sub, len, p.a);
     let in_ci_end = b.cmp(BvCmp::Eq, cell, len_sub_a);
@@ -260,21 +253,13 @@ fn encode_constant_disjoint(
     // Arm 3: `(Ci { offset, from_end: false, .. }, Sub { from, to, from_end: false }) | sym
     //         => offset < from || offset >= to` (or planted off-by-one `offset >= to.saturating_sub(1)`)
     let arm3_fwd_lt = b.cmp(BvCmp::Ult, p1.a, p2.a);
-    let p2_to_bound = if plant_arm3_off_by_one {
-        bv_saturating_sub(b, p2.b, c1, c0)
-    } else {
-        p2.b
-    };
+    let p2_to_bound = if plant_arm3_off_by_one { bv_saturating_sub(b, p2.b, c1, c0) } else { p2.b };
     let arm3_fwd_ge = b.cmp(BvCmp::Uge, p1.a, p2_to_bound);
     let cond3_fwd = b.pred_or(arm3_fwd_lt, arm3_fwd_ge);
     let arm3_fwd = and_all(b, &[p1_ci_start, p2_sub_start, cond3_fwd]);
 
     let arm3_rev_lt = b.cmp(BvCmp::Ult, p2.a, p1.a);
-    let p1_to_bound = if plant_arm3_off_by_one {
-        bv_saturating_sub(b, p1.b, c1, c0)
-    } else {
-        p1.b
-    };
+    let p1_to_bound = if plant_arm3_off_by_one { bv_saturating_sub(b, p1.b, c1, c0) } else { p1.b };
     let arm3_rev_ge = b.cmp(BvCmp::Uge, p2.a, p1_to_bound);
     let cond3_rev = b.pred_or(arm3_rev_lt, arm3_rev_ge);
     let arm3_rev = and_all(b, &[p1_sub_start, p2_ci_start, cond3_rev]);
@@ -305,12 +290,7 @@ fn move_proj_well_formed(b: &mut BvBuilder<'_>, p: MoveProjSym, len: BvId, c1: B
     pred_ite(b, p.is_whole, t, wf_non_whole)
 }
 
-fn move_proj_contains_cell(
-    b: &mut BvBuilder<'_>,
-    p: MoveProjSym,
-    len: BvId,
-    cell: BvId,
-) -> PredId {
+fn move_proj_contains_cell(b: &mut BvBuilder<'_>, p: MoveProjSym, len: BvId, cell: BvId) -> PredId {
     let in_const = const_proj_contains_cell(b, p.cproj, len, cell);
     let in_index = b.cmp(BvCmp::Eq, cell, p.idx_var);
     let in_non_whole = pred_ite(b, p.is_index, in_index, in_const);
@@ -349,11 +329,7 @@ fn encode_overlap_for_moves(
 /// Two 1-level projections on the same array local are prefixes of each other ONLY if one is
 /// `Whole` or they are the exact same `Place` node (same projection kind and constant parameters).
 /// Crucially returns `false` for `ConstantIndex` vs `Index`, enabling Dave Plummer's UAF!
-fn encode_legacy_prefix_only_for_moves(
-    b: &mut BvBuilder<'_>,
-    p_moved: MoveProjSym,
-    p_acc: MoveProjSym,
-) -> PredId {
+fn encode_legacy_prefix_only_for_moves(b: &mut BvBuilder<'_>, p_moved: MoveProjSym, p_acc: MoveProjSym) -> PredId {
     let either_whole = b.pred_or(p_moved.is_whole, p_acc.is_whole);
     let both_index = b.pred_and(p_moved.is_index, p_acc.is_index);
 
@@ -373,10 +349,7 @@ fn encode_legacy_prefix_only_for_moves(
 // Theorem 1: Soundness of `crates/blaze-flow/src/loans.rs::constant_disjoint` (ALL 5 Arms)
 // =================================================================================================
 
-fn build_constant_disjoint_problem<'a>(
-    plant_arm3_off_by_one: bool,
-    alloc: Alloc<'a>,
-) -> BvBuilder<'a> {
+fn build_constant_disjoint_problem<'a>(plant_arm3_off_by_one: bool, alloc: Alloc<'a>) -> BvBuilder<'a> {
     let mut b = BvBuilder::new_in(alloc);
 
     let len = b.add_bv_var("len", 16);
@@ -450,13 +423,7 @@ pub fn prove_move_overlap_soundness<'a>() -> FlowSoundnessReport<'a> using alloc
     let moved_is_whole = b.add_bool_var("moved_is_whole");
     let moved_is_index = b.pred_const(false); // Rust/Blaze `move_out` forbids moving out of `Proj::Index`
     let moved_idx_unused = b.bv_const(0, 16);
-    let moved_cproj = add_const_proj_vars(
-        &mut b,
-        "moved_is_sub",
-        "moved_from_end",
-        "moved_a",
-        "moved_b",
-    );
+    let moved_cproj = add_const_proj_vars(&mut b, "moved_is_sub", "moved_from_end", "moved_a", "moved_b");
     let p_moved = MoveProjSym {
         is_whole: moved_is_whole,
         is_index: moved_is_index,
@@ -468,12 +435,7 @@ pub fn prove_move_overlap_soundness<'a>() -> FlowSoundnessReport<'a> using alloc
     let acc_is_index = b.add_bool_var("acc_is_index");
     let acc_idx = b.add_bv_var("acc_idx", 16);
     let acc_cproj = add_const_proj_vars(&mut b, "acc_is_sub", "acc_from_end", "acc_a", "acc_b");
-    let p_acc = MoveProjSym {
-        is_whole: acc_is_whole,
-        is_index: acc_is_index,
-        idx_var: acc_idx,
-        cproj: acc_cproj,
-    };
+    let p_acc = MoveProjSym { is_whole: acc_is_whole, is_index: acc_is_index, idx_var: acc_idx, cproj: acc_cproj };
 
     let len_ge_1 = b.cmp(BvCmp::Uge, len, c1);
     let cell_lt_len = b.cmp(BvCmp::Ult, cell, len);
@@ -607,29 +569,14 @@ pub fn prove_nested_index_eval_order_soundness<'a>() -> FlowSoundnessReport<'a> 
 
     // Abstract `blaze-flow` state updated by Step 3:
     let has_uninit = b.pred_or(is_act_move_whole, is_act_move_ci);
-    let uninit_proj = MoveProjSym {
-        is_whole: is_act_move_whole,
-        is_index: f_pred,
-        idx_var: c0_16,
-        cproj: ci_proj,
-    };
+    let uninit_proj = MoveProjSym { is_whole: is_act_move_whole, is_index: f_pred, idx_var: c0_16, cproj: ci_proj };
 
     let has_mut_loan = is_act_borrow_mut;
-    let loan_proj = MoveProjSym {
-        is_whole: f_pred,
-        is_index: f_pred,
-        idx_var: c0_16,
-        cproj: ci_proj,
-    };
+    let loan_proj = MoveProjSym { is_whole: f_pred, is_index: f_pred, idx_var: c0_16, cproj: ci_proj };
 
     // Step 4: `&mut arr[idx1][idx2]` accesses `arr[Index(idx1)]` AFTER Step 3.
     let t_pred = b.pred_const(true);
-    let acc_proj = MoveProjSym {
-        is_whole: f_pred,
-        is_index: t_pred,
-        idx_var: idx1,
-        cproj: ci_proj,
-    };
+    let acc_proj = MoveProjSym { is_whole: f_pred, is_index: t_pred, idx_var: idx1, cproj: ci_proj };
 
     let uninit_overlaps = encode_overlap_for_moves(&mut b, uninit_proj, acc_proj, c0_16, c1_16);
     let maybe_uninit_step4 = b.pred_and(has_uninit, uninit_overlaps);
@@ -686,13 +633,8 @@ const TP_OP_ALIAS_MOVE: u64 = 8;
 const TP_OP_OTHER_MUT_START: u64 = 9;
 const TP_OP_OTHER_MUT_END: u64 = 10;
 
-const TP_STATE_WIDTHS: &[(&str, u8)] = &[
-    ("phase", 8),
-    ("shared_count", 8),
-    ("other_mut", 8),
-    ("moved", 8),
-    ("ub_flag", 8),
-];
+const TP_STATE_WIDTHS: &[(&str, u8)] =
+    &[("phase", 8), ("shared_count", 8), ("other_mut", 8), ("moved", 8), ("ub_flag", 8)];
 
 const TP_EVENT_WIDTHS: &[(&str, u8)] = &[("op", 8)];
 
@@ -792,26 +734,13 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
         and_all(
             b,
             &[
-                phase_valid,
-                shared_valid,
-                other_mut_valid,
-                moved_valid,
-                no_ub,
-                inv_moved,
-                inv_other_mut,
-                inv_activated,
-                inv_reserved,
+                phase_valid, shared_valid, other_mut_valid, moved_valid, no_ub, inv_moved, inv_other_mut,
+                inv_activated, inv_reserved,
             ],
         )
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[phase, shared_count, other_mut, moved, ub_flag] = state else {
             return b.invalid_pred();
         };
@@ -878,8 +807,7 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
         let fire_reserve = and_all(b, &[is_op_reserve, can_reserve_phase, no_other_mut, not_moved]);
 
         // 1. ActivateTwoPhase: write access (`except: Some(l)`); requires ZERO live shared/mut borrows.
-        let fire_activate =
-            and_all(b, &[is_op_activate, is_res, shared_zero, no_other_mut, not_moved]);
+        let fire_activate = and_all(b, &[is_op_activate, is_res, shared_zero, no_other_mut, not_moved]);
 
         // 2. ReleaseTwoPhase: ends a Reserved or Activated two-phase borrow.
         let fire_release = b.pred_and(is_op_release, tp_live);
@@ -887,18 +815,13 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
         // 3. WriteThroughTwoPhase: mutates through the two-phase borrow.
         //    Concrete memory-safety oracle: mutating while any alias borrow (`shared_count > 0`
         //    or `other_mut == 1`) is live or place is moved sets `ub_flag = 1`.
-        let write_tp_guard = if self.allow_write_while_reserved {
-            b.pred_or(is_act, is_res)
-        } else {
-            is_act
-        };
+        let write_tp_guard = if self.allow_write_while_reserved { b.pred_or(is_act, is_res) } else { is_act };
         let fire_write_tp = b.pred_and(is_op_write_tp, write_tp_guard);
         let write_tp_ub = or_all(b, &[shared_pos, has_other_mut, is_moved]);
         let write_tp_next_ub = b.bv_ite(write_tp_ub, c1, ub_flag);
 
         // 4. SharedBorrowStart: PERMITTED while `Reserved` (`not_act`), forbidden while `Activated`.
-        let fire_shared_start =
-            and_all(b, &[is_op_shared_start, not_act, no_other_mut, not_moved, shared_room]);
+        let fire_shared_start = and_all(b, &[is_op_shared_start, not_act, no_other_mut, not_moved, shared_room]);
         let shared_start_ub = or_all(b, &[is_act, has_other_mut, is_moved]);
         let shared_start_next_ub = b.bv_ite(shared_start_ub, c1, ub_flag);
         let shared_inc = b.bv_bin(BvBinOp::Add, shared_count, c1);
@@ -913,14 +836,12 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
         let alias_read_next_ub = b.bv_ite(alias_read_ub, c1, ub_flag);
 
         // 7. AliasWrite: forbidden while `Reserved` OR `Activated` OR any other borrow is live.
-        let fire_alias_write =
-            and_all(b, &[is_op_alias_write, tp_inactive, shared_zero, no_other_mut]);
+        let fire_alias_write = and_all(b, &[is_op_alias_write, tp_inactive, shared_zero, no_other_mut]);
         let alias_write_ub = or_all(b, &[is_res, is_act, shared_pos, has_other_mut]);
         let alias_write_next_ub = b.bv_ite(alias_write_ub, c1, ub_flag);
 
         // 8. AliasMove: forbidden while `Reserved` OR `Activated` OR any other borrow is live or already moved.
-        let fire_alias_move =
-            and_all(b, &[is_op_alias_move, tp_inactive, shared_zero, no_other_mut, not_moved]);
+        let fire_alias_move = and_all(b, &[is_op_alias_move, tp_inactive, shared_zero, no_other_mut, not_moved]);
         let alias_move_ub = or_all(b, &[is_res, is_act, shared_pos, has_other_mut, is_moved]);
         let alias_move_next_ub = b.bv_ite(alias_move_ub, c1, ub_flag);
 
@@ -981,23 +902,22 @@ pub fn prove_two_phase_borrow_soundness<'a>() -> FlowSoundnessReport<'a> using a
     prove_invariant(
         &sys,
         FlowSoundnessKind::TwoPhaseBorrowSoundness,
-        |init, step, audited| format_scratch(
-            alloc,
-            format_args!(
-                "proved coinductive two-phase borrow lifecycle soundness (init={} LRAT steps, step={} LRAT steps, {} audited steps)",
-                init, step, audited
-            ),
-        ),
-        |phase, ce| format_scratch(
-            alloc,
-            format_args!(
-                "two-phase borrow {phase} violated invariant: {}", ce
-            ),
-        ),
-        |phase, conflicts| format_scratch(
-            alloc,
-            format_args!("two-phase borrow proof exceeded budget in `{phase}` ({conflicts} conflicts)"),
-        ),
+        |init, step, audited| {
+            format_scratch(
+                alloc,
+                format_args!(
+                    "proved coinductive two-phase borrow lifecycle soundness (init={} LRAT steps, step={} LRAT steps, {} audited steps)",
+                    init, step, audited
+                ),
+            )
+        },
+        |phase, ce| format_scratch(alloc, format_args!("two-phase borrow {phase} violated invariant: {}", ce)),
+        |phase, conflicts| {
+            format_scratch(
+                alloc,
+                format_args!("two-phase borrow proof exceeded budget in `{phase}` ({conflicts} conflicts)"),
+            )
+        },
     )
 }
 
@@ -1027,21 +947,11 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
     let offset = b.add_bv_var("offset", 16);
     let min_len = b.add_bv_var("min_len", 16);
     let moved_cproj = ConstProjSym { is_sub: f_pred, from_end: f_pred, a: offset, b: min_len };
-    let p_moved = MoveProjSym {
-        is_whole: f_pred,
-        is_index: f_pred,
-        idx_var: zero_u16,
-        cproj: moved_cproj,
-    };
+    let p_moved = MoveProjSym { is_whole: f_pred, is_index: f_pred, idx_var: zero_u16, cproj: moved_cproj };
 
     // Accessed projection: runtime `Index(i)` (e.g. `&mut arr[i]`).
     let acc_idx = b.add_bv_var("i", 16);
-    let p_acc = MoveProjSym {
-        is_whole: f_pred,
-        is_index: t_pred,
-        idx_var: acc_idx,
-        cproj: moved_cproj,
-    };
+    let p_acc = MoveProjSym { is_whole: f_pred, is_index: t_pred, idx_var: acc_idx, cproj: moved_cproj };
 
     let len_ge_1 = b.cmp(BvCmp::Uge, len, c1);
     let cell_lt_len = b.cmp(BvCmp::Ult, cell, len);
@@ -1071,16 +981,16 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
             let idx_v = lookup_bv(&ce, "i");
             let witness = len_v.and_then(|lv| Some((lv, cell_v?, off_v?, min_v?, idx_v?)));
             match witness {
-                Some((lv, cv, ov, mv, iv))
-                    if lv >= 1 && cv < lv && ov < mv && mv <= lv && cv == ov && cv == iv =>
-                {
+                Some((lv, cv, ov, mv, iv)) if lv >= 1 && cv < lv && ov < mv && mv <= lv && cv == ov && cv == iv => {
                     FlowSoundnessReport {
                         name: guard(String::from_str(NAME), alloc),
                         kind: FlowSoundnessKind::PlantedSoundnessRegressionControl,
                         passed: true,
                         summary: format_scratch(
                             alloc,
-                            format_args!("refuted legacy is_prefix-only moves check and discovered concrete Dave Plummer UAF witness (len={lv}, cell={cv}, ConstantIndex(offset={ov}, min_len={mv}) vs Index(i={iv}))"),
+                            format_args!(
+                                "refuted legacy is_prefix-only moves check and discovered concrete Dave Plummer UAF witness (len={lv}, cell={cv}, ConstantIndex(offset={ov}, min_len={mv}) vs Index(i={iv}))"
+                            ),
                         ),
                         verified: None,
                         pcc_wire: None,
@@ -1119,12 +1029,9 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
             ),
             None,
         ),
-        BvVerdict::Refused { reason } => failed_report(
-            NAME,
-            FlowSoundnessKind::PlantedSoundnessRegressionControl,
-            reason,
-            None,
-        ),
+        BvVerdict::Refused { reason } => {
+            failed_report(NAME, FlowSoundnessKind::PlantedSoundnessRegressionControl, reason, None)
+        }
     }
 }
 
@@ -1156,16 +1063,13 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
             let p2 = p2_sub.and_then(|sub| Some((sub, p2_end?, p2_a?, p2_b?)));
             let extracted = match len_v.and_then(|lv| Some((lv, cell_v?, p1?, p2?))) {
                 Some((lv, cv, (false, false, off, _), (true, false, from, to)))
-                | Some((lv, cv, (true, false, from, to), (false, false, off, _))) => {
-                    Some((lv, cv, off, from, to))
-                }
+                | Some((lv, cv, (true, false, from, to), (false, false, off, _))) => Some((lv, cv, off, from, to)),
                 Some(_) | None => None,
             };
 
             match extracted {
                 Some((lv, cv, off, from, to))
-                    if lv >= 1 && cv < lv && cv == off && from <= cv && cv < to
-                        && off.checked_add(1) == Some(to) =>
+                    if lv >= 1 && cv < lv && cv == off && from <= cv && cv < to && off.checked_add(1) == Some(to) =>
                 {
                     FlowSoundnessReport {
                         name: guard(String::from_str(NAME), alloc),
@@ -1173,7 +1077,9 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
                         passed: true,
                         summary: format_scratch(
                             alloc,
-                            format_args!("refuted planted Arm-3 off-by-one constant_disjoint bug with colliding concrete cell (len={lv}, cell={cv}, offset={off}, sub=[{from}..{to}))"),
+                            format_args!(
+                                "refuted planted Arm-3 off-by-one constant_disjoint bug with colliding concrete cell (len={lv}, cell={cv}, offset={off}, sub=[{from}..{to}))"
+                            ),
                         ),
                         verified: None,
                         pcc_wire: None,
@@ -1212,12 +1118,9 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
             ),
             None,
         ),
-        BvVerdict::Refused { reason } => failed_report(
-            NAME,
-            FlowSoundnessKind::PlantedSoundnessRegressionControl,
-            reason,
-            None,
-        ),
+        BvVerdict::Refused { reason } => {
+            failed_report(NAME, FlowSoundnessKind::PlantedSoundnessRegressionControl, reason, None)
+        }
     }
 }
 
@@ -1237,22 +1140,20 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
             let op_v = lookup_bv(&ce, "ev::op");
             let next_ub_v = lookup_bv(&ce, "next::ub_flag");
             match phase_v.and_then(|phase| Some((phase, shared_v?, op_v?, next_ub_v?))) {
-                Some((PHASE_RESERVED, sh, TP_OP_WRITE_TWO_PHASE, 1))
-                    if sh >= 1 =>
-                {
-                    FlowSoundnessReport {
-                        name: guard(String::from_str(name), alloc),
-                        kind: FlowSoundnessKind::PlantedSoundnessRegressionControl,
-                        passed: true,
-                        summary: format_scratch(
-                            alloc,
-                            format_args!("caught planted write-while-reserved two-phase borrow bug via StepViolated (phase=Reserved, shared_count={sh}, op=WriteThroughTwoPhase -> ub_flag=1)"),
+                Some((PHASE_RESERVED, sh, TP_OP_WRITE_TWO_PHASE, 1)) if sh >= 1 => FlowSoundnessReport {
+                    name: guard(String::from_str(name), alloc),
+                    kind: FlowSoundnessKind::PlantedSoundnessRegressionControl,
+                    passed: true,
+                    summary: format_scratch(
+                        alloc,
+                        format_args!(
+                            "caught planted write-while-reserved two-phase borrow bug via StepViolated (phase=Reserved, shared_count={sh}, op=WriteThroughTwoPhase -> ub_flag=1)"
                         ),
-                        verified: None,
-                        pcc_wire: None,
-                        counterexample: Some(ce_str),
-                    }
-                }
+                    ),
+                    verified: None,
+                    pcc_wire: None,
+                    counterexample: Some(ce_str),
+                },
                 Some(_) | None => failed_report(
                     name,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
@@ -1289,9 +1190,7 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
 /// Execute all 4 formal machine-checked `blaze-flow` soundness theorems (each sealed into a
 /// fresh-verified LRAT + `BLAZE-PCC-V1` [`VerifiedArtifact`]) plus all 3 causal planted
 /// soundness-regression controls (each refuted with a concrete counterexample).
-pub fn verify_flow_soundness_suite<'a>() -> Guarded<'a, Vec<FlowSoundnessReport<'a>>>
-    using alloc: Alloc<'a>
-{
+pub fn verify_flow_soundness_suite<'a>() -> Guarded<'a, Vec<FlowSoundnessReport<'a>>> using alloc: Alloc<'a> {
     let mut reports = guard(Vec::with_capacity(7), alloc);
     reports.get_mut().push(prove_constant_disjoint_soundness());
     reports.get_mut().push(prove_move_overlap_soundness());
@@ -1370,10 +1269,8 @@ mod tests {
                     FlowSoundnessKind::TwoPhaseBorrowSoundness => saw_two_phase = true,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl => unreachable!(),
                 }
-                let verified = report
-                    .verified
-                    .as_ref()
-                    .expect("positive flow soundness proof must mint a VerifiedArtifact");
+                let verified =
+                    report.verified.as_ref().expect("positive flow soundness proof must mint a VerifiedArtifact");
                 assert_eq!(verified.item(), report.name.as_str());
                 assert!(
                     verified.checked_steps() >= 1,

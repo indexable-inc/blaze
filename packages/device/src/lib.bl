@@ -29,8 +29,15 @@ use core::fmt;
 use blaze_mem::Frame;
 
 use blaze_name::{DeviceName, ServiceName};
+use blaze_runtime::{
+    cx::Cx,
+    hosted::{self, Refused, SimHost},
+    io::Io,
+    mem::Bytes,
+    narrow::Allowed,
+    narrow::Plant,
+};
 use blaze_stop::Stopped;
-use blaze_runtime::{narrow::Plant, cx::Cx, hosted::{self, Refused, SimHost}, io::Io, mem::Bytes, narrow::Allowed};
 use blaze_window::WindowId;
 
 /// Which kind of device a simulated one is.
@@ -89,7 +96,11 @@ impl core::error::Error for DeviceError {}
 
 /// The simulated device `name` of `kind`.
 fn device<'a>(host: &'a mut SimHost, kind: DeviceKind, name: &DeviceName) -> Result<&'a mut SimDevice, Refused> {
-    host.script::<SimDevices>().devices.iter_mut().find(|it| it.kind == kind && &it.name == name).ok_or(Refused::NotFound)
+    host.script::<SimDevices>()
+        .devices
+        .iter_mut()
+        .find(|it| it.kind == kind && &it.name == name)
+        .ok_or(Refused::NotFound)
 }
 
 /// `bytes` added to `into`, or the stop that it has no room.
@@ -201,7 +212,12 @@ impl Screen {
         }
         let captured = hosted::call(&self.io, cx, |host| match target {
             Target::Display(display) => extend(into, &device(host, DeviceKind::Display, display)?.input),
-            Target::Window(window) => match host.script::<blaze_window::SimWindows>().windows.iter().find(|it| it.id == *window) {
+            Target::Window(window) => match host
+                .script::<blaze_window::SimWindows>()
+                .windows
+                .iter()
+                .find(|it| it.id == *window)
+            {
                 Some(found) => extend(into, &found.pixels),
                 None => Err(Refused::NotFound),
             },
@@ -333,9 +349,16 @@ impl Bluetooth {
 
     /// All of `bytes` written to the service `service` of the device `device`, or an error:
     /// never a part said written.
-    pub fn write_all(&self, cx: &Cx, device: &DeviceName, service: &ServiceName, bytes: &[u8]) -> Result<(), DeviceError> {
+    pub fn write_all(
+        &self,
+        cx: &Cx,
+        device: &DeviceName,
+        service: &ServiceName,
+        bytes: &[u8],
+    ) -> Result<(), DeviceError> {
         // clone: an error's name of its device, a refcount.
-        let refuse = |kind| DeviceError { capability: "Bluetooth", op: DeviceOp::Write, device: Some(device.clone()), kind };
+        let refuse =
+            |kind| DeviceError { capability: "Bluetooth", op: DeviceOp::Write, device: Some(device.clone()), kind };
         if !self.devices.allows(device) || !self.services.allows(service) {
             return Err(refuse(Refused::NotAllowed));
         }

@@ -49,19 +49,10 @@ fn ascii_masks_match_each_byte_and_ignore_high_bytes() {
 }
 
 fn same<T: Copy + PartialEq>(operation: &str, got: T, expected: T) -> Result<(), Broke> {
-    if got == expected {
-        Ok(())
-    } else {
-        Err(Broke::Oracle(format!("{operation} differs from scalar oracle")))
-    }
+    if got == expected { Ok(()) } else { Err(Broke::Oracle(format!("{operation} differs from scalar oracle"))) }
 }
 
-fn parity<T: Copy + PartialEq>(
-    operation: &str,
-    expected: T,
-    native: T,
-    swar: T,
-) -> Result<(), Broke> {
+fn parity<T: Copy + PartialEq>(operation: &str, expected: T, native: T, swar: T) -> Result<(), Broke> {
     if native != expected {
         return Err(Broke::Oracle(format!("native {operation} differs from scalar oracle")));
     }
@@ -83,18 +74,8 @@ fn structural(scan: impl FnOnce(&mut dyn FnMut(usize, u8))) -> Vec<(usize, u8)> 
     positions
 }
 
-fn scan_parity(
-    bytes: &[u8],
-    other: &[u8],
-    [a, b, c, d]: [u8; 4],
-    limit: usize,
-) -> Result<(), Broke> {
-    parity(
-        "find_byte",
-        oracle::find_byte(bytes, a),
-        native::find_byte(bytes, a),
-        swar::find_byte(bytes, a),
-    )?;
+fn scan_parity(bytes: &[u8], other: &[u8], [a, b, c, d]: [u8; 4], limit: usize) -> Result<(), Broke> {
+    parity("find_byte", oracle::find_byte(bytes, a), native::find_byte(bytes, a), swar::find_byte(bytes, a))?;
     parity(
         "find_byte2",
         oracle::find_byte2(bytes, a, b),
@@ -121,12 +102,7 @@ fn scan_parity(
             swar::find_pair(bytes, first, second),
         )?;
     }
-    parity(
-        "rfind_byte",
-        oracle::rfind_byte(bytes, a),
-        native::rfind_byte(bytes, a),
-        swar::rfind_byte(bytes, a),
-    )?;
+    parity("rfind_byte", oracle::rfind_byte(bytes, a), native::rfind_byte(bytes, a), swar::rfind_byte(bytes, a))?;
     parity(
         "rfind_byte2",
         oracle::rfind_byte2(bytes, a, b),
@@ -169,12 +145,7 @@ fn scan_parity(
         native::count_leading_byte(bytes, a, limit),
         swar::count_leading_byte(bytes, a, limit),
     )?;
-    parity(
-        "count_byte",
-        oracle::count_byte(bytes, a),
-        native::count_byte(bytes, a),
-        swar::count_byte(bytes, a),
-    )?;
+    parity("count_byte", oracle::count_byte(bytes, a), native::count_byte(bytes, a), swar::count_byte(bytes, a))?;
     parity(
         "count_newlines",
         oracle::count_newlines(bytes),
@@ -207,12 +178,7 @@ fn scan_parity(
         native::scan_structural_mask(bytes),
         swar::scan_structural_mask(bytes),
     )?;
-    parity(
-        "is_all_ascii",
-        oracle::is_all_ascii(bytes),
-        native::is_all_ascii(bytes),
-        swar::is_all_ascii(bytes),
-    )?;
+    parity("is_all_ascii", oracle::is_all_ascii(bytes), native::is_all_ascii(bytes), swar::is_all_ascii(bytes))?;
     parity(
         "common_prefix_len",
         oracle::common_prefix_len(bytes, other),
@@ -243,16 +209,8 @@ fn scan_parity(
     same("SWAR newline callback", &newlines(|f| swar::for_each_newline(bytes, f)), &lines)?;
 
     let positions = structural(|f| oracle::for_each_structural(bytes, f));
-    same(
-        "native structural callback",
-        &structural(|f| native::for_each_structural(bytes, f)),
-        &positions,
-    )?;
-    same(
-        "SWAR structural callback",
-        &structural(|f| swar::for_each_structural(bytes, f)),
-        &positions,
-    )
+    same("native structural callback", &structural(|f| native::for_each_structural(bytes, f)), &positions)?;
+    same("SWAR structural callback", &structural(|f| swar::for_each_structural(bytes, f)), &positions)
 }
 
 #[test]
@@ -275,9 +233,8 @@ fn scanners_match_at_every_alignment_and_length() {
         for len in 0..=513 {
             let bytes = &source.0[alignment..alignment + len];
             let comparison = &other.0[alignment..alignment + len];
-            scan_parity(bytes, comparison, [b'\n', b'{', 0x80, b'\\'], len / 2).unwrap_or_else(
-                |failure| panic!("{failure:?} at alignment {alignment}, length {len}"),
-            );
+            scan_parity(bytes, comparison, [b'\n', b'{', 0x80, b'\\'], len / 2)
+                .unwrap_or_else(|failure| panic!("{failure:?} at alignment {alignment}, length {len}"));
         }
     }
 }
@@ -300,8 +257,7 @@ fn scanners_continue_across_complete_matching_chunks() {
 }
 
 pub(super) fn mask_parity(bytes: &[u8], got: ByteMask, predicate: impl Fn(u8) -> bool) {
-    let expected =
-        bytes.iter().enumerate().fold(0u32, |bits, (i, &b)| bits | (u32::from(predicate(b)) << i));
+    let expected = bytes.iter().enumerate().fold(0u32, |bits, (i, &b)| bits | (u32::from(predicate(b)) << i));
     assert_eq!(got.to_compact_u32(bytes.len()), expected);
     assert_eq!(got.is_empty(), expected == 0);
     assert_eq!(got.any(), expected != 0);
@@ -316,11 +272,7 @@ pub(super) fn mask_parity(bytes: &[u8], got: ByteMask, predicate: impl Fn(u8) ->
 
     let mut indices = Vec::new();
     got.for_each_set(100, |offset| indices.push(offset));
-    assert!(
-        indices
-            .into_iter()
-            .eq((100..100 + bytes.len()).filter(|&offset| predicate(bytes[offset - 100])))
-    );
+    assert!(indices.into_iter().eq((100..100 + bytes.len()).filter(|&offset| predicate(bytes[offset - 100]))));
 }
 
 #[test]
@@ -433,13 +385,7 @@ fn plant_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
 #[test]
 fn oracle_catches_planted_bugs() {
-    blaze_sim::control(
-        Config::cases(32),
-        Plant::Clean,
-        Plant::DropTailBytes,
-        "newline tail",
-        plant_case,
-    );
+    blaze_sim::control(Config::cases(32), Plant::Clean, Plant::DropTailBytes, "newline tail", plant_case);
     blaze_sim::control(
         Config::cases(32),
         Plant::Clean,
@@ -484,17 +430,7 @@ fn structural_events_stop_after_lane_63() {
     bytes[63] = b'\n';
     bytes[64] = b'}';
     bytes[65] = b'\'';
-    let masks = StructuralMask {
-        braces: 0,
-        quotes: 0,
-        slashes: 0,
-        backslashes: 0,
-        newlines: 1 << 63,
-        any: 1 << 63,
-    };
+    let masks = StructuralMask { braces: 0, quotes: 0, slashes: 0, backslashes: 0, newlines: 1 << 63, any: 1 << 63 };
     assert!(native::scan_structural_mask(&bytes) == masks);
-    assert_eq!(
-        structural(|f| native::for_each_structural(&bytes, f)),
-        [(63, b'\n'), (64, b'}'), (65, b'\'')]
-    );
+    assert_eq!(structural(|f| native::for_each_structural(&bytes, f)), [(63, b'\n'), (64, b'}'), (65, b'\'')]);
 }

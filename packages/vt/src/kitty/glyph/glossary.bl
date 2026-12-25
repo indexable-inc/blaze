@@ -97,9 +97,7 @@ impl<'a> Entry<'a> {
         let width = req.width().ok_or(EntryError::InvalidOptions)?;
         let constraint = constraint_of(req)?;
         let glyph = match fmt {
-            super::request::Format::Glyf => {
-                Glyph::Glyf(req.decode_glyf_payload(alloc).map_err(EntryError::Payload)?)
-            }
+            super::request::Format::Glyf => Glyph::Glyf(req.decode_glyf_payload(alloc).map_err(EntryError::Payload)?),
             super::request::Format::Colrv0 | super::request::Format::Colrv1 => {
                 return Err(EntryError::UnsupportedFormat);
             }
@@ -190,13 +188,7 @@ impl Drop for Glossary<'_> {
 
 impl<'a> Glossary<'a> {
     pub fn new(alloc: Alloc<'a>) -> Glossary<'a> {
-        Glossary {
-            entries: BTreeMap::new(),
-            order: BTreeMap::new(),
-            alloc,
-            next_stamp: 0,
-            outline_bytes: 0,
-        }
+        Glossary { entries: BTreeMap::new(), order: BTreeMap::new(), alloc, next_stamp: 0, outline_bytes: 0 }
     }
 
     /// Register `entry` at `cp` (`register`): a code point already held is replaced and
@@ -205,12 +197,7 @@ impl<'a> Glossary<'a> {
         self.register_with_budget(cp, entry, MAX_OUTLINE_BYTES)
     }
 
-    fn register_with_budget(
-        &mut self,
-        cp: u32,
-        entry: Entry<'a>,
-        budget: usize,
-    ) -> Result<(), GlossaryError> {
+    fn register_with_budget(&mut self, cp: u32, entry: Entry<'a>, budget: usize) -> Result<(), GlossaryError> {
         if !is_private_use(cp) {
             return Err(GlossaryError::OutOfNamespace);
         }
@@ -348,10 +335,7 @@ pub(crate) mod tests {
     #[test]
     fn entry_init_decodes_glyf_payload_and_applies_register_fields() {
         let e = entry(0xE000);
-        assert_eq!(
-            e.design,
-            DesignMetrics { units_per_em: 2048, advance_width: 1024, line_height: 1536 }
-        );
+        assert_eq!(e.design, DesignMetrics { units_per_em: 2048, advance_width: 1024, line_height: 1536 });
         assert_eq!(e.width, Width::Wide);
         assert_eq!(e.constraint.size, ConstraintSize::Stretch);
         assert_eq!(e.constraint.align_horizontal, ConstraintAlign::End);
@@ -366,10 +350,7 @@ pub(crate) mod tests {
     #[test]
     fn entry_init_rejects_invalid_register_payload() {
         let req = register_req(b"r;cp=e000;%%%not-base64%%%");
-        assert_eq!(
-            Entry::new(&req, alloc()).unwrap_err(),
-            EntryError::Payload(PayloadError::MalformedPayload)
-        );
+        assert_eq!(Entry::new(&req, alloc()).unwrap_err(), EntryError::Payload(PayloadError::MalformedPayload));
         let bad = |data: &[u8]| Entry::new(&register_req(data), alloc()).unwrap_err();
         assert_eq!(bad(b"r;cp=e000;upm=0;AAAAAAAAAAAAAA=="), EntryError::InvalidOptions);
         assert_eq!(bad(b"r;cp=e000;aw=0;AAAAAAAAAAAAAA=="), EntryError::InvalidOptions);
@@ -378,11 +359,7 @@ pub(crate) mod tests {
         assert_eq!(bad(b"r;cp=e000;fmt=x;AAAAAAAAAAAAAA=="), EntryError::InvalidOptions);
         assert_eq!(bad(b"r;cp=e000;fmt=colrv1;AAAAAAAAAAAAAA=="), EntryError::UnsupportedFormat);
         // Constraint mapping: contain reads as cover, baseline as start.
-        let e = Entry::new(
-            &register_req(b"r;size=contain;align=start,baseline;AAAAAAAAAAAAAA=="),
-            alloc(),
-        )
-        .unwrap();
+        let e = Entry::new(&register_req(b"r;size=contain;align=start,baseline;AAAAAAAAAAAAAA=="), alloc()).unwrap();
         assert_eq!(e.constraint.size, ConstraintSize::Cover);
         assert_eq!(
             (e.constraint.align_horizontal, e.constraint.align_vertical),

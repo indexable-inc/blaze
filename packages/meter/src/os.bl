@@ -13,7 +13,10 @@ use crate::{Process, Reading, System, Why};
 /// limit as Reading::plus so a large process total cannot roll backwards.
 #[cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), target_os = "macos", test))]
 fn timeval_ns(sec: i64, usec: i64) -> u64 {
-    sec.max(0).unsigned_abs().saturating_mul(1_000_000_000).saturating_add(usec.max(0).unsigned_abs().saturating_mul(1_000))
+    sec.max(0)
+        .unsigned_abs()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(usec.max(0).unsigned_abs().saturating_mul(1_000))
 }
 
 #[cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), test))]
@@ -45,7 +48,11 @@ mod mach {
 #[cfg(target_os = "macos")]
 pub(crate) fn thread() -> System {
     match blaze_sys::macos::thread_counts() {
-        Err(errno) => System { minor_faults: Reading::Unavailable(Why::NotPerThread), major_faults: Reading::Unavailable(Why::NotPerThread), ..System::none(Why::Refused(errno.name())) },
+        Err(errno) => System {
+            minor_faults: Reading::Unavailable(Why::NotPerThread),
+            major_faults: Reading::Unavailable(Why::NotPerThread),
+            ..System::none(Why::Refused(errno.name()))
+        },
         Ok(counts) => {
             let ran = counts.user_mach != 0 || counts.system_mach != 0;
             let (instructions, cycles) = if ran && counts.instructions == 0 && counts.cycles == 0 {
@@ -69,10 +76,15 @@ pub(crate) fn thread() -> System {
 pub(crate) fn process() -> Process {
     use blaze_sys::macos::RusageInfoV4 as V4;
     match blaze_sys::macos::process_usage() {
-        Err(errno) => Process { system: System::none(Why::Refused(errno.name())), most_resident: Reading::Unavailable(Why::Refused(errno.name())) },
+        Err(errno) => Process {
+            system: System::none(Why::Refused(errno.name())),
+            most_resident: Reading::Unavailable(Why::Refused(errno.name())),
+        },
         Ok((usage, info)) => {
             let ns = |t: blaze_sys::macos::Timeval| timeval_ns(t.sec, i64::from(t.usec));
-            let word = |index: usize| info.words.get(index).copied().map_or(Reading::Unavailable(Why::NotOnThisSystem), Reading::Got);
+            let word = |index: usize| {
+                info.words.get(index).copied().map_or(Reading::Unavailable(Why::NotOnThisSystem), Reading::Got)
+            };
             Process {
                 system: System {
                     instructions: word(V4::INSTRUCTIONS),
@@ -113,11 +125,13 @@ mod perf {
                 }
             },
         };
-        let counts = group.and_then(|counters| loop {
-            match perf_counters_read(counters.instructions.fd()) {
-                Err(Errno::Intr) => {}
-                Err(errno) => break Err(errno),
-                Ok(pair) => break Ok((counters, pair)),
+        let counts = group.and_then(|counters| {
+            loop {
+                match perf_counters_read(counters.instructions.fd()) {
+                    Err(Errno::Intr) => {}
+                    Err(errno) => break Err(errno),
+                    Ok(pair) => break Ok((counters, pair)),
+                }
             }
         });
         match counts {

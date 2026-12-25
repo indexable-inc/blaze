@@ -80,11 +80,7 @@ impl<'a> WireSlice<'a> {
             return None;
         }
         let needed = count.checked_mul(min_elem_wire_bytes)?;
-        if needed <= self.remaining() {
-            Some(count)
-        } else {
-            None
-        }
+        if needed <= self.remaining() { Some(count) } else { None }
     }
 }
 

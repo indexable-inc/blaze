@@ -11,9 +11,9 @@ use blaze_core::{
 use blaze_own::Share as _;
 
 use super::{Dir, DirName, Durable, EntryKind, FsError, FsKind, FsOp, Meta, ReadWrite, Reserving, stat};
-use blaze_stop::Stopped;
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::Io};
+use blaze_stop::Stopped;
 
 /// Bounded teardown window for settling an in-flight reservation effect or removing an abandoned
 /// scratch file even after the caller's `Cx` has stopped or panicked.
@@ -55,12 +55,13 @@ enum SubmitStop {
 /// settled stop (safe to remove the scratch file) from an unsettled stop (must not race cleanup
 /// against an in-flight effect).
 fn submit_and_settle(io: &Io, cx: &Cx, key: &FileName, effect: Effect) -> Result<Done, SubmitStop> {
-    if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && io.control::<super::Plant>() == super::Plant::SyncSkipped {
+    if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. })
+        && io.control::<super::Plant>() == super::Plant::SyncSkipped
+    {
         return Ok(Done::Synced);
     }
     let began = io.now();
-    cx.stopped_by(began)
-        .map_err(|s| SubmitStop::Settled(FsError::new(FsOp::Publish, key, FsKind::Stopped(s))))?;
+    cx.stopped_by(began).map_err(|s| SubmitStop::Settled(FsError::new(FsOp::Publish, key, FsKind::Stopped(s))))?;
     let tag = io.submit(|tag| retag(effect, tag));
     let deadline = cx.deadline();
     let mut idle = 0;
@@ -154,8 +155,7 @@ impl Dir<ReadWrite> {
         write: impl FnOnce(&mut [u8]) -> Result<u64, E>,
     ) -> Result<Result<(), E>, FsError> {
         let key = self.beneath(path);
-        cx.stopped_by(self.io.now())
-            .map_err(|s| FsError::new(FsOp::Publish, &key, FsKind::Stopped(s)))?;
+        cx.stopped_by(self.io.now()).map_err(|s| FsError::new(FsOp::Publish, &key, FsKind::Stopped(s)))?;
         if let Some(quota) = self.quota.as_deref() {
             quota.take(room).map_err(|over| FsError::new(FsOp::Publish, &key, FsKind::OverQuota(over)))?;
         }
@@ -166,13 +166,7 @@ impl Dir<ReadWrite> {
             (u64::from(blaze_runtime::rt::process_id()) << 32) | (fresh & 0xffff_ffff)
         };
         let (reserve, first) = Reserve::new(key.share(), room, Tag(unique));
-        let mut guard = ReserveGuard {
-            io: &self.io,
-            key: &key,
-            reserve,
-            mapping: None,
-            active: true,
-        };
+        let mut guard = ReserveGuard { io: &self.io, key: &key, reserve, mapping: None, active: true };
         let mut write_fn = Some(write);
         let mut done = match submit_and_settle(&self.io, cx, &key, first) {
             Ok(done) => done,
@@ -193,7 +187,11 @@ impl Dir<ReadWrite> {
                         Some(f) => {
                             let Some(buf) = guard.mapping.as_mut().map(MappingWrite::bytes_mut) else {
                                 let _ = guard.abandon_now();
-                                return Err(FsError::new(FsOp::Publish, &key, FsKind::Reserving(Reserving::MappingMissing)));
+                                return Err(FsError::new(
+                                    FsOp::Publish,
+                                    &key,
+                                    FsKind::Reserving(Reserving::MappingMissing),
+                                ));
                             };
                             f(buf)
                         }
@@ -206,7 +204,11 @@ impl Dir<ReadWrite> {
                         Ok(len) => {
                             let Some(mapping) = guard.mapping.take() else {
                                 let _ = guard.abandon_now();
-                                return Err(FsError::new(FsOp::Publish, &key, FsKind::Reserving(Reserving::MappingMissing)));
+                                return Err(FsError::new(
+                                    FsOp::Publish,
+                                    &key,
+                                    FsKind::Reserving(Reserving::MappingMissing),
+                                ));
                             };
                             let effect = match guard.reserve.finish(mapping, len) {
                                 Ok(effect) => effect,
@@ -271,11 +273,7 @@ impl Dir<ReadWrite> {
     /// directory listing (scaling past `Listing`'s entry/name caps); on simulated worlds it falls
     /// back to `stat` + `own_entries`. Ignores `NotFound` when the directory does not exist yet or
     /// a scratch file disappears concurrently, and propagates all other filesystem errors.
-    pub fn sweep_parts(
-        &self,
-        cx: &Cx,
-        mut should_remove: impl FnMut(&str, u64) -> bool,
-    ) -> Result<u32, FsError> {
+    pub fn sweep_parts(&self, cx: &Cx, mut should_remove: impl FnMut(&str, u64) -> bool) -> Result<u32, FsError> {
         let rel = match &self.base {
             DirName::Root => None,
             DirName::Named(name) => Some(name),
@@ -337,9 +335,9 @@ mod tests {
 
     use crate::Plant;
     use crate::{Dir, FsKind, ReadWrite};
+    use blaze_path::Path;
     use blaze_runtime::io::{Io, Limits, SimWorld};
     use blaze_runtime::mem::{Bytes, TASK_FRAME};
-    use blaze_path::Path;
     use blaze_runtime::rt::BUDGET;
 
     /// `Dir::reserve` writes in place, truncates to the written prefix, and cleans up scratch
@@ -514,10 +512,8 @@ mod tests {
     }
 
     fn run_interleave_dst(plan: &InterleavePlan, plant: Plant) -> Result<(), String> {
-        let mut sim = blaze_core::sim::Sim::new(
-            plan.seed,
-            Faults { fail_one_in: plan.fail_one_in, ..Faults::default() },
-        );
+        let mut sim =
+            blaze_core::sim::Sim::new(plan.seed, Faults { fail_one_in: plan.fail_one_in, ..Faults::default() });
         let dir_name = FileName::new("records").expect("dir");
         let key = FileName::new("records/k").expect("key");
         if plan.fail_syncs {
@@ -545,13 +541,8 @@ mod tests {
                     let tag = Tag(next_tag);
                     next_tag += 1;
                     let (reserve, first) = Reserve::new(key.share(), room, tag);
-                    actors[slot] = Some(SimActor {
-                        reserve,
-                        pending: Some(first),
-                        payload,
-                        refuse,
-                        renamed_submitted: false,
-                    });
+                    actors[slot] =
+                        Some(SimActor { reserve, pending: Some(first), payload, refuse, renamed_submitted: false });
                 }
                 ActorChoice::Step(slot) => {
                     let Some(mut actor) = actors[slot].take() else {
@@ -661,7 +652,10 @@ mod tests {
         world.faults = Faults { max_latency: Duration::from_micros(50), ..Faults::default() };
         let io = Io::planted(blaze_core::testing::os(), world, plant);
         let cx = io.cx(BUDGET, TASK_FRAME).map_err(|e| format!("cx: {e}"))?;
-        let dir = crate::Fs::need(&io).map_err(|e| format!("fs: {e}"))?.root().subdir(&Path::new("records").map_err(|e| format!("{e}"))?);
+        let dir = crate::Fs::need(&io)
+            .map_err(|e| format!("fs: {e}"))?
+            .root()
+            .subdir(&Path::new("records").map_err(|e| format!("{e}"))?);
         let target = Path::new("k").map_err(|e| format!("{e}"))?;
         let payload = payload_of(1, 8192);
         let res: Result<Result<(), &str>, _> = dir.reserve(&cx, &target, 16_384, |buf| {
@@ -698,10 +692,7 @@ mod tests {
             other => return Err(format!("expected Rename ask, got {other:?}")),
         }
         // Sync directory so the in-flight scratch name is durable on the simulated disk before crash.
-        let dir_sync = Effect::SyncDir {
-            dir: DirName::Named(FileName::new("records").expect("records")),
-            tag: Tag(0),
-        };
+        let dir_sync = Effect::SyncDir { dir: DirName::Named(FileName::new("records").expect("records")), tag: Tag(0) };
         let _ = submit_and_settle(&io, &cx, &inflight_key, dir_sync);
         if !io.crash() {
             return Err("not simulated".into());
@@ -719,7 +710,10 @@ mod tests {
         }
         let got = read_runtime_target(&io, &dir, &target)?;
         if got.as_ref() != Some(&payload) {
-            return Err(format!("crash after Dir::reserve lost/tore durable record (got {:?})", got.as_ref().map(Vec::len)));
+            return Err(format!(
+                "crash after Dir::reserve lost/tore durable record (got {:?})",
+                got.as_ref().map(Vec::len)
+            ));
         }
         Ok(())
     }

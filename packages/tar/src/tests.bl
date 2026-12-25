@@ -14,8 +14,8 @@ use blaze_own::{Alloc, AllocFailure, Int as _, cap::Vec};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls, points};
 
 use crate::{
-    Error, Event, Field, Kind, Limits, Links, Make, PathWhy, PlantedReader, PlantedWriter, TarPlant, Why,
-    must_err, must_ok, must_some,
+    Error, Event, Field, Kind, Limits, Links, Make, PathWhy, PlantedReader, PlantedWriter, TarPlant, Why, must_err,
+    must_ok, must_some,
 };
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -141,7 +141,8 @@ impl crate::write::Output for (&mut Vec<u8>, Alloc<'_>) {
     }
 }
 
-fn write_all(entries: &[(String, Make<'_>, StdVec<u8>)], plant: impl Planted<TarPlant>) -> Vec<u8> using alloc: Alloc<'_> {
+fn write_all(entries: &[(String, Make<'_>, StdVec<u8>)], plant: impl Planted<TarPlant>) -> Vec<u8>
+using alloc: Alloc<'_> {
     let mut w = PlantedWriter::new_planted(plant);
     let mut out = Vec::new();
     let mut sink = (&mut out, alloc);
@@ -232,7 +233,8 @@ fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<T
         }
     }
     let splits = tape.vec(0..=8, "splits", |t| t.int_in(0usize..=2000, "split"));
-    let got = read_all(&archive, LIMITS, &splits, NoPlant).map_err(|e| Broken::Oracle(TripBroken::Refused { why: e.why }))?;
+    let got =
+        read_all(&archive, LIMITS, &splits, NoPlant).map_err(|e| Broken::Oracle(TripBroken::Refused { why: e.why }))?;
     let want = expected(&entries);
     if got != want {
         return Err(Broken::Oracle(TripBroken::Differs { read: got.len(), written: want.len() }));
@@ -289,9 +291,10 @@ fn check_wire(mut archive: &[u8], want: &[Got]) -> Result<(), TripBroken> {
             b'5' => String::from("dir"),
             _ => return Err(fail("entry type")),
         };
-        if want.get(n).map_or(true, |w| {
-            w.path != path.trim_end_matches('/') || w.what != what || w.bytes.as_slice() != bytes
-        }) {
+        if want
+            .get(n)
+            .map_or(true, |w| w.path != path.trim_end_matches('/') || w.what != what || w.bytes.as_slice() != bytes)
+        {
             return Err(TripBroken::ReferenceDiffers { entry: n, path });
         }
         n += 1;
@@ -324,9 +327,7 @@ fn read_of_write_is_the_entries() {
 
 #[test]
 fn every_round_trip_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(128), |tape, plant: TripPlant| {
-        with alloc = heap() { round_trip(tape, plant.planted()) }
-    });
+    controls(Config::cases(128), |tape, plant: TripPlant| with alloc = heap() { round_trip(tape, plant.planted()) });
 }
 
 #[test]
@@ -705,7 +706,10 @@ fn a_short_entry_stays_open_until_all_its_bytes_arrive() {
         let mut out = Vec::new();
         let mut sink = (&mut out, arena);
         must_ok(writer.begin_into("x", Make::File { exec: false }, 1, &mut sink), "header");
-        assert_eq!(must_err(writer.end_into(&mut sink), "short").why, crate::WriteWhy::Size { declared: 1, written: 0 });
+        assert_eq!(
+            must_err(writer.end_into(&mut sink), "short").why,
+            crate::WriteWhy::Size { declared: 1, written: 0 }
+        );
         assert_eq!(must_err(writer.finish_into(&mut sink), "still open").why, crate::WriteWhy::Order);
         must_ok(writer.data_into(b"x", &mut sink), "complete the file");
         must_ok(writer.end_into(&mut sink), "pad");
@@ -780,7 +784,10 @@ fn escape(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<Escap
                 && e.path.as_bytes().get(l.path.len()).map_or(true, |&b| b == b'/')
         });
         if let Some(link) = link {
-            return Err(Broken::Oracle(EscapeBroken::ThroughLinkTaken { path: e.path.clone(), link: link.path.clone() }));
+            return Err(Broken::Oracle(EscapeBroken::ThroughLinkTaken {
+                path: e.path.clone(),
+                link: link.path.clone(),
+            }));
         }
     }
     Err(Broken::Oracle(EscapeBroken::Taken { entries: got.len() }))
@@ -805,7 +812,10 @@ fn format_faults_are_refused() {
     assert_eq!(read_all(&half, LIMITS, &[], NoPlant).map_err(|e| e.why), Err(Why::EndBlock));
     let small = Limits { most_entry: 2, most_meta: 8, ..LIMITS };
     assert_eq!(refused(&[raw(b'0', b"f", b"", b"xyz")], small), Why::EntryOver { size: 3, most: 2 });
-    assert_eq!(refused(&[raw(b'L', b"././@LongLink", b"", b"0123456789\0")], small), Why::MetaOver { size: 11, most: 8 });
+    assert_eq!(
+        refused(&[raw(b'L', b"././@LongLink", b"", b"0123456789\0")], small),
+        Why::MetaOver { size: 11, most: 8 }
+    );
     // The error names its entry: the second, at byte 1024.
     let e = must_err(
         read_all(&archive(&[raw(b'0', b"ok", b"", b"x"), raw(b'0', b"../bad", b"", b"")]), LIMITS, &[], NoPlant),
@@ -846,14 +856,7 @@ fn ustar_absolute_name_with_prefix_and_truncated_or_malformed_blocks_are_refused
 
     // Malformed PAX records: under-sized length, missing newline, missing `=`, control key, empty meta.
     let ok_file = || raw(b'0', b"f", b"", b"");
-    for bad_pax in [
-        b"".as_slice(),
-        b"1 a=b\n",
-        b"9 path=x!",
-        b"9 path_x\n",
-        b"5 =x\n",
-        b"8 a\x01b=x\n",
-    ] {
+    for bad_pax in [b"".as_slice(), b"1 a=b\n", b"9 path=x!", b"9 path_x\n", b"5 =x\n", b"8 a\x01b=x\n"] {
         assert_eq!(refused(&[raw(b'x', b"pax", b"", bad_pax), ok_file()], LIMITS), Why::PaxRecord);
     }
 }
@@ -1006,8 +1009,15 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> using alloc: Alloc<'_>
                 | Why::Device(_)
                 | Why::LinksRefused
                 | Why::Path(
-                    PathWhy::Empty | PathWhy::Absolute | PathWhy::Parent | PathWhy::Nul
-                    | PathWhy::Backslash | PathWhy::Newline | PathWhy::Repository | PathWhy::NotUtf8(_) | PathWhy::NotNormal,
+                    PathWhy::Empty
+                    | PathWhy::Absolute
+                    | PathWhy::Parent
+                    | PathWhy::Nul
+                    | PathWhy::Backslash
+                    | PathWhy::Newline
+                    | PathWhy::Repository
+                    | PathWhy::NotUtf8(_)
+                    | PathWhy::NotNormal,
                 )
                 | Why::Target(_)
                 | Why::TargetEscapes
@@ -1028,7 +1038,7 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> using alloc: Alloc<'_>
 
 #[test]
 fn each_bound_refuses_at_itself_and_nowhere_else() {
-    check(Config::cases(1024).must_reach_points(<BoundPoint as Point>::IDS), |tape| {
-        with alloc = heap() { bounds(tape) }
+    check(Config::cases(1024).must_reach_points(<BoundPoint as Point>::IDS), |tape| with alloc = heap() {
+        bounds(tape)
     });
 }

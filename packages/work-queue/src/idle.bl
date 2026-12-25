@@ -259,8 +259,8 @@ impl Idle {
     /// searcher exists (`searching == 0`), unless planted with [`IdlePlant::AbortDropsSearcher`].
     /// Keeps the searcher chain intact with zero spurious wakeups and zero lost wakeups.
     pub fn abort_park_at(&self, at: usize, mark: &Mark, was_searching: bool) -> Woke {
-        let restore_search =
-            self.plant != IdlePlant::AbortDropsSearcher && (was_searching || self.searching.0.load(Ordering::SeqCst) == 0);
+        let restore_search = self.plant != IdlePlant::AbortDropsSearcher
+            && (was_searching || self.searching.0.load(Ordering::SeqCst) == 0);
         self.leave_park_at(at, mark, restore_search)
     }
 
@@ -965,7 +965,8 @@ mod model {
 
     #[test]
     fn model_idle_catches_a_wake_without_its_fence() {
-        let found = catch_unwind(AssertUnwindSafe(|| blaze_check::model(|| sleep_and_spawn(IdlePlant::WakeSkipsFence))));
+        let found =
+            catch_unwind(AssertUnwindSafe(|| blaze_check::model(|| sleep_and_spawn(IdlePlant::WakeSkipsFence))));
         assert!(found.is_err(), "the model must find the worker asleep with a task published");
     }
 
@@ -996,13 +997,9 @@ mod model {
     }
 
     fn wake_abort_bitmap(world: &AbortWorld) {
-        if let Some(at) = world.idle.wake_one_bitmap(
-            2,
-            0,
-            2,
-            |w| if w == 0 { 0b11 } else { 0 },
-            |at| world.marks.get(at),
-        ) {
+        if let Some(at) =
+            world.idle.wake_one_bitmap(2, 0, 2, |w| if w == 0 { 0b11 } else { 0 }, |at| world.marks.get(at))
+        {
             unpark_abort_worker(world, at);
         }
     }
@@ -1067,8 +1064,8 @@ mod model {
     }
 
     fn abort_park_starvation(plant: IdlePlant) {
-        use blaze_own::Arc as OwnArc;
         use alloc::alloc::Global;
+        use blaze_own::Arc as OwnArc;
 
         let world = OwnArc::new_in(
             AbortWorld {
@@ -1125,8 +1122,9 @@ mod model {
 
     #[test]
     fn model_idle_catches_abort_park_that_drops_searcher() {
-        let found =
-            catch_unwind(AssertUnwindSafe(|| blaze_check::model(|| abort_park_starvation(IdlePlant::AbortDropsSearcher))));
+        let found = catch_unwind(AssertUnwindSafe(|| {
+            blaze_check::model(|| abort_park_starvation(IdlePlant::AbortDropsSearcher))
+        }));
         assert!(found.is_err(), "the model must catch lost-searcher starvation when abort_park drops Searching");
     }
 }

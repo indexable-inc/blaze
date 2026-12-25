@@ -9,14 +9,8 @@ pub const CACHE_LINE_BYTES: usize = core::mem::align_of::<CachePadded<u8>>();
 
 /// Keeps neighboring writers off the cache lines occupied by `T`.
 /// Wrap the shared state itself, inside any pointer to it.
-#[cfg_attr(
-    any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "arm64ec"),
-    repr(align(128))
-)]
-#[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "arm64ec")),
-    repr(align(64))
-)]
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "arm64ec"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "powerpc64", target_arch = "arm64ec")), repr(align(64)))]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct CachePadded<T>(T);
 

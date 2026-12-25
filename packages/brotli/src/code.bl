@@ -1,5 +1,5 @@
 //! Brotli takes low bits first, except for the bits of a canonical prefix code.
-use super::{tables::*, Error};
+use super::{Error, tables::*};
 
 type Bits<'a>(src: &'a [u8], at: usize, limit: usize)
 
@@ -12,11 +12,8 @@ impl<'a> Bits<'a> {
     // Even at bit seven, one word holds 57 bits. Only the bits consumed need to exist.
     fn peek(self) -> u64 {
         let rest = &self.src[self.at / 8..];
-        let word = if let Some(first) = rest.first_chunk::<8>() {
-            u64::from_le_bytes(*first)
-        } else {
-            Self::tail(rest)
-        };
+        let word =
+            if let Some(first) = rest.first_chunk::<8>() { u64::from_le_bytes(*first) } else { Self::tail(rest) };
         word >> (self.at % 8)
     }
 
@@ -29,22 +26,30 @@ impl<'a> Bits<'a> {
 
     fn advance(mut self, n: usize) -> Result<(), Error> {
         let next = self.at.checked_add(n).ok_or(Error::Truncated)?;
-        if next > self.limit { return Err(Error::Truncated); }
+        if next > self.limit {
+            return Err(Error::Truncated);
+        }
         self.at = next;
         Ok(())
     }
 
     fn take(mut self, n: usize) -> Result<usize, Error> {
-        if n == 0 { return Ok(0); }
+        if n == 0 {
+            return Ok(0);
+        }
         let x = self.peek() as usize & ((1usize << n) - 1);
         self.advance(n)?;
         Ok(x)
     }
 
     fn window(mut self) -> Result<usize, Error> {
-        if self.take(1)? == 0 { return Ok(16); }
+        if self.take(1)? == 0 {
+            return Ok(16);
+        }
         let n = self.take(3)?;
-        if n != 0 { return Ok(17 + n); }
+        if n != 0 {
+            return Ok(17 + n);
+        }
         match self.take(3)? {
             0 => Ok(17),
             1 => Err(Error::Invalid),
@@ -55,15 +60,19 @@ impl<'a> Bits<'a> {
     // Both length fields store one less than the length and forbid leading zero digits.
     fn length(mut self, digits: usize, width: usize, minimum: usize) -> Result<usize, Error> {
         let v = self.take(digits * width)?;
-        if digits > minimum && v >> ((digits - 1) * width) == 0 { return Err(Error::Invalid); }
+        if digits > minimum && v >> ((digits - 1) * width) == 0 {
+            return Err(Error::Invalid);
+        }
         Ok(v + 1)
     }
 
     fn raw(mut self, n: usize) -> Result<&'a [u8], Error> {
-        if self.take((8 - self.at % 8) % 8)? != 0 { return Err(Error::Invalid); }
+        if self.take((8 - self.at % 8) % 8)? != 0 {
+            return Err(Error::Invalid);
+        }
         let start = self.at / 8;
         self.advance(n * 8)?;
-        Ok(&self.src[start..start+n])
+        Ok(&self.src[start..start + n])
     }
 
     fn finish(mut self) -> Result<(), Error> {
@@ -72,7 +81,9 @@ impl<'a> Bits<'a> {
     }
 
     fn count(mut self) -> Result<usize, Error> {
-        if self.take(1)? == 0 { return Ok(1); }
+        if self.take(1)? == 0 {
+            return Ok(1);
+        }
         let n = self.take(3)?;
         Ok(1 + (1 << n) + self.take(n)?)
     }
@@ -92,7 +103,9 @@ impl Code {
         let mut count = [0usize; 16];
         for len in lengths {
             let i = *len as usize;
-            if i >= count.len() { return Err(Error::Invalid); }
+            if i >= count.len() {
+                return Err(Error::Invalid);
+            }
             count[i] += 1;
         }
         let mut first = [0usize; 16];
@@ -103,15 +116,23 @@ impl Code {
             slot[len] = used;
             top = first[len] + count[len];
             used += count[len];
-            if top > 1 << len { return Err(Error::Invalid); }
+            if top > 1 << len {
+                return Err(Error::Invalid);
+            }
             c.limit[len] = top as u16;
             c.end[len] = used as u16;
         }
-        if used != 1 && top != 32768 { return Err(Error::Invalid); }
+        if used != 1 && top != 32768 {
+            return Err(Error::Invalid);
+        }
         for (sym, value) in lengths.iter().enumerate() {
             let len = *value as usize;
-            if len == 0 { continue; }
-            if len >= slot.len() { return Err(Error::Invalid); }
+            if len == 0 {
+                continue;
+            }
+            if len >= slot.len() {
+                return Err(Error::Invalid);
+            }
             // Ten bits hold the symbol. Six hold the total bit count, including
             // any fused suffix. Reserve the all-ones entry for long codes.
             let packed = (sym as u16) << 6 | suffix(sym) as u16;
@@ -137,7 +158,9 @@ impl Code {
     // Both paths return the symbol above the six-bit length.
     fn prefix(self, bits: u64) -> Result<usize, Error> {
         let entry = self.root[bits as usize & 255];
-        if entry != u16::MAX { return Ok(entry as usize); }
+        if entry != u16::MAX {
+            return Ok(entry as usize);
+        }
         self.long(bits as u16)
     }
 
@@ -182,13 +205,20 @@ impl Bits<'_> {
             let mut symbols = [0usize; 4];
             for i in 0..n {
                 let v = self.take(width)?;
-                if v >= alphabet || symbols[..i].contains(&v) { return Err(Error::Invalid); }
+                if v >= alphabet || symbols[..i].contains(&v) {
+                    return Err(Error::Invalid);
+                }
                 *symbols.get_mut(i).ok_or(Error::Invalid)? = v;
             }
-            let sizes = if n <= 2 { [1,1,0,0] }
-                else if n == 3 { [1,2,2,0] }
-                else if self.take(1)? == 0 { [2,2,2,2] }
-                else { [1,2,3,3] };
+            let sizes = if n <= 2 {
+                [1, 1, 0, 0]
+            } else if n == 3 {
+                [1, 2, 2, 0]
+            } else if self.take(1)? == 0 {
+                [2, 2, 2, 2]
+            } else {
+                [1, 2, 3, 3]
+            };
             for (sym, len) in symbols.iter().zip(sizes.iter()).take(n) {
                 *lengths.get_mut(*sym).ok_or(Error::Invalid)? = *len;
             }
@@ -208,7 +238,9 @@ impl Bits<'_> {
             *meta.get_mut(CL_ORDER[i] as usize).ok_or(Error::Invalid)? = n;
             if n != 0 {
                 space = space.checked_sub(32 >> n).ok_or(Error::Invalid)?;
-                if space == 0 { break; }
+                if space == 0 {
+                    break;
+                }
             }
         }
         let code = Code::build(&meta)?;
@@ -220,7 +252,9 @@ impl Bits<'_> {
             let symbol = code.read(mut self)?;
             let (n, add) = if symbol < 16 {
                 run = 0;
-                if symbol != 0 { previous = symbol; }
+                if symbol != 0 {
+                    previous = symbol;
+                }
                 (symbol, 1)
             } else {
                 let n = if symbol == 16 { previous } else { 0 };
@@ -230,10 +264,12 @@ impl Bits<'_> {
                 run = (old.saturating_sub(2) << extra) + self.take(extra)? + 3;
                 (n, run - old)
             };
-            if add > lengths.len() - at { return Err(Error::Invalid); }
+            if add > lengths.len() - at {
+                return Err(Error::Invalid);
+            }
             if n != 0 {
                 space = space.checked_sub(add << (15 - n)).ok_or(Error::Invalid)?;
-                lengths[at..at+add].fill(n as u8);
+                lengths[at..at + add].fill(n as u8);
             }
             at += add;
         }
@@ -242,7 +278,9 @@ impl Bits<'_> {
 
     fn map(mut self, mut values: [u8]) -> Result<usize, Error> {
         let trees = self.count()?;
-        if trees == 1 { return Ok(1); }
+        if trees == 1 {
+            return Ok(1);
+        }
         let runs = if self.take(1)? == 0 { 0 } else { 1 + self.take(4)? };
         let code = self.code(trees + runs)?;
         let mut at = 0;
@@ -250,7 +288,9 @@ impl Bits<'_> {
             let symbol = code.read(mut self)?;
             if symbol > 0 && symbol <= runs {
                 let skip = (1 << symbol) + self.take(symbol)?;
-                if skip > values.len() - at { return Err(Error::Invalid); }
+                if skip > values.len() - at {
+                    return Err(Error::Invalid);
+                }
                 at += skip;
             } else {
                 *values.get_mut(at).ok_or(Error::Invalid)? = symbol.saturating_sub(runs) as u8;
@@ -259,7 +299,9 @@ impl Bits<'_> {
         }
         if self.take(1)? != 0 {
             let mut list = [0u8; 256];
-            for i in 0..256 { list[i] = i as u8; }
+            for i in 0..256 {
+                list[i] = i as u8;
+            }
             for v in values.iter_mut() {
                 let at = *v as usize;
                 *v = *list.get(at).ok_or(Error::Invalid)?;

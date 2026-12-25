@@ -1,6 +1,6 @@
 //! An accelerometer anywhere on the hull. Sample at the integrator's
 //! substep, never when a second camera draws the same instant.
-use math::{Mat3,Vec3};
+use math::{Mat3, Vec3};
 #[cfg(test)]
 use page_ship::cabin::DROPS;
 use physics::platform::Frame;
@@ -8,81 +8,91 @@ use physics::platform::Frame;
 impl crate::Voyage<'_> {
     /// Integrate one pair of completed readings. A camera redraw, a
     /// delayed GPU or a paused clock must never keep pouring water in.
-    fn take_water(mut self, h:[f32;11], elapsed:f64) {
-        if self.flood.sunk>=1.0 { return; }
-        let (sp,cp) = math::sin_cos(self.pitch.x);
-        let (sr,cr) = math::sin_cos(self.roll.x);
-        let up = (cp*cr).max(0.5);
-        let level = |x:f64,y:f64,sea:f32| (sea as f64-self.lift.x-sp*x-cp*sr*y)/up;
-        let mut deck = [0.0;2];
-        let mut hold = [0.0;2];
+    fn take_water(mut self, h: [f32; 11], elapsed: f64) {
+        if self.flood.sunk >= 1.0 {
+            return;
+        }
+        let (sp, cp) = math::sin_cos(self.pitch.x);
+        let (sr, cr) = math::sin_cos(self.roll.x);
+        let up = (cp * cr).max(0.5);
+        let level = |x: f64, y: f64, sea: f32| (sea as f64 - self.lift.x - sp * x - cp * sr * y) / up;
+        let mut deck = [0.0; 2];
+        let mut hold = [0.0; 2];
         // Each broadside has three probes outside the hull. Compare the
         // crest with the rail and the lower gun sills at the same station.
         for i in 4..10 {
-            let [x,y] = crate::voyage::SITES[i];
-            let side = if y>0.0 { 0 } else { 1 };
-            let crest = level(x,y.clamp(-4.6,4.6),h[i]).min(5.0);
-            deck[side] += ocean::flood::over_sill(4.0,1.2,crest-3.3);
+            let [x, y] = crate::voyage::SITES[i];
+            let side = if y > 0.0 { 0 } else { 1 };
+            let crest = level(x, y.clamp(-4.6, 4.6), h[i]).min(5.0);
+            deck[side] += ocean::flood::over_sill(4.0, 1.2, crest - 3.3);
             if self.flood.ports_open {
                 // Four or five clear port widths per station, after allowing
                 // for the barrels. Water falls through to the lower hold.
-                hold[side] += ocean::flood::over_sill(2.25,0.52,crest-0.98);
+                hold[side] += ocean::flood::over_sill(2.25, 0.52, crest - 0.98);
             }
         }
         // Water running up the stem recovers part of the encounter
         // velocity head. The raised forecastle sheds most of it outboard.
-        let closing = (self.rising.bow-self.lift.v-17.5*cp*self.pitch.v).max(0.0);
-        let stem = level(17.5,0.0,h[10]);
+        let closing = (self.rising.bow - self.lift.v - 17.5 * cp * self.pitch.v).max(0.0);
+        let stem = level(17.5, 0.0, h[10]);
         if stem > -2.5 {
-            let rise = (0.85*self.speed*self.speed+closing*closing)/(2.0*crate::voyage::GRAVITY);
+            let rise = (0.85 * self.speed * self.speed + closing * closing) / (2.0 * crate::voyage::GRAVITY);
             // The foredeck rises from 3.6 m at the break to 4 m forward.
-            let bow = ocean::flood::over_sill(2.8,1.8,(stem+rise-4.0).min(1.8));
-            for side in &mut deck { *side += bow*0.5; }
+            let bow = ocean::flood::over_sill(2.8, 1.8, (stem + rise - 4.0).min(1.8));
+            for side in &mut deck {
+                *side += bow * 0.5;
+            }
         }
 
         let water = &mut self.flood.water;
         // About 60 W of hydraulic work per hand lifting through 3 m.
-        let pump = 0.002*self.flood.pumps.min(40) as f64;
-        water.advance(crate::voyage::DRAINS,deck,hold,pump,self.roll.x,elapsed);
+        let pump = 0.002 * self.flood.pumps.min(40) as f64;
+        water.advance(crate::voyage::DRAINS, deck, hold, pump, self.roll.x, elapsed);
         // Water above the rails spills back into the sea. Once the hold
         // is full, admitting more cannot load the ship indefinitely.
-        water.deck = water.deck.min(crate::voyage::DRAINS.area*1.2);
-        water.bilge = water.bilge.min(crate::voyage::RESERVE*1.25);
+        water.deck = water.deck.min(crate::voyage::DRAINS.area * 1.2);
+        water.bilge = water.bilge.min(crate::voyage::RESERVE * 1.25);
     }
 
-    fn rates(self) -> (Vec3,Vec3) {
-        let (s,c) = math::sin_cos(self.heading);
-        let velocity = Vec3::new(c*self.speed-s*self.leeway,s*self.speed+c*self.leeway,self.lift.v);
+    fn rates(self) -> (Vec3, Vec3) {
+        let (s, c) = math::sin_cos(self.heading);
+        let velocity = Vec3::new(c * self.speed - s * self.leeway, s * self.speed + c * self.leeway, self.lift.v);
         // Body rates for Rz(heading) Ry(-pitch) Rx(roll).
-        let (sp,cp) = math::sin_cos(self.pitch.x);
-        let (sr,cr) = math::sin_cos(self.roll.x);
-        let spin = Vec3::new(self.roll.v+self.rate*sp,
-            -self.pitch.v*cr+self.rate*cp*sr,self.pitch.v*sr+self.rate*cp*cr);
-        (velocity,spin)
+        let (sp, cp) = math::sin_cos(self.pitch.x);
+        let (sr, cr) = math::sin_cos(self.roll.x);
+        let spin = Vec3::new(
+            self.roll.v + self.rate * sp,
+            -self.pitch.v * cr + self.rate * cp * sr,
+            self.pitch.v * sr + self.rate * cp * cr,
+        );
+        (velocity, spin)
     }
 
-    fn load(mut self, before:(Vec3,Vec3), dt:f64) -> Result<(),ecs::EcsError> {
-        let (velocity,spin) = self.rates();
-        let (s,c) = math::sin_cos(self.heading);
-        let (sp,cp) = math::sin_cos(self.pitch.x);
-        let (sr,cr) = math::sin_cos(self.roll.x);
-        let axes = Mat3::rotation_z(s,c).mul(&Mat3::rotation_y(-sp,cp)).mul(&Mat3::rotation_x(sr,cr));
-        let accel = (velocity-before.0)*(1.0/dt)+Vec3::new(0.0,0.0,crate::voyage::GRAVITY);
+    fn load(mut self, before: (Vec3, Vec3), dt: f64) -> Result<(), ecs::EcsError> {
+        let (velocity, spin) = self.rates();
+        let (s, c) = math::sin_cos(self.heading);
+        let (sp, cp) = math::sin_cos(self.pitch.x);
+        let (sr, cr) = math::sin_cos(self.roll.x);
+        let axes = Mat3::rotation_z(s, c).mul(&Mat3::rotation_y(-sp, cp)).mul(&Mat3::rotation_x(sr, cr));
+        let accel = (velocity - before.0) * (1.0 / dt) + Vec3::new(0.0, 0.0, crate::voyage::GRAVITY);
         let up = axes.transpose().apply(accel);
-        self.motion = Frame { up,spin,angular:(spin-before.1)*(1.0/dt) };
-        scene_physics::advance(mut self.cabin.objects.0,self.motion,dt)
+        self.motion = Frame { up, spin, angular: (spin - before.1) * (1.0 / dt) };
+        scene_physics::advance(mut self.cabin.objects.0, self.motion, dt)
     }
 
     // Pivot and bob share one uniform with both the mesh and the light.
-    fn lights(mut self) -> Result<[f64;24],core::fmt::Error> {
-        let mut data = [0.0;24];
+    fn lights(mut self) -> Result<[f64; 24], core::fmt::Error> {
+        let mut data = [0.0; 24];
         let mut written = 0;
-        scene_physics::transforms(mut self.cabin.objects.0,|_,i,t| {
-            if i >= 3 { return; }
+        scene_physics::transforms(mut self.cabin.objects.0, |_, i, t| {
+            if i >= 3 {
+                return;
+            }
             written |= 1 << i;
-            data[8*i..8*i+3].copy_from_slice(&t.pivot.to_array());
-            data[8*i+4..8*i+7].copy_from_slice(&t.center.to_array());
-        }).map_err(|_|core::fmt::Error)?;
+            data[8 * i..8 * i + 3].copy_from_slice(&t.pivot.to_array());
+            data[8 * i + 4..8 * i + 7].copy_from_slice(&t.center.to_array());
+        })
+        .map_err(|_| core::fmt::Error)?;
         if written == 7 { Ok(data) } else { Err(core::fmt::Error) }
     }
 }
@@ -90,86 +100,88 @@ impl crate::Voyage<'_> {
 #[test]
 fn only_fresh_water_crossing_an_open_sill_enters_below() {
     let mut v = crate::test_voyage();
-    v.soundings([0.0;11]);
-    let mut crest = [0.0;11];
+    v.soundings([0.0; 11]);
+    let mut crest = [0.0; 11];
     crest[4] = 1.7;
     v.seconds = 0.1;
     v.soundings(crest);
-    assert_eq!(v.flood.water.volume(),0.0);
+    assert_eq!(v.flood.water.volume(), 0.0);
     v.flood.ports_open = true;
     v.seconds = 0.2;
     v.soundings(crest);
     let volume = v.flood.water.bilge;
-    assert!(volume>0.0 && v.flood.list()>0.0 && v.flood.sinkage()>0.0);
+    assert!(volume > 0.0 && v.flood.list() > 0.0 && v.flood.sinkage() > 0.0);
     v.soundings(crest);
     v.seconds = 1.0;
     v.soundings(crest);
-    assert_eq!(v.flood.water.bilge,volume);
+    assert_eq!(v.flood.water.bilge, volume);
     v.paused = true;
     v.seconds = 1.1;
     v.soundings(crest);
-    assert_eq!(v.flood.water.bilge,volume);
+    assert_eq!(v.flood.water.bilge, volume);
     v.paused = false;
     v.flood.pumps = 4;
-    v.soundings([0.0;11]);
-    assert!((volume-v.flood.water.bilge-0.0008).abs()<1e-9);
+    v.soundings([0.0; 11]);
+    assert!((volume - v.flood.water.bilge - 0.0008).abs() < 1e-9);
 }
 
 #[test]
 fn a_boarding_sea_runs_off_and_the_bilge_can_be_pumped_dry() {
     let mut v = crate::test_voyage();
-    v.soundings([0.0;11]);
-    let mut sea = [0.0;11];
+    v.soundings([0.0; 11]);
+    let mut sea = [0.0; 11];
     sea[10] = 4.8;
     v.seconds = 0.05;
     v.soundings(sea);
     let peak = v.flood.water.deck;
-    assert!(peak>0.0 && v.flood.water.bilge>0.0);
+    assert!(peak > 0.0 && v.flood.water.bilge > 0.0);
     for _ in 0..200 {
         v.seconds += 0.05;
-        v.soundings([0.0;11]);
+        v.soundings([0.0; 11]);
     }
-    assert!(v.flood.water.deck<peak && v.flood.water.volume()<peak);
+    assert!(v.flood.water.deck < peak && v.flood.water.volume() < peak);
     v.flood.pumps = 8;
     for _ in 0..1000 {
         v.seconds += 0.05;
-        v.soundings([0.0;11]);
+        v.soundings([0.0; 11]);
     }
-    assert_eq!(v.flood.uniform(),[0.0;4]);
+    assert_eq!(v.flood.uniform(), [0.0; 4]);
 }
 
 #[test]
 fn repeated_inundation_exhausts_reserve_but_elapsed_time_alone_cannot() {
     let mut v = crate::test_voyage();
     v.flood.ports_open = true;
-    v.soundings([0.0;11]);
+    v.soundings([0.0; 11]);
     for _ in 0..3600 {
         v.seconds += 0.1;
-        v.soundings([0.0;11]);
+        v.soundings([0.0; 11]);
         v.float_on_sea(0.1);
     }
-    assert_eq!(v.flood.uniform(),[0.0;4]);
-    let mut crest = [0.0;11];
+    assert_eq!(v.flood.uniform(), [0.0; 4]);
+    let mut crest = [0.0; 11];
     crest[4] = 2.7;
     crest[7] = 2.7;
     for i in 0..3000 {
         v.seconds += 0.05;
-        v.soundings(if i%40 < 20 { crest } else { [0.0;11] });
+        v.soundings(if i % 40 < 20 { crest } else { [0.0; 11] });
         v.float_on_sea(0.05);
-        if i==199 { assert_eq!(v.flood.sunk,0.0); }
+        if i == 199 {
+            assert_eq!(v.flood.sunk, 0.0);
+        }
     }
-    assert_eq!(v.flood.sunk,1.0);
-    assert_eq!(v.lift.x,crate::voyage::GROUND);
-    v.advance(1.0,18.0,0.0,2,false,0.0,0.0,true).unwrap();
-    assert_eq!(v.lift.x,crate::voyage::GROUND);
-    v.advance(1.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
-    v.readback(v.probe,[0.0;11]);
-    assert_eq!(v.lift.x,crate::voyage::GROUND);
+    assert_eq!(v.flood.sunk, 1.0);
+    assert_eq!(v.lift.x, crate::voyage::GROUND);
+    v.advance(1.0, 18.0, 0.0, 2, false, 0.0, 0.0, true).unwrap();
+    assert_eq!(v.lift.x, crate::voyage::GROUND);
+    v.advance(1.0, 18.0, 0.0, 0, false, 0.0, 0.0, true).unwrap();
+    v.readback(v.probe, [0.0; 11]);
+    assert_eq!(v.lift.x, crate::voyage::GROUND);
     let time = v.seconds;
     v.reset_flood();
-    assert_eq!(v.flood.uniform(),[0.0;4]);
-    assert!(!v.flood.ports_open && v.lift.x==v.sea.lift);
-    assert_eq!(v.seconds,time);
+    assert_eq!(v.flood.uniform(), [0.0; 4]);
+    assert!(!v.flood.ports_open && v.lift.x == v.sea.lift);
+    assert_eq!(v.seconds, time);
 }
 
 #[test]
@@ -178,10 +190,10 @@ fn still_view_initializes_every_drop_before_the_first_tick() {
     let store = own::Erased::new(&pool);
     let mut v = with alloc = store.handle() { crate::Voyage::new().unwrap() };
     v.cabin.objects.0.each::<&mut physics::platform::Pendulum>(|bob| bob.down = Vec3::ZERO).unwrap();
-    v.advance(0.0,18.0,0.0,0,false,0.0,0.0,true).unwrap();
+    v.advance(0.0, 18.0, 0.0, 0, false, 0.0, 0.0, true).unwrap();
     let data = v.lights().unwrap();
     for i in 0..3 {
-        assert!((data[8*i+2]-data[8*i+6]-DROPS[i]).abs()<1e-8);
+        assert!((data[8 * i + 2] - data[8 * i + 6] - DROPS[i]).abs() < 1e-8);
     }
 }
 
@@ -191,20 +203,22 @@ fn roll_moves_each_light_around_its_own_hook_without_camera_feedback() {
     let store = own::Erased::new(&pool);
     let mut v = with alloc = store.handle() { crate::Voyage::new().unwrap() };
     let used = pool.used();
-    v.advance(0.0,18.0,0.0,0,false,0.0,0.0,false).unwrap();
+    v.advance(0.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
     let initial = v.lights().unwrap();
     v.roll.x = 0.24;
-    for i in 1..=30 { v.advance(i as f64/60.0,18.0,0.0,0,false,0.0,0.0,false).unwrap(); }
+    for i in 1..=30 {
+        v.advance(i as f64 / 60.0, 18.0, 0.0, 0, false, 0.0, 0.0, false).unwrap();
+    }
     let moved = v.lights().unwrap();
     for i in 0..3 {
-        assert!(moved[i*8+5]<initial[i*8+5]-0.05);
-        let k = i*8;
-        let drop = Vec3::new(moved[k+4]-moved[k],moved[k+5]-moved[k+1],moved[k+6]-moved[k+2]);
-        assert!((drop.length()-DROPS[i]).abs()<1e-9);
+        assert!(moved[i * 8 + 5] < initial[i * 8 + 5] - 0.05);
+        let k = i * 8;
+        let drop = Vec3::new(moved[k + 4] - moved[k], moved[k + 5] - moved[k + 1], moved[k + 6] - moved[k + 2]);
+        assert!((drop.length() - DROPS[i]).abs() < 1e-9);
     }
-    v.advance(0.5,18.0,0.0,0,true,1.0,0.0,false).unwrap();
-    assert_eq!(moved,v.lights().unwrap());
-    v.advance(0.6,18.0,0.0,2,false,0.0,0.0,false).unwrap();
-    assert_eq!(initial,v.lights().unwrap());
-    assert_eq!(pool.used(),used);
+    v.advance(0.5, 18.0, 0.0, 0, true, 1.0, 0.0, false).unwrap();
+    assert_eq!(moved, v.lights().unwrap());
+    v.advance(0.6, 18.0, 0.0, 2, false, 0.0, 0.0, false).unwrap();
+    assert_eq!(initial, v.lights().unwrap());
+    assert_eq!(pool.used(), used);
 }

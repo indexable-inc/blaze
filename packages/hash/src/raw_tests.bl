@@ -47,18 +47,9 @@ impl BuildHasher for Clustered {
 }
 
 /// The map and the model hold the same pairs: lengths, every key's lookup, and the walk.
-fn same<S: BuildHasher>(
-    map: &Map<u16, u32, S, Global>,
-    model: &BTreeMap<u16, u32>,
-    keys: u16,
-) -> Result<(), String> {
+fn same<S: BuildHasher>(map: &Map<u16, u32, S, Global>, model: &BTreeMap<u16, u32>, keys: u16) -> Result<(), String> {
     if map.len() != model.len() || map.capacity() < map.len() {
-        return Err(format!(
-            "len {} capacity {}, the model's len {}",
-            map.len(),
-            map.capacity(),
-            model.len()
-        ));
+        return Err(format!("len {} capacity {}, the model's len {}", map.len(), map.capacity(), model.len()));
     }
     for key in 0..keys {
         if map.get(&key) != model.get(&key) {
@@ -144,11 +135,7 @@ fn agrees_on<S: BuildHasher + Clone>(tape: &Tape, hasher: S) -> Result<(), Strin
 }
 
 fn agrees(tape: &Tape) -> Result<(), String> {
-    if tape.coin("clustered") {
-        agrees_on(tape, Clustered)
-    } else {
-        agrees_on(tape, FixedState)
-    }
+    if tape.coin("clustered") { agrees_on(tape, Clustered) } else { agrees_on(tape, FixedState) }
 }
 
 /// Invariant: after any operations the table holds what a `BTreeMap` under the same
@@ -186,9 +173,7 @@ fn a_dead_slot_is_reused_after_growth() {
     for (_, value) in map.iter_mut() {
         *value += 1;
     }
-    assert!(
-        (1..50).step_by(2).chain(40..50).all(|key| map.get(&key) == Some(&(u32::from(key) + 1)))
-    );
+    assert!((1..50).step_by(2).chain(40..50).all(|key| map.get(&key) == Some(&(u32::from(key) + 1))));
 }
 
 /// A drain forgotten with `mem::forget` leaks its values, never exposes a moved-out one: the

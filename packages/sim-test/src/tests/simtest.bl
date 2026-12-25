@@ -19,13 +19,11 @@
 //!
 //! The runner's own proof, which cargo runs, is packages/core/src/sim/seeds/tests.bl.
 
+use crate::test::{Failed, Fault, Given as SeedsGiven, Planned, Replay, Setup, Test, one_seed, report, simulated};
+use blaze_file_system::{Content, Dir, FsError, FsKind, ReadWrite, Unsynced};
+use blaze_grant::grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused};
 use blaze_path::Path;
 use blaze_runtime::Cx;
-use blaze_grant::grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused};
-use crate::{
-    test::{Failed, Fault, Given as SeedsGiven, Planned, Replay, Setup, Test, one_seed, report, simulated},
-};
-use blaze_file_system::{Content, Dir, FsError, FsKind, ReadWrite, Unsynced};
 
 #[test]
 fn the_disk_runner_grants_only_the_filesystem() {
@@ -65,10 +63,7 @@ fn count(cx: &Cx, dir: &Dir<ReadWrite>, at: &'static str) -> Result<Option<u64>,
 fn run_counter(cx: &Cx, bug: Bug) -> Result<(), FsError> using dir: &Dir<ReadWrite> {
     let committed = count(cx, dir, "commit")?.unwrap_or(0);
     let value = count(cx, dir, "value")?.unwrap_or(0);
-    assert!(
-        value == committed || value == committed + 1,
-        "the commit says {committed} and the value is {value}"
-    );
+    assert!(value == committed || value == committed + 1, "the commit says {committed} and the value is {value}");
     for next in committed + 1..=committed + 3 {
         let bytes = next.to_le_bytes();
         match bug {
@@ -191,7 +186,9 @@ fn the_printed_seed_replays_to_the_same_failure() {
         assert_eq!(given.seed, Some(run.plan.seed));
         let replayed = simulated(&test, given, alloc(), &buggy(bug)).map_err(|broken| broken.failed);
         let replayed = match &replayed {
-            Err(replayed @ Failed::Seed { at: 1, of: 1, replay: Replay::Same, .. }) => replayed.broke().expect("a seed"),
+            Err(replayed @ Failed::Seed { at: 1, of: 1, replay: Replay::Same, .. }) => {
+                replayed.broke().expect("a seed")
+            }
             other => panic!("the given seed did not fail alone and the same: {other:?}"),
         };
         assert_eq!(replayed.trace.as_bytes(), run.trace.as_bytes(), "{bug:?}");

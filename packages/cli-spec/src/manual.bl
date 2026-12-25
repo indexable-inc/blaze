@@ -279,10 +279,7 @@ pub fn manual_spec_in<'a>(cmd: &str, subcmd: Option<&str>, alloc: Alloc<'a>) -> 
         }
         spec.subcommands.reserve(sub_rows.len());
         for &(n, d) in sub_rows {
-            spec.subcommands.push(SubcommandSpec {
-                name: String::from_str(n),
-                description: String::from_str(d),
-            });
+            spec.subcommands.push(SubcommandSpec { name: String::from_str(n), description: String::from_str(d) });
         }
     }
     Some(spec)

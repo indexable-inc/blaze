@@ -165,7 +165,9 @@ impl<'a> StyleSet<'a> {
         let alloc = self.alloc;
         let table = with alloc = alloc { Vec::try_with_capacity(size)? };
         let mut table = LinearGuard::new(table, move |v| v.drop_with(alloc));
-        with alloc = alloc { table.try_resize(size, 0u16)?; };
+        with alloc = alloc {
+            table.try_resize(size, 0u16)?;
+        };
         for (id, entry) in (1..=u16::MAX).zip(self.entries.iter().skip(1)) {
             if entry.refs > 0 {
                 Self::place(&mut table, id, &entry.style);
@@ -203,9 +205,13 @@ impl<'a> StyleSet<'a> {
                 let Ok(id) = u16::try_from(self.entries.len()) else {
                     return Err(Refused::Styles);
                 };
-                with alloc = self.alloc { self.free.try_reserve(self.entries.len())?; };
+                with alloc = self.alloc {
+                    self.free.try_reserve(self.entries.len())?;
+                };
                 let entry = StyleEntry { style: *style, refs: u64::from(n) };
-                with alloc = self.alloc { self.entries.try_push(entry).map_err(|refused| refused.why)?; };
+                with alloc = self.alloc {
+                    self.entries.try_push(entry).map_err(|refused| refused.why)?;
+                };
                 id
             }
         };
@@ -267,7 +273,9 @@ impl<'a> StyleSet<'a> {
             }
         }
         self.live -= 1;
-        with alloc = self.alloc { self.free.push(id); };
+        with alloc = self.alloc {
+            self.free.push(id);
+        };
     }
 }
 
@@ -333,7 +341,9 @@ impl<'a> ExtTable<'a> {
                 if id > MAX_EXT {
                     return Err(Refused::Ext);
                 }
-                with alloc = self.alloc { self.free.try_reserve(self.entries.len())?; };
+                with alloc = self.alloc {
+                    self.free.try_reserve(self.entries.len())?;
+                };
                 with alloc = self.alloc {
                     self.entries.try_push(Ext::default()).map_err(|r| r.why)?;
                 };
@@ -353,7 +363,9 @@ impl<'a> ExtTable<'a> {
         }
         self.dead += usize::from(e.cap);
         *e = Ext::default();
-        with alloc = self.alloc { self.free.push(id); };
+        with alloc = self.alloc {
+            self.free.push(id);
+        };
         self.live -= 1;
     }
 
@@ -390,7 +402,9 @@ impl<'a> ExtTable<'a> {
             if end > start {
                 return Err(Refused::Ext);
             }
-            with alloc = self.alloc { self.cps.try_resize(start + usize::from(new_cap), 0)?; };
+            with alloc = self.alloc {
+                self.cps.try_resize(start + usize::from(new_cap), 0)?;
+            };
             self.cps.copy_within(e.start..end, start);
             self.dead += usize::from(e.cap);
             e.start = start;
@@ -425,13 +439,14 @@ impl<'a> ExtTable<'a> {
         let mut cps = LinearGuard::new(cps, move |v| v.drop_with(alloc));
         for e in self.entries.iter().filter(|e| e.cap != 0) {
             let len = usize::from(e.len);
-            let span = self.cps.get(e.start..e.start.saturating_add(len))
-                .ok_or(AllocFailure::CapacityOverflow {
-                    what: "blaze_vt::screen::ExtTable::compact",
-                    len: e.start,
-                    additional: len,
-                })?;
-            with alloc = alloc { cps.try_extend_from_slice(span)?; };
+            let span = self.cps.get(e.start..e.start.saturating_add(len)).ok_or(AllocFailure::CapacityOverflow {
+                what: "blaze_vt::screen::ExtTable::compact",
+                len: e.start,
+                additional: len,
+            })?;
+            with alloc = alloc {
+                cps.try_extend_from_slice(span)?;
+            };
         }
         // Publish offsets only after every source span has been copied.
         let mut start = 0;
@@ -516,9 +531,7 @@ impl<'a> LinkTable<'a> {
         if let Some(want) = id {
             for (i, l) in self.links.iter_mut().enumerate() {
                 if let Some(l) = l {
-                    if l.uri.as_slice() == uri
-                        && l.explicit.as_ref().is_some_and(|e| e.as_slice() == want)
-                    {
+                    if l.uri.as_slice() == uri && l.explicit.as_ref().is_some_and(|e| e.as_slice() == want) {
                         let Ok(index) = u32::try_from(i) else { return Err(Refused::Ext) };
                         l.refs = l.refs.checked_add(1).ok_or(Refused::Ext)?;
                         return Ok(index);
@@ -538,10 +551,8 @@ impl<'a> LinkTable<'a> {
         };
         let alloc = self.alloc;
         let uri = with alloc = alloc { Vec::try_from_slice(uri)? };
-        let mut link = LinearGuard::new(
-            Link { uri, explicit: None, implicit, refs: 1 },
-            move |link| link.drop_with(alloc),
-        );
+        let mut link =
+            LinearGuard::new(Link { uri, explicit: None, implicit, refs: 1 }, move |link| link.drop_with(alloc));
         if let Some(v) = id {
             let explicit = Some(with alloc = alloc { Vec::try_from_slice(v)? });
             replace_linear(&mut link.explicit, explicit).drop_with(alloc);
@@ -588,7 +599,9 @@ impl<'a> LinkTable<'a> {
         if l.refs == 0 {
             self.payload_bytes -= l.uri.len() + l.explicit.as_ref().map_or(0, |v| v.len());
             slot.take().drop_with(self.alloc);
-            with alloc = self.alloc { self.free.push(id); };
+            with alloc = self.alloc {
+                self.free.push(id);
+            };
         }
     }
 }
@@ -641,9 +654,9 @@ impl Default for Charsets {
 
 /// DEC Special Graphics for 0x60–0x7E (charsets.zig `dec_special`).
 const DEC_SPECIAL: [u32; 31] = [
-    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1, 0x2424, 0x240B, 0x2518, 0x2510,
-    0x250C, 0x2514, 0x253C, 0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C,
-    0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,
+    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514,
+    0x253C, 0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264, 0x2265, 0x03C0,
+    0x2260, 0x00A3, 0x00B7,
 ];
 
 /// Gives back what `n` cells like `cell` held: references on its style, its out-of-line entry and that one's link. Only
@@ -667,7 +680,7 @@ pub fn map_charset(set: Charset, cp: u32) -> u32 {
         Charset::British if cp == 0x23 => 0xA3,
         Charset::DecSpecial if (0x60..=0x7E).contains(&cp) => {
             DEC_SPECIAL.get(screen_index(cp - 0x60)).copied().unwrap_or(cp)
-        },
+        }
         Charset::British | Charset::DecSpecial => cp,
     }
 }
@@ -833,13 +846,9 @@ pub struct Resize {
 pub enum SemanticSet {
     Output,
     /// `clear_eol`: the next linefeed puts the cursor back to output (OSC 133 B's default).
-    Input {
-        clear_eol: bool,
-    },
+    Input { clear_eol: bool },
     /// A prompt; `continuation` marks the row a continuation of the prompt above.
-    Prompt {
-        continuation: bool,
-    },
+    Prompt { continuation: bool },
 }
 
 /// OSC 133's `redraw` option (ghostty's `osc.semantic_prompt.Redraw`).
@@ -1347,7 +1356,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
 
     /// The cursor holds the style. Only the cells actually appended take further references.
     pub(crate) fn append_plain(
-        &mut self, limit: usize, next: impl FnMut(usize) -> Option<(u32, bool)>,
+        &mut self,
+        limit: usize,
+        next: impl FnMut(usize) -> Option<(u32, bool)>,
     ) -> Option<(usize, u32)> {
         let like = self.plain_cell()?;
         let r = self.cursor_r();
@@ -1449,8 +1460,8 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         let mut to = self.pages.cell(r1, x1);
         let id = from.ext();
         if !self.ext.entries.get(screen_index(id)).is_some_and(|e| e.occupied)
-            || (to.ext() != 0 && (to.ext() == id
-                || !self.ext.entries.get(screen_index(to.ext())).is_some_and(|e| e.occupied)))
+            || (to.ext() != 0
+                && (to.ext() == id || !self.ext.entries.get(screen_index(to.ext())).is_some_and(|e| e.occupied)))
         {
             return self.note(Refused::Ext);
         }
@@ -1680,12 +1691,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     pub fn copy_cursor(&mut self, other: &Cursor) {
         self.end_hyperlink();
         let style = other.style;
-        self.cursor = Cursor {
-            style_id: self.cursor.style_id,
-            style: self.cursor.style,
-            hyperlink: 0,
-            ..*other
-        };
+        self.cursor = Cursor { style_id: self.cursor.style_id, style: self.cursor.style, hyperlink: 0, ..*other };
         self.set_cursor_style(style);
         self.cursor.x = other.x.min(self.cols() - 1);
         self.cursor.y = other.y.min(self.rows() - 1);
@@ -1715,8 +1721,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             SemanticSet::Prompt { continuation } => {
                 self.semantic_prompt.seen = true;
                 let r = self.cursor_r();
-                self.pages.row_mut(r).prompt =
-                    if continuation { RowPrompt::Continuation } else { RowPrompt::Prompt };
+                self.pages.row_mut(r).prompt = if continuation { RowPrompt::Continuation } else { RowPrompt::Prompt };
                 (SemanticContent::Prompt, false)
             }
         };
@@ -1739,11 +1744,8 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
         // A tall narrow screen resized to a short wide one (or vice versa)
         // may pass both endpoint checks yet require an enormous draft.
-        let (cols, rows) = if opts.reflow && opts.cols < self.cols() {
-            (self.cols(), opts.rows)
-        } else {
-            (opts.cols, self.rows())
-        };
+        let (cols, rows) =
+            if opts.reflow && opts.cols < self.cols() { (self.cols(), opts.rows) } else { (opts.cols, self.rows()) };
         if let Err(f) = PageList::<P>::validate_size(cols, rows, self.pages.page_rows()) {
             self.note(Refused::Alloc(f));
             return;
@@ -1756,17 +1758,13 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             self.note(Refused::Alloc(f));
             return;
         }
-        if opts.prompt_redraw != PromptRedraw::False
-            && self.cursor.semantic != SemanticContent::Output
-        {
+        if opts.prompt_redraw != PromptRedraw::False && self.cursor.semantic != SemanticContent::Output {
             self.clear_prompt_for_redraw(opts.prompt_redraw);
         }
         with alloc = alloc {
             pins.push(Pin { r: self.cursor_r(), x: self.cursor.x, moved: false });
             pins.push(match self.saved {
-                Some(sc) if sc.x < self.cols() && sc.y < self.rows() => {
-                    Pin { r: self.r(sc.y), x: sc.x, moved: false }
-                }
+                Some(sc) if sc.x < self.cols() && sc.y < self.rows() => Pin { r: self.r(sc.y), x: sc.x, moved: false },
                 Some(_) | None => Pin { r: usize::MAX, x: 0, moved: false },
             });
             for p in self.pins.items.iter() {
@@ -1791,11 +1789,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 self.note(Refused::Alloc(f));
             }
         }
-        let n = if self.no_scrollback {
-            self.pages.scrollback()
-        } else {
-            self.pages.prunable_front_rows()
-        };
+        let n = if self.no_scrollback { self.pages.scrollback() } else { self.pages.prunable_front_rows() };
         if n > 0 {
             let cols = self.cols();
             let shift = n;
@@ -1926,11 +1920,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             let Some(cursor) = pins.first() else { return };
             let cursor_y = cursor.r.wrapping_sub(self.pages.active_top());
             let old_total = self.pages.total();
-            let count = if cursor_y < old_rows - 1 {
-                rows - old_rows
-            } else {
-                rows.saturating_sub(old_total)
-            };
+            let count = if cursor_y < old_rows - 1 { rows - old_rows } else { rows.saturating_sub(old_total) };
             // Keep the old active area valid until every new row exists.
             for _ in 0..count {
                 if let Err(f) = self.pages.grow_unpruned() {
@@ -1976,12 +1966,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     }
 
     /// Reflow to `cols` columns (ghostty's `resizeCols`, PageList.zig:1294).
-    fn resize_cols(
-        &mut self,
-        cols: usize,
-        cursor_y: usize,
-        original: &mut [Pin],
-    ) -> Result<(), AllocFailure> {
+    fn resize_cols(&mut self, cols: usize, cursor_y: usize, original: &mut [Pin]) -> Result<(), AllocFailure> {
         // Keep both the old pins and ownership of every source cell until all
         // destination rows exist. An allocation failure can discard the draft.
         let missing_cursor = AllocFailure::CapacityOverflow {
@@ -1995,7 +1980,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         let mut dropped = LinearGuard::new(Vec::<Cell>::new(), move |v| v.drop_with(alloc));
         let mut discard = |cell: Cell| -> Result<(), AllocFailure> {
             if cell.style_id() != 0 || cell.ext() != 0 {
-                with alloc = alloc { dropped.try_push(cell).map_err(|r| r.why)?; };
+                with alloc = alloc {
+                    dropped.try_push(cell).map_err(|r| r.why)?;
+                };
             }
             Ok(())
         };
@@ -2013,13 +2000,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         };
         let old_cols = self.cols();
         let total = self.pages.total();
-        let mut dst = Reflow {
-            list: self.pages.empty_like(cols, rows),
-            x: 0,
-            y: 0,
-            pending_wrap: false,
-            new_rows: 0,
-        };
+        let mut dst = Reflow { list: self.pages.empty_like(cols, rows), x: 0, y: 0, pending_wrap: false, new_rows: 0 };
         dst.list.grow_unpruned()?;
         let drop_tail = self.plant.has(VtPlant::ReflowDropsWrappedTail);
         for r in 0..total {
@@ -2131,8 +2112,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         let c = pins.first().ok_or(missing_cursor)?;
         let top = dst.list.active_top();
         if c.r >= top && c.r < dst.list.total() {
-            let wrapped_after =
-                (top..=c.r).filter(|&r| dst.list.row(r).wrap_continuation).count();
+            let wrapped_after = (top..=c.r).filter(|&r| dst.list.row(r).wrap_continuation).count();
             let current = rows.saturating_sub(c.r - top + 1);
             let remaining = remaining.saturating_sub(wrapped_after.saturating_sub(wrapped_before));
             for _ in 0..remaining.saturating_sub(current) {

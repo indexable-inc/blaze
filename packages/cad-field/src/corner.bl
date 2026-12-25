@@ -56,7 +56,13 @@ fn check_side(kind: NodeKind, name: Option<&str>, side: usize, length: f64, arcs
         return Ok(());
     }
     if arcs == f64::INFINITY {
-        return Err(CadError::argument(kind, name, "side number", Value::Count(wide(side)), "a path that does not turn back on itself"));
+        return Err(CadError::argument(
+            kind,
+            name,
+            "side number",
+            Value::Count(wide(side)),
+            "a path that does not turn back on itself",
+        ));
     }
     Err(CadError::ShortSide {
         kind,
@@ -196,7 +202,8 @@ impl<P: Planted<CadPlant>> Graph<'_, P> {
         let mut body = outside;
         for (end, inner) in [(first, *second), (last, *before_last)] {
             let (end, inner) = (metres(end), metres(inner));
-            let place = (end - inner).normalized()
+            let place = (end - inner)
+                .normalized()
                 .and_then(|out| Placement::along(out, end + out * (reach.as_m() * 0.5)))
                 .ok_or_else(|| bad("points", count, "consecutive points apart"))?;
             let cut = self.place(cutter, place)?;
@@ -222,7 +229,11 @@ impl<P: Planted<CadPlant>> Graph<'_, P> {
             let (a, b) = (metres(a), metres(b));
             let side = (b - a).length();
             let dir = (b - a).normalized().ok_or_else(|| apart(i))?;
-            let next = o.points.get(i + 2).map(|&p| turn(a, b, metres(p), o.bend.as_m()).ok_or_else(|| apart(i + 1))).transpose()?;
+            let next = o
+                .points
+                .get(i + 2)
+                .map(|&p| turn(a, b, metres(p), o.bend.as_m()).ok_or_else(|| apart(i + 1)))
+                .transpose()?;
             let trim = next.map_or(0.0, |t| t.trim);
             check_side(kind, o.name, i, side, used + trim)?;
             let length = (side - used - trim).max(0.0);
@@ -280,7 +291,8 @@ mod tests {
             for j in -6..=6i32 {
                 for k in -6..=6i32 {
                     let p = Vec3::new(f64::from(i), f64::from(j), f64::from(k)) * (reach / 6.0 * 1e-3);
-                    let (fa, fb) = (eval_point(&a, p, &mut scratch).expect("a"), eval_point(&b, p, &mut scratch).expect("b"));
+                    let (fa, fb) =
+                        (eval_point(&a, p, &mut scratch).expect("a"), eval_point(&b, p, &mut scratch).expect("b"));
                     most = most.max((fa - fb).abs() * 1e9);
                 }
             }
@@ -325,16 +337,24 @@ mod tests {
     fn a_pipe_is_the_distance_to_its_centre_line() {
         let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
         let points = [(0.0, 0.0, 0.0), (0.0, 0.0, 50.0), (0.0, 40.0, 50.0)].map(|(x, y, z)| [mm(x), mm(y), mm(z)]);
-        let pipe = g.pipe(PipeOpts { points: &points, radius: mm(5.0), bore: Some(mm(3.0)), bend: mm(20.0), .. }).expect("pipe");
+        let pipe = g
+            .pipe(PipeOpts { points: &points, radius: mm(5.0), bore: Some(mm(3.0)), bend: mm(20.0), .. })
+            .expect("pipe");
         let tape = compile(&g, pipe.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
         let mut scratch = Scratch::new(heap());
         let s = core::f64::consts::FRAC_1_SQRT_2;
         // The middle of the bend is 20 mm from (y 20, z 30).
         let bend = |r: f64| Vec3::new(0.0, 20.0 - r * s, 30.0 + r * s);
         for (p, want) in [
-            (bend(20.0), 3.0), (bend(24.0), -1.0), (bend(16.0), -1.0), (bend(27.0), 2.0),
-            (Vec3::new(4.0, 0.0, 30.0), -1.0), (Vec3::new(4.0, 0.0, 10.0), -1.0), (Vec3::new(4.0, 0.0, -2.0), 2.0),
-            (Vec3::new(0.0, 42.0, 54.0), 2.0), (Vec3::new(0.0, 0.0, 0.0), 3.0),
+            (bend(20.0), 3.0),
+            (bend(24.0), -1.0),
+            (bend(16.0), -1.0),
+            (bend(27.0), 2.0),
+            (Vec3::new(4.0, 0.0, 30.0), -1.0),
+            (Vec3::new(4.0, 0.0, 10.0), -1.0),
+            (Vec3::new(4.0, 0.0, -2.0), 2.0),
+            (Vec3::new(0.0, 42.0, 54.0), 2.0),
+            (Vec3::new(0.0, 0.0, 0.0), 3.0),
         ] {
             let got = eval_point(&tape, p * 1e-3, &mut scratch).expect("field") * 1e3;
             assert!((got - want).abs() < 1e-5, "{p:?}: {got} mm, not {want}");
@@ -365,7 +385,10 @@ mod tests {
             assert_eq!(filled, rows.len());
             for (x, y, nx, ny) in [(0.004, 0.0, 0.0, -1.0), (0.0, 0.007, -1.0, 0.0), (0.01 * s, 0.01 * s, s, s)] {
                 let (d, gx, gy) = crate::profile::path_field(&rows, x, y);
-                assert!(d.abs() < 1e-15 && (gx - nx).abs() < 1e-9 && (gy - ny).abs() < 1e-9, "({x}, {y}): {d} ({gx}, {gy})");
+                assert!(
+                    d.abs() < 1e-15 && (gx - nx).abs() < 1e-9 && (gy - ny).abs() < 1e-9,
+                    "({x}, {y}): {d} ({gx}, {gy})"
+                );
             }
         }
     }

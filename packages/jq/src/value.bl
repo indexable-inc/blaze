@@ -143,7 +143,11 @@ fn parse_number(text: &str) -> Value {
     let spelled = canonical(text);
     let mut plain = String::new();
     crate::write::number(number, mut plain);
-    if plain == *spelled { Value::Num(number) } else { Value::Lit(Rc::new(Literal { number, text: Box::from(&*spelled) })) }
+    if plain == *spelled {
+        Value::Num(number)
+    } else {
+        Value::Lit(Rc::new(Literal { number, text: Box::from(&*spelled) }))
+    }
 }
 
 /// A decimal in the one form that jq prints: no needless zeros in front, a point where it is near,
@@ -154,7 +158,14 @@ fn canonical(text: &str) -> Cow<'_, str> {
         None => ("", text),
     };
     let (mantissa, exponent) = match rest.find(['e', 'E']) {
-        Some(at) => (&rest[..at], rest[at + 1..].trim_start_matches('+').parse::<i64>().unwrap_or(if rest.contains('-') { -999_999_999 } else { 999_999_999 })),
+        Some(at) => (
+            &rest[..at],
+            rest[at + 1..].trim_start_matches('+').parse::<i64>().unwrap_or(if rest.contains('-') {
+                -999_999_999
+            } else {
+                999_999_999
+            }),
+        ),
         None => (rest, 0),
     };
     let (whole, part) = mantissa.split_once('.').unwrap_or((mantissa, ""));

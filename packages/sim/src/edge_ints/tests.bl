@@ -9,10 +9,7 @@
 
 #[cfg(feature = "edge-first")]
 mod on {
-    #![expect(
-        blaze::error_debug,
-        reason = "a test's failure message shows the values it compared as they are"
-    )]
+    #![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
     use std::collections::BTreeSet;
     use std::fmt::Debug;
@@ -70,13 +67,7 @@ mod on {
     /// the control's planted table read unfiltered is caught saying "outside".
     #[test]
     fn every_drawn_value_lies_in_its_range() {
-        control(
-            Config::cases(2000),
-            Rows::All,
-            Rows::Unfiltered,
-            "outside",
-            every_width_stays_inside,
-        );
+        control(Config::cases(2000), Rows::All, Rows::Unfiltered, "outside", every_width_stays_inside);
         println!("every width: 2000 cases of generated ranges, every value inside");
     }
 
@@ -146,18 +137,16 @@ mod on {
             let tape = Tape::seeded(seed);
             for _ in 0..COVER_DRAWS {
                 // Only the edge choice's values count: the old draw gives small values by itself.
-                let edge =
-                    in_range_planted(&tape, ordered_lo, ordered_hi, Width::of::<T>(), rows, "value");
+                let edge = in_range_planted(&tape, ordered_lo, ordered_hi, Width::of::<T>(), rows, "value");
                 if let Some(value) = edge.filter(|value| promised.contains(value)) {
                     hit.insert(value);
                 }
             }
         }
         match promised.iter().find(|value| !hit.contains(*value)) {
-            Some(&value) => Err(Missing {
-                range: format!("{lo:?}..={hi:?}"),
-                value: format!("{:?}", T::from_ordered(value)),
-            }),
+            Some(&value) => {
+                Err(Missing { range: format!("{lo:?}..={hi:?}"), value: format!("{:?}", T::from_ordered(value)) })
+            }
             None => Ok(hit.len()),
         }
     }
@@ -234,9 +223,8 @@ mod on {
             panic!("the edge values never drew 65536 in {} cases: {edge:?}", Config::DEFAULT.cases);
         };
         assert!(failed.failure.text.contains("x is 65536"), "{failed:?}");
-        let old = search(Config::DEFAULT, |tape| {
-            needs(u32::from_ordered(tape.ordered_in(0, u32::MAX.to_ordered(), "x")))
-        });
+        let old =
+            search(Config::DEFAULT, |tape| needs(u32::from_ordered(tape.ordered_in(0, u32::MAX.to_ordered(), "x"))));
         let Verdict::Passed(passed) = &old else {
             panic!("the old draw found 65536 as well, so this test shows nothing: {old:?}");
         };
@@ -316,8 +304,15 @@ mod on {
             assert!((700..=1300).contains(&edges), "{edges} edge sizes in 4000 lists, not about a quarter");
             let missed: Vec<_> = promised.difference(&hit).collect();
             assert!(missed.is_empty(), "sizes {min}..={max}: never drew {missed:?}");
-            assert!(hit.is_subset(&promised), "sizes {min}..={max}: drew unpromised {:?}", hit.difference(&promised).collect::<Vec<_>>());
-            println!("sizes {min}..={max}: {edges} edges in 4000 lists, {} distinct sizes, every one promised", hit.len());
+            assert!(
+                hit.is_subset(&promised),
+                "sizes {min}..={max}: drew unpromised {:?}",
+                hit.difference(&promised).collect::<Vec<_>>()
+            );
+            println!(
+                "sizes {min}..={max}: {edges} edges in 4000 lists, {} distinct sizes, every one promised",
+                hit.len()
+            );
         }
     }
 }

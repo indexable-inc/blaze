@@ -90,8 +90,7 @@ impl WidthInfo {
 
     /// Has 7th bit set
     pub(crate) fn is_vs1_2_3(self) -> bool {
-        (self.0 & WidthInfo::VARIATION_SELECTOR_1_2_OR_3.0)
-            == WidthInfo::VARIATION_SELECTOR_1_2_OR_3.0
+        (self.0 & WidthInfo::VARIATION_SELECTOR_1_2_OR_3.0) == WidthInfo::VARIATION_SELECTOR_1_2_OR_3.0
     }
 
     /// Set 7th bit

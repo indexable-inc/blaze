@@ -10,13 +10,13 @@ use crate::{Errno, Timespec};
 
 // ---- poll ----
 
-/// replaces libc::pollfd. Linux: [`crate::linux::PollFd`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::PollFd;
 /// replaces libc::POLLIN, libc::POLLPRI, libc::POLLOUT, libc::POLLERR, libc::POLLHUP,
 /// libc::POLLNVAL. Linux: [`crate::linux::PollEvents`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::PollEvents;
+/// replaces libc::pollfd. Linux: [`crate::linux::PollFd`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::PollFd;
 
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
@@ -140,8 +140,7 @@ pub fn poll(fds: &mut [PollFd], timeout: Option<Timespec>) -> Result<usize, Errn
 
 #[cfg(target_os = "macos")]
 pub use kq::{
-    Filter, Kevent, KeventFlags, KeventFlagsDomain, NoteFlags, NoteFlagsDomain, kevent,
-    kevent_uninit, kqueue,
+    Filter, Kevent, KeventFlags, KeventFlagsDomain, NoteFlags, NoteFlagsDomain, kevent, kevent_uninit, kqueue,
 };
 
 /// `kqueue` and `kevent` (sys/event.h): macOS's event queue.
@@ -306,7 +305,12 @@ mod kq {
     /// [`Timespec::ZERO`]): how many were written. [`Errno::Intr`] when a signal ended the
     /// wait. A change that fails is an event with [`KeventFlags::ERROR`] where `events` has
     /// room, else the call's error. replaces libc::kevent (the call).
-    pub fn kevent(kq: Fd, changes: &[Kevent], events: &mut [Kevent], timeout: Option<Timespec>) -> Result<usize, Errno> {
+    pub fn kevent(
+        kq: Fd,
+        changes: &[Kevent],
+        events: &mut [Kevent],
+        timeout: Option<Timespec>,
+    ) -> Result<usize, Errno> {
         let (changed, room) = (c_count(changes.len())?, c_count(events.len())?);
         let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast::<c_void>());
         // SAFETY: `changes` is `changed` live `struct kevent`s the call reads and `events`
@@ -361,7 +365,12 @@ mod kq {
         // SAFETY: success initializes exactly this bounded prefix of integer-only
         // records. The exclusive slice supplies a non-null aligned pointer even
         // when empty, and the returned borrow lasts no longer than the input.
-        Ok(unsafe { core::slice::from_raw_parts_mut(events.as_mut_ptr().cast::<Kevent>(), crate::u32_to_usize(written.unsigned_abs())) })
+        Ok(unsafe {
+            core::slice::from_raw_parts_mut(
+                events.as_mut_ptr().cast::<Kevent>(),
+                crate::u32_to_usize(written.unsigned_abs()),
+            )
+        })
     }
 
     #[cfg(test)]
@@ -383,24 +392,15 @@ mod kq {
 
 // ---- Linux: eventfd, inotify, the futex ----
 
-/// replaces libc::eventfd. Linux: [`crate::linux::eventfd2`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::eventfd2;
 /// replaces libc::EFD_CLOEXEC (`EventFlags::CLOSE_ON_EXEC`), libc::EFD_NONBLOCK
 /// (`EventFlags::NONBLOCK`). Linux: [`crate::linux::EventFlags`].
 /// replaces libc::EFD_NONBLOCK (blaze_sys::posix::io::EventFlags::NONBLOCK; Linux only)
 /// replaces libc::EFD_SEMAPHORE (blaze_sys::posix::io::EventFlags::SEMAPHORE; Linux only)
 #[cfg(target_os = "linux")]
 pub use crate::linux::EventFlags;
-/// replaces libc::inotify_init1. Linux: [`crate::linux::inotify_init1`].
+/// `FUTEX_BITSET_MATCH_ANY`. Linux: [`crate::linux::FUTEX_ANY`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::inotify_init1;
-/// replaces libc::inotify_add_watch. Linux: [`crate::linux::inotify_add_watch`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::inotify_add_watch;
-/// replaces libc::inotify_rm_watch. Linux: [`crate::linux::inotify_rm_watch`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::inotify_rm_watch;
+pub use crate::linux::FUTEX_ANY;
 /// replaces libc::IN_CLOEXEC (`InotifyFlags::CLOSE_ON_EXEC`), libc::IN_NONBLOCK
 /// (`InotifyFlags::NONBLOCK`). Linux: [`crate::linux::InotifyFlags`].
 /// replaces libc::IN_NONBLOCK (blaze_sys::posix::io::InotifyFlags::NONBLOCK; Linux only)
@@ -431,10 +431,9 @@ pub use crate::linux::InotifyFlags;
 /// replaces libc::IN_ONESHOT (blaze_sys::posix::io::InotifyMask::ONE_SHOT; Linux only)
 #[cfg(target_os = "linux")]
 pub use crate::linux::InotifyMask;
-/// replaces libc::inotify_event (read by walking a read's bytes). Linux:
-/// [`crate::linux::InotifyEvents`].
+/// replaces libc::eventfd. Linux: [`crate::linux::eventfd2`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::{InotifyEvent, InotifyEvents, Watch};
+pub use crate::linux::eventfd2;
 /// replaces libc::FUTEX_WAIT (a wait of any bit, `bitset` [`FUTEX_ANY`], with an absolute
 /// `CLOCK_MONOTONIC` time instead of a relative one),
 /// libc::FUTEX_WAIT_BITSET with libc::FUTEX_PRIVATE_FLAG (the private wait; a
@@ -448,6 +447,16 @@ pub use crate::linux::futex_wait_bitset;
 /// [`crate::linux::futex_wake_shared`]). Linux: [`crate::linux::futex_wake`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::futex_wake;
-/// `FUTEX_BITSET_MATCH_ANY`. Linux: [`crate::linux::FUTEX_ANY`].
+/// replaces libc::inotify_add_watch. Linux: [`crate::linux::inotify_add_watch`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::FUTEX_ANY;
+pub use crate::linux::inotify_add_watch;
+/// replaces libc::inotify_init1. Linux: [`crate::linux::inotify_init1`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::inotify_init1;
+/// replaces libc::inotify_rm_watch. Linux: [`crate::linux::inotify_rm_watch`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::inotify_rm_watch;
+/// replaces libc::inotify_event (read by walking a read's bytes). Linux:
+/// [`crate::linux::InotifyEvents`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::{InotifyEvent, InotifyEvents, Watch};

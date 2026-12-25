@@ -294,9 +294,7 @@ impl Rat {
         };
         // Only factors shared by both denominators can still cancel.
         let cancel = gcd_u128(mag, g);
-        let den = (self.den / g)
-            .checked_mul(rhs.den / cancel)
-            .ok_or(PolyError::Overflow)?;
+        let den = (self.den / g).checked_mul(rhs.den / cancel).ok_or(PolyError::Overflow)?;
         Self::from_reduced(mag / cancel, den, negative)
     }
 
@@ -343,11 +341,7 @@ impl Rat {
 
 impl fmt::Debug for Rat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.den == 1 {
-            write!(f, "{}", self.num)
-        } else {
-            write!(f, "{}/{}", self.num, self.den)
-        }
+        if self.den == 1 { write!(f, "{}", self.num) } else { write!(f, "{}/{}", self.num, self.den) }
     }
 }
 
@@ -398,7 +392,9 @@ impl<A: Allocator + Copy> Monomial<A> {
         let mut out = Self::one_in(alloc);
         if exp > 0 {
             let storage = Erased::new(alloc);
-            with alloc = storage.handle() { out.powers.push((var, exp)); }
+            with alloc = storage.handle() {
+                out.powers.push((var, exp));
+            }
         }
         out
     }
@@ -555,10 +551,7 @@ impl<A: Allocator + Copy> PartialEq for Poly<A> {
         if self.terms.len() != other.terms.len() {
             return false;
         }
-        self.terms
-            .iter()
-            .zip(other.terms.iter())
-            .all(|((m1, c1), (m2, c2))| m1 == m2 && c1 == c2)
+        self.terms.iter().zip(other.terms.iter()).all(|((m1, c1), (m2, c2))| m1 == m2 && c1 == c2)
     }
 }
 
@@ -573,7 +566,9 @@ impl<A: Allocator + Copy> Poly<A> {
         let mut out = Self::zero_in(alloc);
         if !c.is_zero() {
             let storage = Erased::new(alloc);
-            with alloc = storage.handle() { out.terms.push((Monomial::one_in(out.alloc), c)); }
+            with alloc = storage.handle() {
+                out.terms.push((Monomial::one_in(out.alloc), c));
+            }
         }
         out
     }
@@ -657,13 +652,12 @@ impl<A: Allocator + Copy> Poly<A> {
             }
         }
         if self.terms.len() >= MAX_POLY_TERMS {
-            return Err(PolyError::TermLimitExceeded {
-                terms: self.terms.len() + 1,
-                limit: MAX_POLY_TERMS,
-            });
+            return Err(PolyError::TermLimitExceeded { terms: self.terms.len() + 1, limit: MAX_POLY_TERMS });
         }
         let storage = Erased::new(self.alloc);
-        with alloc = storage.handle() { self.terms.insert_shift(pos, (mono, coeff)); }
+        with alloc = storage.handle() {
+            self.terms.insert_shift(pos, (mono, coeff));
+        }
         Ok(())
     }
 
@@ -799,7 +793,9 @@ impl<A: Allocator + Copy> Poly<A> {
                 let new_c = c.checked_mul(factor)?;
                 // Removing the same power preserves graded lexicographic order.
                 if !new_c.is_zero() {
-                    with alloc = storage.handle() { out.terms.push((reduced_m, new_c)); }
+                    with alloc = storage.handle() {
+                        out.terms.push((reduced_m, new_c));
+                    }
                 }
             }
         }
@@ -812,10 +808,8 @@ impl<A: Allocator + Copy> Poly<A> {
         for (m, c) in self.terms.iter() {
             let mut term = *c;
             for &(v, e) in m.powers() {
-                let val = env
-                    .get(u32_to_usize(v.0))
-                    .copied()
-                    .ok_or(PolyError::MissingVar { var: v, env_len: env.len() })?;
+                let val =
+                    env.get(u32_to_usize(v.0)).copied().ok_or(PolyError::MissingVar { var: v, env_len: env.len() })?;
                 term = term.checked_mul(val.checked_pow(e)?)?;
             }
             sum = sum.checked_add(term)?;
@@ -829,10 +823,8 @@ impl<A: Allocator + Copy> Poly<A> {
         for (m, c) in self.terms.iter() {
             let mut term = c.to_f64();
             for &(v, e) in m.powers() {
-                let val = env
-                    .get(u32_to_usize(v.0))
-                    .copied()
-                    .ok_or(PolyError::MissingVar { var: v, env_len: env.len() })?;
+                let val =
+                    env.get(u32_to_usize(v.0)).copied().ok_or(PolyError::MissingVar { var: v, env_len: env.len() })?;
                 for _ in 0..e {
                     term *= val;
                 }
@@ -907,12 +899,7 @@ impl<A: Allocator + Copy> Poly<A> {
     }
 
     /// Exact Euclidean polynomial GCD with [`PolyPlant`] for oracle controls.
-    pub fn gcd_univariate_with_plant(
-        &self,
-        other: &Self,
-        var: VarId,
-        plant: PolyPlant,
-    ) -> Result<Self, PolyError> {
+    pub fn gcd_univariate_with_plant(&self, other: &Self, var: VarId, plant: PolyPlant) -> Result<Self, PolyError> {
         self.assert_univariate_in(var)?;
         other.assert_univariate_in(var)?;
         if self.is_zero() {
@@ -941,10 +928,7 @@ impl<A: Allocator + Copy> Poly<A> {
 /// Lift a polynomial sub-DAG of [`ExprGraph`] into a canonical exact [`Poly`].
 /// Returns `Ok(None)` if `root` contains transcendental ops, non-constant divisors,
 /// non-integer exponents, or floats without small exact rational representations.
-pub fn expr_to_poly<A: Allocator + Copy>(
-    g: &ExprGraph<A>,
-    root: ExprId,
-) -> Result<Option<Poly<A>>, AlgebraError> {
+pub fn expr_to_poly<A: Allocator + Copy>(g: &ExprGraph<A>, root: ExprId) -> Result<Option<Poly<A>>, AlgebraError> {
     let n = g.root_len(root)?;
     let limit = crate::table_limit::<Option<Option<Poly<A>>>>(n)?;
     let storage = Erased::new(g.alloc());
@@ -972,8 +956,7 @@ pub fn expr_to_poly<A: Allocator + Copy>(
             if !ready {
                 match op {
                     Op::Const(bits) => {
-                        let res = Rat::from_f64_exact(f64::from_bits(bits))
-                            .map(|r| Poly::constant_in(r, g.alloc()));
+                        let res = Rat::from_f64_exact(f64::from_bits(bits)).map(|r| Poly::constant_in(r, g.alloc()));
                         if let Some(slot) = cache.get_mut(idx) {
                             *slot = Some(res);
                         }
@@ -1026,14 +1009,8 @@ pub fn expr_to_poly<A: Allocator + Copy>(
                 }
                 continue;
             }
-            fn get_p<'c, A: Allocator + Copy>(
-                cache: &'c [Option<Option<Poly<A>>>],
-                e: ExprId,
-            ) -> Option<&'c Poly<A>> {
-                cache
-                    .get(u32_to_usize(e.0))
-                    .and_then(Option::as_ref)
-                    .and_then(Option::as_ref)
+            fn get_p<'c, A: Allocator + Copy>(cache: &'c [Option<Option<Poly<A>>>], e: ExprId) -> Option<&'c Poly<A>> {
+                cache.get(u32_to_usize(e.0)).and_then(Option::as_ref).and_then(Option::as_ref)
             }
             let res: Option<Poly<A>> = match op {
                 Op::Neg(a) => get_p(&cache, a).and_then(|pa| pa.neg().ok()),
@@ -1065,23 +1042,26 @@ pub fn expr_to_poly<A: Allocator + Copy>(
                     }
                 }
                 Op::Fma(a, b, c) => match (get_p(&cache, a), get_p(&cache, b), get_p(&cache, c)) {
-                    (Some(pa), Some(pb), Some(pc)) => {
-                        pa.mul(pb).ok().and_then(|ab| ab.add(pc).ok())
-                    }
+                    (Some(pa), Some(pb), Some(pc)) => pa.mul(pb).ok().and_then(|ab| ab.add(pc).ok()),
                     (None, _, _) | (Some(_), None, _) | (Some(_), Some(_), None) => None,
                 },
-                Op::Const(_) | Op::Var(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_)
-                | Op::Exp(_) | Op::Ln(_) | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_)
+                Op::Const(_)
+                | Op::Var(_)
+                | Op::Sin(_)
+                | Op::Cos(_)
+                | Op::Tan(_)
+                | Op::Exp(_)
+                | Op::Ln(_)
+                | Op::Sqrt(_)
+                | Op::Tanh(_)
+                | Op::Abs(_)
                 | Op::Select(_, _, _) => None,
             };
             if let Some(slot) = cache.get_mut(idx) {
                 *slot = Some(res);
             }
         }
-        Ok(cache
-            .get_mut(u32_to_usize(root.0))
-            .and_then(Option::take)
-            .flatten())
+        Ok(cache.get_mut(u32_to_usize(root.0)).and_then(Option::take).flatten())
     }
 }
 
@@ -1149,10 +1129,7 @@ pub fn poly_to_expr<A: Allocator + Copy>(g: &mut ExprGraph<A>, poly: &Poly<A>) -
 ///   exactly (e.g. `(x^2 - 1) / (x - 1) -> x + 1`).
 /// - If `root` is an exact polynomial, converts to canonical [`Poly`] (cancelling identities like
 ///   `(x + y)^3 - (x^3 + 3x^2y + 3xy^2 + y^3) -> 0`) and picks the lower-cost DAG form.
-pub fn simplify_poly_expr<A: Allocator + Copy>(
-    g: &mut ExprGraph<A>,
-    root: ExprId,
-) -> Result<ExprId, AlgebraError> {
+pub fn simplify_poly_expr<A: Allocator + Copy>(g: &mut ExprGraph<A>, root: ExprId) -> Result<ExprId, AlgebraError> {
     // 1. Exact univariate rational-function GCD cancellation: P(x) / Q(x).
     if let Op::Div(num, den) = g.node(root)? {
         if let (Some(pn), Some(pd)) = (expr_to_poly(g, num)?, expr_to_poly(g, den)?) {
@@ -1160,8 +1137,7 @@ pub fn simplify_poly_expr<A: Allocator + Copy>(
                 let var_opt = match (pn.univariate_var(), pd.univariate_var()) {
                     (Some(Some(v1)), Some(Some(v2))) if v1 == v2 => Some(v1),
                     (Some(Some(v)), Some(None)) | (Some(None), Some(Some(v))) => Some(v),
-                    (None, _) | (Some(_), None) | (Some(None), Some(None))
-                    | (Some(Some(_)), Some(Some(_))) => None,
+                    (None, _) | (Some(_), None) | (Some(None), Some(None)) | (Some(Some(_)), Some(Some(_))) => None,
                 };
                 if let Some(var) = var_opt {
                     if let Ok(common) = pn.gcd_univariate(&pd, var) {

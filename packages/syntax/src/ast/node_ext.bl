@@ -12,8 +12,8 @@ use crate::ast::token_ext::marked_comment_contents;
 use crate::{
     NodeOrToken, SmolStr, SyntaxElement, SyntaxElementChildren, SyntaxToken,
     ast::{
-        self, AnyComment, AstNode, AstToken, CommentShape, HasAttrs, HasGenericArgs,
-        HasGenericParams, HasName, HasTypeBounds, SyntaxNode, support,
+        self, AnyComment, AstNode, AstToken, CommentShape, HasAttrs, HasGenericArgs, HasGenericParams, HasName,
+        HasTypeBounds, SyntaxNode, support,
     },
 };
 
@@ -22,8 +22,8 @@ use super::{GenericParam, RangeItem, RangeOp};
 /// Direct child holding inner attributes. Functions and source files are handled separately.
 pub(crate) fn inner_attr_list(kind: SyntaxKind) -> Option<SyntaxKind> {
     use SyntaxKind::{
-        ASSOC_ITEM_LIST, BLOCK_EXPR, EXTERN_BLOCK, EXTERN_ITEM_LIST, IMPL, ITEM_LIST,
-        MATCH_ARM_LIST, MATCH_EXPR, MODULE, STMT_LIST, TRAIT,
+        ASSOC_ITEM_LIST, BLOCK_EXPR, EXTERN_BLOCK, EXTERN_ITEM_LIST, IMPL, ITEM_LIST, MATCH_ARM_LIST, MATCH_EXPR,
+        MODULE, STMT_LIST, TRAIT,
     };
     if kind == EXTERN_BLOCK {
         Some(EXTERN_ITEM_LIST)
@@ -68,10 +68,7 @@ impl ast::NameRef {
 }
 
 fn node_text(node: &SyntaxNode) -> &str {
-    let Some(text) = node
-        .flat()
-        .and_then(|(tree, at)| tree.range(at).checked_slice(tree.text()))
-    else {
+    let Some(text) = node.flat().and_then(|(tree, at)| tree.range(at).checked_slice(tree.text())) else {
         panic!("a node must span a valid UTF-8 slice of its tree's source");
     };
     text
@@ -114,10 +111,7 @@ impl ast::BlockExpr {
     /// Block expressions accept outer and inner attributes, but only when they are the outer
     /// expression of an expression statement or the final expression of another block expression.
     pub fn may_carry_attributes(&self) -> bool {
-        matches!(
-            self.syntax().parent().map(|it| it.kind()),
-            Some(SyntaxKind::STMT_LIST | SyntaxKind::EXPR_STMT)
-        )
+        matches!(self.syntax().parent().map(|it| it.kind()), Some(SyntaxKind::STMT_LIST | SyntaxKind::EXPR_STMT))
     }
 }
 
@@ -236,8 +230,10 @@ impl ast::Meta {
         match self {
             ast::Meta::CfgAttrMeta(_) => Some(SmolStr::new_static("cfg_attr")),
             ast::Meta::CfgMeta(_) => Some(SmolStr::new_static("cfg")),
-            ast::Meta::KeyValueMeta(_) | ast::Meta::PathMeta(_)
-            | ast::Meta::TokenTreeMeta(_) | ast::Meta::UnsafeMeta(_) => {
+            ast::Meta::KeyValueMeta(_)
+            | ast::Meta::PathMeta(_)
+            | ast::Meta::TokenTreeMeta(_)
+            | ast::Meta::UnsafeMeta(_) => {
                 let path = self.path()?;
                 match (path.segment(), path.qualifier()) {
                     (Some(segment), None) => Some(segment.syntax().first_token()?.text().into()),
@@ -248,12 +244,7 @@ impl ast::Meta {
     }
 
     pub fn path(&self) -> Option<ast::Path> {
-        meta_path(
-            self.clone(),
-            |m| m.syntax().kind(),
-            |m| support::child(m.syntax()),
-            |m| support::child(m.syntax()),
-        )
+        meta_path(self.clone(), |m| m.syntax().kind(), |m| support::child(m.syntax()), |m| support::child(m.syntax()))
     }
 
     /// Includes `cfg_attr()` inner metas (without considering the predicate).
@@ -321,10 +312,7 @@ impl ast::DocComment {
 
     /// Reports the malformed document comment if its token is missing.
     pub fn token(&self) -> Result<AnyComment, SyntaxKind> {
-        self.syntax
-            .first_token()
-            .and_then(ast::AnyComment::cast)
-            .ok_or(SyntaxKind::DOC_COMMENT)
+        self.syntax.first_token().and_then(ast::AnyComment::cast).ok_or(SyntaxKind::DOC_COMMENT)
     }
 
     pub fn shape(&self) -> CommentShape {
@@ -341,10 +329,7 @@ impl ast::DocComment {
     /// `parser::line_break::doc_comment_value`'s.
     pub fn text(&self) -> &str {
         marked_comment_contents(self.text_with_markers(), Self::PREFIX_LEN.into(), || {
-            self.syntax
-                .first_token()
-                .and_then(|it| it.next_token())
-                .map_or(false, |it| it.text().starts_with('\n'))
+            self.syntax.first_token().and_then(|it| it.next_token()).map_or(false, |it| it.text().starts_with('\n'))
         })
     }
 }
@@ -371,10 +356,7 @@ pub enum PathSegmentKind {
 impl ast::PathSegment {
     /// Returns the expected ancestor kind on malformed or detached syntax.
     pub fn parent_path(&self) -> Result<ast::Path, SyntaxKind> {
-        self.syntax()
-            .parent()
-            .and_then(ast::Path::cast)
-            .ok_or(SyntaxKind::PATH)
+        self.syntax().parent().and_then(ast::Path::cast).ok_or(SyntaxKind::PATH)
     }
 
     pub fn crate_token(&self) -> Option<SyntaxToken> {
@@ -448,9 +430,9 @@ impl ast::Path {
     pub fn segments(&self) -> impl Iterator<Item = ast::PathSegment> + Clone {
         let path_range = self.syntax().text_range();
         successors(self.first_segment(), move |p| {
-            ast::Path::cast(p.syntax().parent()?)?.parent_path().and_then(|p| {
-                if path_range.contains_range(p.syntax().text_range()) { p.segment() } else { None }
-            })
+            ast::Path::cast(p.syntax().parent()?)?
+                .parent_path()
+                .and_then(|p| if path_range.contains_range(p.syntax().text_range()) { p.segment() } else { None })
         })
     }
 
@@ -469,9 +451,7 @@ impl ast::Path {
 
 impl ast::Use {
     pub fn is_simple_glob(&self) -> bool {
-        self.use_tree().map_or(false, |use_tree| {
-            use_tree.use_tree_list().is_none() && use_tree.star_token().is_some()
-        })
+        self.use_tree().map_or(false, |use_tree| use_tree.use_tree_list().is_none() && use_tree.star_token().is_some())
     }
 }
 
@@ -499,18 +479,11 @@ impl ast::UseTree {
 impl ast::UseTreeList {
     /// Returns the expected ancestor kind on malformed or detached syntax.
     pub fn parent_use_tree(&self) -> Result<ast::UseTree, SyntaxKind> {
-        self.syntax()
-            .parent()
-            .and_then(ast::UseTree::cast)
-            .ok_or(SyntaxKind::USE_TREE)
+        self.syntax().parent().and_then(ast::UseTree::cast).ok_or(SyntaxKind::USE_TREE)
     }
 
     pub fn has_inner_comment(&self) -> bool {
-        self.syntax()
-            .children_with_tokens()
-            .filter_map(|it| it.into_token())
-            .find_map(ast::Comment::cast)
-            .is_some()
+        self.syntax().children_with_tokens().filter_map(|it| it.into_token()).find_map(ast::Comment::cast).is_some()
     }
 
     pub fn comma(&self) -> impl Iterator<Item = SyntaxToken> {
@@ -533,9 +506,7 @@ impl ast::Impl {
         let mut types = support::children(self.syntax()).peekable();
         let for_kw = self.for_token();
         let trait_ = types.next_if(|trait_: &ast::Type| {
-            for_kw.map_or(false, |for_kw| {
-                trait_.syntax().text_range().start() < for_kw.text_range().start()
-            })
+            for_kw.map_or(false, |for_kw| trait_.syntax().text_range().start() < for_kw.text_range().start())
         });
         let self_ty = types.next();
         (trait_, self_ty)
@@ -759,8 +730,7 @@ impl ast::RecordPatField {
     }
 
     pub fn for_field_name(field_name: &ast::Name) -> Option<ast::RecordPatField> {
-        let candidate =
-            field_name.syntax().ancestors().nth(2).and_then(ast::RecordPatField::cast)?;
+        let candidate = field_name.syntax().ancestors().nth(2).and_then(ast::RecordPatField::cast)?;
         match candidate.field_name()? {
             NameOrNameRef::Name(name) if name == *field_name => Some(candidate),
             NameOrNameRef::Name(_) | NameOrNameRef::NameRef(_) => None,
@@ -789,11 +759,7 @@ impl ast::RecordPatField {
 impl ast::Variant {
     /// Returns the expected ancestor kind on malformed or detached syntax.
     pub fn parent_enum(&self) -> Result<ast::Enum, SyntaxKind> {
-        self.syntax()
-            .parent()
-            .and_then(|it| it.parent())
-            .and_then(ast::Enum::cast)
-            .ok_or(SyntaxKind::ENUM)
+        self.syntax().parent().and_then(|it| it.parent()).and_then(ast::Enum::cast).ok_or(SyntaxKind::ENUM)
     }
     pub fn kind(&self) -> StructKind {
         StructKind::from_node(self)
@@ -808,11 +774,7 @@ impl ast::Item {
 
 impl ast::Type {
     pub fn generic_arg_list(&self) -> Option<ast::GenericArgList> {
-        if let ast::Type::PathType(path_type) = self {
-            path_type.path()?.segment()?.generic_arg_list()
-        } else {
-            None
-        }
+        if let ast::Type::PathType(path_type) = self { path_type.path()?.segment()?.generic_arg_list() } else { None }
     }
 
     pub fn needs_angles_in_path(&self) -> bool {
@@ -853,11 +815,7 @@ pub struct SlicePatComponents {
 
 // A slice rest can be bound, and either form can sit under one reference.
 #[inline]
-fn is_slice_prefix<P>(
-    pat: &P,
-    kind: impl Fn(&P) -> SyntaxKind,
-    child: impl Fn(&P) -> Option<P>,
-) -> bool {
+fn is_slice_prefix<P>(pat: &P, kind: impl Fn(&P) -> SyntaxKind, child: impl Fn(&P) -> Option<P>) -> bool {
     let inner;
     let pat = if kind(pat) == SyntaxKind::REF_PAT {
         let Some(nested) = child(pat) else { return true };
@@ -867,8 +825,7 @@ fn is_slice_prefix<P>(
         pat
     };
     kind(pat) != SyntaxKind::REST_PAT
-        && !(kind(pat) == SyntaxKind::IDENT_PAT
-            && child(pat).as_ref().map(kind) == Some(SyntaxKind::REST_PAT))
+        && !(kind(pat) == SyntaxKind::IDENT_PAT && child(pat).as_ref().map(kind) == Some(SyntaxKind::REST_PAT))
 }
 
 pub(crate) fn split_slice_pats<P, I: Iterator<Item = P> + Clone>(
@@ -888,19 +845,15 @@ pub(crate) fn split_slice_pats<P, I: Iterator<Item = P> + Clone>(
 
 impl ast::SlicePat {
     pub fn components(&self) -> SlicePatComponents {
-        let (prefix, slice, suffix) = split_slice_pats(
-            self.pats(), |p| p.syntax().kind(), |p| support::child(p.syntax()),
-        );
+        let (prefix, slice, suffix) =
+            split_slice_pats(self.pats(), |p| p.syntax().kind(), |p| support::child(p.syntax()));
         SlicePatComponents { prefix, slice, suffix }
     }
 }
 
 impl ast::IdentPat {
     pub fn is_simple_ident(&self) -> bool {
-        self.at_token().is_none()
-            && self.mut_token().is_none()
-            && self.ref_token().is_none()
-            && self.pat().is_none()
+        self.at_token().is_none() && self.mut_token().is_none() && self.ref_token().is_none() && self.pat().is_none()
     }
 }
 
@@ -1063,19 +1016,22 @@ impl RangeItem for ast::RangePat {
     type Bound = ast::Pat;
 
     fn start(&self) -> Option<Self::Bound> {
-        self.syntax().children_with_tokens()
+        self.syntax()
+            .children_with_tokens()
             .take_while(|it| range_pat_op(it.kind()).is_none())
             .find_map(|it| ast::Pat::cast(it.into_node()?))
     }
 
     fn end(&self) -> Option<Self::Bound> {
-        self.syntax().children_with_tokens()
+        self.syntax()
+            .children_with_tokens()
             .skip_while(|it| range_pat_op(it.kind()).is_none())
             .find_map(|it| ast::Pat::cast(it.into_node()?))
     }
 
     fn op_token(&self) -> Option<SyntaxToken> {
-        self.syntax().children_with_tokens()
+        self.syntax()
+            .children_with_tokens()
             .find_map(|it| it.into_token().filter(|token| range_pat_op(token.kind()).is_some()))
     }
 
@@ -1085,9 +1041,7 @@ impl RangeItem for ast::RangePat {
 }
 
 impl ast::TokenTree {
-    pub fn token_trees_and_tokens(
-        &self,
-    ) -> impl Iterator<Item = NodeOrToken<ast::TokenTree, SyntaxToken>> {
+    pub fn token_trees_and_tokens(&self) -> impl Iterator<Item = NodeOrToken<ast::TokenTree, SyntaxToken>> {
         self.syntax().children_with_tokens().filter_map(|not| match not {
             NodeOrToken::Node(node) => ast::TokenTree::cast(node).map(NodeOrToken::Node),
             NodeOrToken::Token(t) => Some(NodeOrToken::Token(t)),
@@ -1117,8 +1071,7 @@ impl ast::GenericArgList {
     pub fn lifetime_args(&self) -> impl Iterator<Item = ast::LifetimeArg> {
         self.generic_args().filter_map(|arg| match arg {
             ast::GenericArg::LifetimeArg(it) => Some(it),
-            ast::GenericArg::AssocTypeArg(_) | ast::GenericArg::ConstArg(_)
-            | ast::GenericArg::TypeArg(_) => None,
+            ast::GenericArg::AssocTypeArg(_) | ast::GenericArg::ConstArg(_) | ast::GenericArg::TypeArg(_) => None,
         })
     }
 }
@@ -1158,10 +1111,7 @@ impl ast::ArgList {
 }
 
 // A lone block in an if, while or for is the body, with the condition or iterable missing.
-pub(crate) fn block_head<E>(
-    mut exprs: impl Iterator<Item = E>,
-    is_block: impl FnOnce(&E) -> bool,
-) -> Option<E> {
+pub(crate) fn block_head<E>(mut exprs: impl Iterator<Item = E>, is_block: impl FnOnce(&E) -> bool) -> Option<E> {
     let first = exprs.next()?;
     if is_block(&first) {
         exprs.next()?;
@@ -1212,11 +1162,7 @@ impl ast::MatchGuard {
 impl ast::MatchArm {
     /// Returns the expected ancestor kind on malformed or detached syntax.
     pub fn parent_match(&self) -> Result<ast::MatchExpr, SyntaxKind> {
-        self.syntax()
-            .parent()
-            .and_then(|it| it.parent())
-            .and_then(ast::MatchExpr::cast)
-            .ok_or(SyntaxKind::MATCH_EXPR)
+        self.syntax().parent().and_then(|it| it.parent()).and_then(ast::MatchExpr::cast).ok_or(SyntaxKind::MATCH_EXPR)
     }
 }
 
@@ -1288,7 +1234,11 @@ pub(crate) fn token_tree_next<N, T, Tree>(
         NodeOrToken::Node(node) => cast(node).map(NodeOrToken::Node),
         NodeOrToken::Token(token) => (!matches!(
             kind(&token),
-            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT | SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY
+            SyntaxKind::WHITESPACE
+                | SyntaxKind::COMMENT
+                | SyntaxKind::R_PAREN
+                | SyntaxKind::R_BRACK
+                | SyntaxKind::R_CURLY
         ))
         .then_some(NodeOrToken::Token(token)),
     })

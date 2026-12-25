@@ -54,9 +54,9 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_long;
 use core::ffi::{c_int, c_ulong, c_void};
-use core::mem::{align_of, size_of};
 #[cfg(target_os = "linux")]
 use core::mem::MaybeUninit;
+use core::mem::{align_of, size_of};
 
 use super::types::{pid_t, sighandler_t, size_t, uid_t};
 use crate::Errno;
@@ -1530,13 +1530,13 @@ pub const fn sigrtmin() -> c_int {
 // the kernel's. macOS and both alternate stacks have the layouts checked above.
 #[cfg(test)]
 pub(crate) mod host {
-    use core::ffi::c_int;
     #[cfg(target_os = "linux")]
     use super::stack_t;
     #[cfg(target_os = "macos")]
     pub(crate) use super::{sigaction, sigaddset, sigaltstack, sigfillset, sigset_t};
     #[cfg(target_os = "macos")]
     pub(crate) use crate::posix::thread::pthread_sigmask;
+    use core::ffi::c_int;
 
     // glibc bits/types/__sigset_t.h and bits/sigaction.h on both 64-bit targets.
     #[cfg(target_os = "linux")]
@@ -1577,27 +1577,23 @@ pub(crate) mod host {
 
 #[cfg(test)]
 mod tests {
-    use core::ffi::{c_int, c_void};
     use super::host;
+    use core::ffi::{c_int, c_void};
     use core::sync::atomic::{AtomicI32, Ordering};
 
+    #[cfg(target_os = "linux")]
+    use super::{__errno_location, C_LIBRARY_SIGNALS, SIGEV_THREAD_ID, exit, reset_default, sigrtmin};
+    #[cfg(target_os = "macos")]
+    use super::{__error, SIGINFO, errno, errno_ptr, ffi, raise, set_errno, signal};
     use super::{
-        Errno, SA_NOCLDSTOP, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIGABRT,
-        SIGALRM, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL, SIGPIPE,
-        SIGPROF, SIGQUIT, SIGSEGV, SIGSET_EMPTY, SIGSTKSZ, SIGSTOP, SIGSYS, SIGTERM, SIGTRAP,
-        SIGUSR1, SIGUSR2, SIGWINCH, SIGXCPU, SIG_BLOCK, SIG_DFL, SIG_ERR, SIG_IGN, SIG_SETMASK,
-        SIG_UNBLOCK, SS_DISABLE, add_to_set, alt_stack, full_set, get_action, raise_signal,
+        Errno, SA_NOCLDSTOP, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_ERR,
+        SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGABRT, SIGALRM, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT,
+        SIGKILL, SIGPIPE, SIGPROF, SIGQUIT, SIGSEGV, SIGSET_EMPTY, SIGSTKSZ, SIGSTOP, SIGSYS, SIGTERM, SIGTRAP,
+        SIGUSR1, SIGUSR2, SIGWINCH, SIGXCPU, SS_DISABLE, add_to_set, alt_stack, full_set, get_action, raise_signal,
         set_action, set_alt_stack, set_mask, sigaction, siginfo_t, sigset_t, stack_t,
     };
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     use super::{GREGS_BY_ENCODING, REG_EFL, REG_RAX, REG_RBP, REG_RIP};
-    #[cfg(target_os = "linux")]
-    use super::{
-        C_LIBRARY_SIGNALS, SIGEV_THREAD_ID, __errno_location, exit, reset_default,
-        sigrtmin,
-    };
-    #[cfg(target_os = "macos")]
-    use super::{SIGINFO, __error, errno, errno_ptr, ffi, raise, set_errno, signal};
     use crate::test_support::ok;
 
     /// `set` as a `host::sigset_t`: the same value on macOS; on Linux the kernel's word put in
@@ -1912,7 +1908,8 @@ mod tests {
             let ours = as_libcs(&ours);
             for member in SIGNALS {
                 // SAFETY: live sets.
-                let (in_ours, in_theirs) = unsafe { (host::sigismember(&ours, member), host::sigismember(&theirs, member)) };
+                let (in_ours, in_theirs) =
+                    unsafe { (host::sigismember(&ours, member), host::sigismember(&theirs, member)) };
                 assert_eq!(in_ours, in_theirs, "signal {member} in the set made by adding {signal}");
             }
         }

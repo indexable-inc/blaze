@@ -7,19 +7,15 @@
 use core::ffi::c_void;
 use core::mem::{align_of, size_of};
 
-use super::foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, check_bool,
-};
+use super::foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, check_bool};
 use super::fs::WideCStr;
 use super::security::{PSID, SID_AND_ATTRIBUTES};
 use super::threading::{
-    AssignProcessToJobObject, CreateJobObjectW, IO_COUNTERS,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOBOBJECTINFOCLASS, JobObjectExtendedLimitInformation, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, SetInformationJobObject, TerminateJobObject,
-    UpdateProcThreadAttribute,
+    AssignProcessToJobObject, CreateJobObjectW, IO_COUNTERS, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
+    JobObjectExtendedLimitInformation, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    SetInformationJobObject, TerminateJobObject, UpdateProcThreadAttribute,
 };
 use super::{HRESULT, Handle, PCWSTR, WinError};
 
@@ -78,10 +74,7 @@ pub struct SECURITY_CAPABILITIES {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    assert!(
-        size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() == 4
-            && align_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() == 4
-    );
+    assert!(size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() == 4 && align_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() == 4);
     assert!(size_of::<SECURITY_CAPABILITIES>() == 24 && align_of::<SECURITY_CAPABILITIES>() == 8);
     assert!(core::mem::offset_of!(SECURITY_CAPABILITIES, AppContainerSid) == 0);
     assert!(core::mem::offset_of!(SECURITY_CAPABILITIES, Capabilities) == 8);
@@ -269,9 +262,7 @@ impl JobObject {
         })?;
 
         if limits.restrict_ui {
-            let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-                UIRestrictionsClass: JOB_OBJECT_UILIMIT_ALL,
-            };
+            let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: JOB_OBJECT_UILIMIT_ALL };
             let ui_size = match u32::try_from(size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>()) {
                 Ok(n) => n,
                 Err(_) => return Err(WinError(ERROR_INVALID_PARAMETER)),
@@ -279,12 +270,7 @@ impl JobObject {
             // SAFETY: the live job receives the UI class's single DWORD by address
             // and byte size. The call finishes reading it before returning.
             check_bool(unsafe {
-                SetInformationJobObject(
-                    self.0,
-                    JobObjectBasicUIRestrictions,
-                    core::ptr::addr_of!(ui).cast(),
-                    ui_size,
-                )
+                SetInformationJobObject(self.0, JobObjectBasicUIRestrictions, core::ptr::addr_of!(ui).cast(), ui_size)
             })?;
         }
         Ok(())
@@ -329,11 +315,7 @@ impl Drop for JobObject {
 /// facility is `FACILITY_WIN32`, i.e. `0x8007_xxxx`, else preserving the raw `HRESULT` bits).
 fn win_error_from_hresult(hr: HRESULT) -> WinError {
     let raw = u32::from_ne_bytes(hr.to_ne_bytes());
-    if (raw & 0xFFFF_0000) == 0x8007_0000 {
-        WinError(raw & 0x0000_FFFF)
-    } else {
-        WinError(raw)
-    }
+    if (raw & 0xFFFF_0000) == 0x8007_0000 { WinError(raw & 0x0000_FFFF) } else { WinError(raw) }
 }
 
 /// Owned AppContainer SID allocated by `userenv.dll`; freed via `advapi32::FreeSid` on [`Drop`].
@@ -366,11 +348,7 @@ impl AppContainerSid {
             Ok(n) => n,
             Err(_) => return Err(WinError(ERROR_INVALID_PARAMETER)),
         };
-        let cap_ptr = if capabilities.is_empty() {
-            core::ptr::null()
-        } else {
-            capabilities.as_ptr()
-        };
+        let cap_ptr = if capabilities.is_empty() { core::ptr::null() } else { capabilities.as_ptr() };
         let mut sid: PSID = core::ptr::null_mut();
         // SAFETY: WideCStr supplies terminated inputs. The slice covers the checked
         // entry count (null for zero), and the caller guarantees each nested SID.
@@ -416,11 +394,7 @@ impl AppContainerSid {
     pub fn delete_profile(name: WideCStr<'_>) -> Result<(), WinError> {
         // SAFETY: `name` is NUL-terminated UTF-16 (`WideCStr`).
         let hr = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
-        if hr < 0 {
-            Err(win_error_from_hresult(hr))
-        } else {
-            Ok(())
-        }
+        if hr < 0 { Err(win_error_from_hresult(hr)) } else { Ok(()) }
     }
 
     /// Raw `PSID` pointer borrowed for `SECURITY_CAPABILITIES`.
@@ -440,17 +414,8 @@ impl AppContainerSid {
             Ok(n) => n,
             Err(_) => return Err(WinError(ERROR_INVALID_PARAMETER)),
         };
-        let ptr = if capabilities.is_empty() {
-            core::ptr::null_mut()
-        } else {
-            capabilities.as_mut_ptr()
-        };
-        Ok(SECURITY_CAPABILITIES {
-            AppContainerSid: self.0,
-            Capabilities: ptr,
-            CapabilityCount: count,
-            Reserved: 0,
-        })
+        let ptr = if capabilities.is_empty() { core::ptr::null_mut() } else { capabilities.as_mut_ptr() };
+        Ok(SECURITY_CAPABILITIES { AppContainerSid: self.0, Capabilities: ptr, CapabilityCount: count, Reserved: 0 })
     }
 }
 

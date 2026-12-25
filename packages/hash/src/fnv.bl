@@ -278,12 +278,8 @@ mod tests {
         for (input, want) in cases64 {
             assert_eq!(fnv1a_64(input), want, "{input:?}");
         }
-        let cases32: [(&[u8], u32); 4] = [
-            (b"", 0x811c_9dc5),
-            (b"a", 0xe40c_292c),
-            (b"foobar", 0xbf9c_f968),
-            (b"\0", 0x050c_5d1f),
-        ];
+        let cases32: [(&[u8], u32); 4] =
+            [(b"", 0x811c_9dc5), (b"a", 0xe40c_292c), (b"foobar", 0xbf9c_f968), (b"\0", 0x050c_5d1f)];
         for (input, want) in cases32 {
             assert_eq!(fnv1a_32(input), want, "{input:?}");
         }
@@ -330,7 +326,10 @@ mod tests {
     #[test]
     fn a_word_is_one_step() {
         let h = Fnv1a64::new();
-        assert_eq!(h.word(0x0102_0304_0506_0708).get(), (FNV64_OFFSET ^ 0x0102_0304_0506_0708).wrapping_mul(FNV64_PRIME));
+        assert_eq!(
+            h.word(0x0102_0304_0506_0708).get(),
+            (FNV64_OFFSET ^ 0x0102_0304_0506_0708).wrapping_mul(FNV64_PRIME)
+        );
         assert_eq!(h.word(u64::from(b'a')).get(), fnv1a_64(b"a"));
         assert_ne!(h.word(0x0102_0304_0506_0708).get(), h.u64_le(0x0102_0304_0506_0708).get());
         const WORDS: u64 = Fnv1a64::new().word(1).word(2).get();

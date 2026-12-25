@@ -17,7 +17,9 @@ fn keep(a: math::Vec3, b: math::Vec3, loose: (f64, f64), far: f64, stiff: f64) -
     let way = b - a;
     let long = way.length();
     let all = loose.0 + loose.1;
-    if long == 0.0 || all == 0.0 { return (a, b); }
+    if long == 0.0 || all == 0.0 {
+        return (a, b);
+    }
     let step = way * ((long - far) / long / all * stiff);
     (a + step * loose.0, b - step * loose.1)
 }
@@ -26,7 +28,11 @@ fn keep(a: math::Vec3, b: math::Vec3, loose: (f64, f64), far: f64, stiff: f64) -
 fn apart(a: math::Vec3, b: math::Vec3, loose: (f64, f64), far: f64) -> (math::Vec3, math::Vec3)? {
     let way = b - a;
     let square = way.dot(way);
-    if square >= far * far || square == 0.0 || loose.0 + loose.1 == 0.0 { None } else { Some(keep(a, b, loose, far, 1.0)) }
+    if square >= far * far || square == 0.0 || loose.0 + loose.1 == 0.0 {
+        None
+    } else {
+        Some(keep(a, b, loose, far, 1.0))
+    }
 }
 
 const PLACES: usize = 1 << 13;
@@ -45,8 +51,12 @@ impl<'a> Grid<'a> {
 
     /// Each pair that is at most `reach` apart, once.
     fn pairs(mut self, points: [math::Vec3], reach: f64) yields (usize, usize) {
-        for n in self.first.iter_mut() { *n = 0; }
-        for p in points { self.first[place(cell(reach, *p))] += 1; }
+        for n in self.first.iter_mut() {
+            *n = 0;
+        }
+        for p in points {
+            self.first[place(cell(reach, *p))] += 1;
+        }
         let mut sum = 0;
         for n in self.first.iter_mut() {
             sum += *n;
@@ -65,11 +75,17 @@ impl<'a> Grid<'a> {
                 let at = place(there);
                 for k in self.first[at]..self.first[at + 1] {
                     let j = self.order[k];
-                    if there == [x, y, z] && j <= i { continue; }
-                    let Some(other) = points.get(j) else { continue; };
+                    if there == [x, y, z] && j <= i {
+                        continue;
+                    }
+                    let Some(other) = points.get(j) else {
+                        continue;
+                    };
                     let way = *other - *p;
                     // Two cells may share a place. Then the pair counts only for the cell where it is.
-                    if way.dot(way) <= reach * reach && cell(reach, *other) == there { yield (i, j); }
+                    if way.dot(way) <= reach * reach && cell(reach, *other) == there {
+                        yield (i, j);
+                    }
                 }
             }
         }
@@ -77,13 +93,16 @@ impl<'a> Grid<'a> {
 }
 
 const HALF: [(i64, i64, i64); 14] = [
-    (0, 0, 0), (0, 0, 1), (0, 1, -1), (0, 1, 0), (0, 1, 1), (1, -1, -1), (1, -1, 0),
-    (1, -1, 1), (1, 0, -1), (1, 0, 0), (1, 0, 1), (1, 1, -1), (1, 1, 0), (1, 1, 1),
+    (0, 0, 0), (0, 0, 1), (0, 1, -1), (0, 1, 0), (0, 1, 1), (1, -1, -1), (1, -1, 0), (1, -1, 1), (1, 0, -1), (1, 0, 0),
+    (1, 0, 1), (1, 1, -1), (1, 1, 0), (1, 1, 1),
 ];
 
-fn cell(reach: f64, p: math::Vec3) -> [i64; 3] { [p.x, p.y, p.z].map(|x| math::floor(x / reach) as i64) }
+fn cell(reach: f64, p: math::Vec3) -> [i64; 3] {
+    [p.x, p.y, p.z].map(|x| math::floor(x / reach) as i64)
+}
 
 fn place(cell: [i64; 3]) -> usize {
-    let mixed = cell[0].wrapping_mul(92_837_111) ^ cell[1].wrapping_mul(689_287_499) ^ cell[2].wrapping_mul(283_923_481);
+    let mixed =
+        cell[0].wrapping_mul(92_837_111) ^ cell[1].wrapping_mul(689_287_499) ^ cell[2].wrapping_mul(283_923_481);
     mixed as usize & PLACES - 1
 }

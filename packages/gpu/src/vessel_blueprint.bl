@@ -148,10 +148,7 @@ pub fn is_deck_swe_obstacle(x: f32, z: f32) -> bool {
         return true;
     }
     // Both mast partners and the anchor capstan interrupt deck wash.
-    if length(vec2(x, z + 3.50)) < 0.34
-        || length(vec2(x, z - 2.72)) < 0.34
-        || length(vec2(x, z + 7.20)) < 0.68
-    {
+    if length(vec2(x, z + 3.50)) < 0.34 || length(vec2(x, z - 2.72)) < 0.34 || length(vec2(x, z + 7.20)) < 0.68 {
         return true;
     }
     // Exterior Cargo Crates & Provision Barrels

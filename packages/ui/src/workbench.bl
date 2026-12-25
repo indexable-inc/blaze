@@ -18,16 +18,14 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, Erased, FixedString, String as OwnString};
 
 use crate::components::{
-    BadgeTone, CanvasBatch, ComputedRect, DockedIn, Focusable, Focused, Hovered, Inspects,
-    Interactive, Selected, SliderState, TextInputState, TreeRowState, WidgetKind,
+    BadgeTone, CanvasBatch, ComputedRect, DockedIn, Focusable, Focused, Hovered, Inspects, Interactive, Selected,
+    SliderState, TextInputState, TreeRowState, WidgetKind,
 };
 use crate::dock::SplitDir;
 use crate::draw::DrawList;
 use crate::error::UiError;
 use crate::input::{InputEvent, UiEvent};
-use crate::shaders::{
-    emit_ui_glyph_msl, emit_ui_glyph_wgsl, emit_ui_sdf_msl, emit_ui_sdf_wgsl,
-};
+use crate::shaders::{emit_ui_glyph_msl, emit_ui_glyph_wgsl, emit_ui_sdf_msl, emit_ui_sdf_wgsl};
 use crate::style::{Align, LayoutStyle, PaintStyle, Sizing};
 use crate::types::{Edges, Rect, Rgba, ThemeKind};
 use crate::ui::{UiContext, write_text};
@@ -128,8 +126,7 @@ impl<'a, A: Allocator + Copy + 'static> DropWith<Alloc<'a>> for WorkbenchApp<'a,
 
 impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
     /// Construct a fresh Workbench app backed by explicit allocator `storage`.
-    pub fn new_in(storage: A) -> Result<Self, UiError>
-    using alloc: Alloc<'a> {
+    pub fn new_in(storage: A) -> Result<Self, UiError> using alloc: Alloc<'a> {
         let mut guarded_ui = guard_in(UiContext::new_in(storage)?, alloc);
         let ui = &mut guarded_ui.0;
 
@@ -150,13 +147,8 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         let _ = ui.spawn_button(toolbar, "BtnResetDock", "Reset Dock", ACT_RESET_DOCK, false)?;
 
         // Center placeholder flex region where DockWorkspace renders, then bottom StatusBar.
-        let _dock_spacer = ui.spawn_container(
-            ui.root,
-            "DockViewportSlot",
-            WidgetKind::Container,
-            LayoutStyle::column().fill(),
-            None,
-        )?;
+        let _dock_spacer =
+            ui.spawn_container(ui.root, "DockViewportSlot", WidgetKind::Container, LayoutStyle::column().fill(), None)?;
         let statusbar = ui.spawn_toolbar(ui.root, "StatusBar", STATUSBAR_H)?;
         ui.spawn_label(
             statusbar,
@@ -167,22 +159,13 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
         // 2. Pane 1: Hierarchy (Self-Inspecting UI ECS Tree)
         let pane_hierarchy = ui.spawn_pane_root("Pane::Hierarchy", false)?;
-        let search_input = ui.spawn_text_input(
-            pane_hierarchy,
-            "HierarchySearch",
-            "",
-            "Filter UI ECS entities...",
-            ACT_SEARCH_INPUT,
-        )?;
+        let search_input =
+            ui.spawn_text_input(pane_hierarchy, "HierarchySearch", "", "Filter UI ECS entities...", ACT_SEARCH_INPUT)?;
         let hierarchy_list = ui.spawn_container(
             pane_hierarchy,
             "HierarchyList",
             WidgetKind::Container,
-            LayoutStyle::column()
-                .fill()
-                .pad(Edges::new(0.0, 8.0, 0.0, 0.0))
-                .gap(2.0)
-                .scrollable(true),
+            LayoutStyle::column().fill().pad(Edges::new(0.0, 8.0, 0.0, 0.0)).gap(2.0).scrollable(true),
             None,
         )?;
 
@@ -218,7 +201,12 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         s_buf.clear();
         write!(s_buf, "{glyph_wgsl_bytes} B WGSL / {glyph_msl_bytes} B MSL 2.4")?;
         let _ = ui.spawn_property_row(sh_card, "ShRowGlyph", "ui_glyph_vs/fs", s_buf.as_str())?;
-        let _ = ui.spawn_property_row(sh_card, "ShRowClip", "Clip Strategy", "clips[clip_id] SDF in fragment (0 scissor breaks)")?;
+        let _ = ui.spawn_property_row(
+            sh_card,
+            "ShRowClip",
+            "Clip Strategy",
+            "clips[clip_id] SDF in fragment (0 scissor breaks)",
+        )?;
         let _ = ui.spawn_property_row(sh_card, "ShRowDraws", "Draw Calls", "2 instanced base + 2 overlay (120 FPS)")?;
 
         let shader_lines_box = ui.spawn_container(
@@ -250,22 +238,15 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         let _ = ui.spawn_button(lab_bar, "LabScroll100k", "Scroll +500", ACT_LAB_SCROLL_100K, false)?;
         let _ = ui.spawn_spacer(lab_bar)?;
         let lab_unread_badge = ui.spawn_badge(lab_bar, "LabUnreadBadge", "0 unread", BadgeTone::Fire)?;
-        ui.world.set_copy(
-            lab_unread_badge,
-            LayoutStyle::row().width(Sizing::Fixed(86.0)).height(Sizing::Fixed(20.0)),
-        )?;
+        ui.world.set_copy(lab_unread_badge, LayoutStyle::row().width(Sizing::Fixed(86.0)).height(Sizing::Fixed(20.0)))?;
 
         let lab_metrics = ui.spawn_card(
             pane_lab,
             "LabMetricsCard",
             LayoutStyle::column().width(Sizing::FILL).pad(Edges::all(8.0)).gap(3.0),
         )?;
-        let lab_stat_row = ui.spawn_property_row(
-            lab_metrics,
-            "LabStatRow",
-            "Last Frame Delta",
-            "layout: 0 · paint: 0 · patch: 0 B",
-        )?;
+        let lab_stat_row =
+            ui.spawn_property_row(lab_metrics, "LabStatRow", "Last Frame Delta", "layout: 0 · paint: 0 · patch: 0 B")?;
         let lab_scroll_row = ui.spawn_property_row(
             lab_metrics,
             "LabScrollRow",
@@ -369,13 +350,8 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             ACT_PREFAB_SHADOW,
         )?;
         let _ = ui.spawn_toggle(pf_card, "PfToggleAnim", "Animate Graph Pulse", false, ACT_TOGGLE_ANIMATE)?;
-        let _ = ui.spawn_toggle(
-            pf_card,
-            "PfTogglePrefabs",
-            "Show Style Prefabs in Tree",
-            true,
-            ACT_TOGGLE_SHOW_PREFABS,
-        )?;
+        let _ =
+            ui.spawn_toggle(pf_card, "PfTogglePrefabs", "Show Style Prefabs in Tree", true, ACT_TOGGLE_SHOW_PREFABS)?;
 
         let inspected = ui.prefabs.button;
         ui.world.relate::<Inspects>(pane_inspector, inspected)?;
@@ -437,8 +413,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
     /// Build the default 3-column binary-tree dock layout:
     /// `[ Hierarchy (22%) | [ GPU Canvas / Shader IR (50%) | Inspector / Theme Prefabs (28%) ] ]`.
-    pub fn build_default_dock(&mut self) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn build_default_dock(&mut self) -> Result<(), UiError> using alloc: Alloc<'a> {
         if let Some(old_root) = self.ui.dock.root.take() {
             if self.ui.world.is_alive(old_root) {
                 self.ui.world.despawn(old_root)?;
@@ -483,8 +458,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
     }
 
     /// Select `target` for live inspection via the `(Inspects, target)` ECS relation.
-    pub fn select_entity(&mut self, target: Entity) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn select_entity(&mut self, target: Entity) -> Result<(), UiError> using alloc: Alloc<'a> {
         if !self.ui.world.is_alive(target) {
             return Ok(());
         }
@@ -497,8 +471,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
     }
 
     /// Feed a sans-IO [`InputEvent`] and apply resulting semantic [`UiEvent`]s.
-    pub fn handle_input(&mut self, ev: InputEvent) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn handle_input(&mut self, ev: InputEvent) -> Result<(), UiError> using alloc: Alloc<'a> {
         self.ui.handle_input(ev)?;
         let buffers = Erased::new(self.storage);
         with alloc = buffers.handle() {
@@ -552,12 +525,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
                         let _ = self.lab_vlist.sync_visible(&mut self.ui, 24.0 * 22.0, bind_lab_row)?;
                         let vis = self.lab_vlist.visible_range(24.0 * 22.0, 0);
                         let mut s = FixedString::<80>::new();
-                        write!(
-                            s,
-                            "24 pooled ECS entities · row {}..{}",
-                            vis.first_row,
-                            vis.first_row + vis.count
-                        )?;
+                        write!(s, "24 pooled ECS entities · row {}..{}", vis.first_row, vis.first_row + vis.count)?;
                         let _ = self.ui.set_sub_text(self.lab_scroll_row, s.as_str())?;
                     }
                     a if a >= ACT_TREE_ROW_BASE && a < ACT_VLIST_ROW_BASE => {
@@ -669,13 +637,13 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
     }
 
     /// Render a complete frame into `self.ui.draw` (ready for 1-call WebGPU upload!).
-    pub fn render_frame(&mut self, input: crate::draw::ViewportInput) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    pub fn render_frame(&mut self, input: crate::draw::ViewportInput) -> Result<(), UiError> using alloc: Alloc<'a> {
         let (width:, height:, dpr:, time:) = input;
         if !width.is_finite() || !height.is_finite() {
             return Err(UiError::InvalidEntity(self.ui.root));
         }
-        let viewport = crate::draw::checked_viewport((width: width.max(320.0), height: height.max(240.0), dpr:, time:))?;
+        let viewport =
+            crate::draw::checked_viewport((width: width.max(320.0), height: height.max(240.0), dpr:, time:))?;
         let [w, h] = viewport.size;
         self.last_w = w;
         self.last_h = h;
@@ -712,29 +680,17 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         Ok(())
     }
 
-    fn sync_prefab_sliders(&mut self) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
-        self.ui.world.set_copy(
-            self.prefab_slider_panel_r,
-            SliderState::new(self.ui.theme.radius_md, 0.0, 16.0, 0.5, 1),
-        )?;
-        self.ui.world.set_copy(
-            self.prefab_slider_btn_r,
-            SliderState::new(self.ui.theme.radius_sm, 0.0, 14.0, 0.5, 1),
-        )?;
-        let sh = self
-            .ui
-            .world
-            .get::<PaintStyle>(self.ui.prefabs.card)?
-            .map_or(6.0, |p| p.shadow_blur);
+    fn sync_prefab_sliders(&mut self) -> Result<(), UiError> using alloc: Alloc<'a> {
         self.ui
             .world
-            .set_copy(self.prefab_slider_shadow, SliderState::new(sh, 0.0, 22.0, 1.0, 0))?;
+            .set_copy(self.prefab_slider_panel_r, SliderState::new(self.ui.theme.radius_md, 0.0, 16.0, 0.5, 1))?;
+        self.ui.world.set_copy(self.prefab_slider_btn_r, SliderState::new(self.ui.theme.radius_sm, 0.0, 14.0, 0.5, 1))?;
+        let sh = self.ui.world.get::<PaintStyle>(self.ui.prefabs.card)?.map_or(6.0, |p| p.shadow_blur);
+        self.ui.world.set_copy(self.prefab_slider_shadow, SliderState::new(sh, 0.0, 22.0, 1.0, 0))?;
         Ok(())
     }
 
-    fn is_pane_visible(&self, pane: Entity) -> Result<bool, UiError>
-    using alloc: Alloc<'a> {
+    fn is_pane_visible(&self, pane: Entity) -> Result<bool, UiError> using alloc: Alloc<'a> {
         for leaf_r in self.ui.dock.leaves.as_slice() {
             if let Some(active_tab) = self.ui.dock.active_tab_of(&self.ui.world, leaf_r.leaf)? {
                 if let Some(tab) = self.ui.world.get::<crate::dock::DockTab>(active_tab)? {
@@ -747,14 +703,9 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         Ok(false)
     }
 
-    fn update_telemetry_badges(&mut self) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    fn update_telemetry_badges(&mut self) -> Result<(), UiError> using alloc: Alloc<'a> {
         let st = self.ui.last_stats;
-        if st.layout_nodes_visited == 0
-            && st.paint_nodes_visited == 0
-            && st.reactive_evals == 0
-            && !st.full_extract
-        {
+        if st.layout_nodes_visited == 0 && st.paint_nodes_visited == 0 && st.reactive_evals == 0 && !st.full_extract {
             self.telemetry_syncing = false;
             return Ok(());
         }
@@ -796,8 +747,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         Ok(())
     }
 
-    fn rebuild_hierarchy(&mut self) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    fn rebuild_hierarchy(&mut self) -> Result<(), UiError> using alloc: Alloc<'a> {
         self.ui.clear_children(self.hierarchy_list)?;
         self.tree_entities.clear();
 
@@ -822,17 +772,8 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         stack.try_push((self.ui.root, 0)).map_err(|r| UiError::Alloc(r.why))?;
         if self.show_prefabs_in_tree {
             let pf = self.ui.prefabs;
-            let prefabs = [
-                pf.tooltip,
-                pf.row,
-                pf.input,
-                pf.button_primary,
-                pf.button,
-                pf.toolbar,
-                pf.card,
-                pf.panel,
-                pf.root,
-            ];
+            let prefabs =
+                [pf.tooltip, pf.row, pf.input, pf.button_primary, pf.button, pf.toolbar, pf.card, pf.panel, pf.root];
             for e in prefabs {
                 stack.try_push((e, 0)).map_err(|r| UiError::Alloc(r.why))?;
             }
@@ -852,11 +793,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
                 continue;
             }
             let name = self.ui.world.entity_name(ent).unwrap_or("Entity");
-            let kind_str = self
-                .ui
-                .world
-                .get::<WidgetKind>(ent)?
-                .map_or("Prefab", |k| k.as_str());
+            let kind_str = self.ui.world.get::<WidgetKind>(ent)?.map_or("Prefab", |k| k.as_str());
 
             let children = guard(self.ui.world.children_of(ent)?, alloc);
             let children = children.0.as_slice();
@@ -914,8 +851,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         Ok(())
     }
 
-    fn rebuild_inspector(&mut self) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    fn rebuild_inspector(&mut self) -> Result<(), UiError> using alloc: Alloc<'a> {
         self.ui.clear_children(self.inspector_props)?;
         let target = self.inspected;
         if !self.ui.world.is_alive(target) {
@@ -925,11 +861,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
         let mut scratch = guard(String::try_from_str(self.ui.world.entity_name(target).unwrap_or("Entity"))?, alloc);
         let buf = &mut scratch.0;
-        let kind_str = self
-            .ui
-            .world
-            .get::<WidgetKind>(target)?
-            .map_or("StylePrefab", |k| k.as_str());
+        let kind_str = self.ui.world.get::<WidgetKind>(target)?.map_or("StylePrefab", |k| k.as_str());
 
         let header = self.ui.spawn_container(
             self.inspector_props,
@@ -1006,9 +938,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         // Live ComputedRect
         if let Some(cr) = self.ui.world.get::<ComputedRect>(target)?.copied() {
             buf.clear();
-            write_text(buf, format_args!(
-                "{:.0}×{:.0} @ ({:.0}, {:.0})", cr.rect.w, cr.rect.h, cr.rect.x, cr.rect.y,
-            ))?;
+            write_text(buf, format_args!("{:.0}×{:.0} @ ({:.0}, {:.0})", cr.rect.w, cr.rect.h, cr.rect.x, cr.rect.y,))?;
             let _ = self.ui.spawn_property_row(self.inspector_props, "InspRect", "ComputedRect", buf.as_str())?;
             buf.clear();
             write_text(buf, format_args!("clip[{}] · layer {}", cr.clip_id, cr.layer))?;
@@ -1022,22 +952,15 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             .get_inherited::<PaintStyle>(target)?
             .copied()
             .unwrap_or_else(|| PaintStyle::panel(&self.ui.theme));
-        self.ui.world.set_copy(
-            self.insp_slider_radius,
-            SliderState::new(ps.radius, 0.0, 18.0, 0.5, 1),
-        )?;
-        self.ui.world.set_copy(
-            self.insp_slider_border,
-            SliderState::new(ps.border_width, 0.0, 4.0, 0.25, 2),
-        )?;
+        self.ui.world.set_copy(self.insp_slider_radius, SliderState::new(ps.radius, 0.0, 18.0, 0.5, 1))?;
+        self.ui.world.set_copy(self.insp_slider_border, SliderState::new(ps.border_width, 0.0, 4.0, 0.25, 2))?;
         Ok(())
     }
 
     /// Populate the hybrid `CanvasBatch` entity with:
     /// 1. Multi-lane Blaze Frame Telemetry Flamegraph (top 40%)
     /// 2. Interactive Relational ECS Scene Graph of the UI World (bottom 60%)
-    fn populate_gpu_canvas(&mut self, time: f32) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    fn populate_gpu_canvas(&mut self, time: f32) -> Result<(), UiError> using alloc: Alloc<'a> {
         let storage = self.ui.alloc();
         let bounds = self
             .ui
@@ -1063,7 +986,8 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             theme.line,
             1.0,
         )?;
-        let _ = tmp.text(18.0, 16.0, "HYBRID GPU CANVAS · FRAME PIPELINE FLAMEGRAPH (SINGLE SDF DRAW)", 11.0, theme.ink3)?;
+        let _ =
+            tmp.text(18.0, 16.0, "HYBRID GPU CANVAS · FRAME PIPELINE FLAMEGRAPH (SINGLE SDF DRAW)", 11.0, theme.ink3)?;
 
         let inner_x = 18.0;
         let inner_w = (w - 36.0).max(80.0);
@@ -1072,11 +996,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
         // Deterministic microsecond-scale frame breakdown bars (pulsing slightly when animated)
         // Reduce time before multiplying. The pulse makes ten turns per graph orbit.
-        let phase = if self.animate_graph {
-            (time % (core::f32::consts::TAU / 0.22)) * 0.22
-        } else {
-            0.0
-        };
+        let phase = if self.animate_graph { (time % (core::f32::consts::TAU / 0.22)) * 0.22 } else { 0.0 };
         let pulse = gpu::math::sin(phase * 10.0) * 0.015;
         let spans: [(f32, f32, u8, &str, Rgba); 9] = [
             (0.00, 0.98, 0, "frame_total (0.42 ms · 2380 FPS budget)", theme.bg4),
@@ -1232,11 +1152,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             let lw = tmp.measure_text(name, 10.0);
             let lx = nx - lw * 0.5;
             let ly = ny + nr + 4.0;
-            tmp.rounded_rect(
-                Rect::new(lx - 4.0, ly - 1.5, lw + 8.0, 14.0),
-                3.0,
-                theme.bg.with_alpha(0.86),
-            )?;
+            tmp.rounded_rect(Rect::new(lx - 4.0, ly - 1.5, lw + 8.0, 14.0), 3.0, theme.bg.with_alpha(0.86))?;
             let _ = tmp.text(lx, ly, name, 10.0, if is_insp { theme.ink1 } else { theme.ink2 })?;
         }
 

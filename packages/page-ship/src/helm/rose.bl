@@ -1,89 +1,102 @@
 //! A relative bearing card. Zero is the bow and bearings increase to
 //! starboard. Only the red and black magnetic needle turns with heading.
-use super::{Mesh,Section,turn_count,radial,NORTH,NORMAL,CARD,Y,PIN,BRASS,BRONZE,IRON,RED};
+use super::{BRASS, BRONZE, CARD, IRON, Mesh, NORMAL, NORTH, PIN, RED, Section, Y, radial, turn_count};
 use math::Vec3;
 
-const SCALE: &[Section] = &[
-    (0.001,0.151,IRON),(0.001,0.149,IRON),
-];
-const SCREW: &[Section] = &[
-    (0.026,0.004,BRONZE),(0.031,0.004,BRASS),(0.032,0.003,BRASS),(0.032,0.0,BRASS),
-];
+const SCALE: &[Section] = &[(0.001, 0.151, IRON), (0.001, 0.149, IRON)];
+const SCREW: &[Section] = &[(0.026, 0.004, BRONZE), (0.031, 0.004, BRASS), (0.032, 0.003, BRASS), (0.032, 0.0, BRASS)];
 const POINTS: usize = 16;
 const TICKS: usize = 72;
-const COUNT: usize = POINTS*6+TICKS*3+turn_count(48,SCALE)
-    +8*turn_count(6,SCREW)+STROKES*6+6;
+const COUNT: usize = POINTS * 6 + TICKS * 3 + turn_count(48, SCALE) + 8 * turn_count(6, SCREW) + STROKES * 6 + 6;
 
 impl Mesh<'_> {
     fn dial(mut self) {
         // The brass rim stands proud of the graduations. Leave a clear
         // channel between the dial and the bezel for the moving needle.
-        self.turn(CARD,NORMAL,NORTH,48,SCALE);
+        self.turn(CARD, NORMAL, NORTH, 48, SCALE);
         for i in 0..8 {
-            let ray = radial(NORTH,Y,i,8);
-            self.turn(CARD+ray*0.197,NORMAL,ray,6,SCREW);
+            let ray = radial(NORTH, Y, i, 8);
+            self.turn(CARD + ray * 0.197, NORMAL, ray, 6, SCREW);
         }
-        let card = CARD+NORMAL*0.001;
+        let card = CARD + NORMAL * 0.001;
         for i in 0..TICKS {
-            let ray = radial(NORTH,Y,i,TICKS);
-            let (length,width) = if i%9==0 { (0.026,0.004) }
-                else if i%3==0 { (0.019,0.003) } else { (0.012,0.0017) };
-            let across = NORMAL.cross(ray)*width;
-            let tick = card+ray*0.179;
-            let ink = if i==0 { RED } else { IRON };
-            for p in [tick-across,tick+across,tick-ray*length] { self.emit(p,NORMAL,ink); }
+            let ray = radial(NORTH, Y, i, TICKS);
+            let (length, width) = if i % 9 == 0 {
+                (0.026, 0.004)
+            } else if i % 3 == 0 {
+                (0.019, 0.003)
+            } else {
+                (0.012, 0.0017)
+            };
+            let across = NORMAL.cross(ray) * width;
+            let tick = card + ray * 0.179;
+            let ink = if i == 0 { RED } else { IRON };
+            for p in [tick - across, tick + across, tick - ray * length] {
+                self.emit(p, NORMAL, ink);
+            }
         }
         // Wedges share valleys, with a light and a dark face on each point.
         for i in 0..POINTS {
-            let length = if i%4==0 { 0.108 } else if i%2==0 { 0.093 } else { 0.068 };
-            let tip = card+radial(NORTH,Y,i,POINTS)*length;
-            let left = card+radial(NORTH,Y,2*i+1,2*POINTS)*0.047;
-            let right = card+radial(NORTH,Y,2*i+2*POINTS-1,2*POINTS)*0.047;
-            for p in [card,right,tip] { self.emit(p,NORMAL,BRONZE); }
-            for p in [card,tip,left] { self.emit(p,NORMAL,IRON); }
+            let length = if i % 4 == 0 {
+                0.108
+            } else if i % 2 == 0 {
+                0.093
+            } else {
+                0.068
+            };
+            let tip = card + radial(NORTH, Y, i, POINTS) * length;
+            let left = card + radial(NORTH, Y, 2 * i + 1, 2 * POINTS) * 0.047;
+            let right = card + radial(NORTH, Y, 2 * i + 2 * POINTS - 1, 2 * POINTS) * 0.047;
+            for p in [card, right, tip] {
+                self.emit(p, NORMAL, BRONZE);
+            }
+            for p in [card, tip, left] {
+                self.emit(p, NORMAL, IRON);
+            }
         }
-        self.digit(card+NORTH*0.134,ZERO);
-        self.digit(card-Y*0.123,NINE);
-        self.digit(card-Y*0.136,ZERO);
-        self.digit(card-NORTH*0.134+Y*0.014,ONE);
-        self.digit(card-NORTH*0.134,EIGHT);
-        self.digit(card-NORTH*0.134-Y*0.014,ZERO);
-        self.digit(card+Y*0.141,TWO);
-        self.digit(card+Y*0.129,SEVEN);
-        self.digit(card+Y*0.117,ZERO);
-        self.turn(CARD,NORMAL,NORTH,10,PIN);
+        self.digit(card + NORTH * 0.134, ZERO);
+        self.digit(card - Y * 0.123, NINE);
+        self.digit(card - Y * 0.136, ZERO);
+        self.digit(card - NORTH * 0.134 + Y * 0.014, ONE);
+        self.digit(card - NORTH * 0.134, EIGHT);
+        self.digit(card - NORTH * 0.134 - Y * 0.014, ZERO);
+        self.digit(card + Y * 0.141, TWO);
+        self.digit(card + Y * 0.129, SEVEN);
+        self.digit(card + Y * 0.117, ZERO);
+        self.turn(CARD, NORMAL, NORTH, 10, PIN);
         self.material = 12.0;
-        let center = CARD+NORMAL*0.008;
-        for side in [-1.0,1.0] {
-            let color = if side>0.0 { RED } else { IRON };
-            for p in [center-Y*(0.018*side),center+NORTH*(0.166*side),center+Y*(0.018*side)] {
-                self.emit(p,NORMAL,color);
+        let center = CARD + NORMAL * 0.008;
+        for side in [-1.0, 1.0] {
+            let color = if side > 0.0 { RED } else { IRON };
+            for p in [center - Y * (0.018 * side), center + NORTH * (0.166 * side), center + Y * (0.018 * side)] {
+                self.emit(p, NORMAL, color);
             }
         }
     }
 
     // Stroked figures engraved on the card. Positive y on deck is port,
     // to the left of a sailor looking forward from the wheel.
-    fn digit(mut self, at: Vec3, path: [[i8;2]]) {
-        let point = |[x,y]:[i8;2]| at-Y*(0.002*x as f64)+NORTH*(0.002*y as f64);
-        for (&start,&end) in path.iter().zip(path.iter().skip(1)) {
+    fn digit(mut self, at: Vec3, path: [[i8; 2]]) {
+        let point = |[x, y]: [i8; 2]| at - Y * (0.002 * x as f64) + NORTH * (0.002 * y as f64);
+        for (&start, &end) in path.iter().zip(path.iter().skip(1)) {
             let a = point(start);
             let b = point(end);
-            if let Some(n) = NORMAL.cross(b-a).normalized() {
-                let edge = n*0.00135;
-                for p in [a-edge,b-edge,b+edge,a-edge,b+edge,a+edge] {
-                    self.emit(p,NORMAL,IRON);
+            if let Some(n) = NORMAL.cross(b - a).normalized() {
+                let edge = n * 0.00135;
+                for p in [a - edge, b - edge, b + edge, a - edge, b + edge, a + edge] {
+                    self.emit(p, NORMAL, IRON);
                 }
             }
         }
     }
 }
 
-const ZERO: &[[i8;2]] = &[[-2,-3],[-2,3],[-1,4],[1,4],[2,3],[2,-3],[1,-4],[-1,-4],[-2,-3]];
-const ONE: &[[i8;2]] = &[[-2,2],[0,4],[0,-4]];
-const TWO: &[[i8;2]] = &[[-2,2],[-1,4],[1,4],[2,3],[2,1],[-2,-4],[2,-4]];
-const SEVEN: &[[i8;2]] = &[[-2,4],[2,4],[-1,-4]];
-const EIGHT: &[[i8;2]] = &[[-2,1],[-2,3],[-1,4],[1,4],[2,3],[2,1],[-2,-1],[-2,-3],
-    [-1,-4],[1,-4],[2,-3],[2,-1],[-2,1]];
-const NINE: &[[i8;2]] = &[[2,0],[-1,0],[-2,1],[-2,3],[-1,4],[1,4],[2,3],[2,-2],[0,-4],[-2,-4]];
-const STROKES: usize = 4*ZERO.len()+ONE.len()+TWO.len()+SEVEN.len()+EIGHT.len()+NINE.len()-9;
+const ZERO: &[[i8; 2]] = &[[-2, -3], [-2, 3], [-1, 4], [1, 4], [2, 3], [2, -3], [1, -4], [-1, -4], [-2, -3]];
+const ONE: &[[i8; 2]] = &[[-2, 2], [0, 4], [0, -4]];
+const TWO: &[[i8; 2]] = &[[-2, 2], [-1, 4], [1, 4], [2, 3], [2, 1], [-2, -4], [2, -4]];
+const SEVEN: &[[i8; 2]] = &[[-2, 4], [2, 4], [-1, -4]];
+const EIGHT: &[[i8; 2]] = &[
+    [-2, 1], [-2, 3], [-1, 4], [1, 4], [2, 3], [2, 1], [-2, -1], [-2, -3], [-1, -4], [1, -4], [2, -3], [2, -1], [-2, 1],
+];
+const NINE: &[[i8; 2]] = &[[2, 0], [-1, 0], [-2, 1], [-2, 3], [-1, 4], [1, 4], [2, 3], [2, -2], [0, -4], [-2, -4]];
+const STROKES: usize = 4 * ZERO.len() + ONE.len() + TWO.len() + SEVEN.len() + EIGHT.len() + NINE.len() - 9;

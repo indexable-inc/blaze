@@ -9,9 +9,7 @@
 use alloc::sync::Arc;
 use core::num::NonZero;
 
-use blaze_runtime::{
-    io::{Io, Missing, Offers},
-};
+use blaze_runtime::io::{Io, Missing, Offers};
 
 use blaze_build_id::BuildId;
 

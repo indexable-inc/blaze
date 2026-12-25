@@ -111,8 +111,8 @@ fn two_arenas_case(tape: &Tape) -> Result<(), Broke> {
     let arena = Arena::of_frame(&owner).alloc();
     let foreign = Arena::of_frame(&other).alloc();
     let old = Layout::new::<u64>();
-    let new = Layout::array::<u64>(2 + tape.index(16, "words"))
-        .map_err(|_| Broke::Harness("invalid block layout".into()))?;
+    let new =
+        Layout::array::<u64>(2 + tape.index(16, "words")).map_err(|_| Broke::Harness("invalid block layout".into()))?;
     let older = arena.allocate(old).map_err(|_| Broke::Harness("first block refused".into()))?;
     let top = arena.allocate(old).map_err(|_| Broke::Harness("second block refused".into()))?;
     let used = first.used();
@@ -132,7 +132,8 @@ fn two_arenas_case(tape: &Tape) -> Result<(), Broke> {
             return Err(Broke::Oracle("wrong address or size after growth".into()));
         }
     }
-    if first.used() != used + (new.size() - old.size()) || owner.inner().extends() != 1 || other.inner().extends() != 0 {
+    if first.used() != used + (new.size() - old.size()) || owner.inner().extends() != 1 || other.inner().extends() != 0
+    {
         return Err(Broke::Oracle("extension charged the wrong amount or arena".into()));
     }
     Ok(())
@@ -173,14 +174,12 @@ fn a_test_arena_resets_and_frees() {
     let arena = test.arena();
     let small = arena.put_slice(&[1u32, 2, 3]);
     assert_eq!(small, [1, 2, 3]);
-    let total = testing::with_arena(|arena| {
-        with arena = arena.alloc() {
-            let mut v = cap::Vec::new();
-            v.extend_from_iter(1u64..=100);
-            let total = v.iter().sum::<u64>();
-            v.drop_in_bump();
-            total
-        }
+    let total = testing::with_arena(|arena| with arena = arena.alloc() {
+        let mut v = cap::Vec::new();
+        v.extend_from_iter(1u64..=100);
+        let total = v.iter().sum::<u64>();
+        v.drop_in_bump();
+        total
     });
     assert_eq!(total, 5050);
 }
@@ -192,33 +191,31 @@ fn a_test_arena_resets_and_frees() {
 fn arena_string_matches_std() {
     const PIECES: [&str; 6] = ["", "a", "é", "日本", "🦀", "xyz"];
     blaze_sim::check(cases(300), |tape: &Tape| -> Result<(), Broke> {
-        testing::with_arena(|arena| {
-            with arena = arena.alloc() {
-                let mut ours = cap::String::new();
-                let mut model = StdString::new();
-                for _ in 0..tape.index(40, "steps") {
-                    let piece = PIECES[tape.index(PIECES.len(), "piece")];
-                    if tape.coin("append") {
-                        ours.push_str(piece);
-                        model.push_str(piece);
-                    } else if tape.coin("character") {
-                        let ch = piece.chars().next().unwrap_or('z');
-                        ours.push(ch);
-                        model.push(ch);
-                    } else {
-                        let cuts: StdVec<usize> = model.char_indices().map(|(at, _)| at).chain([model.len()]).collect();
-                        let at = cuts[tape.index(cuts.len(), "cut")];
-                        ours.truncate(at);
-                        model.truncate(at);
-                    }
-                    if let Err(reason) = same("the string", ours.as_str().chars(), model.chars()) {
-                        ours.drop_in_bump();
-                        return Err(reason);
-                    }
+        testing::with_arena(|arena| with arena = arena.alloc() {
+            let mut ours = cap::String::new();
+            let mut model = StdString::new();
+            for _ in 0..tape.index(40, "steps") {
+                let piece = PIECES[tape.index(PIECES.len(), "piece")];
+                if tape.coin("append") {
+                    ours.push_str(piece);
+                    model.push_str(piece);
+                } else if tape.coin("character") {
+                    let ch = piece.chars().next().unwrap_or('z');
+                    ours.push(ch);
+                    model.push(ch);
+                } else {
+                    let cuts: StdVec<usize> = model.char_indices().map(|(at, _)| at).chain([model.len()]).collect();
+                    let at = cuts[tape.index(cuts.len(), "cut")];
+                    ours.truncate(at);
+                    model.truncate(at);
                 }
-                ours.drop_in_bump();
-                Ok(())
+                if let Err(reason) = same("the string", ours.as_str().chars(), model.chars()) {
+                    ours.drop_in_bump();
+                    return Err(reason);
+                }
             }
+            ours.drop_in_bump();
+            Ok(())
         })
     });
 }

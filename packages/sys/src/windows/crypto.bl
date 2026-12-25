@@ -94,10 +94,7 @@ unsafe extern "system" {
 
     /// `CertVerifyTimeValidity` (wincrypt.h): compares `pcertinfo`'s `NotBefore`/`NotAfter`
     /// against `ptimetoverify` (null = current system time): `-1` before, `0` valid, `+1` expired.
-    pub fn CertVerifyTimeValidity(
-        ptimetoverify: *const FILETIME,
-        pcertinfo: *const c_void,
-    ) -> i32;
+    pub fn CertVerifyTimeValidity(ptimetoverify: *const FILETIME, pcertinfo: *const c_void) -> i32;
 }
 
 /// Which logical Windows CryptoAPI system store location to open.
@@ -142,9 +139,7 @@ impl CertStore {
         let flags = location.flag() | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
         // SAFETY: `CERT_STORE_PROV_SYSTEM_W` expects `pvpara` to be a NUL-terminated UTF-16 store
         // name (`WideCStr`); `dwencodingtype = 0` and `hcryptprov = 0` are documented defaults.
-        let handle = unsafe {
-            CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, flags, name.as_ptr().cast())
-        };
+        let handle = unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, flags, name.as_ptr().cast()) };
         if handle.is_null() {
             return Err(WinError::last());
         }

@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use blaze_cli::Matches;
 use blaze_git::{
     Head, PromptStatus, RepoState, ShortOid, StatusOpts, Truncated, UntrackedMode, WorktreeKind,
     guarded::Scratch,
@@ -30,16 +31,15 @@ use blaze_git::{
     vfs::{LazyVfs, VfsOpts, decode_overlay_status, encode_overlay_status},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
-use blaze_own::Alloc;
-use blaze_cli::Matches;
 use blaze_int::Int;
+use blaze_own::Alloc;
 use blaze_safety::ScopeGuard;
 
 use crate::{
-    IoStreams, check_dir, read_bounded, read_bounded_text,
+    IoStreams, check_dir,
     disk::{BgitDiskStore, ensure_directory, open_or_infect, write_file_atomic},
     error::{BgitError, FsOp, fs_err, remove_file_if_present, with_cause},
-    required_positional, resolve_bgit_binary, resolve_path,
+    read_bounded, read_bounded_text, required_positional, resolve_bgit_binary, resolve_path,
 };
 
 // BGOV entries have at least eight bytes each. Limit decoded counts through
@@ -99,10 +99,7 @@ fn read_mount_info(state_dir: &Path) -> io::Result<Option<MountInfo>> {
         io::Error::from(BgitError::Fs {
             op: FsOp::ReadStateFile,
             path: path.clone(),
-            source: io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected four lines: mountpoint, repo, pid, port",
-            ),
+            source: io::Error::new(io::ErrorKind::InvalidData, "expected four lines: mountpoint, repo, pid, port"),
         })
     };
     let mut lines = text.lines();
@@ -111,7 +108,9 @@ fn read_mount_info(state_dir: &Path) -> io::Result<Option<MountInfo>> {
     let invalid_number = |source| with_cause(malformed(), source);
     let pid: u32 = lines.next().ok_or_else(malformed)?.parse().map_err(invalid_number)?;
     let port: u16 = lines.next().ok_or_else(malformed)?.parse().map_err(invalid_number)?;
-    if lines.next().is_some() || !mountpoint.is_absolute() || !repo_dir.is_absolute()
+    if lines.next().is_some()
+        || !mountpoint.is_absolute()
+        || !repo_dir.is_absolute()
         || state_dir != vfs_registry_root().join(mount_id_for(&mountpoint)).as_path()
     {
         return Err(malformed());
@@ -120,18 +119,13 @@ fn read_mount_info(state_dir: &Path) -> io::Result<Option<MountInfo>> {
 }
 
 fn write_mount_info(info: &MountInfo) -> io::Result<()> {
-    if [info.mountpoint.as_path(), info.repo_dir.as_path()].iter().any(|p| {
-        p.to_str().map_or(true, |s| s.contains(['\r', '\n']))
-    }) {
+    if [info.mountpoint.as_path(), info.repo_dir.as_path()]
+        .iter()
+        .any(|p| p.to_str().map_or(true, |s| s.contains(['\r', '\n'])))
+    {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid mount registry path"));
     }
-    let body = format!(
-        "{}\n{}\n{}\n{}\n",
-        info.mountpoint.display(),
-        info.repo_dir.display(),
-        info.pid,
-        info.port
-    );
+    let body = format!("{}\n{}\n{}\n{}\n", info.mountpoint.display(), info.repo_dir.display(), info.pid, info.port);
     write_file_atomic(&info.state_dir.join("mount.info"), body.as_bytes())
 }
 
@@ -172,9 +166,8 @@ pub(crate) fn try_vfs_mount_status<'a>(
         if canon == info.mountpoint || canon.starts_with(&info.mountpoint) {
             let overlay_path = info.state_dir.join("overlay.bgov");
             let bytes = read_bounded(&overlay_path, MAX_OVERLAY_BYTES)?;
-            let manifest = decode_overlay_status(&bytes, alloc).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("bad BGOV overlay: {e}"))
-            })?;
+            let manifest = decode_overlay_status(&bytes, alloc)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad BGOV overlay: {e}")))?;
             let head = match manifest.branch {
                 Some(name) => Head::Branch {
                     name,
@@ -232,7 +225,8 @@ pub(crate) fn cmd_mount<'a>(
         for info in &active {
             // An active mount always has a published overlay (the daemon writes gen 0 first).
             let overlay_path = info.state_dir.join("overlay.bgov");
-            let bytes = read_bounded(&overlay_path, MAX_OVERLAY_BYTES).map_err(fs_err(FsOp::ReadStateFile, &overlay_path))?;
+            let bytes =
+                read_bounded(&overlay_path, MAX_OVERLAY_BYTES).map_err(fs_err(FsOp::ReadStateFile, &overlay_path))?;
             let dirty = decode_overlay_status(&bytes, alloc)
                 .map_err(|e| {
                     io::Error::new(
@@ -287,10 +281,7 @@ pub(crate) fn spawn_background_mount(
     let canon_repo = fs::canonicalize(repo_dir)?;
     let canon_mnt = fs::canonicalize(mountpoint)?;
     if is_actively_mounted(&canon_mnt) {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} is already mounted", canon_mnt.display()),
-        ));
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is already mounted", canon_mnt.display())));
     }
 
     let state_dir = vfs_registry_root().join(mount_id_for(&canon_mnt));
@@ -302,12 +293,7 @@ pub(crate) fn spawn_background_mount(
 
     let exe = resolve_bgit_binary();
     let mut cmd = Command::new(exe);
-    cmd.arg("__vfs-serve")
-        .arg(&canon_repo)
-        .arg(&canon_mnt)
-        .arg(rev)
-        .arg("--ready-file")
-        .arg(&ready_file);
+    cmd.arg("__vfs-serve").arg(&canon_repo).arg(&canon_mnt).arg(rev).arg("--ready-file").arg(&ready_file);
     if read_only {
         cmd.arg("--ro");
     }
@@ -356,10 +342,7 @@ pub(crate) fn spawn_background_mount(
         }
         if let Some(status) = child.try_wait()? {
             let log = read_bounded_text(&log_path, 1 << 20).map_err(fs_err(FsOp::ReadStateFile, &log_path))?;
-            return Err(io::Error::other(format!(
-                "vfs daemon exited early ({status}): {}",
-                log.trim()
-            )));
+            return Err(io::Error::other(format!("vfs daemon exited early ({status}): {}", log.trim())));
         }
         if Instant::now() >= deadline {
             // The timeout is the error; a failed kill (the daemon may linger) is named in it.
@@ -391,11 +374,7 @@ pub(crate) fn cmd_internal_vfs_serve<'a>(
 }
 
 /// Public entry point for `bgit unmount <mountpoint> [--force]`.
-pub(crate) fn cmd_unmount<'a>(
-    matches: &Matches<'_, Alloc<'a>>,
-    cwd: &Path,
-    io: &mut IoStreams<'_>,
-) -> io::Result<()> {
+pub(crate) fn cmd_unmount<'a>(matches: &Matches<'_, Alloc<'a>>, cwd: &Path, io: &mut IoStreams<'_>) -> io::Result<()> {
     let mnt = resolve_path(cwd, required_positional(matches, 0, "MOUNTPOINT")?);
     cmd_unmount_path(&mnt, matches.flag("force"), io.out)
 }
@@ -466,14 +445,7 @@ impl<'a> SharedVfsState<'a> {
             .map_err(|source| io::Error::from(BgitError::VfsDirtyStatus { generation, source }))?;
         let mut buf = Scratch::new_in(alloc);
         with alloc = alloc {
-            encode_overlay_status(
-                generation,
-                self.branch_name.as_deref(),
-                self.head_oid,
-                counts,
-                &entries,
-                &mut buf,
-            );
+            encode_overlay_status(generation, self.branch_name.as_deref(), self.head_oid, counts, &entries, &mut buf);
         }
         if buf.is_empty() || buf.len().widen_to::<u64>() > MAX_OVERLAY_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid overlay size"));
@@ -492,10 +464,7 @@ fn resolve_rev_for_vfs<'a>(
 ) -> io::Result<(Option<String>, Option<Oid>, Option<Oid>)> {
     let mut branch_name = None;
     let oid = if rev == "HEAD" {
-        if let Some(RefTarget::Symbolic(sym)) = store
-            .read_head(alloc)
-            .map_err(|e| io::Error::other(format!("{e}")))?
-        {
+        if let Some(RefTarget::Symbolic(sym)) = store.read_head(alloc).map_err(|e| io::Error::other(format!("{e}")))? {
             let b = sym.as_str().strip_prefix("refs/heads/").unwrap_or(sym.as_str());
             branch_name = Some(b.to_string());
         }
@@ -505,10 +474,7 @@ fn resolve_rev_for_vfs<'a>(
     } else {
         let mut found = None;
         for cand in [rev.to_string(), format!("refs/heads/{rev}"), format!("refs/tags/{rev}")] {
-            if let Some(o) = store
-                .resolve_ref(&cand)
-                .map_err(|e| io::Error::other(format!("resolve `{cand}`: {e}")))?
-            {
+            if let Some(o) = store.resolve_ref(&cand).map_err(|e| io::Error::other(format!("resolve `{cand}`: {e}")))? {
                 if cand.starts_with("refs/heads/") {
                     branch_name = Some(rev.to_string());
                 }
@@ -517,10 +483,7 @@ fn resolve_rev_for_vfs<'a>(
             }
         }
         if found.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("unknown revision: {rev}"),
-            ));
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("unknown revision: {rev}")));
         }
         found
     };
@@ -531,8 +494,7 @@ fn resolve_rev_for_vfs<'a>(
             .map_err(|e| io::Error::other(format!("{e}")))?;
         match kind {
             Some(ObjectKind::Commit) => {
-                let c = Commit::parse(&raw)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+                let c = Commit::parse(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
                 Some(c.tree)
             }
             Some(ObjectKind::Tree) => Some(commit_oid),
@@ -569,8 +531,7 @@ fn serve_vfs_mount<'a>(
     let store = open_or_infect(&canon_repo, alloc)?;
     let (branch_name, head_oid, root_tree) = resolve_rev_for_vfs(&store, rev, alloc)?;
 
-    let vfs_opts =
-        VfsOpts { read_only, uid, gid, base_mtime_sec: now_unix_sec(), ..VfsOpts::DEFAULT };
+    let vfs_opts = VfsOpts { read_only, uid, gid, base_mtime_sec: now_unix_sec(), ..VfsOpts::DEFAULT };
     let vfs = LazyVfs::new(root_tree, vfs_opts, alloc);
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -619,14 +580,8 @@ fn serve_vfs_mount<'a>(
         (None, None) => "empty".to_string(),
     };
 
-    let mut state = SharedVfsState {
-        vfs,
-        store,
-        branch_name,
-        head_oid,
-        state_dir: state_dir.clone(),
-        last_published_gen: 0,
-    };
+    let mut state =
+        SharedVfsState { vfs, store, branch_name, head_oid, state_dir: state_dir.clone(), last_published_gen: 0 };
     let shutdown = AtomicBool::new(false);
     let mounted = AtomicBool::new(false);
     let pid = std::process::id();
@@ -697,7 +652,9 @@ fn serve_vfs_mount<'a>(
         // connection, and the kernel client reconnects); each drop is logged to `vfs.log`.
         let mut conns: Scratch<'_, (TcpStream, Nfs3Conn<'a>)> = Scratch::new_in(alloc);
         let mut rx_chunk = Scratch::with_capacity_in(65_536, alloc);
-        with alloc = alloc { rx_chunk.resize(65_536, 0u8); }
+        with alloc = alloc {
+            rx_chunk.resize(65_536, 0u8);
+        }
         let mut tx_out = Scratch::with_capacity_in(65_536, alloc);
         let mut last_check = Instant::now();
         let mut idle_spins = 0u32;
@@ -724,7 +681,9 @@ fn serve_vfs_mount<'a>(
                         // A blocking client socket would stall every other client: refuse it.
                         if let Err(e) = stream.set_nonblocking(true).and_then(|()| stream.set_nodelay(true)) {
                             dropped_conns = dropped_conns.saturating_add(1);
-                            log(format_args!("bgit vfs: refused client {peer} ({dropped_conns} dropped): socket options: {e}"));
+                            log(format_args!(
+                                "bgit vfs: refused client {peer} ({dropped_conns} dropped): socket options: {e}"
+                            ));
                             continue;
                         }
                         conns.push_in((stream, Nfs3Conn::new(alloc)));
@@ -768,10 +727,7 @@ fn serve_vfs_mount<'a>(
                                 match result {
                                     Ok(handled) => {
                                         if !tx_out.is_empty() {
-                                            if let Err(e) = write_all_nonblocking(
-                                                stream,
-                                                tx_out.as_slice(),
-                                            ) {
+                                            if let Err(e) = write_all_nonblocking(stream, tx_out.as_slice()) {
                                                 log(format_args!("bgit vfs: NFS reply failed: {e}"));
                                                 drop_conn = true;
                                                 break;
@@ -839,10 +795,9 @@ fn serve_vfs_mount<'a>(
         }
         let mounted_result = match mount_thread.join() {
             Ok(r) => r,
-            Err(_) => Err(io::Error::other(format!(
-                "bgit vfs: the mount_nfs thread for {} panicked",
-                canon_mnt.display()
-            ))),
+            Err(_) => {
+                Err(io::Error::other(format!("bgit vfs: the mount_nfs thread for {} panicked", canon_mnt.display())))
+            }
         };
         accept_loop.and(mounted_result).and(diagnostics)
     });

@@ -7,8 +7,8 @@
 
 use core::fmt;
 
-use blaze_own::FixedVec;
 use crate::Scratch;
+use blaze_own::FixedVec;
 
 use super::varint;
 
@@ -131,9 +131,9 @@ impl FrameError {
             FrameWhy::Http2Frame { .. } => code::H3_FRAME_UNEXPECTED,
             FrameWhy::TooLong { .. } | FrameWhy::SettingsTooMany => code::H3_EXCESSIVE_LOAD,
             FrameWhy::SettingsCutInId | FrameWhy::SettingsCutInValue => code::H3_FRAME_ERROR,
-            FrameWhy::InvalidFlag { .. }
-            | FrameWhy::SettingsHttp2 { .. }
-            | FrameWhy::SettingsRepeated { .. } => code::H3_SETTINGS_ERROR,
+            FrameWhy::InvalidFlag { .. } | FrameWhy::SettingsHttp2 { .. } | FrameWhy::SettingsRepeated { .. } => {
+                code::H3_SETTINGS_ERROR
+            }
         }
     }
 }
@@ -164,10 +164,9 @@ impl fmt::Display for FrameWhy {
             FrameWhy::InvalidFlag { id, value } => {
                 write!(f, "SETTINGS flag {id:#x} must be 0 or 1, got {value}")
             }
-            FrameWhy::TooLong { ty, len } => write!(
-                f,
-                "a frame of type {ty:#x} is {len} bytes, past the {MOST_FRAME} this endpoint reads"
-            ),
+            FrameWhy::TooLong { ty, len } => {
+                write!(f, "a frame of type {ty:#x} is {len} bytes, past the {MOST_FRAME} this endpoint reads")
+            }
             FrameWhy::SettingsCutInId => f.write_str("a SETTINGS frame ends inside an id"),
             FrameWhy::SettingsCutInValue => f.write_str("a SETTINGS frame ends inside a value"),
             FrameWhy::SettingsHttp2 { id } => {
@@ -226,9 +225,9 @@ pub(crate) fn put(out: &mut Scratch<'_, u8>, ty: u64, payload: &[u8]) {
 /// Appends the SETTINGS frame of [`OURS`], its payload written in place (its length is known
 /// before it is written, so nothing is staged).
 pub(crate) fn put_settings(out: &mut Scratch<'_, u8>) {
-    let len = OURS.iter().fold(0usize, |n, &(id, value)| {
-        n.saturating_add(varint::len(id)).saturating_add(varint::len(value))
-    });
+    let len = OURS
+        .iter()
+        .fold(0usize, |n, &(id, value)| n.saturating_add(varint::len(id)).saturating_add(varint::len(value)));
     varint::put(out, SETTINGS);
     varint::put(out, u64::try_from(len).unwrap_or(u64::MAX));
     for (id, value) in OURS {
@@ -380,10 +379,9 @@ mod tests {
     use blaze_own::{String, testing};
 
     use super::{
-        CLOSE_WEBTRANSPORT_SESSION, DATA, ENABLE_CONNECT_PROTOCOL, ENABLE_WEBTRANSPORT, FrameError,
-        FrameWhy, H3_DATAGRAM, MOST_FRAME, MOST_SETTINGS, SETTINGS, Scratch, Settings, WT_FIRST,
-        WT_LAST, code, h3_to_wt, next, next_capsule, parse_settings, put_close, put_settings,
-        varint, wt_to_h3,
+        CLOSE_WEBTRANSPORT_SESSION, DATA, ENABLE_CONNECT_PROTOCOL, ENABLE_WEBTRANSPORT, FrameError, FrameWhy,
+        H3_DATAGRAM, MOST_FRAME, MOST_SETTINGS, SETTINGS, Scratch, Settings, WT_FIRST, WT_LAST, code, h3_to_wt, next,
+        next_capsule, parse_settings, put_close, put_settings, varint, wt_to_h3,
     };
     use crate::{must_err, must_ok, must_some};
 
@@ -459,11 +457,7 @@ mod tests {
         put_close(&mut long, 0, &reason);
         let frame = must_some(must_ok(next(long.as_slice()), "read frame"), "complete frame");
         let (_, payload, _) = must_some(must_ok(next_capsule(frame.payload), "read capsule"), "complete capsule");
-        assert_eq!(
-            payload.len(),
-            4 + 1024,
-            "the reason is cut to 1024 bytes at a character boundary"
-        );
+        assert_eq!(payload.len(), 4 + 1024, "the reason is cut to 1024 bytes at a character boundary");
     }
 
     #[test]
@@ -472,7 +466,10 @@ mod tests {
             let mut payload = Scratch::new(testing::heap().shared());
             varint::put(&mut payload, id);
             varint::put(&mut payload, 2);
-            assert_eq!(must_err(parse_settings(payload.as_slice()), "invalid settings").code(), code::H3_SETTINGS_ERROR);
+            assert_eq!(
+                must_err(parse_settings(payload.as_slice()), "invalid settings").code(),
+                code::H3_SETTINGS_ERROR
+            );
         }
         for ty in [2u8, 6, 8, 9] {
             assert_eq!(must_err(next(&[ty, 0]), "invalid frame").code(), code::H3_FRAME_UNEXPECTED);

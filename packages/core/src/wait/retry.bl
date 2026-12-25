@@ -99,15 +99,10 @@ pub(super) enum Why {
     /// refusal). Its OS error side lives with the drivers (`wait.bl`).
     Io(CallError),
     /// This many calls in a row returned not ready with the clock still at `at`.
-    Stuck {
-        calls: u32,
-        at: Duration,
-    },
+    Stuck { calls: u32, at: Duration },
     /// The wait for process `pid`'s exit said it exited, and the reap after it found the
     /// child running (`wait/reaping.bl`).
-    Ran {
-        pid: i32,
-    },
+    Ran { pid: i32 },
 }
 
 impl WaitError {
@@ -237,10 +232,7 @@ impl Retry {
             self.still = 0;
         }
         if self.still >= FUEL {
-            return Err(WaitError {
-                what: self.what,
-                why: Why::Stuck { calls: self.still, at: now },
-            });
+            return Err(WaitError { what: self.what, why: Why::Stuck { calls: self.still, at: now } });
         }
         self.at = now;
         Ok(Next::Again)
@@ -260,10 +252,7 @@ pub(crate) trait Kernel<T> {
 
 /// The loop of [`super::until`]: one call of `kernel`'s with the time left, until it is ready,
 /// the deadline has passed on `kernel`'s clock, or it fails.
-pub(crate) fn drive<T, K: Kernel<T>>(
-    mut retry: Retry,
-    kernel: &mut K,
-) -> Result<Waited<T>, WaitError> {
+pub(crate) fn drive<T, K: Kernel<T>>(mut retry: Retry, kernel: &mut K) -> Result<Waited<T>, WaitError> {
     loop {
         match kernel.once(retry.left()) {
             Ok(Once::Ready(it)) => return Ok(Waited::Ready(it)),
@@ -292,13 +281,7 @@ fn left_at(left: Option<Duration>, deadline: Option<Deadline>, now: Duration) ->
 /// when the deadline has passed at `now`; where it goes on, the next call is given what is
 /// left at `now` ([`left_at`]) and fewer than [`FUEL`] calls stand counted; and it fails only
 /// when the clock has not moved for the [`FUEL`]th call in a row.
-fn steps(
-    mut retry: Retry,
-    deadline: Option<Deadline>,
-    at: Duration,
-    still: u32,
-    now: Duration,
-) -> bool {
+fn steps(mut retry: Retry, deadline: Option<Deadline>, at: Duration, still: u32, now: Duration) -> bool {
     let passed = match deadline {
         Some(deadline) => deadline.passed(now),
         None => false,
@@ -335,12 +318,7 @@ fn ends(mut retry: Retry, now: Duration) -> bool {
 /// `the_oracle_catches_a_retry_given_its_first_timeout_again`.
 #[cfg_attr(not(test), expect(dead_code, reason = "a theorem function: `blaze prove` reads it"))]
 #[blaze::theorem]
-pub(crate) fn a_retry_waits_what_is_left(
-    deadline: Option<Deadline>,
-    at: Duration,
-    still: u32,
-    now: Duration,
-) -> bool {
+pub(crate) fn a_retry_waits_what_is_left(deadline: Option<Deadline>, at: Duration, still: u32, now: Duration) -> bool {
     if still >= FUEL {
         return true;
     }
@@ -491,9 +469,8 @@ mod theorems {
     use blaze_sim::{Broke, Config, Tape, check};
 
     use super::{
-        Answer, Answers, Blocking, Deadline, Duration, Ended, FUEL, Plant, Retry, Waited,
-        a_retry_waits_what_is_left, a_stopped_clock_ends_the_wait, a_wait_ends_by_its_deadline,
-        drive, ends, steps, waits,
+        Answer, Answers, Blocking, Deadline, Duration, Ended, FUEL, Plant, Retry, Waited, a_retry_waits_what_is_left,
+        a_stopped_clock_ends_the_wait, a_wait_ends_by_its_deadline, drive, ends, steps, waits,
     };
 
     fn ns(n: u64) -> Duration {
@@ -611,8 +588,12 @@ mod theorems {
             tape.note(format_args!("start {start:?} wait {wait:?} event {event:?} late {late:?} answers {answers:?}"));
             // The same run, to see how it ended.
             let deadline = wait.map(|wait| Deadline::after(start, wait));
-            let mut kernel =
-                Answers { world: Blocking { now: start, event, late }, answers: answers.clone(), next: 0, stopped: false };
+            let mut kernel = Answers {
+                world: Blocking { now: start, event, late },
+                answers: answers.clone(),
+                next: 0,
+                stopped: false,
+            };
             let waited = drive(Retry::new("a wait", deadline, start), &mut kernel);
             match (kernel.stopped, &waited) {
                 (true, _) if kernel.next < answers.len() => tape.reached("a run the world does not allow"),

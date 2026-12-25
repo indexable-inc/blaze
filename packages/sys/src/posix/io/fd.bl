@@ -23,10 +23,6 @@ pub const O_ACCMODE: c_int = 0x3;
 
 // ---- Linux: the raw-system-call layer's own items. ----
 
-/// replaces std::os::fd::OwnedFd for blaze-sys's calls (a descriptor this value closes).
-/// Linux: [`crate::linux::OwnedFd`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::OwnedFd;
 /// replaces libc::AT_FDCWD. Linux: [`crate::linux::CWD`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::CWD;
@@ -42,45 +38,69 @@ pub use crate::linux::CWD;
 /// replaces libc::O_NOATIME (blaze_sys::posix::io::OpenFlags::NO_ACCESS_TIME; Linux only)
 #[cfg(target_os = "linux")]
 pub use crate::linux::OpenFlags;
-/// replaces libc::openat. Linux: [`crate::linux::openat`].
+/// replaces std::os::fd::OwnedFd for blaze-sys's calls (a descriptor this value closes).
+/// Linux: [`crate::linux::OwnedFd`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::openat;
+pub use crate::linux::OwnedFd;
 /// replaces libc::close. Linux: [`crate::linux::close`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::close;
-/// replaces libc::read. Linux: [`crate::linux::read`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::{read, read_uninit};
-/// replaces libc::write. Linux: [`crate::linux::write`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::write;
-/// replaces libc::pread. Linux: [`crate::linux::pread`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::{pread, pread_uninit};
-/// replaces libc::pwrite. Linux: [`crate::linux::pwrite`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::pwrite;
 /// replaces libc::fsync. Linux: [`crate::linux::fsync`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::fsync;
+/// replaces libc::ftruncate. Linux: [`crate::linux::ftruncate`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::ftruncate;
+/// replaces libc::openat. Linux: [`crate::linux::openat`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::openat;
+/// replaces libc::pwrite. Linux: [`crate::linux::pwrite`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::pwrite;
+/// replaces libc::write. Linux: [`crate::linux::write`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::write;
+/// replaces libc::iovec (`IoSlice` over bytes to write, `IoSliceMut` over room to read into).
+/// Linux: [`crate::linux::IoSlice`], [`crate::linux::IoSliceMut`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::{IoSlice, IoSliceMut};
+/// replaces libc::pipe2 (with libc::O_CLOEXEC as `PipeFlags::CLOSE_ON_EXEC`). Linux:
+/// [`crate::linux::pipe2`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::{PipeFlags, pipe2};
 /// replaces libc::lseek (with `SEEK_DATA` or `SEEK_HOLE`, the seeks blaze makes). Linux:
 /// [`crate::linux::lseek`].
 /// replaces libc::SEEK_HOLE (blaze_sys::posix::io::Whence::Hole; both systems, each its own number)
 /// replaces libc::SEEK_DATA (blaze_sys::posix::io::Whence::Data; both systems, each its own number)
 #[cfg(target_os = "linux")]
 pub use crate::linux::{Whence, lseek};
-/// replaces libc::ftruncate. Linux: [`crate::linux::ftruncate`].
+/// replaces libc::pread. Linux: [`crate::linux::pread`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::ftruncate;
-/// replaces libc::pipe2 (with libc::O_CLOEXEC as `PipeFlags::CLOSE_ON_EXEC`). Linux:
-/// [`crate::linux::pipe2`].
+pub use crate::linux::{pread, pread_uninit};
+/// replaces libc::read. Linux: [`crate::linux::read`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::{PipeFlags, pipe2};
-/// replaces libc::iovec (`IoSlice` over bytes to write, `IoSliceMut` over room to read into).
-/// Linux: [`crate::linux::IoSlice`], [`crate::linux::IoSliceMut`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::{IoSlice, IoSliceMut};
+pub use crate::linux::{read, read_uninit};
 
+/// `fcntl`'s command numbers, for the comparison test with libc's.
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::posix::io) use crate::linux::fdctl::{
+    F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
+};
+/// replaces libc::ioctl, libc::FIONBIO, and libc::ioctl with libc::FIONBIO (`fionbio`).
+/// Linux: [`crate::linux::fdctl::ioctl`], one raw `ioctl` system call.
+/// replaces libc::FIOCLEX (with ioctl: blaze_sys::posix::io::set_close_on_exec(fd, true), the same flag set by fcntl; both systems)
+#[cfg(target_os = "linux")]
+pub use crate::linux::fdctl::{FIONBIO, fionbio, ioctl};
+/// replaces libc::fallocate, libc::FALLOC_FL_KEEP_SIZE, libc::FALLOC_FL_PUNCH_HOLE. Linux:
+/// [`crate::linux::fdctl::fallocate`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::fdctl::{FallocateFlags, fallocate};
+/// replaces libc::memfd_create, libc::MFD_CLOEXEC, libc::MFD_ALLOW_SEALING, libc::fcntl with
+/// libc::F_ADD_SEALS (`add_seals`), libc::F_SEAL_SHRINK, libc::F_SEAL_GROW, libc::F_SEAL_SEAL,
+/// libc::F_SEAL_WRITE (`Seals`). Linux: [`crate::linux::fdctl`].
+/// replaces libc::F_ADD_SEALS (with fcntl: blaze_sys::posix::io::add_seals(fd, Seals); Linux only)
+#[cfg(target_os = "linux")]
+pub use crate::linux::fdctl::{MemfdExec, MemfdFlags, Seals, add_seals, memfd_create, probe_memfd_exec};
 /// replaces libc::fcntl with libc::F_GETFL (`status_flags`), libc::F_SETFL
 /// (`set_status_flags`, `set_nonblocking`), libc::F_GETFD (`close_on_exec`), libc::F_SETFD and
 /// libc::FD_CLOEXEC (`set_close_on_exec`), libc::F_DUPFD and libc::F_DUPFD_CLOEXEC
@@ -96,55 +116,34 @@ pub use crate::linux::{IoSlice, IoSliceMut};
 /// replaces libc::dup3 (blaze_sys::posix::io::dup3; Linux only)
 #[cfg(target_os = "linux")]
 pub use crate::linux::fdctl::{
-    close_on_exec, dup, dup2, dup3, dup_at_least, set_close_on_exec, set_nonblocking, set_status_flags, status_flags,
+    close_on_exec, dup, dup_at_least, dup2, dup3, set_close_on_exec, set_nonblocking, set_status_flags, status_flags,
 };
-/// replaces libc::ioctl, libc::FIONBIO, and libc::ioctl with libc::FIONBIO (`fionbio`).
-/// Linux: [`crate::linux::fdctl::ioctl`], one raw `ioctl` system call.
-/// replaces libc::FIOCLEX (with ioctl: blaze_sys::posix::io::set_close_on_exec(fd, true), the same flag set by fcntl; both systems)
-#[cfg(target_os = "linux")]
-pub use crate::linux::fdctl::{FIONBIO, fionbio, ioctl};
 /// replaces libc::preadv, libc::pwritev. Linux: [`crate::linux::fdctl::preadv`],
 /// [`crate::linux::fdctl::pwritev`] (the offset as the call's `pos_l`, `pos_h` halves).
 #[cfg(target_os = "linux")]
 pub use crate::linux::fdctl::{preadv, pwritev};
-/// replaces libc::fallocate, libc::FALLOC_FL_KEEP_SIZE, libc::FALLOC_FL_PUNCH_HOLE. Linux:
-/// [`crate::linux::fdctl::fallocate`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::fdctl::{FallocateFlags, fallocate};
-/// replaces libc::memfd_create, libc::MFD_CLOEXEC, libc::MFD_ALLOW_SEALING, libc::fcntl with
-/// libc::F_ADD_SEALS (`add_seals`), libc::F_SEAL_SHRINK, libc::F_SEAL_GROW, libc::F_SEAL_SEAL,
-/// libc::F_SEAL_WRITE (`Seals`). Linux: [`crate::linux::fdctl`].
-/// replaces libc::F_ADD_SEALS (with fcntl: blaze_sys::posix::io::add_seals(fd, Seals); Linux only)
-#[cfg(target_os = "linux")]
-pub use crate::linux::fdctl::{MemfdExec, MemfdFlags, Seals, add_seals, memfd_create, probe_memfd_exec};
-/// `fcntl`'s command numbers, for the comparison test with libc's.
-#[cfg(all(test, target_os = "linux"))]
-pub(in crate::posix::io) use crate::linux::fdctl::{
-    F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
-};
 
 #[cfg(target_os = "macos")]
 pub(in crate::posix::io) use on_macos::sys_fd;
-#[cfg(all(test, target_os = "macos"))]
-pub(in crate::posix::io) use on_macos::{
-    F_BARRIERFSYNC, F_DUPFD_CLOEXEC, F_FULLFSYNC, F_GLOBAL_NOCACHE, F_NOCACHE, F_PREALLOCATE,
-    F_PUNCHHOLE, F_RDADVISE, F_RDAHEAD,
-};
 #[cfg(target_os = "macos")]
 pub use on_macos::{
-    AllocateFlags, AllocateFlagsDomain, CWD, F_GETPATH, Fstore, IoPolicy, IoScope, IoSlice,
-    IoSliceMut, OpenFlags, OpenFlagsDomain, OwnedFd, PosMode, Radvisory, Whence, barrier_fsync,
-    close, fcntl_getpath, fsync, ftruncate, full_fsync, get_io_policy, lseek, openat, pread,
-    pread_uninit, preallocate, punch_hole, pwrite, read, read_uninit, read_advise, set_global_no_cache,
-    set_io_policy, set_no_cache, set_read_ahead, write,
+    AllocateFlags, AllocateFlagsDomain, CWD, F_GETPATH, Fstore, IoPolicy, IoScope, IoSlice, IoSliceMut, OpenFlags,
+    OpenFlagsDomain, OwnedFd, PosMode, Radvisory, Whence, barrier_fsync, close, fcntl_getpath, fsync, ftruncate,
+    full_fsync, get_io_policy, lseek, openat, pread, pread_uninit, preallocate, punch_hole, pwrite, read, read_advise,
+    read_uninit, set_global_no_cache, set_io_policy, set_no_cache, set_read_ahead, write,
+};
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::posix::io) use on_macos::{
+    F_BARRIERFSYNC, F_DUPFD_CLOEXEC, F_FULLFSYNC, F_GLOBAL_NOCACHE, F_NOCACHE, F_PREALLOCATE, F_PUNCHHOLE, F_RDADVISE,
+    F_RDAHEAD,
 };
 
 /// macOS's descriptor calls, over libSystem, with the Linux layer's signatures, and the
 /// `fcntl` commands of Apple's systems.
 #[cfg(target_os = "macos")]
 mod on_macos {
-    use core::mem::{align_of, size_of};
     use core::ffi::{c_int, c_void};
+    use core::mem::{align_of, size_of};
 
     use crate::{
         Errno, Fd, Path,
@@ -423,8 +422,8 @@ mod on_macos {
         said(unsafe { cold::ftruncate(fd.raw(), len) }).map(|_| ())
     }
 
-    pub use crate::iovec::{IoSlice, IoSliceMut};
     pub(super) use crate::iovec::IovecCount;
+    pub use crate::iovec::{IoSlice, IoSliceMut};
 
     /// `F_PREALLOCATE` (sys/fcntl.h).
     pub(in crate::posix::io) const F_PREALLOCATE: c_int = 42;
@@ -851,11 +850,8 @@ pub fn set_status_flags(fd: Fd, flags: OpenFlags) -> Result<(), Errno> {
 #[blaze::limit(panic, alloc)]
 pub fn set_nonblocking(fd: Fd, on: bool) -> Result<(), Errno> {
     let now = status_flags(fd)?;
-    let then = if on {
-        now.with(OpenFlags::NONBLOCK)
-    } else {
-        OpenFlags::from_bits(now.bits() & !OpenFlags::NONBLOCK.bits())
-    };
+    let then =
+        if on { now.with(OpenFlags::NONBLOCK) } else { OpenFlags::from_bits(now.bits() & !OpenFlags::NONBLOCK.bits()) };
     if then == now {
         return Ok(());
     }
@@ -999,7 +995,9 @@ pub fn readlink<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Errn
     {
         // SAFETY: `path` is a live NUL-terminated string the call reads; `into` is live memory
         // of `into.len()` bytes it writes at most that many of; it keeps neither.
-        let len = counted(unsafe { crate::macos::cold::readlink(path.as_ptr().cast(), into.as_mut_ptr().cast(), into.len()) })?;
+        let len = counted(unsafe {
+            crate::macos::cold::readlink(path.as_ptr().cast(), into.as_mut_ptr().cast(), into.len())
+        })?;
         // The buffer, lent back for as long as the caller lent it.
         let into: &'a [u8] = into;
         if len >= into.len() {

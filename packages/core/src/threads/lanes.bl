@@ -445,8 +445,7 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{
-        Dispatch, Full, LANES, Lane, LanePlant, Limits, NoPlant, OneLane, Placed, Planted,
-        Split, Ticket, TwoLanes,
+        Dispatch, Full, LANES, Lane, LanePlant, Limits, NoPlant, OneLane, Placed, Planted, Split, Ticket, TwoLanes,
     };
 
     /// 100 ms: a barrier's time in the simulation.
@@ -609,8 +608,14 @@ mod tests {
             return Err(Broke::Harness(format!("effect {lost} never ended: {:?}", model.ran[lost])));
         }
         for lane in Lane::ALL {
-            if model.threads[lane.index()].len() > 4 || model.dispatch.started(lane) != model.threads[lane.index()].len() {
-                return Err(Broke::Oracle(format!("the {} lane started {} threads", lane.name(), model.dispatch.started(lane))));
+            if model.threads[lane.index()].len() > 4
+                || model.dispatch.started(lane) != model.threads[lane.index()].len()
+            {
+                return Err(Broke::Oracle(format!(
+                    "the {} lane started {} threads",
+                    lane.name(),
+                    model.dispatch.started(lane)
+                )));
             }
         }
         Ok(())
@@ -639,7 +644,9 @@ mod tests {
             let ran = model.ran[rename];
             let waited = ran.taken_ns - ran.asked_ns;
             if waited < BARRIER_NS - ran.asked_ns {
-                return Err(Broke::Oracle(format!("in one lane the rename behind {barriers} barriers waited {waited} ns")));
+                return Err(Broke::Oracle(format!(
+                    "in one lane the rename behind {barriers} barriers waited {waited} ns"
+                )));
             }
             let waits = model.dispatch.waits();
             if waits.fast_behind_device == 0 || waits.fast_behind_device_most_ns < waited {
@@ -668,7 +675,10 @@ mod tests {
         match dispatch.place(lane) {
             Err(Full { lane: full, .. }) if full == lane && dispatch.held(lane) == held => {}
             other => {
-                return Err(Broke::Oracle(format!("past its caps {limits:?} the {} lane was not refused: {other:?}", lane.name())));
+                return Err(Broke::Oracle(format!(
+                    "past its caps {limits:?} the {} lane was not refused: {other:?}",
+                    lane.name()
+                )));
             }
         }
         if dispatch.started(lane) > limits.threads {

@@ -58,11 +58,7 @@ pub struct QueryTerm<'a> {
 }
 
 impl<'a> QueryTerm<'a> {
-    pub fn new(
-        raw_str: &str,
-        clause_id: u16,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<Option<Self>, AllocFailure> {
+    pub fn new(raw_str: &str, clause_id: u16, alloc: SharedAlloc<'a>) -> Result<Option<Self>, AllocFailure> {
         Self::new_with_boost_and_fuzzy(raw_str, clause_id, 1.0, 0, alloc)
     }
 
@@ -88,11 +84,8 @@ impl<'a> QueryTerm<'a> {
         let raw = OwnString::try_from_str_in(raw_str, alloc)?;
         // Cross-script Unicode/diacritic/Kana/Hanzi folding via `blaze-search`:
         // pure ASCII takes the zero-overhead ASCII lowercase fast path (identical result).
-        let lower = if raw_str.is_ascii() {
-            to_ascii_lowercase_in(raw_str, alloc)?
-        } else {
-            fold_text_in(raw_str, alloc)
-        };
+        let lower =
+            if raw_str.is_ascii() { to_ascii_lowercase_in(raw_str, alloc)? } else { fold_text_in(raw_str, alloc) };
         if lower.is_empty() {
             return Ok(None);
         }
@@ -168,21 +161,13 @@ pub struct Query<'a> {
 
 impl<'a> Query<'a> {
     /// Parses a free-form Google-style search query string into a normalized [`Query`].
-    pub fn parse(
-        input: &str,
-        case_sensitive: bool,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<Self, ParseError> {
+    pub fn parse(input: &str, case_sensitive: bool, alloc: SharedAlloc<'a>) -> Result<Self, ParseError> {
         bfind_expr::parser::check_query_input(input)?;
         Self::parse_bounded(input, case_sensitive, alloc)
             .map_err(|source| ParseError::AllocationFailed { offset: 0, source })
     }
 
-    fn parse_bounded(
-        input: &str,
-        case_sensitive: bool,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<Self, AllocFailure> {
+    fn parse_bounded(input: &str, case_sensitive: bool, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
         let raw = OwnString::try_from_str_in(input, alloc)?;
 
         let mut terms = GuardedVec::new_in(alloc);
@@ -197,7 +182,6 @@ impl<'a> Query<'a> {
         let whitespace = |ch: char| ch.is_ascii_whitespace();
         let mut rest = input.trim_start_matches(whitespace);
         while !rest.is_empty() {
-
             // 1. Quoted phrase: `"post an instagram story"`
             if let Some(quoted) = rest.strip_prefix('"') {
                 let (phrase, tail) = quoted.split_once('"').unwrap_or((quoted, ""));
@@ -241,8 +225,8 @@ impl<'a> Query<'a> {
                 }
                 continue;
             }
-            if let Some(rest) = strip_prefix_ignore_ascii_case(tok, "in:")
-                .or_else(|| strip_prefix_ignore_ascii_case(tok, "path:"))
+            if let Some(rest) =
+                strip_prefix_ignore_ascii_case(tok, "in:").or_else(|| strip_prefix_ignore_ascii_case(tok, "path:"))
             {
                 let p = rest.trim();
                 if !p.is_empty() {
@@ -295,7 +279,8 @@ impl<'a> Query<'a> {
             }
 
             // Normal positive term (skip punctuation-only tokens like `…` or `...`).
-            let cleaned = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != '.');
+            let cleaned =
+                tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != '.');
             if cleaned.is_empty() {
                 continue;
             }
@@ -334,10 +319,7 @@ impl<'a> Query<'a> {
     /// True if the query has at least one positive search term or structured filter.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.terms.is_empty()
-            && self.phrases.is_empty()
-            && self.ext_filters.is_empty()
-            && self.path_filters.is_empty()
+        self.terms.is_empty() && self.phrases.is_empty() && self.ext_filters.is_empty() && self.path_filters.is_empty()
     }
 
     /// Number of non-stopword distinct clauses (used for smooth quorum coverage scoring).
@@ -386,10 +368,7 @@ impl<'a> Query<'a> {
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
     let pb = prefix_lower.as_bytes();
-    s.as_bytes()
-        .get(..pb.len())
-        .filter(|head| head.eq_ignore_ascii_case(pb))
-        .and_then(|_| s.get(pb.len()..))
+    s.as_bytes().get(..pb.len()).filter(|head| head.eq_ignore_ascii_case(pb)).and_then(|_| s.get(pb.len()..))
 }
 
 /// Small list of ultra-common English function words that dilute multi-word natural queries

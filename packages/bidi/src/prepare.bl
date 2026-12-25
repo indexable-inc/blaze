@@ -15,8 +15,8 @@ use alloc::vec::Vec;
 use core::cmp::max;
 use core::ops::Range;
 
-use super::level::Level;
 use super::BidiClass::{self, *};
+use super::level::Level;
 
 /// A maximal substring of characters with the same embedding level.
 ///
@@ -63,30 +63,19 @@ pub fn isolating_run_sequences(
 
             let run_levels = &levels[run.clone()];
             let run_classes = &original_classes[run.clone()];
-            let seq_level = run_levels[run_classes
-                .iter()
-                .position(|c| not_removed_by_x9(c))
-                .unwrap_or(0)];
+            let seq_level = run_levels[run_classes.iter().position(|c| not_removed_by_x9(c)).unwrap_or(0)];
 
-            let end_level = run_levels[run_classes
-                .iter()
-                .rposition(|c| not_removed_by_x9(c))
-                .unwrap_or(run.end - run.start - 1)];
+            let end_level =
+                run_levels[run_classes.iter().rposition(|c| not_removed_by_x9(c)).unwrap_or(run.end - run.start - 1)];
 
             // Get the level of the last non-removed char before the run.
-            let pred_level = match original_classes[..run.start]
-                .iter()
-                .rposition(not_removed_by_x9)
-            {
+            let pred_level = match original_classes[..run.start].iter().rposition(not_removed_by_x9) {
                 Some(idx) => levels[idx],
                 None => para_level,
             };
 
             // Get the level of the next non-removed char after the run.
-            let succ_level = match original_classes[run.end..]
-                .iter()
-                .position(not_removed_by_x9)
-            {
+            let succ_level = match original_classes[run.end..].iter().position(not_removed_by_x9) {
                 Some(idx) => levels[run.end + idx],
                 None => para_level,
             };
@@ -117,12 +106,8 @@ pub fn isolating_run_sequences(
         // > Do the same when determining if the last character of the sequence is an isolate initiator.
         //
         // <https://www.unicode.org/reports/tr9/#Retaining_Explicit_Formatting_Characters>
-        let end_class = original_classes[run.start..run.end]
-            .iter()
-            .copied()
-            .rev()
-            .find(not_removed_by_x9)
-            .unwrap_or(start_class);
+        let end_class =
+            original_classes[run.start..run.end].iter().copied().rev().find(not_removed_by_x9).unwrap_or(start_class);
 
         let mut sequence = if start_class == PDI && stack.len() > 1 {
             // Continue a previous sequence interrupted by an isolate.
@@ -154,11 +139,7 @@ pub fn isolating_run_sequences(
         let runs_len = sequence.len();
         let end_of_seq = sequence[runs_len - 1].end;
 
-        let mut result = IsolatingRunSequence {
-            runs: sequence,
-            sos: L,
-            eos: L,
-        };
+        let mut result = IsolatingRunSequence { runs: sequence, sos: L, eos: L };
 
         // > (not counting characters removed by X9)
         let seq_level = levels[result
@@ -181,10 +162,7 @@ pub fn isolating_run_sequences(
         }
 
         // Get the level of the last non-removed char before the runs.
-        let pred_level = match original_classes[..start_of_seq]
-            .iter()
-            .rposition(not_removed_by_x9)
-        {
+        let pred_level = match original_classes[..start_of_seq].iter().rposition(not_removed_by_x9) {
             Some(idx) => levels[idx],
             None => para_level,
         };
@@ -193,21 +171,14 @@ pub fn isolating_run_sequences(
         // The spec calls for an unmatched one, but matched isolate initiators
         // will never be at the end of a level run (otherwise there would be more to the run).
         // We unwrap_or(BN) because BN marks removed classes and it won't matter for the check.
-        let last_non_removed = original_classes[..end_of_seq]
-            .iter()
-            .copied()
-            .rev()
-            .find(not_removed_by_x9)
-            .unwrap_or(BN);
+        let last_non_removed =
+            original_classes[..end_of_seq].iter().copied().rev().find(not_removed_by_x9).unwrap_or(BN);
 
         // Get the level of the next non-removed char after the runs.
         let succ_level = if matches!(last_non_removed, RLI | LRI | FSI) {
             para_level
         } else {
-            match original_classes[end_of_seq..]
-                .iter()
-                .position(not_removed_by_x9)
-            {
+            match original_classes[end_of_seq..].iter().position(not_removed_by_x9) {
                 Some(idx) => levels[end_of_seq + idx],
                 None => para_level,
             }
@@ -224,11 +195,7 @@ impl IsolatingRunSequence {
     /// Given a text-relative position `pos` and an index of the level run it is in,
     /// produce an iterator of all characters after and pos (`pos..`) that are in this
     /// run sequence
-    pub(crate) fn iter_forwards_from(
-        &self,
-        pos: usize,
-        level_run_index: usize,
-    ) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn iter_forwards_from(&self, pos: usize, level_run_index: usize) -> impl Iterator<Item = usize> + '_ {
         let runs = &self.runs[level_run_index..];
 
         // Check that it is in range
@@ -241,11 +208,7 @@ impl IsolatingRunSequence {
     /// Given a text-relative position `pos` and an index of the level run it is in,
     /// produce an iterator of all characters before and excludingpos (`..pos`) that are in this
     /// run sequence
-    pub(crate) fn iter_backwards_from(
-        &self,
-        pos: usize,
-        level_run_index: usize,
-    ) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn iter_backwards_from(&self, pos: usize, level_run_index: usize) -> impl Iterator<Item = usize> + '_ {
         let prev_runs = &self.runs[..level_run_index];
         let current = &self.runs[level_run_index];
 
@@ -253,9 +216,7 @@ impl IsolatingRunSequence {
         // (we can't use contains() since we want an inclusive range)
         debug_assert!(current.start <= pos && pos <= current.end);
 
-        (current.start..pos)
-            .rev()
-            .chain(prev_runs.iter().rev().flat_map(Clone::clone))
+        (current.start..pos).rev().chain(prev_runs.iter().rev().flat_map(Clone::clone))
     }
 }
 
@@ -307,10 +268,7 @@ mod tests {
     #[test]
     fn test_level_runs() {
         assert_eq!(level_runs(&Level::vec(&[]), &[]), &[]);
-        assert_eq!(
-            level_runs(&Level::vec(&[0, 0, 0, 1, 1, 2, 0, 0]), &[L; 8]),
-            &[0..3, 3..5, 5..6, 6..8]
-        );
+        assert_eq!(level_runs(&Level::vec(&[0, 0, 0, 1, 1, 2, 0, 0]), &[L; 8]), &[0..3, 3..5, 5..6, 6..8]);
     }
 
     // From <http://www.unicode.org/reports/tr9/#BD13>

@@ -171,7 +171,10 @@ impl Changes {
 /// subtrees kept. Once the folder is lost whole (told so, or past [`CHANGES_MOST`] names, the
 /// cap's stated rule, as [`Lost::Dropped`]) nothing beneath it is kept: the caller sweeps it.
 fn take(changes: &mut Changes, batch: blaze_core::Journaled) {
-    let told = batch.files.len().saturating_add(batch.lost.len())
+    let told = batch
+        .files
+        .len()
+        .saturating_add(batch.lost.len())
         .saturating_add(usize::from(batch.itself))
         .saturating_add(usize::from(batch.whole.is_some()));
     changes.events = changes.events.saturating_add(u64::try_from(told).unwrap_or(u64::MAX));
@@ -179,7 +182,12 @@ fn take(changes: &mut Changes, batch: blaze_core::Journaled) {
     changes.itself |= batch.itself;
     changes.whole = changes.whole.or(batch.whole);
     if changes.whole.is_none()
-        && changes.names.len().saturating_add(batch.files.len()).saturating_add(changes.lost.len()).saturating_add(batch.lost.len())
+        && changes
+            .names
+            .len()
+            .saturating_add(batch.files.len())
+            .saturating_add(changes.lost.len())
+            .saturating_add(batch.lost.len())
             > CHANGES_MOST
     {
         changes.whole = Some(Lost::Dropped);
@@ -212,7 +220,9 @@ pub enum JournalError {
 impl core::fmt::Display for JournalError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            JournalError::NoJournal { dir } => write!(f, "blaze_file_system changes_since of {dir}: {}", Lost::NoJournal),
+            JournalError::NoJournal { dir } => {
+                write!(f, "blaze_file_system changes_since of {dir}: {}", Lost::NoJournal)
+            }
             JournalError::Failed(error) => write!(f, "{error}"),
         }
     }
@@ -283,7 +293,9 @@ impl<P: Rights> Dir<P> {
                     }
                 }
                 // A failure ends the stream: nothing is left to unwatch.
-                Ok(done @ Done::Failed(_)) => return Err(JournalError::Failed(unexpected(FsOp::Journal, &self.base, done))),
+                Ok(done @ Done::Failed(_)) => {
+                    return Err(JournalError::Failed(unexpected(FsOp::Journal, &self.base, done)))
+                }
                 Ok(done) => {
                     self.abandon(tag);
                     return Err(JournalError::Failed(unexpected(FsOp::Journal, &self.base, done)));
@@ -357,7 +369,16 @@ impl<P: Rights> Dir<P> {
     /// No names yet, at `cursor`: a [`Changes`] for this folder to keep batches in.
     fn none_at(&self, cursor: Cursor) -> Changes {
         // alloc: none until a batch names something.
-        Changes { names: Vec::new(), lost: Vec::new(), whole: None, itself: false, start: self.base.start(), cursor, events: 0, times: ReplayTimes::default() }
+        Changes {
+            names: Vec::new(),
+            lost: Vec::new(),
+            whole: None,
+            itself: false,
+            start: self.base.start(),
+            cursor,
+            events: 0,
+            times: ReplayTimes::default(),
+        }
     }
 
     /// A journal stream of this folder from now, held open: what [`Dir::changes_since`] does
@@ -481,7 +502,11 @@ impl<P: Rights> HeldChanges<'_, P> {
                 Ok(done) => return Err(JournalError::Failed(unexpected(FsOp::Journal, &self.dir.base, done))),
                 Err(stopped) => {
                     self.dir.io.forget(tag, Ends::Watch);
-                    return Err(JournalError::Failed(FsError::new(FsOp::Journal, &self.dir.base, FsKind::Stopped(stopped))));
+                    return Err(JournalError::Failed(FsError::new(
+                        FsOp::Journal,
+                        &self.dir.base,
+                        FsKind::Stopped(stopped),
+                    )));
                 }
             }
         }

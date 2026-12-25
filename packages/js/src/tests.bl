@@ -6,8 +6,7 @@ use blaze_own::{Alloc, Erased};
 use blaze_text::Writes;
 
 use crate::{
-    EdgeBindingKind, JsCompileLimits, JsCompileOpts, JsEmitError, JsTarget, TextSink,
-    compile_source_to_js, scoped,
+    EdgeBindingKind, JsCompileLimits, JsCompileOpts, JsEmitError, JsTarget, TextSink, compile_source_to_js, scoped,
 };
 
 fn run_leak_checked<R>(f: impl for<'a> FnOnce(Alloc<'a>) -> R) -> R {
@@ -43,7 +42,8 @@ fn refuse_each_worker_allocation_without_leaks() {
                 }
             }
         }
-    }).expect("every refused allocation must surface without leaking");
+    })
+    .expect("every refused allocation must surface without leaking");
     assert!(events > 0);
 }
 
@@ -241,9 +241,7 @@ fn compiles_cloudflare_r2_cas_registry_worker_end_to_end() {
         // Worker default export & env destructuring.
         assert!(js.contains("export default {\n  async fetch(req, env, ctx) {"));
         assert!(js.contains("const { r2, cache, token } = env;"));
-        assert!(js.contains(
-            "export const IMMUTABLE_CACHE_CONTROL = \"public, max-age=31536000, immutable\";"
-        ));
+        assert!(js.contains("export const IMMUTABLE_CACHE_CONTROL = \"public, max-age=31536000, immutable\";"));
 
         // `.do` -> `await`, nullable Edge APIs wrapped with `__opt`, template literals, WebCrypto.
         assert!(js.contains("__opt(await cache.match(req))"));
@@ -265,18 +263,14 @@ fn compiles_cloudflare_r2_cas_registry_worker_end_to_end() {
         assert!(js.contains("case \"NotFound\":"));
 
         // TypeScript `.d.ts` declarations.
-        assert!(dts.contains(
-            "export interface Env {\n  r2: R2Bucket;\n  cache: Cache;\n  token: string;\n}"
-        ));
+        assert!(dts.contains("export interface Env {\n  r2: R2Bucket;\n  cache: Cache;\n  token: string;\n}"));
         assert!(dts.contains(
             "export interface ResolveResult {\n  readonly ok: boolean;\n  readonly name: string;\n  readonly hash: string;\n}"
         ));
         assert!(dts.contains("export type Route ="));
         assert!(dts.contains("| { readonly tag: \"Resolve\"; readonly name: string }"));
         assert!(dts.contains("| { readonly tag: \"Cas\"; readonly hash: string }"));
-        assert!(
-            dts.contains("fetch(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response>;")
-        );
+        assert!(dts.contains("fetch(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response>;"));
         assert!(dts.contains("export default worker;"));
     });
 }
@@ -482,11 +476,13 @@ pub fn fetch(req: Request) -> Response using (r2: R2Bucket) {
 fn deterministic_double_emit_identical_bytes_and_digest() {
     let (js1_len, dts1_len, d1) = run_leak_checked(|cx| with alloc = cx {
         let out1 = scoped(
-            compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER)
-                .expect("first emit succeeds"),
+            compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER).expect("first emit succeeds"),
         );
         let mut hex = scoped(String::new());
-        TextSink::write(&mut hex, cx, |sink| { let _ = sink.show(&out1.digest); }).expect("render");
+        TextSink::write(&mut hex, cx, |sink| {
+            let _ = sink.show(&out1.digest);
+        })
+        .expect("render");
         assert_eq!(hex.len(), 64);
         assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
         (out1.js.len(), out1.dts.len(), out1.digest)
@@ -577,31 +573,23 @@ fn fail_closed_safety_gate_refuses_unsafe_raw_ptrs_asm_unions_and_extern() {
         assert!(matches!(err, JsEmitError::ExternBlockNotAllowedInJs { .. }));
 
         // 7. Parse error
-        let err = expect_error(
-            "pub fn broken( -> {",
-            JsCompileOpts::ES2024_MODULE,
-            "malformed syntax must be refused",
-        );
+        let err = expect_error("pub fn broken( -> {", JsCompileOpts::ES2024_MODULE, "malformed syntax must be refused");
         assert!(matches!(err, JsEmitError::ParseError { .. }));
 
         // 8. Resource bounds enforced (Rule 18)
         let tiny = JsCompileOpts {
             target: JsTarget::Es2024Module,
-            limits: JsCompileLimits {
-                max_source_bytes: 8,
-                ..JsCompileLimits::DEFAULT
-            },
+            limits: JsCompileLimits { max_source_bytes: 8, ..JsCompileLimits::DEFAULT },
         };
-        let err = expect_error(
-            "pub fn too_long() -> u32 { 1 }",
-            tiny,
-            "source exceeding limit must be refused",
-        );
+        let err = expect_error("pub fn too_long() -> u32 { 1 }", tiny, "source exceeding limit must be refused");
         assert!(matches!(err, JsEmitError::SourceTooLarge { .. }));
 
         // 9. Show formatting works without core::fmt.
         let mut msg = scoped(String::new());
-        TextSink::write(&mut msg, cx, |sink| { let _ = sink.show(&err); }).expect("render");
+        TextSink::write(&mut msg, cx, |sink| {
+            let _ = sink.show(&err);
+        })
+        .expect("render");
         assert!(msg.as_str().contains("source length"));
     });
 }

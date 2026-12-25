@@ -1,5 +1,5 @@
-pub mod log;
 pub mod dag;
+pub mod log;
 
-pub use log::*;
 pub use dag::*;
+pub use log::*;

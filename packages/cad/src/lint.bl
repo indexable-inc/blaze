@@ -15,19 +15,19 @@
 
 #![blaze::limit(io)]
 
+use crate::VecGuard;
 use blaze_cad_field::{
     CadPlant, Detail, Graph, Name, Node, NodeId, RayOpts, Scratch, Shape, Tape, eval_grad, eval_point, ray,
 };
 use blaze_math::Vec3;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use crate::VecGuard;
 use blaze_own::{Alloc, FixedVec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
 
 use crate::check::{put_point, spatial_index, visit_parts};
-use crate::region::checked_point;
 use crate::place::{ContactKind, ContactOpts, contact_pair, exact_bounds, uf_find, validate_contact_opts};
+use crate::region::checked_point;
 use crate::{ModelError, Part, placed_tape};
 
 /// Maximum findings stored inline in a [`LintReport`] (bounded, zero stored allocators).
@@ -186,20 +186,39 @@ impl Show for LintReport {
 fn is_raw_unbeveled_box<P: Planted<CadPlant>>(g: &Graph<'_, P>, mut id: NodeId) -> Result<bool, ModelError> {
     for _ in 0..g.len() {
         let node = g.get_node(id).ok_or(ModelError::Argument {
-            function: "lint_model", arg: "part.solid", accepted: "a valid node in this graph",
+            function: "lint_model",
+            arg: "part.solid",
+            accepted: "a valid node in this graph",
         })?;
         match *node {
             Node::Primitive { shape: Shape::Box { round: 0, .. }, .. } => return Ok(true),
             Node::Placed { inner, .. } | Node::Scale { inner, .. } => id = inner,
-            Node::Primitive { .. } | Node::Empty | Node::Extrude { .. } | Node::Revolve { .. }
-            | Node::Loft { .. } | Node::GuidedLoft { .. } | Node::Affine { .. } | Node::MirrorFold { .. }
-            | Node::Repeat { .. } | Node::Boolean { .. } | Node::VariableBoolean { .. } | Node::Grow { .. }
-            | Node::Erode { .. } | Node::VariableOffset { .. } | Node::Shell { .. } | Node::Twist { .. }
-            | Node::Bend { .. } | Node::Taper { .. } | Node::Detail { .. } | Node::Redistance { .. } => return Ok(false),
+            Node::Primitive { .. }
+            | Node::Empty
+            | Node::Extrude { .. }
+            | Node::Revolve { .. }
+            | Node::Loft { .. }
+            | Node::GuidedLoft { .. }
+            | Node::Affine { .. }
+            | Node::MirrorFold { .. }
+            | Node::Repeat { .. }
+            | Node::Boolean { .. }
+            | Node::VariableBoolean { .. }
+            | Node::Grow { .. }
+            | Node::Erode { .. }
+            | Node::VariableOffset { .. }
+            | Node::Shell { .. }
+            | Node::Twist { .. }
+            | Node::Bend { .. }
+            | Node::Taper { .. }
+            | Node::Detail { .. }
+            | Node::Redistance { .. } => return Ok(false),
         }
     }
     Err(ModelError::Argument {
-        function: "lint_model", arg: "part.solid", accepted: "an acyclic chain of valid graph nodes",
+        function: "lint_model",
+        arg: "part.solid",
+        accepted: "an acyclic chain of valid graph nodes",
     })
 }
 
@@ -232,14 +251,7 @@ fn probe_thin_wall(
     let mut worst: Option<(Vec3, f64)> = None;
 
     // 6 face directions: (axis, sign)
-    let faces: [(usize, f64); 6] = [
-        (0, 1.0),
-        (0, -1.0),
-        (1, 1.0),
-        (1, -1.0),
-        (2, 1.0),
-        (2, -1.0),
-    ];
+    let faces: [(usize, f64); 6] = [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)];
 
     for (axis, sign) in faces {
         let lo = bounds.lo;
@@ -257,12 +269,8 @@ fn probe_thin_wall(
                     1 => Vec3::new(lo.x + ext.x * fu, face(lo.y, bounds.hi.y), lo.z + ext.z * fv),
                     _ => Vec3::new(lo.x + ext.x * fu, lo.y + ext.y * fv, face(lo.z, bounds.hi.z)),
                 };
-                let Some(hit) = ray(
-                    tape,
-                    RayOpts { origin, dir, max_t, min_step, most_steps: 4096 },
-                    sc,
-                )
-                .map_err(ModelError::Inspect)?
+                let Some(hit) = ray(tape, RayOpts { origin, dir, max_t, min_step, most_steps: 4096 }, sc)
+                    .map_err(ModelError::Inspect)?
                 else {
                     continue;
                 };
@@ -340,11 +348,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     plant: impl Planted<LintPlant>,
 ) -> Result<LintReport, ModelError> {
     if o.min_wall.as_nm() <= 0 {
-        return Err(ModelError::Argument {
-            function: "lint_model",
-            arg: "min_wall",
-            accepted: "a length above zero",
-        });
+        return Err(ModelError::Argument { function: "lint_model", arg: "min_wall", accepted: "a length above zero" });
     }
     if !(o.max_aspect_ratio > 1.0 && o.max_aspect_ratio.is_finite()) {
         return Err(ModelError::Argument {
@@ -379,15 +383,9 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     for part in parts {
         let tape = placed_tape(g, part, Detail::Shape, scratch)?;
         let b = exact_bounds(&tape, Length::nm(1_000), o.most_boxes, &mut sc)?;
-        bounds_list
-            .try_push(b)
-            .map_err(crate::push_failure("lint bounds"))?;
+        bounds_list.try_push(b).map_err(crate::push_failure("lint bounds"))?;
 
-        let center = if b.is_empty() {
-            [Length::ZERO; 3]
-        } else {
-            checked_point(b.center())?
-        };
+        let center = if b.is_empty() { [Length::ZERO; 3] } else { checked_point(b.center())? };
 
         // 1. RawUnbeveledBox
         if o.flag_raw_boxes && !plant.has(LintPlant::SkipRawUnbeveledBox) && is_raw_unbeveled_box(g, part.solid.id())? {
@@ -461,15 +459,16 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
             parts.get(j).ok_or(ModelError::NoPart { id: second })?,
             tapes.as_slice().get(i).ok_or(ModelError::NoPart { id: first })?,
             tapes.as_slice().get(j).ok_or(ModelError::NoPart { id: second })?,
-            [first, second], opts, &mut sc,
+            [first, second],
+            opts,
+            &mut sc,
         )
     };
     // Round outwards by one grid unit because contact distances are reported in nm.
     let limit = o.max_float_gap.as_m() + 1e-9;
     let mut candidates = VecGuard::new(scratch);
-    let invalid_index = || ModelError::Argument {
-        function: "lint_model", arg: "parts", accepted: "valid contact component indices",
-    };
+    let invalid_index =
+        || ModelError::Argument { function: "lint_model", arg: "parts", accepted: "valid contact component indices" };
     for (i, tape) in tapes.as_slice().iter().enumerate() {
         candidates.clear();
         let mut radius = limit;

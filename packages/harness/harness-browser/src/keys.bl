@@ -244,7 +244,12 @@ impl Iterator for Events<'_> {
             Left::One(kind) => kind.take().map(|kind| Fields { kind, ..self.base }),
             Left::Chars { chars, unmod } => {
                 let u = chars.next()?;
-                Some(Fields { kind: Kind::Char, character: u, unmodified_character: unmod.next().unwrap_or(u), ..self.base })
+                Some(Fields {
+                    kind: Kind::Char,
+                    character: u,
+                    unmodified_character: unmod.next().unwrap_or(u),
+                    ..self.base
+                })
             }
         }
     }
@@ -275,12 +280,18 @@ pub fn events<A: Allocator>(k: &Key<A>) -> Result<Events<'_>, UnknownKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::testing::TestHeap;
     use blaze_own::String;
+    use blaze_own::testing::TestHeap;
     use harness_proto::OwnedVec;
 
     fn key(kind: KeyKind, code: u16, chars: &str, unmod: &str) -> Key<TestHeap> {
-        Key { kind, code, chars: String::from_str_in(chars, TestHeap), unmod: String::from_str_in(unmod, TestHeap), mods: 0 }
+        Key {
+            kind,
+            code,
+            chars: String::from_str_in(chars, TestHeap),
+            unmod: String::from_str_in(unmod, TestHeap),
+            mods: 0,
+        }
     }
 
     fn all(k: &Key<TestHeap>) -> Result<OwnedVec<Fields, TestHeap>, UnknownKey> {
@@ -321,7 +332,17 @@ mod tests {
     #[test]
     fn down_up_and_chars() -> Result<(), UnknownKey> {
         let d = all(&key(KeyKind::Down, 0x00, "a", "a"))?;
-        assert_eq!(d.as_slice(), &[Fields { kind: Kind::RawKeyDown, modifiers: 0, windows_key_code: 0x41, native_key_code: 0, character: u16::from(b'a'), unmodified_character: u16::from(b'a') }]);
+        assert_eq!(
+            d.as_slice(),
+            &[Fields {
+                kind: Kind::RawKeyDown,
+                modifiers: 0,
+                windows_key_code: 0x41,
+                native_key_code: 0,
+                character: u16::from(b'a'),
+                unmodified_character: u16::from(b'a')
+            }]
+        );
         let u = all(&key(KeyKind::Up, 0x00, "a", "a"))?;
         assert_eq!(u.len(), 1);
         assert_eq!(u.first().map(|e| e.kind), Some(Kind::KeyUp));

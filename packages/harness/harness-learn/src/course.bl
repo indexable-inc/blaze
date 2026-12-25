@@ -9,10 +9,10 @@
 
 use core::alloc::Allocator;
 
+use crate::OwnedVec;
 use blaze_data::{Cursor, Fields, FromValue, ShapeError, Sink, Tell};
 use blaze_json::{FromJsonError, Limits};
 use blaze_own::{AllocFailure, BTreeMap, CloneIn, String};
-use crate::OwnedVec;
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, text_in};
 
 /// The most words a [`Step::Read`] may tell before the lesson must ask something: a screen, read in under half a minute.
@@ -101,7 +101,9 @@ pub enum CourseError<A: Allocator> {
 impl<A: Allocator> Show for CourseError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
-            Self::Json { what, error } => _ = out.str("the tutor's ").str(what).str(" is not its JSON: ").put_display(error),
+            Self::Json { what, error } => {
+                _ = out.str("the tutor's ").str(what).str(" is not its JSON: ").put_display(error)
+            }
             Self::Empty { what, at } => _ = out.str(at).str(": its ").str(what).str(" is empty"),
             Self::DuplicateId { id, at } => _ = out.str(at).str(": the id ").escaped(id).str(" is used twice"),
             Self::TooManySteps { lesson, steps } => {
@@ -254,7 +256,10 @@ impl<A: Allocator + Copy> Lesson<A> {
                     return Err(CourseError::Empty { what: "check id", at: lesson_at(&self.id, alloc) });
                 }
                 if self.steps.iter().take(index).any(|previous| previous.check_id() == Some(id)) {
-                    return Err(CourseError::DuplicateId { id: String::from_str_in(id, alloc), at: lesson_at(&self.id, alloc) });
+                    return Err(CourseError::DuplicateId {
+                        id: String::from_str_in(id, alloc),
+                        at: lesson_at(&self.id, alloc),
+                    });
                 }
             }
             match s {
@@ -270,7 +275,11 @@ impl<A: Allocator + Copy> Lesson<A> {
                 }
                 Step::Choice { id, options, answer, .. } => {
                     if !(2..=OPTIONS_MAX).contains(&options.len()) {
-                        return Err(CourseError::Options { lesson: lesson(), id: id.clone_in(alloc), options: options.len() });
+                        return Err(CourseError::Options {
+                            lesson: lesson(),
+                            id: id.clone_in(alloc),
+                            options: options.len(),
+                        });
                     }
                     if *answer >= options.len() {
                         return Err(CourseError::AnswerOutOfRange {
@@ -289,7 +298,11 @@ impl<A: Allocator + Copy> Lesson<A> {
                 }
                 Step::Order { id, items, .. } => {
                     if !(2..=OPTIONS_MAX).contains(&items.len()) {
-                        return Err(CourseError::Options { lesson: lesson(), id: id.clone_in(alloc), options: items.len() });
+                        return Err(CourseError::Options {
+                            lesson: lesson(),
+                            id: id.clone_in(alloc),
+                            options: items.len(),
+                        });
                     }
                 }
             }
@@ -388,7 +401,11 @@ fn record<T, A: Allocator + Clone>(
 }
 
 /// The text field `key`, empty when missing or null (the old derive's `default` on a `String`).
-fn text_or_empty<A: Allocator + Copy>(f: &Fields<'_, '_, '_, A>, key: &'static str, alloc: A) -> Result<String<A>, ShapeError<A>> {
+fn text_or_empty<A: Allocator + Copy>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+    alloc: A,
+) -> Result<String<A>, ShapeError<A>> {
     Ok(f.take_opt(key)?.unwrap_or_else(|| String::new_in(alloc)))
 }
 
@@ -462,7 +479,11 @@ impl<A: Allocator + Copy> FromValue<A> for Step<A> {
         let alloc = *c.alloc();
         match c.field("kind")?.one_of(KINDS)? {
             0 => record(c, |f| {
-                Ok(Step::Read { title: f.take("title")?, body: f.take("body")?, code: text_or_empty(f, "code", alloc)? })
+                Ok(Step::Read {
+                    title: f.take("title")?,
+                    body: f.take("body")?,
+                    code: text_or_empty(f, "code", alloc)?,
+                })
             }),
             1 => record(c, |f| {
                 Ok(Step::Choice {
@@ -484,7 +505,12 @@ impl<A: Allocator + Copy> FromValue<A> for Step<A> {
                 })
             }),
             _ => record(c, |f| {
-                Ok(Step::Order { id: f.take("id")?, prompt: f.take("prompt")?, items: f.take("items")?, why: f.take("why")? })
+                Ok(Step::Order {
+                    id: f.take("id")?,
+                    prompt: f.take("prompt")?,
+                    items: f.take("items")?,
+                    why: f.take("why")?,
+                })
             }),
         }
     }
@@ -528,7 +554,14 @@ impl<A: Allocator> Tell for Course<A> {
 
 impl<A: Allocator + Copy> FromValue<A> for Course<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Course<A>, ShapeError<A>> {
-        record(c, |f| Ok(Course { id: f.take("id")?, title: f.take("title")?, goal: f.take("goal")?, lessons: f.take("lessons")? }))
+        record(c, |f| {
+            Ok(Course {
+                id: f.take("id")?,
+                title: f.take("title")?,
+                goal: f.take("goal")?,
+                lessons: f.take("lessons")?,
+            })
+        })
     }
 }
 
@@ -546,9 +579,9 @@ impl<A: Allocator + Copy> FromValue<A> for StepsDoc<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_assert::test_asserts::{expect_err, expect_ok};
     use blaze_json::{KeyOrder, WriteOptions};
     use blaze_own::testing::TestHeap;
-    use blaze_assert::test_asserts::{expect_err, expect_ok};
 
     const H: TestHeap = TestHeap;
 
@@ -581,7 +614,12 @@ mod tests {
         let l = expect_ok(outline().with_steps(LESSON, H));
         assert_eq!(l.steps.len(), 4);
         let mut checks = l.checks();
-        assert!(checks.next() == Some("c1") && checks.next() == Some("f1") && checks.next() == Some("o1") && checks.next().is_none());
+        assert!(
+            checks.next() == Some("c1")
+                && checks.next() == Some("f1")
+                && checks.next() == Some("o1")
+                && checks.next().is_none()
+        );
     }
 
     #[test]
@@ -594,7 +632,9 @@ mod tests {
     fn an_answer_past_the_options_is_refused_by_name() {
         let text = r#"{"steps": [{"kind": "choice", "id": "c", "prompt": "p", "options": ["a", "b"], "answer": 2, "why": "w"}]}"#;
         let e = expect_err(outline().with_steps(text, H));
-        assert!(matches!(&e, CourseError::AnswerOutOfRange { lesson, id, answer: 2, options: 2 } if lesson == "l1" && id == "c"));
+        assert!(
+            matches!(&e, CourseError::AnswerOutOfRange { lesson, id, answer: 2, options: 2 } if lesson == "l1" && id == "c")
+        );
         assert!(text_in(H, |o| o.show(&e)).contains("\"c\""));
     }
 

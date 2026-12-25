@@ -55,7 +55,10 @@ fn ref_type_takes_a_view_of_fields() {
     let (tree, errors) = parse_lines("fn f(s: &S.{.. - b}) {}", Edition::CURRENT);
     assert_eq!(errors, Vec::<String>::new());
     assert!(
-        has_run(&tree, &["DOT2 \"..\"", "WHITESPACE \" \"", "MINUS \"-\"", "WHITESPACE \" \"", "NAME_REF", "IDENT \"b\""]),
+        has_run(
+            &tree,
+            &["DOT2 \"..\"", "WHITESPACE \" \"", "MINUS \"-\"", "WHITESPACE \" \"", "NAME_REF", "IDENT \"b\""]
+        ),
         "{tree:#?}"
     );
 }

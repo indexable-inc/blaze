@@ -58,9 +58,25 @@ pub fn filter<'a>(chunk: &[u8], term: &mut harness_vt::Term, alloc: Alloc<'a>) -
 }
 
 const FIXED: &[&[u8]] = &[
-    b"\x1b[6n", b"\x1b[?6n", b"\x1b[5n", b"\x1b[c", b"\x1b[0c", b"\x1b[>c", b"\x1b[>0c", b"\x1b[?u",
-    b"\x1b[18t", b"\x1b[14t", b"\x1b[16t", b"\x1b[>q", b"\x1b[>0q",
-    b"\x1b]10;?\x1b\\", b"\x1b]10;?\x07", b"\x1b]11;?\x1b\\", b"\x1b]11;?\x07", b"\x1b]12;?\x1b\\", b"\x1b]12;?\x07",
+    b"\x1b[6n",
+    b"\x1b[?6n",
+    b"\x1b[5n",
+    b"\x1b[c",
+    b"\x1b[0c",
+    b"\x1b[>c",
+    b"\x1b[>0c",
+    b"\x1b[?u",
+    b"\x1b[18t",
+    b"\x1b[14t",
+    b"\x1b[16t",
+    b"\x1b[>q",
+    b"\x1b[>0q",
+    b"\x1b]10;?\x1b\\",
+    b"\x1b]10;?\x07",
+    b"\x1b]11;?\x1b\\",
+    b"\x1b]11;?\x07",
+    b"\x1b]12;?\x1b\\",
+    b"\x1b]12;?\x07",
     // The appearance (dark or light), which picks the Ghostty theme's half the colours above come from.
     b"\x1b[?996n",
 ];

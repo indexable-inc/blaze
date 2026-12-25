@@ -8,11 +8,11 @@ use std::{
 
 use blaze_sim::{Config, Tape};
 
+#[cfg(panic = "unwind")]
+use super::group_into;
 #[cfg(target_pointer_width = "64")]
 use super::targets;
 use super::{Csr, CsrError};
-#[cfg(panic = "unwind")]
-use super::group_into;
 
 /// [`Csr::build_in`] with its columns and cursors on the test's heap (the counted global one).
 fn build<T, I>(rows: usize, pairs: I) -> Csr<T, Global>
@@ -76,9 +76,7 @@ fn rows_and_pairs(tape: &Tape) -> (usize, Vec<(u32, u32)>) {
     let Ok(last) = u32::try_from(rows - 1) else {
         panic!("expected at most 79 rows");
     };
-    let pairs = tape.vec(0..=399, "pairs", |tape| {
-        (tape.int_in(0..=last, "row"), tape.int::<u32>("item"))
-    });
+    let pairs = tape.vec(0..=399, "pairs", |tape| (tape.int_in(0..=last, "row"), tape.int::<u32>("item")));
     (rows, pairs)
 }
 
@@ -92,8 +90,7 @@ fn build_is_the_reference_counting_sort() {
         assert_eq!(csr.items(), &items[..]);
         assert_eq!(csr.rows(), rows);
         for row in 0..rows {
-            let want: Vec<u32> =
-                pairs.iter().filter(|it| usize::try_from(it.0) == Ok(row)).map(|it| it.1).collect();
+            let want: Vec<u32> = pairs.iter().filter(|it| usize::try_from(it.0) == Ok(row)).map(|it| it.1).collect();
             assert_eq!(csr.row(row), &want[..]);
             assert_eq!(csr.get(row), Some(&want[..]));
         }
@@ -175,10 +172,7 @@ fn rejects_invalid_rows_and_edge_endpoints() {
         Err(CsrError::InvalidRow { row: 2, rows: 2 })
     ));
     for edge in [(0, 2), (2, 0)] {
-        assert!(matches!(
-            Csr::graph_in(2, [edge], Global, Global),
-            Err(CsrError::InvalidRow { row: 2, rows: 2 })
-        ));
+        assert!(matches!(Csr::graph_in(2, [edge], Global, Global), Err(CsrError::InvalidRow { row: 2, rows: 2 })));
     }
 }
 
@@ -214,10 +208,7 @@ fn a_second_walk_with_other_rows_is_refused() {
         })
         .take_while(|&at| walks.get() == 1 || at < 5)
         .map(|at| (at % 2, at));
-    assert!(matches!(
-        Csr::build_in(2, shorter, Global, Global),
-        Err(CsrError::ChangedRows)
-    ));
+    assert!(matches!(Csr::build_in(2, shorter, Global, Global), Err(CsrError::ChangedRows)));
 }
 
 #[test]
@@ -269,9 +260,7 @@ fn failed_placement_drops_every_prefix_when_a_destructor_panics() {
     });
     let mut starts = Vec::new();
     let mut items = Vec::new();
-    let caught = catch_unwind(AssertUnwindSafe(|| {
-        group_into(2, pairs, &mut starts, &mut items, &mut Vec::new())
-    }));
+    let caught = catch_unwind(AssertUnwindSafe(|| group_into(2, pairs, &mut starts, &mut items, &mut Vec::new())));
     assert!(caught.is_err());
     assert!(starts.is_empty() && items.is_empty());
     assert_eq!(drops.get(), 7);
@@ -337,26 +326,17 @@ fn dedup_keeps_each_rows_first_of_a_run() {
 /// Once its columns and cursors have the room, a rebuild (and a graph's) allocates nothing.
 #[test]
 fn a_warm_rebuild_allocates_nothing() {
-    let pairs: Vec<(u32, u32)> =
-        (0..10_000u32).map(|at| (at.wrapping_mul(2_654_435_761) % 500, at)).collect();
+    let pairs: Vec<(u32, u32)> = (0..10_000u32).map(|at| (at.wrapping_mul(2_654_435_761) % 500, at)).collect();
     let (mut csr, mut cursors) = (Csr::new_in(Global), Vec::new());
     csr.rebuild(500, pairs.iter().copied(), &mut cursors);
     let (mut graph, mut by_target) = (Csr::new_in(Global), Csr::new_in(Global));
-    if let Err(error) = graph.rebuild_graph(
-        500,
-        pairs.iter().map(|&(s, t)| (s, t % 500)),
-        &mut by_target,
-        &mut cursors,
-    ) {
+    if let Err(error) = graph.rebuild_graph(500, pairs.iter().map(|&(s, t)| (s, t % 500)), &mut by_target, &mut cursors)
+    {
         panic!("graph rebuild failed: {error:?}");
     }
     blaze_alloc_count::assert_at_most(0, "a warm CSR rebuild", || {
         for round in 0..20u32 {
-            csr.rebuild(
-                500,
-                pairs.iter().map(|&(row, it)| ((row + round) % 500, it)),
-                &mut cursors,
-            );
+            csr.rebuild(500, pairs.iter().map(|&(row, it)| ((row + round) % 500, it)), &mut cursors);
             if let Err(error) = graph.rebuild_graph(
                 500,
                 pairs.iter().map(|&(s, t)| (s, (t + round) % 500)),
@@ -378,10 +358,7 @@ struct Scratch<'a>(&'a Cell<usize>);
 // SAFETY: every call is `System`'s, which upholds `Allocator`'s contract; the count is a side
 // table that no block depends on.
 unsafe impl Allocator for Scratch<'_> {
-    fn allocate(
-        &self,
-        layout: std::alloc::Layout,
-    ) -> Result<std::ptr::NonNull<[u8]>, std::alloc::AllocError> {
+    fn allocate(&self, layout: std::alloc::Layout) -> Result<std::ptr::NonNull<[u8]>, std::alloc::AllocError> {
         self.0.set(self.0.get() + 1);
         std::alloc::System.allocate(layout)
     }
@@ -400,8 +377,7 @@ unsafe impl Allocator for Scratch<'_> {
 /// heap, and builds what it builds with both on the heap.
 #[test]
 fn build_in_puts_the_cursors_in_the_scratch() {
-    let pairs: Vec<(u32, u32)> =
-        (0..2_000u32).map(|at| (at.wrapping_mul(2_654_435_761) % 300, at)).collect();
+    let pairs: Vec<(u32, u32)> = (0..2_000u32).map(|at| (at.wrapping_mul(2_654_435_761) % 300, at)).collect();
     let asked = Cell::new(0);
     let csr = blaze_alloc_count::assert_at_most(2, "a CSR built with scratch cursors", || {
         match Csr::build_in(300, pairs.iter().copied(), Global, Scratch(&asked)) {
@@ -417,21 +393,16 @@ fn build_in_puts_the_cursors_in_the_scratch() {
 /// are the global ones, and ask the heap for nothing.
 #[test]
 fn a_csr_in_an_allocator_is_the_global_one() {
-    let pairs: Vec<(u32, u32)> =
-        (0..2_000u32).map(|at| (at.wrapping_mul(2_654_435_761) % 300, at)).collect();
+    let pairs: Vec<(u32, u32)> = (0..2_000u32).map(|at| (at.wrapping_mul(2_654_435_761) % 300, at)).collect();
     let asked = Cell::new(0);
     let (csr, graph) = blaze_alloc_count::assert_at_most(0, "a CSR in its own allocator", || {
         let mut cursors = Vec::new_in(Scratch(&asked));
         let mut csr = Csr::new_in(Scratch(&asked));
         csr.rebuild(300, pairs.iter().copied(), &mut cursors);
-        let (mut graph, mut by_target) =
-            (Csr::new_in(Scratch(&asked)), Csr::new_in(Scratch(&asked)));
-        if let Err(error) = graph.rebuild_graph(
-            300,
-            pairs.iter().map(|&(s, t)| (s, t % 300)),
-            &mut by_target,
-            &mut cursors,
-        ) {
+        let (mut graph, mut by_target) = (Csr::new_in(Scratch(&asked)), Csr::new_in(Scratch(&asked)));
+        if let Err(error) =
+            graph.rebuild_graph(300, pairs.iter().map(|&(s, t)| (s, t % 300)), &mut by_target, &mut cursors)
+        {
             panic!("graph rebuild failed: {error:?}");
         }
         graph.dedup_rows();

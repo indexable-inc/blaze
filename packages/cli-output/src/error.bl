@@ -20,13 +20,12 @@ use blaze_report::frame::{Caps, Choice, Colour, Form, detect};
 use blaze_terminal::ansi::{Color, Style, char_width};
 
 use super::{
-    CliError, CommandSpec, MAX_SUBCOMMAND_DEPTH, TryStringWriter, find_long_flag, find_long_opt,
-    find_renamed, find_short_flag, find_short_opt, find_subcommand, has_long, has_short,
+    CliError, CommandSpec, MAX_SUBCOMMAND_DEPTH, TryStringWriter, find_long_flag, find_long_opt, find_renamed,
+    find_short_flag, find_short_opt, find_subcommand, has_long, has_short,
 };
 
 pub use blaze_cli::{
-    MAX_SUGGEST_TOKEN_LEN, damerau_levenshtein, suggest_long_option, suggest_short_option,
-    suggest_subcommand,
+    MAX_SUGGEST_TOKEN_LEN, damerau_levenshtein, suggest_long_option, suggest_short_option, suggest_subcommand,
 };
 
 /// Options controlling how [`format_error_into`] / [`format_error_in`] renders a [`CliError`].
@@ -48,31 +47,13 @@ pub struct ErrorRenderOpts {
 
 impl ErrorRenderOpts {
     /// Clean, escape-free, box-free plain text for pipes, CI, agents, and `NO_COLOR`.
-    pub const PLAIN: Self = Self {
-        color: false,
-        truecolor: false,
-        unicode: false,
-        box_chrome: false,
-        width: 80,
-    };
+    pub const PLAIN: Self = Self { color: false, truecolor: false, unicode: false, box_chrome: false, width: 80 };
 
     /// Full-color 24-bit Unicode TTY layout matching `blaze_report::frame::Caps::RICH`.
-    pub const RICH: Self = Self {
-        color: true,
-        truecolor: true,
-        unicode: true,
-        box_chrome: true,
-        width: 80,
-    };
+    pub const RICH: Self = Self { color: true, truecolor: true, unicode: true, box_chrome: true, width: 80 };
 
     /// 16-color Unicode TTY layout matching `blaze_report::frame::Caps::ANSI`.
-    pub const ANSI: Self = Self {
-        color: true,
-        truecolor: false,
-        unicode: true,
-        box_chrome: true,
-        width: 80,
-    };
+    pub const ANSI: Self = Self { color: true, truecolor: false, unicode: true, box_chrome: true, width: 80 };
 
     /// Convert terminal capabilities detected by [`blaze_report::frame::detect`] into CLI error
     /// rendering options.
@@ -97,11 +78,7 @@ impl ErrorRenderOpts {
     /// Sans-IO capability detection delegating to [`blaze_report::frame::detect`] (Rule 30: one
     /// canonical TTY / `NO_COLOR` / `CI` / `TERM=dumb` / `COLORTERM` / locale detector).
     #[must_use]
-    pub fn detect_with<'v>(
-        var: &dyn Fn(&str) -> Option<&'v str>,
-        is_tty: bool,
-        width: Option<u16>,
-    ) -> Self {
+    pub fn detect_with<'v>(var: &dyn Fn(&str) -> Option<&'v str>, is_tty: bool, width: Option<u16>) -> Self {
         Self::from_caps(detect(var, is_tty, width, Choice::Auto))
     }
 
@@ -136,11 +113,7 @@ impl<'a> FailureContext<'a> {
 
 /// Walk `args` against `root` without allocating to determine the active [`CommandSpec`],
 /// resolved command path, and index of the token that triggered `err`.
-fn locate_failure<'a>(
-    root: &'a CommandSpec<'a>,
-    args: &[&'a str],
-    err: &CliError<'_>,
-) -> FailureContext<'a> {
+fn locate_failure<'a>(root: &'a CommandSpec<'a>, args: &[&'a str], err: &CliError<'_>) -> FailureContext<'a> {
     let mut active = root;
     let mut path = [""; MAX_SUBCOMMAND_DEPTH + 1];
     path[0] = root.name;
@@ -202,12 +175,7 @@ fn locate_failure<'a>(
                 if inline_val.is_none() && opt_spec.default_missing_value.is_none() {
                     idx += 1;
                     if args.get(idx).is_none() {
-                        return FailureContext {
-                            active,
-                            path,
-                            path_len,
-                            bad_idx: Some(idx.saturating_sub(1)),
-                        };
+                        return FailureContext { active, path, path_len, bad_idx: Some(idx.saturating_sub(1)) };
                     }
                 }
                 idx += 1;
@@ -247,12 +215,7 @@ fn locate_failure<'a>(
                     if tail.is_empty() && opt_spec.default_missing_value.is_none() {
                         idx += 1;
                         if args.get(idx).is_none() {
-                            return FailureContext {
-                                active,
-                                path,
-                                path_len,
-                                bad_idx: Some(idx.saturating_sub(1)),
-                            };
+                            return FailureContext { active, path, path_len, bad_idx: Some(idx.saturating_sub(1)) };
                         }
                     }
                     break;
@@ -292,19 +255,9 @@ fn locate_failure<'a>(
                             }
                             look += 1;
                         } else if find_renamed(target, tok).is_some() {
-                            return FailureContext {
-                                active: target,
-                                path,
-                                path_len,
-                                bad_idx: Some(look),
-                            };
+                            return FailureContext { active: target, path, path_len, bad_idx: Some(look) };
                         } else {
-                            return FailureContext {
-                                active: target,
-                                path,
-                                path_len,
-                                bad_idx: Some(look),
-                            };
+                            return FailureContext { active: target, path, path_len, bad_idx: Some(look) };
                         }
                     }
                     break;
@@ -331,9 +284,9 @@ fn locate_failure<'a>(
                 head == flag
             })
         }),
-        CliError::UnknownShort { flag, .. } => args.iter().position(|&a| {
-            a.starts_with('-') && !a.starts_with("--") && a.contains(flag)
-        }),
+        CliError::UnknownShort { flag, .. } => {
+            args.iter().position(|&a| a.starts_with('-') && !a.starts_with("--") && a.contains(flag))
+        }
         CliError::RenamedCommand { old, .. } => args.iter().position(|&a| a == old),
         CliError::PassthroughNotAllowed { .. }
         | CliError::MissingValue { .. }
@@ -382,9 +335,7 @@ fn write_suggested_command<W: fmt::Write>(
     let replacement = match *err {
         CliError::UnknownSubcommand { suggestion: Some(s), .. } => Replacement::Subcommand(s),
         CliError::UnknownFlag { suggestion: Some(s), .. } => Replacement::LongFlag(s),
-        CliError::UnknownShort { flag, suggestion: Some(s) } => {
-            Replacement::ShortToLong { bad: flag, long: s }
-        }
+        CliError::UnknownShort { flag, suggestion: Some(s) } => Replacement::ShortToLong { bad: flag, long: s },
         CliError::RenamedCommand { old, .. } => {
             let Some(ren) = find_renamed(ctx.active, old) else {
                 return Ok(false);
@@ -513,8 +464,8 @@ pub fn format_error_into<W: fmt::Write>(
 
     // 3. Compact dimmed footer: available commands (for unknown subcommand), possible values (for
     //    invalid possible value), and `run <bin ...> --help for full usage`.
-    let show_commands = matches!(err, CliError::UnknownSubcommand { .. })
-        && ctx.active.subcommands.iter().any(|s| !s.hidden);
+    let show_commands =
+        matches!(err, CliError::UnknownSubcommand { .. }) && ctx.active.subcommands.iter().any(|s| !s.hidden);
     let show_possible = matches!(
         err,
         CliError::InvalidPossibleValue { allowed, .. } if allowed.iter().any(|pv| !pv.hidden)
@@ -627,23 +578,9 @@ struct BoxGlyphs {
     v: &'static str,
 }
 
-const UNICODE_BOX: BoxGlyphs = BoxGlyphs {
-    tl: "╭",
-    tr: "╮",
-    bl: "╰",
-    br: "╯",
-    h: "─",
-    v: "│",
-};
+const UNICODE_BOX: BoxGlyphs = BoxGlyphs { tl: "╭", tr: "╮", bl: "╰", br: "╯", h: "─", v: "│" };
 
-const ASCII_BOX: BoxGlyphs = BoxGlyphs {
-    tl: "+",
-    tr: "+",
-    bl: "+",
-    br: "+",
-    h: "-",
-    v: "|",
-};
+const ASCII_BOX: BoxGlyphs = BoxGlyphs { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|" };
 
 /// Display wrapper that sanitizes control/bidi bytes while writing `s`.
 struct Safe<'a>(&'a str);
@@ -688,11 +625,7 @@ fn write_code<W: fmt::Write>(
     palette: ErrorPalette,
 ) -> fmt::Result {
     let token = PrefixedSafe { prefix, body, suffix };
-    if opts.color {
-        write!(out, "{}", palette.subject.paint(token))
-    } else {
-        write!(out, "`{token}`")
-    }
+    if opts.color { write!(out, "{}", palette.subject.paint(token)) } else { write!(out, "`{token}`") }
 }
 
 /// Write prose that may contain `` `code` `` spans: strips paired backticks and bolds code spans
@@ -980,12 +913,7 @@ fn write_spaces<W: fmt::Write>(out: &mut W, count: usize) -> fmt::Result {
     Ok(())
 }
 
-fn write_repeat_styled<W: fmt::Write>(
-    out: &mut W,
-    piece: &str,
-    count: usize,
-    style: Style,
-) -> fmt::Result {
+fn write_repeat_styled<W: fmt::Write>(out: &mut W, piece: &str, count: usize, style: Style) -> fmt::Result {
     struct Repeat<'a>(&'a str, usize);
     impl fmt::Display for Repeat<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1051,8 +979,27 @@ fn needs_shell_quotes(s: &str) -> bool {
     s.bytes().any(|b| {
         matches!(
             b,
-            b' ' | b'\t' | b'\n' | b'\r' | b'\'' | b'"' | b'\\' | b'$' | b'`' | b';' | b'|'
-                | b'&' | b'<' | b'>' | b'(' | b')' | b'*' | b'?' | b'[' | b']' | b'#' | b'~'
+            b' ' | b'\t'
+                | b'\n'
+                | b'\r'
+                | b'\''
+                | b'"'
+                | b'\\'
+                | b'$'
+                | b'`'
+                | b';'
+                | b'|'
+                | b'&'
+                | b'<'
+                | b'>'
+                | b'('
+                | b')'
+                | b'*'
+                | b'?'
+                | b'['
+                | b']'
+                | b'#'
+                | b'~'
         )
     })
 }

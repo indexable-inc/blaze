@@ -8,10 +8,23 @@ use super::*;
 #[test]
 fn simple_folding_preserves_a_scalar_and_uses_the_pinned_unicode_version() {
     for (source, expected) in [
-        ('X', 'x'), ('Σ', 'σ'), ('ς', 'σ'), ('ſ', 's'), ('K', 'k'),
-        ('ı', 'ı'), ('İ', 'İ'), ('ß', 'ß'), ('ẞ', 'ß'), ('ﬃ', 'ﬃ'),
-        ('\u{1fd3}', 'ΐ'), ('\u{1fe3}', 'ΰ'), ('ﬅ', 'ﬆ'),
-        ('ꭰ', 'Ꭰ'), ('Ꭰ', 'Ꭰ'), ('ᏽ', 'Ᏽ'), ('\u{1df95}', '\u{1df95}'),
+        ('X', 'x'),
+        ('Σ', 'σ'),
+        ('ς', 'σ'),
+        ('ſ', 's'),
+        ('K', 'k'),
+        ('ı', 'ı'),
+        ('İ', 'İ'),
+        ('ß', 'ß'),
+        ('ẞ', 'ß'),
+        ('ﬃ', 'ﬃ'),
+        ('\u{1fd3}', 'ΐ'),
+        ('\u{1fe3}', 'ΰ'),
+        ('ﬅ', 'ﬆ'),
+        ('ꭰ', 'Ꭰ'),
+        ('Ꭰ', 'Ꭰ'),
+        ('ᏽ', 'Ᏽ'),
+        ('\u{1df95}', '\u{1df95}'),
     ] {
         assert_eq!(simple_fold(source), expected);
         assert_eq!(simple_fold(expected), expected);
@@ -138,7 +151,8 @@ fn emoji_and_categories() {
     for c in ['a', '!', '\u{200d}', '\u{fe0f}', '中'] {
         assert!(!is_emoji(c), "{c:?} is not Emoji");
     }
-    for c in ['!', '"', '#', '%', '&', '\'', '*', ',', '.', '/', ':', ';', '?', '@', '\\', '¡', '§', '¿', '‼', '。'] {
+    for c in ['!', '"', '#', '%', '&', '\'', '*', ',', '.', '/', ':', ';', '?', '@', '\\', '¡', '§', '¿', '‼', '。']
+    {
         assert!(is_other_punctuation(c), "{c:?} is Po");
     }
     for c in ['(', ')', '-', '_', '$', '+', 'a', '“'] {
@@ -332,12 +346,20 @@ fn composition_obeys_blocking_exclusions_and_hangul() {
         compose_nfd(&mut parts).iter().copied().collect::<String>()
     };
     for (source, expected) in [
-        ("", ""), ("A\u{30a}\u{301}", "Ǻ"), ("a\u{305}\u{301}", "a\u{305}\u{301}"),
-        ("é\u{1112}\u{1175}\u{11c2}A\u{30a}!", "é힣Å!"), ("가\u{11a7}", "가\u{11a7}"),
-        ("가\u{11c3}", "가\u{11c3}"), ("ᄀ\u{301}ᅡ", "ᄀ\u{301}ᅡ"),
+        ("", ""),
+        ("A\u{30a}\u{301}", "Ǻ"),
+        ("a\u{305}\u{301}", "a\u{305}\u{301}"),
+        ("é\u{1112}\u{1175}\u{11c2}A\u{30a}!", "é힣Å!"),
+        ("가\u{11a7}", "가\u{11a7}"),
+        ("가\u{11c3}", "가\u{11c3}"),
+        ("ᄀ\u{301}ᅡ", "ᄀ\u{301}ᅡ"),
         ("ﬁ①", "ﬁ①"),
-        ("a\u{301}\u{327}", "á\u{327}"), ("\u{344}", "\u{308}\u{301}"),
-        ("\u{958}", "\u{915}\u{93c}"), ("가", "가"), ("각", "각"), ("각", "각"),
+        ("a\u{301}\u{327}", "á\u{327}"),
+        ("\u{344}", "\u{308}\u{301}"),
+        ("\u{958}", "\u{915}\u{93c}"),
+        ("가", "가"),
+        ("각", "각"),
+        ("각", "각"),
     ] {
         assert_eq!(normalized(source), expected);
     }
@@ -382,10 +404,10 @@ fn long_combining_run_keeps_equal_classes_stable_and_stops_at_a_starter() {
 
 /// Characters every rule above reads, for the property tests.
 const ALPHABET: &[char] = &[
-    'a', 'e', 's', 'A', '1', '_', ' ', '\r', '\n', '\t', '\u{0}', 'é', '\u{1e69}', '\u{300}', '\u{301}',
-    '\u{307}', '\u{316}', '\u{323}', '\u{344}', '\u{93f}', '\u{915}', '\u{600}', '\u{1100}', '\u{1161}',
-    '\u{11a8}', '가', '각', '中', '\u{200d}', '\u{fe0e}', '\u{fe0f}', '\u{20e3}', '\u{2764}', '\u{231a}',
-    '👍', '\u{1f3fd}', '👩', '🔬', '🇺', '🇸', '🏴', '\u{e0067}', '\u{e007f}', '\u{212b}',
+    'a', 'e', 's', 'A', '1', '_', ' ', '\r', '\n', '\t', '\u{0}', 'é', '\u{1e69}', '\u{300}', '\u{301}', '\u{307}',
+    '\u{316}', '\u{323}', '\u{344}', '\u{93f}', '\u{915}', '\u{600}', '\u{1100}', '\u{1161}', '\u{11a8}', '가', '각',
+    '中', '\u{200d}', '\u{fe0e}', '\u{fe0f}', '\u{20e3}', '\u{2764}', '\u{231a}', '👍', '\u{1f3fd}', '👩', '🔬', '🇺',
+    '🇸', '🏴', '\u{e0067}', '\u{e007f}', '\u{212b}',
 ];
 
 fn text(tape: &blaze_sim::Tape) -> String {
@@ -431,7 +453,9 @@ fn width_adds_up_where_nothing_joins() {
         let left = tape.index(s.chars().count() + 1, "split");
         let at = s.char_indices().nth(left).map_or(s.len(), |(at, _)| at);
         // Free of sequences that join, two halves are the whole.
-        let joins = s.chars().any(|c| matches!(c, '\r' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{1f3fd}' | '🇺' | '🇸' | '\u{20e3}'));
+        let joins = s
+            .chars()
+            .any(|c| matches!(c, '\r' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{1f3fd}' | '🇺' | '🇸' | '\u{20e3}'));
         if !joins {
             assert_eq!(str_width(&s[..at]) + str_width(&s[at..]), str_width(&s), "{s:?}");
         }

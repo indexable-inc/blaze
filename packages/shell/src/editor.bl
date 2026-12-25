@@ -16,8 +16,8 @@ use blaze_sh::builtins::{BUILTIN_SPECS, find_spec};
 use blaze_sh::lex::{HighlightSpan, highlight, is_incomplete};
 use blaze_sh::{Bytes, EngineState, Value};
 use blaze_vim::{
-    CursorShape, KeyEvent as VimKeyEvent, Mode as VimMode, Outcome as VimOutcome, ShellObjects,
-    TextBuffer, VimMachine, VimOpts,
+    CursorShape, KeyEvent as VimKeyEvent, Mode as VimMode, Outcome as VimOutcome, ShellObjects, TextBuffer, VimMachine,
+    VimOpts,
 };
 
 use crate::prompt::{read_limited, read_text_limited};
@@ -122,10 +122,7 @@ pub fn is_external_command_in_path(name: &str) -> bool {
 }
 
 /// Classify a command-position token as Builtin, Abbrev, External `$PATH` binary, DataFile, or Unknown.
-pub fn classify_command_token(
-    token: &str,
-    abbrevs: Option<&BTreeMap<String, String>>,
-) -> CommandHighlightKind {
+pub fn classify_command_token(token: &str, abbrevs: Option<&BTreeMap<String, String>>) -> CommandHighlightKind {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return CommandHighlightKind::Unknown;
@@ -215,26 +212,14 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
                 if !meta.is_file() {
                     continue;
                 }
-                let ext = name
-                    .rsplit_once('.')
-                    .map(|(_, e)| e.to_ascii_lowercase())
-                    .unwrap_or_default();
+                let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
                 let sniff = blaze_sniff::sniff_file(&name, &[]);
-                entries.push(CwdDataFileEntry {
-                    name,
-                    size_bytes: meta.len(),
-                    ext,
-                    sniff_label: sniff.label,
-                });
+                entries.push(CwdDataFileEntry { name, size_bytes: meta.len(), ext, sniff_label: sniff.label });
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         if let Ok(mut cache) = cell.try_borrow_mut() {
-            *cache = Some(Cache {
-                cwd: cwd.to_owned(),
-                mtime,
-                entries: entries.clone(),
-            });
+            *cache = Some(Cache { cwd: cwd.to_owned(), mtime, entries: entries.clone() });
         }
         entries
     })
@@ -243,11 +228,7 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
 /// True when `prefix` matches the start of any known builtin, abbreviation, `$PATH` binary,
 /// or structured data file in `cwd` (case-insensitive so typing `Car` stays neutral instead
 /// of flashing red mid-word).
-pub fn is_known_command_prefix(
-    prefix: &str,
-    cwd: Option<&str>,
-    abbrevs: Option<&BTreeMap<String, String>>,
-) -> bool {
+pub fn is_known_command_prefix(prefix: &str, cwd: Option<&str>, abbrevs: Option<&BTreeMap<String, String>>) -> bool {
     if prefix.is_empty() || prefix.starts_with('/') || prefix.starts_with('.') || prefix.starts_with('~') {
         return true;
     }
@@ -263,9 +244,7 @@ pub fn is_known_command_prefix(
         return true;
     }
     if cwd.is_some_and(|dir| {
-        cached_cwd_data_files(dir)
-            .iter()
-            .any(|f| f.name.to_ascii_lowercase().starts_with(&clean_lower))
+        cached_cwd_data_files(dir).iter().any(|f| f.name.to_ascii_lowercase().starts_with(&clean_lower))
     }) {
         return true;
     }
@@ -507,23 +486,90 @@ pub struct CommandPalette {
 }
 
 const PALETTE_CATALOG: &[PaletteCommand] = &[
-    PaletteCommand { title: "New Tiled Pane (Auto Split)", category: "Tiling", shortcut: "⌘N", action: PaletteAction::NewTiledPane },
-    PaletteCommand { title: "Split Pane Vertically (Right)", category: "Tiling", shortcut: "⌘D", action: PaletteAction::SplitVertical },
-    PaletteCommand { title: "Split Pane Horizontally (Down)", category: "Tiling", shortcut: "⌘⇧D", action: PaletteAction::SplitHorizontal },
-    PaletteCommand { title: "Toggle Zoom Focused Pane", category: "Tiling", shortcut: "⌘⇧↵", action: PaletteAction::ToggleZoom },
-    PaletteCommand { title: "Equalize Split Ratios", category: "Tiling", shortcut: "⌘⌃=", action: PaletteAction::EqualizeSplits },
-    PaletteCommand { title: "Close Focused Pane / Tab", category: "Tiling", shortcut: "⌘W", action: PaletteAction::ClosePane },
-    PaletteCommand { title: "New Workspace Tab", category: "Workspace", shortcut: "⌘T", action: PaletteAction::NewTab },
-    PaletteCommand { title: "Toggle Workspace Sidebar", category: "Workspace", shortcut: "⌘S", action: PaletteAction::ToggleSidebar },
-    PaletteCommand { title: "New OS Window (Separate)", category: "Window", shortcut: "⌘⇧N", action: PaletteAction::NewWindow },
-    PaletteCommand { title: "Fork Session Branch (O(1) CoW)", category: "Session", shortcut: "⌘B", action: PaletteAction::ForkBranch },
-    PaletteCommand { title: "Open File Browser (y)", category: "Tools", shortcut: "y", action: PaletteAction::OpenYazi },
-    PaletteCommand { title: "Open Agent Fleet Hub", category: "Tools", shortcut: "agent", action: PaletteAction::OpenAgentHub },
-    PaletteCommand { title: "Search Command History", category: "History", shortcut: "⌃R", action: PaletteAction::OpenHistory },
+    PaletteCommand {
+        title: "New Tiled Pane (Auto Split)",
+        category: "Tiling",
+        shortcut: "⌘N",
+        action: PaletteAction::NewTiledPane,
+    },
+    PaletteCommand {
+        title: "Split Pane Vertically (Right)",
+        category: "Tiling",
+        shortcut: "⌘D",
+        action: PaletteAction::SplitVertical,
+    },
+    PaletteCommand {
+        title: "Split Pane Horizontally (Down)",
+        category: "Tiling",
+        shortcut: "⌘⇧D",
+        action: PaletteAction::SplitHorizontal,
+    },
+    PaletteCommand {
+        title: "Toggle Zoom Focused Pane",
+        category: "Tiling",
+        shortcut: "⌘⇧↵",
+        action: PaletteAction::ToggleZoom,
+    },
+    PaletteCommand {
+        title: "Equalize Split Ratios",
+        category: "Tiling",
+        shortcut: "⌘⌃=",
+        action: PaletteAction::EqualizeSplits,
+    },
+    PaletteCommand {
+        title: "Close Focused Pane / Tab",
+        category: "Tiling",
+        shortcut: "⌘W",
+        action: PaletteAction::ClosePane,
+    },
+    PaletteCommand {
+        title: "New Workspace Tab", category: "Workspace", shortcut: "⌘T", action: PaletteAction::NewTab
+    },
+    PaletteCommand {
+        title: "Toggle Workspace Sidebar",
+        category: "Workspace",
+        shortcut: "⌘S",
+        action: PaletteAction::ToggleSidebar,
+    },
+    PaletteCommand {
+        title: "New OS Window (Separate)",
+        category: "Window",
+        shortcut: "⌘⇧N",
+        action: PaletteAction::NewWindow,
+    },
+    PaletteCommand {
+        title: "Fork Session Branch (O(1) CoW)",
+        category: "Session",
+        shortcut: "⌘B",
+        action: PaletteAction::ForkBranch,
+    },
+    PaletteCommand {
+        title: "Open File Browser (y)",
+        category: "Tools",
+        shortcut: "y",
+        action: PaletteAction::OpenYazi,
+    },
+    PaletteCommand {
+        title: "Open Agent Fleet Hub",
+        category: "Tools",
+        shortcut: "agent",
+        action: PaletteAction::OpenAgentHub,
+    },
+    PaletteCommand {
+        title: "Search Command History",
+        category: "History",
+        shortcut: "⌃R",
+        action: PaletteAction::OpenHistory,
+    },
     PaletteCommand { title: "Clear Screen", category: "View", shortcut: "⌘K", action: PaletteAction::ClearScreen },
     PaletteCommand { title: "Zoom Font In", category: "View", shortcut: "⌘=", action: PaletteAction::ZoomIn },
     PaletteCommand { title: "Zoom Font Out", category: "View", shortcut: "⌘-", action: PaletteAction::ZoomOut },
-    PaletteCommand { title: "Reset Font Zoom (100%)", category: "View", shortcut: "⌘0", action: PaletteAction::ResetZoom },
+    PaletteCommand {
+        title: "Reset Font Zoom (100%)",
+        category: "View",
+        shortcut: "⌘0",
+        action: PaletteAction::ResetZoom,
+    },
 ];
 
 pub const PALETTE_VISIBLE_ROWS: usize = 10;
@@ -550,12 +596,7 @@ fn reveal_row(scroll: &mut usize, selected: usize, visible: usize) {
 
 impl CommandPalette {
     pub fn open() -> Self {
-        let mut p = Self {
-            query: String::new(),
-            matches: Vec::new(),
-            selected: 0,
-            scroll: 0,
-        };
+        let mut p = Self { query: String::new(), matches: Vec::new(), selected: 0, scroll: 0 };
         p.refresh();
         p
     }
@@ -772,20 +813,8 @@ const KEYWORDS: &[(&str, &str)] = &[
 ];
 
 const COLUMN_COMMANDS: &[&str] = &[
-    "where",
-    "sort",
-    "sort-by",
-    "top",
-    "freq",
-    "find",
-    "select",
-    "reject",
-    "get",
-    "group-by",
-    "uniq-by",
-    "rename",
-    "update",
-    "insert",
+    "where", "sort", "sort-by", "top", "freq", "find", "select", "reject", "get", "group-by", "uniq-by", "rename",
+    "update", "insert",
 ];
 
 impl Editor {
@@ -810,11 +839,7 @@ impl Editor {
             auto_dot_pos: None,
             ghost: None,
             vim: VimMachine::new(
-                VimOpts {
-                    initial_mode: VimMode::Insert,
-                    max_undo: MAX_UNDO_DEPTH,
-                    max_count: 10_000,
-                },
+                VimOpts { initial_mode: VimMode::Insert, max_undo: MAX_UNDO_DEPTH, max_count: 10_000 },
                 Alloc::global(),
             ),
             last_edit_op: EditOp::Other,
@@ -911,8 +936,7 @@ impl Editor {
         // User `[abbreviations]` in `~/.config/blaze-shell/config.toml` take top priority.
         let cfg = crate::config::load_cached(home);
         for entry in cfg.abbreviations.iter() {
-            self.abbreviations
-                .insert(entry.name.as_str().to_owned(), entry.desc.as_str().to_owned());
+            self.abbreviations.insert(entry.name.as_str().to_owned(), entry.desc.as_str().to_owned());
         }
     }
 
@@ -1085,8 +1109,8 @@ impl Editor {
             return;
         }
         let has_sel = self.selection_range().is_some();
-        let is_single_word_char = !has_sel
-            && s.chars().next().is_some_and(|ch| ch.len_utf8() == s.len() && !ch.is_whitespace());
+        let is_single_word_char =
+            !has_sel && s.chars().next().is_some_and(|ch| ch.len_utf8() == s.len() && !ch.is_whitespace());
         let op = if is_single_word_char { EditOp::InsertWord } else { EditOp::Other };
         self.push_undo(op);
         self.delete_selection_raw();
@@ -1170,14 +1194,11 @@ impl Editor {
 
         // 3. Auto-pair opening brackets and balanced quotes when followed by boundary/delimiter.
         if let Some(close) = pair_close(ch) {
-            let next_ok = next_ch.map_or(true, |c| {
-                c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';' | '|' | ':')
-            });
+            let next_ok =
+                next_ch.map_or(true, |c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';' | '|' | ':'));
             let is_quote = ch == '"' || ch == '\'';
             let prev_ok = !is_quote
-                || prev_ch.map_or(true, |c| {
-                    c.is_whitespace() || matches!(c, '(' | '[' | '{' | '=' | ',' | ':' | '|')
-                });
+                || prev_ch.map_or(true, |c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '=' | ',' | ':' | '|'));
             let quote_balanced = !is_quote || self.text.chars().filter(|&c| c == ch).count() % 2 == 0;
             if next_ok && prev_ok && quote_balanced {
                 self.push_undo(EditOp::Other);
@@ -1225,7 +1246,10 @@ impl Editor {
         self.clamp_cursor();
 
         let needs_leading_space = self.cursor > 0
-            && !self.text.get(..self.cursor).unwrap_or_default()
+            && !self
+                .text
+                .get(..self.cursor)
+                .unwrap_or_default()
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '='));
@@ -1385,7 +1409,10 @@ impl Editor {
         } else {
             self.selection_anchor = None;
         }
-        let line_end = self.text.get(self.cursor..).unwrap_or_default()
+        let line_end = self
+            .text
+            .get(self.cursor..)
+            .unwrap_or_default()
             .find('\n')
             .map_or(self.text.len(), |rel| self.cursor + rel);
         self.cursor = line_end;
@@ -1487,9 +1514,8 @@ impl Editor {
             let line_start = self.text.get(..self.cursor).unwrap_or_default().rfind('\n').map_or(0, |p| p + 1);
             let col_chars = self.text.get(line_start..self.cursor).unwrap_or_default().chars().count();
             let next_start = self.cursor + rel_nl + 1;
-            let next_end = self.text.get(next_start..).unwrap_or_default()
-                .find('\n')
-                .map_or(self.text.len(), |r| next_start + r);
+            let next_end =
+                self.text.get(next_start..).unwrap_or_default().find('\n').map_or(self.text.len(), |r| next_start + r);
             let next_line = self.text.get(next_start..next_end).unwrap_or_default();
             let offset = nth_char_byte_offset(next_line, col_chars);
             self.cursor = next_start + offset;
@@ -1502,9 +1528,8 @@ impl Editor {
     /// `Ctrl+K`: kill from cursor to end of current line.
     pub fn kill_to_end(&mut self) {
         self.clamp_cursor();
-        let end = self.text.get(self.cursor..).unwrap_or_default()
-            .find('\n')
-            .map_or(self.text.len(), |r| self.cursor + r);
+        let end =
+            self.text.get(self.cursor..).unwrap_or_default().find('\n').map_or(self.text.len(), |r| self.cursor + r);
         if self.cursor == end && end >= self.text.len() {
             return;
         }
@@ -1608,12 +1633,7 @@ impl Editor {
             self.history.push(trimmed.to_owned());
         }
         // Keep `history_entries` synced for unit tests / quick callers that don't pass rich metadata.
-        if self
-            .history_entries
-            .last()
-            .map(|e| e.command.as_str())
-            != Some(trimmed)
-        {
+        if self.history_entries.last().map(|e| e.command.as_str()) != Some(trimmed) {
             self.history_entries.push(HistoryEntry {
                 command: trimmed.to_owned(),
                 host: self.local_host.clone(),
@@ -1637,8 +1657,8 @@ impl Editor {
             self.history.push(trimmed.to_owned());
         }
         // Replace placeholder entry pushed by `take_submitted` if it matches.
-        if let Some(last) = self.history_entries.last_mut()
-            .filter(|last| last.command == trimmed && last.timestamp_ns == 0)
+        if let Some(last) =
+            self.history_entries.last_mut().filter(|last| last.command == trimmed && last.timestamp_ns == 0)
         {
             *last = entry.clone();
         } else {
@@ -1734,10 +1754,7 @@ impl Editor {
     pub fn take_submitted(&mut self) -> String {
         // Strip a dangling Tab-inserted auto-dot (e.g. `Cargo.lock.package.` -> `Cargo.lock.package`)
         // when the user hits Enter directly without typing another field.
-        if self.auto_dot_pos == Some(self.cursor)
-            && self.cursor == self.text.len()
-            && self.text.ends_with('.')
-        {
+        if self.auto_dot_pos == Some(self.cursor) && self.cursor == self.text.len() && self.text.ends_with('.') {
             self.text.pop();
         }
         self.auto_dot_pos = None;
@@ -1981,9 +1998,7 @@ impl Editor {
             let keep_richer_ghost = self.ghost.as_deref().is_some_and(|g| {
                 g.starts_with(suffix)
                     && (suffix.ends_with('/')
-                        || g.as_bytes()
-                            .get(suffix.len())
-                            .map_or(true, |b| b.is_ascii_whitespace() || *b == b'/'))
+                        || g.as_bytes().get(suffix.len()).map_or(true, |b| b.is_ascii_whitespace() || *b == b'/'))
             });
             if !keep_richer_ghost {
                 self.ghost = Some(suffix.to_owned());
@@ -1995,12 +2010,7 @@ impl Editor {
     /// single-line prompt (zero Tab required!), while staying out of the way inside comments,
     /// quoted string literals, pure numbers, or finished leaf subcommands where the 1-line
     /// signature hint should show instead.
-    fn should_auto_open_completions(
-        &self,
-        before: &str,
-        token_start: usize,
-        prefix: &str,
-    ) -> bool {
+    fn should_auto_open_completions(&self, before: &str, token_start: usize, prefix: &str) -> bool {
         if self.vim_mode() != VimMode::Insert || self.text.contains('\n') {
             return false;
         }
@@ -2015,10 +2025,8 @@ impl Editor {
             || prev_non_ws.ends_with('|')
             || prev_non_ws.ends_with(';')
             || prev_non_ws.ends_with('(');
-        let is_dot_subject_path = at_expr_start
-            && prefix.starts_with('.')
-            && !prefix.starts_with("./")
-            && !prefix.starts_with("..");
+        let is_dot_subject_path =
+            at_expr_start && prefix.starts_with('.') && !prefix.starts_with("./") && !prefix.starts_with("..");
         let is_data_file_dot_path = at_expr_start && split_data_file_dot_prefix(prefix).is_some();
         let is_var_dot_path = prefix.starts_with('$') && prefix.contains('.');
         if is_dot_subject_path
@@ -2052,9 +2060,11 @@ impl Editor {
             if active.subcommands.is_empty() {
                 return !prefix.is_empty();
             }
-            if let Some(exact) = active.subcommands.iter().find(|s| {
-                !prefix.is_empty() && !s.hidden && (s.name == prefix || s.aliases.contains(&prefix))
-            }) {
+            if let Some(exact) = active
+                .subcommands
+                .iter()
+                .find(|s| !prefix.is_empty() && !s.hidden && (s.name == prefix || s.aliases.contains(&prefix)))
+            {
                 let matching_count = active
                     .subcommands
                     .iter()
@@ -2073,11 +2083,7 @@ impl Editor {
             }
             if !prefix.is_empty()
                 && GIT_SUBCOMMAND_SIGNATURES.iter().any(|m| m.name == prefix)
-                && GIT_SUBCOMMANDS
-                    .iter()
-                    .filter(|&&(name, _)| name.starts_with(prefix))
-                    .count()
-                    <= 1
+                && GIT_SUBCOMMANDS.iter().filter(|&&(name, _)| name.starts_with(prefix)).count() <= 1
             {
                 return false;
             }
@@ -2089,32 +2095,23 @@ impl Editor {
                 return false;
             };
             return match target {
-                CompleteTarget::SubcommandOrFlag { command, .. } => {
-                    !command.subcommands.iter().any(|sub| {
-                        !sub.hidden && (sub.name == prefix || sub.aliases.contains(&prefix))
-                            && sub.spec.subcommands.is_empty()
-                    })
-                }
+                CompleteTarget::SubcommandOrFlag { command, .. } => !command.subcommands.iter().any(|sub| {
+                    !sub.hidden
+                        && (sub.name == prefix || sub.aliases.contains(&prefix))
+                        && sub.spec.subcommands.is_empty()
+                }),
                 CompleteTarget::OptValue { opt, .. } => !prefix.is_empty() || !opt.possible_values.is_empty(),
                 CompleteTarget::FlagName { .. } => true,
                 CompleteTarget::Positional { .. } => !prefix.is_empty(),
             };
         }
 
-        let manual = if has_done_sub {
-            None
-        } else {
-            blaze_cli_spec::manual::manual_spec_in(cmd_base, None, Alloc::global())
-        };
+        let manual =
+            if has_done_sub { None } else { blaze_cli_spec::manual::manual_spec_in(cmd_base, None, Alloc::global()) };
         if let Some(cli) = manual.filter(|cli| !cli.subcommands.is_empty()) {
             if !prefix.is_empty()
                 && cli.subcommands.iter().any(|s| s.name.as_str() == prefix)
-                && cli
-                    .subcommands
-                    .iter()
-                    .filter(|s| s.name.as_str().starts_with(prefix))
-                    .count()
-                    <= 1
+                && cli.subcommands.iter().filter(|s| s.name.as_str().starts_with(prefix)).count() <= 1
             {
                 return false;
             }
@@ -2189,12 +2186,7 @@ impl Editor {
 
     /// Refresh Fish-style inline ghost text and (when `open_popup` is true) live IntelliJ
     /// completion candidates as the user types — never auto-inserting without confirmation.
-    pub fn refresh_assist(
-        &mut self,
-        state: &EngineState<'_>,
-        recent_cols: &[String],
-        open_popup: bool,
-    ) {
+    pub fn refresh_assist(&mut self, state: &EngineState<'_>, recent_cols: &[String], open_popup: bool) {
         self.clamp_cursor();
         self.ghost = None;
 
@@ -2235,9 +2227,8 @@ impl Editor {
         // An explicitly opened popup stays live while it is open; it only opens by itself when
         // `auto_popup` is on.
         let open_popup = open_popup || !self.completions.is_empty();
-        let auto_open = self.auto_popup
-            && !is_suppressed
-            && self.should_auto_open_completions(before, token_start, &prefix);
+        let auto_open =
+            self.auto_popup && !is_suppressed && self.should_auto_open_completions(before, token_start, &prefix);
         if !open_popup && !auto_open {
             if !self.completions.is_empty() {
                 self.dismiss_completions();
@@ -2260,9 +2251,7 @@ impl Editor {
         }
 
         let prev_selected_label = if open_popup && self.completion_selected > 0 {
-            self.completions
-                .get(self.completion_selected)
-                .map(|c| c.label.clone())
+            self.completions.get(self.completion_selected).map(|c| c.label.clone())
         } else {
             None
         };
@@ -2278,10 +2267,8 @@ impl Editor {
         } else {
             // Always highlight the #1 most likely completion (index 0) unless the user
             // explicitly arrowed to a specific candidate while keeping the popup open.
-            let new_sel = prev_selected_label
-                .as_deref()
-                .and_then(|lbl| items.iter().position(|it| it.label == lbl))
-                .unwrap_or(0);
+            let new_sel =
+                prev_selected_label.as_deref().and_then(|lbl| items.iter().position(|it| it.label == lbl)).unwrap_or(0);
             self.set_completions(token_start, items);
             self.completion_selected = new_sel;
             self.sync_completion_scroll();
@@ -2295,11 +2282,7 @@ impl Editor {
         self.trigger_completion_with_cols(state, &[]);
     }
 
-    pub fn trigger_completion_with_cols(
-        &mut self,
-        state: &EngineState<'_>,
-        recent_cols: &[String],
-    ) {
+    pub fn trigger_completion_with_cols(&mut self, state: &EngineState<'_>, recent_cols: &[String]) {
         self.completions_suppressed_token_start = None;
         if !self.completions.is_empty() {
             if self.completions.len() == 1 {
@@ -2352,29 +2335,19 @@ impl Editor {
         // When direct local children exist, compute LCP across them first so distant zoxide
         // entries can never block local common-prefix expansion.
         let lcp = if !direct_children.is_empty() && !prefix.is_empty() {
-            let local_items: Vec<CompletionItem> = direct_children
-                .iter()
-                .filter_map(|&i| self.completions.get(i).cloned())
-                .collect();
+            let local_items: Vec<CompletionItem> =
+                direct_children.iter().filter_map(|&i| self.completions.get(i).cloned()).collect();
             let local_lcp = longest_common_prefix(&local_items);
-            if local_lcp.len() > prefix.len() {
-                local_lcp
-            } else {
-                longest_common_prefix(&self.completions)
-            }
+            if local_lcp.len() > prefix.len() { local_lcp } else { longest_common_prefix(&self.completions) }
         } else {
             longest_common_prefix(&self.completions)
         };
         if lcp.len() > prefix.len()
             && !is_inside_comment_or_quotes(&lcp)
-            && lcp
-                .get(..prefix.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+            && lcp.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
         {
-            let is_exact_candidate = self
-                .completions
-                .iter()
-                .any(|it| it.kind != CompletionKind::Hint && it.insert == lcp);
+            let is_exact_candidate =
+                self.completions.iter().any(|it| it.kind != CompletionKind::Hint && it.insert == lcp);
             self.push_undo(EditOp::Other);
             self.clamp_cursor();
             let start = clamp_char_boundary(&self.text, self.completion_replace_start).min(self.cursor);
@@ -2444,11 +2417,7 @@ impl Editor {
                 .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
             if let Some(top) = self.zoxide.query(rest, &self.local_host, now_ns, 1).into_iter().next() {
-                let target = if top.is_local {
-                    top.path
-                } else {
-                    format!("{}:{}", top.host, top.path)
-                };
+                let target = if top.is_local { top.path } else { format!("{}:{}", top.host, top.path) };
                 if target.len() > rest.len() && target.starts_with(rest) && is_bare_shell_word(&target) {
                     return target.strip_prefix(rest).map(str::to_owned);
                 }
@@ -2517,12 +2486,16 @@ impl Editor {
         };
         if let Some(CompleteTarget::OptValue { opt, prefix: query, inline_flag, .. }) = target {
             if !opt.possible_values.is_empty() {
-                return opt.possible_values.iter()
+                return opt
+                    .possible_values
+                    .iter()
                     .filter(|value| !value.hidden && value.name.starts_with(query))
                     .map(|value| {
                         let label = format!("{}{}", inline_flag.unwrap_or(""), value.name);
                         CompletionKind::Keyword.matched(
-                            label, opt.value_name.to_owned(), value.help.to_owned(),
+                            label,
+                            opt.value_name.to_owned(),
+                            value.help.to_owned(),
                             (0..prefix.chars().count()).collect(),
                         )
                     })
@@ -2535,11 +2508,7 @@ impl Editor {
         let at_expr_start = at_cmd_pos || prev_non_ws.ends_with('(');
         let mut scored: Vec<(i32, CompletionItem)> = Vec::new();
 
-        if at_expr_start
-            && prefix.starts_with('.')
-            && !prefix.starts_with("./")
-            && !prefix.starts_with("..")
-        {
+        if at_expr_start && prefix.starts_with('.') && !prefix.starts_with("./") && !prefix.starts_with("..") {
             let leaf = prefix.strip_prefix('.').unwrap_or_default();
             if let Some(before_pipe) = prev_non_ws.strip_suffix('|') {
                 if before_pipe.trim().is_empty() {
@@ -2554,8 +2523,8 @@ impl Editor {
             } else if let Some(slot) = state.get_var("_") {
                 collect_value_path_completions(&slot.value, "", leaf, false, &mut scored);
             }
-        } else if let Some((file_part, rest_after_dot)) = at_expr_start
-            .then(|| split_data_file_dot_prefix(prefix)).flatten()
+        } else if let Some((file_part, rest_after_dot)) =
+            at_expr_start.then(|| split_data_file_dot_prefix(prefix)).flatten()
         {
             let abs = resolve_preview_path(state.cwd.as_ref(), file_part, state.get_env("HOME"));
             if let Some(parsed) = load_cached_open_preview(&abs) {
@@ -2598,10 +2567,8 @@ impl Editor {
                     if var_prefix == "env" {
                         exact_container = clone_value_global(&Value::Record(state.env_record()));
                     } else if let Some(slot) = state.get_var(var_prefix) {
-                        if matches!(
-                            slot.value,
-                            Value::Record(_) | Value::Table(_) | Value::List(_) | Value::Output(_)
-                        ) {
+                        if matches!(slot.value, Value::Record(_) | Value::Table(_) | Value::List(_) | Value::Output(_))
+                        {
                             exact_container = clone_value_global(&slot.value);
                         }
                     }
@@ -2656,19 +2623,17 @@ impl Editor {
                 }
             }
         } else if prefix.starts_with('-') {
-            let subcmd = stage_words
-                .get(1)
-                .copied()
-                .filter(|w| !w.starts_with('-'));
+            let subcmd = stage_words.get(1).copied().filter(|w| !w.starts_with('-'));
             let mut seen_flags: HashSet<String> = HashSet::new();
 
             // 1. Native `blaze-sh` builtin flags, curated `git`/`blaze` flags, and `bgit` `blaze_cli` flags/opts.
-            if let Some(meta) = subcmd.filter(|_| cmd_base == "git")
+            if let Some(meta) = subcmd
+                .filter(|_| cmd_base == "git")
                 .and_then(|sub| GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| m.name == sub))
             {
                 for (idx, &(tok, _short, desc)) in meta.flags.iter().enumerate() {
-                    if let Some((score, idxs)) = fuzzy_match_score(tok, prefix)
-                        .filter(|_| seen_flags.insert(tok.to_owned()))
+                    if let Some((score, idxs)) =
+                        fuzzy_match_score(tok, prefix).filter(|_| seen_flags.insert(tok.to_owned()))
                     {
                         let rank = i32::try_from(meta.flags.len().saturating_sub(idx)).unwrap_or(16).min(16);
                         scored.push((
@@ -2683,8 +2648,8 @@ impl Editor {
                 let opts = command.opts.iter().filter(|o| !o.hidden).map(|o| (o.long, o.short, o.help));
                 let mut offer = |long: Option<&str>, short: Option<char>, help: &str| {
                     let mut add = |tok: String, detail: String| {
-                        if let Some((score, idxs)) = fuzzy_match_score(&tok, prefix)
-                            .filter(|_| seen_flags.insert(tok.clone()))
+                        if let Some((score, idxs)) =
+                            fuzzy_match_score(&tok, prefix).filter(|_| seen_flags.insert(tok.clone()))
                         {
                             scored.push((score + 65, CompletionKind::Flag.matched(tok, detail, help.to_owned(), idxs)));
                         }
@@ -2707,8 +2672,8 @@ impl Editor {
                     ("version", 'V', "Print version", command.version.is_some()),
                 ] {
                     if enabled {
-                        let has_long = command.flags.iter().any(|f| f.long == name)
-                            || command.opts.iter().any(|o| o.long == name);
+                        let has_long =
+                            command.flags.iter().any(|f| f.long == name) || command.opts.iter().any(|o| o.long == name);
                         let has_short = command.flags.iter().any(|f| f.short == Some(ch))
                             || command.opts.iter().any(|o| o.short == Some(ch));
                         offer((!has_long).then_some(name), (!has_short).then_some(ch), help);
@@ -2722,8 +2687,8 @@ impl Editor {
                         continue;
                     }
                     let long_tok = format!("--{}", f.long);
-                    if let Some((score, idxs)) = fuzzy_match_score(&long_tok, prefix)
-                        .filter(|_| seen_flags.insert(long_tok.clone()))
+                    if let Some((score, idxs)) =
+                        fuzzy_match_score(&long_tok, prefix).filter(|_| seen_flags.insert(long_tok.clone()))
                     {
                         scored.push((
                             score + 60,
@@ -2736,8 +2701,8 @@ impl Editor {
                         continue;
                     }
                     let long_tok = format!("--{}", o.long);
-                    if let Some((score, idxs)) = fuzzy_match_score(&long_tok, prefix)
-                        .filter(|_| seen_flags.insert(long_tok.clone()))
+                    if let Some((score, idxs)) =
+                        fuzzy_match_score(&long_tok, prefix).filter(|_| seen_flags.insert(long_tok.clone()))
                     {
                         scored.push((
                             score + 60,
@@ -2751,7 +2716,7 @@ impl Editor {
                                 avatar_path: None,
                                 fs_meta: None,
                                 match_indices: idxs,
-                                    preview: None,
+                                preview: None,
                             },
                         ));
                     }
@@ -2785,8 +2750,8 @@ impl Editor {
             }
             if let Some(spec) = find_spec(cmd_base) {
                 for &flag in spec.flags {
-                    if let Some((score, idxs)) = fuzzy_match_score(flag, prefix)
-                        .filter(|_| seen_flags.insert(flag.to_owned()))
+                    if let Some((score, idxs)) =
+                        fuzzy_match_score(flag, prefix).filter(|_| seen_flags.insert(flag.to_owned()))
                     {
                         scored.push((
                             score + 40,
@@ -2807,8 +2772,8 @@ impl Editor {
             if let Some(ov) = user_cfg.completion_override(cmd_base) {
                 for entry in ov.flags.iter() {
                     let flag = entry.name.as_str();
-                    if let Some((score, idxs)) = fuzzy_match_score(flag, prefix)
-                        .filter(|_| seen_flags.insert(flag.to_owned()))
+                    if let Some((score, idxs)) =
+                        fuzzy_match_score(flag, prefix).filter(|_| seen_flags.insert(flag.to_owned()))
                     {
                         scored.push((
                             score + 60,
@@ -2828,18 +2793,17 @@ impl Editor {
             }
 
             // 3. Universal non-blocking CLI spec parser (`--help`, fish completions, `man`, curated manual specs).
-            let path_env = state
-                .get_env("PATH")
-                .map(str::to_owned)
-                .or_else(|| std::env::var("PATH").ok())
-                .unwrap_or_default();
+            let path_env =
+                state.get_env("PATH").map(str::to_owned).or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
             let home_opt = (!home.is_empty()).then_some(home);
             let mut spec_sources = Vec::new();
             // The built-in schema is authoritative at every depth. Probing
             // the root or a parent would reintroduce flags rejected here.
             if target.is_none() {
                 if let Some(sub) = subcmd {
-                    if let Some(spec) = crate::cli_spec_driver::lookup_nonblocking(cmd_base, Some(sub), &path_env, home_opt) {
+                    if let Some(spec) =
+                        crate::cli_spec_driver::lookup_nonblocking(cmd_base, Some(sub), &path_env, home_opt)
+                    {
                         spec_sources.push((55i32, spec));
                     }
                 }
@@ -2859,29 +2823,20 @@ impl Editor {
                         fuzzy_match_score(long, prefix)
                             .filter(|_| seen_flags.insert(long.to_owned()))
                             .map(|hit| (long, hit))
-                    })
-                    {
+                    }) {
                         let detail = match (short_s, hint) {
                             (Some(s), Some(h)) => format!("{s}  {h}"),
                             (Some(s), None) => s.to_owned(),
                             (None, Some(h)) => h.to_owned(),
                             (None, None) => "flag".to_owned(),
                         };
-                        let doc = if !desc.is_empty() {
-                            desc.to_owned()
-                        } else {
-                            format!("{cmd_base} {long}")
-                        };
-                        scored.push((
-                            score + boost,
-                            CompletionKind::Flag.matched(long.to_owned(), detail, doc, idxs),
-                        ));
+                        let doc = if !desc.is_empty() { desc.to_owned() } else { format!("{cmd_base} {long}") };
+                        scored.push((score + boost, CompletionKind::Flag.matched(long.to_owned(), detail, doc, idxs)));
                     }
 
                     // Also match short flags when user typed `-` (not `--`).
-                    if let Some((short, (score, idxs))) = short_s
-                        .filter(|_| !prefix.starts_with("--"))
-                        .and_then(|short| {
+                    if let Some((short, (score, idxs))) =
+                        short_s.filter(|_| !prefix.starts_with("--")).and_then(|short| {
                             fuzzy_match_score(short, prefix)
                                 .filter(|_| seen_flags.insert(short.to_owned()))
                                 .map(|hit| (short, hit))
@@ -2892,11 +2847,7 @@ impl Editor {
                             (None, Some(h)) => h.to_owned(),
                             (None, None) => "flag".to_owned(),
                         };
-                        let doc = if !desc.is_empty() {
-                            desc.to_owned()
-                        } else {
-                            format!("{cmd_base} {short}")
-                        };
+                        let doc = if !desc.is_empty() { desc.to_owned() } else { format!("{cmd_base} {short}") };
                         scored.push((
                             score + boost - 5,
                             CompletionKind::Flag.matched(short.to_owned(), detail, doc, idxs),
@@ -2930,14 +2881,9 @@ impl Editor {
                             };
                             let preview = if previewed_files < 8 {
                                 previewed_files += 1;
-                                let abs = resolve_preview_path(
-                                    state.cwd.as_ref(),
-                                    &f.name,
-                                    state.get_env("HOME"),
-                                );
-                                load_cached_open_preview(&abs).map(|parsed| {
-                                    build_value_preview(&parsed, Some("Tab → drill into fields"))
-                                })
+                                let abs = resolve_preview_path(state.cwd.as_ref(), &f.name, state.get_env("HOME"));
+                                load_cached_open_preview(&abs)
+                                    .map(|parsed| build_value_preview(&parsed, Some("Tab → drill into fields")))
                             } else {
                                 None
                             };
@@ -3021,7 +2967,7 @@ impl Editor {
                                 avatar_path: None,
                                 fs_meta: None,
                                 match_indices: idxs,
-                                    preview: None,
+                                preview: None,
                             },
                         ));
                     }
@@ -3088,7 +3034,7 @@ impl Editor {
                                 avatar_path: None,
                                 fs_meta: None,
                                 match_indices: idxs,
-                                    preview: None,
+                                preview: None,
                             },
                         ));
                     }
@@ -3118,7 +3064,18 @@ impl Editor {
                     handled_specialized = true;
                 } else if matches!(
                     subcmd,
-                    Some("switch" | "checkout" | "co" | "merge" | "rebase" | "branch" | "diff" | "log" | "push" | "reset")
+                    Some(
+                        "switch"
+                            | "checkout"
+                            | "co"
+                            | "merge"
+                            | "rebase"
+                            | "branch"
+                            | "diff"
+                            | "log"
+                            | "push"
+                            | "reset"
+                    )
                 ) {
                     collect_branch_completions(state.cwd.as_ref(), prefix, &mut scored);
                     if matches!(subcmd, Some("switch" | "merge" | "rebase" | "branch")) && !scored.is_empty() {
@@ -3156,7 +3113,10 @@ impl Editor {
                         if let Some((score, idxs)) = fuzzy_match_score(name, prefix) {
                             let rank = i32::try_from(command.subcommands.len() - idx).unwrap_or(16).min(16);
                             let mut item = CompletionKind::Subcommand.matched(
-                                name.to_owned(), "blaze".to_owned(), cmd.about.to_owned(), idxs,
+                                name.to_owned(),
+                                "blaze".to_owned(),
+                                cmd.about.to_owned(),
+                                idxs,
                             );
                             item.icon = Some("rust_dark");
                             scored.push((score + 65 + rank, item));
@@ -3171,19 +3131,16 @@ impl Editor {
                 // Dynamic subcommand completion for ANY CLI (`claude`, `cargo`, `gh`, `docker`, `kubectl`, etc.)
                 // via our `#![no_std]` `blaze-cli-spec` parser + user `[completions.<cmd>.subcommands]`.
                 let home = state.get_env("HOME").unwrap_or("");
-                let path_env = state
-                    .get_env("PATH")
-                    .map(str::to_owned)
-                    .or_else(|| std::env::var("PATH").ok())
-                    .unwrap_or_default();
+                let path_env =
+                    state.get_env("PATH").map(str::to_owned).or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
                 let mut seen_subs: HashSet<String> = HashSet::new();
 
                 let user_cfg = crate::config::load_cached(home);
                 if let Some(ov) = user_cfg.completion_override(cmd_base) {
                     for entry in ov.subcommands.iter() {
                         let sub = entry.name.as_str();
-                        if let Some((score, idxs)) = fuzzy_match_score(sub, prefix)
-                            .filter(|_| seen_subs.insert(sub.to_owned()))
+                        if let Some((score, idxs)) =
+                            fuzzy_match_score(sub, prefix).filter(|_| seen_subs.insert(sub.to_owned()))
                         {
                             scored.push((
                                 score + 70,
@@ -3205,8 +3162,8 @@ impl Editor {
                 ) {
                     for s in spec.subcommands.iter() {
                         let sub = s.name.as_str();
-                        if let Some((score, idxs)) = fuzzy_match_score(sub, prefix)
-                            .filter(|_| seen_subs.insert(sub.to_owned()))
+                        if let Some((score, idxs)) =
+                            fuzzy_match_score(sub, prefix).filter(|_| seen_subs.insert(sub.to_owned()))
                         {
                             scored.push((
                                 score + 62,
@@ -3258,10 +3215,7 @@ impl Editor {
                     blaze_cli_spec::remote::RemoteProvider::NpmRegistry => "npm",
                     blaze_cli_spec::remote::RemoteProvider::Homebrew => "Homebrew",
                 };
-                match crate::remote_driver::query_remote_completions(
-                    rctx.provider,
-                    rctx.query.as_str(),
-                ) {
+                match crate::remote_driver::query_remote_completions(rctx.provider, rctx.query.as_str()) {
                     crate::remote_driver::RemotePoll::Idle => {
                         scored.push((
                             1000,
@@ -3365,7 +3319,9 @@ impl Editor {
                         None
                     };
                     let (prefix_dir_part, prefix_leaf) = match prefix.rfind('/') {
-                        Some(idx) => (prefix.get(..=idx).unwrap_or_default(), prefix.get(idx + 1..).unwrap_or_default()),
+                        Some(idx) => {
+                            (prefix.get(..=idx).unwrap_or_default(), prefix.get(idx + 1..).unwrap_or_default())
+                        }
                         None => ("", prefix),
                     };
                     let resolved_dir_prefix: Option<String> = if prefix_dir_part.starts_with('/') {
@@ -3377,11 +3333,7 @@ impl Editor {
                     };
                     for zm in self.zoxide.query(prefix, &self.local_host, now_ns, 20) {
                         if anchored_prefix.as_deref().is_some_and(|anchor| {
-                            !zm.is_local
-                                || !zm
-                                    .path
-                                    .get(..anchor.len())
-                                    .is_some_and(|p| p.eq_ignore_ascii_case(anchor))
+                            !zm.is_local || !zm.path.get(..anchor.len()).is_some_and(|p| p.eq_ignore_ascii_case(anchor))
                         }) {
                             continue;
                         }
@@ -3394,9 +3346,7 @@ impl Editor {
                             };
                             let (disp_label, mq) = if let Some(dp) = resolved_dir_prefix.as_deref().filter(|dp| {
                                 dir_insert.len() > dp.len()
-                                && dir_insert
-                                    .get(..dp.len())
-                                    .is_some_and(|p| p.eq_ignore_ascii_case(dp))
+                                    && dir_insert.get(..dp.len()).is_some_and(|p| p.eq_ignore_ascii_case(dp))
                             }) {
                                 (dir_insert.get(dp.len()..).unwrap_or_default().to_owned(), prefix_leaf)
                             } else {
@@ -3437,9 +3387,8 @@ impl Editor {
                                 None,
                             )
                         };
-                        let match_indices = fuzzy_match_score(&label, match_query)
-                            .map(|(_, idxs)| idxs)
-                            .unwrap_or_default();
+                        let match_indices =
+                            fuzzy_match_score(&label, match_query).map(|(_, idxs)| idxs).unwrap_or_default();
                         // Keep distant directories below direct children (score >= 60).
                         let rank = if zm.score.is_nan() || zm.score < 220.0 {
                             10
@@ -3485,9 +3434,7 @@ impl Editor {
             let total_hist = self.history.len();
             let start_idx = total_hist.saturating_sub(256);
             for (offset, cmd) in self.history.iter().skip(start_idx).enumerate() {
-                if let Some(tok) = cmd.strip_prefix(before_tok)
-                    .and_then(|rest| rest.split_whitespace().next())
-                {
+                if let Some(tok) = cmd.strip_prefix(before_tok).and_then(|rest| rest.split_whitespace().next()) {
                     let weight = offset.saturating_mul(4) / (total_hist - start_idx).max(1);
                     let recency = 1 + i32::try_from(weight).unwrap_or(4);
                     let entry = hist_boosts.entry(tok.to_owned()).or_insert(0);
@@ -3499,9 +3446,7 @@ impl Editor {
             if let Some(&hb) = hist_boosts.get(&item.insert) {
                 *score += hb;
             }
-            if item.kind != CompletionKind::Hint
-                && ghost_predicted_tok.as_deref() == Some(item.insert.as_str())
-            {
+            if item.kind != CompletionKind::Hint && ghost_predicted_tok.as_deref() == Some(item.insert.as_str()) {
                 *score += 120;
             }
         }
@@ -3609,15 +3554,15 @@ fn collect_branch_completions(cwd: &str, prefix: &str, scored: &mut Vec<(i32, Co
 
 /// Longest exact character prefix shared by every actionable (non-`Hint`) completion's `insert`.
 fn longest_common_prefix(items: &[CompletionItem]) -> String {
-    let mut iter = items
-        .iter()
-        .filter(|it| it.kind != CompletionKind::Hint && !it.insert.is_empty());
+    let mut iter = items.iter().filter(|it| it.kind != CompletionKind::Hint && !it.insert.is_empty());
     let Some(first) = iter.next() else {
         return String::new();
     };
     let mut prefix = first.insert.as_str();
     for item in iter {
-        let common = prefix.chars().zip(item.insert.chars())
+        let common = prefix
+            .chars()
+            .zip(item.insert.chars())
             .take_while(|(a, b)| a == b)
             .map(|(ch, _)| ch.len_utf8())
             .sum::<usize>();
@@ -3646,10 +3591,7 @@ pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize
     }
 
     // Fast exact / exact-case prefix / case-insensitive prefix match gets top score.
-    let prefix_exact = cand_chars
-        .iter()
-        .zip(query_chars.iter())
-        .all(|(c, q)| c.eq_ignore_ascii_case(q));
+    let prefix_exact = cand_chars.iter().zip(query_chars.iter()).all(|(c, q)| c.eq_ignore_ascii_case(q));
     if prefix_exact {
         if candidate == query {
             return Some((340, (0..query_chars.len()).collect()));
@@ -3672,9 +3614,10 @@ pub fn fuzzy_match_score(candidate: &str, query: &str) -> Option<(i32, Vec<usize
             if prev_match == Some(ci.saturating_sub(1)) {
                 score += 18;
             }
-            let is_boundary = ci == 0 || cand_chars.get(ci - 1).is_some_and(|&prev| {
-                matches!(prev, '-' | '_' | '/' | '.' | ' ') || (ch.is_uppercase() && prev.is_lowercase())
-            });
+            let is_boundary = ci == 0
+                || cand_chars.get(ci - 1).is_some_and(|&prev| {
+                    matches!(prev, '-' | '_' | '/' | '.' | ' ') || (ch.is_uppercase() && prev.is_lowercase())
+                });
             if is_boundary {
                 score += 22;
             }
@@ -3718,8 +3661,10 @@ pub fn parse_nuon_abbreviations(src: &str) -> Vec<(String, String)> {
         let tail = tail.trim_start();
         let tail = tail.strip_prefix(',').unwrap_or(tail).trim_start();
         if (tail.is_empty() || tail.starts_with('#'))
-            && !key.is_empty() && !val.is_empty()
-            && blaze_shell_config::single_line(&key) && blaze_shell_config::single_line(&val)
+            && !key.is_empty()
+            && !val.is_empty()
+            && blaze_shell_config::single_line(&key)
+            && blaze_shell_config::single_line(&val)
         {
             out.push((key, val));
         }
@@ -3757,7 +3702,8 @@ fn parse_quoted_str(s: &str) -> Option<(String, &str)> {
 }
 
 fn is_bare_shell_word(s: &str) -> bool {
-    !s.is_empty() && !s.starts_with('-')
+    !s.is_empty()
+        && !s.starts_with('-')
         && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '~' | '+'))
 }
 
@@ -3884,8 +3830,7 @@ fn is_pure_number_token(s: &str) -> bool {
     if !first.is_ascii_digit() {
         return false;
     }
-    s.chars()
-        .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | '_' | 'x' | 'X' | 'b' | 'B' | 'o' | 'O'))
+    s.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | '_' | 'x' | 'X' | 'b' | 'B' | 'o' | 'O'))
 }
 
 fn infer_pipeline_columns(
@@ -3910,9 +3855,7 @@ fn infer_pipeline_columns(
                         if let Some(name) = t.columns.get(ci) {
                             let ty = (0..t.nrows().min(16))
                                 .find_map(|ri| {
-                                    t.cell(ri, ci).and_then(|v| {
-                                        (!matches!(v, Value::Nothing)).then(|| v.type_name())
-                                    })
+                                    t.cell(ri, ci).and_then(|v| (!matches!(v, Value::Nothing)).then(|| v.type_name()))
                                 })
                                 .unwrap_or("any");
                             cols.push((name.as_ref().to_owned(), ty.to_owned()));
@@ -3931,10 +3874,22 @@ fn infer_pipeline_columns(
                         return cols;
                     }
                 }
-                Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-                | Value::CellPath(_) | Value::Error(_) | Value::List(_) | Value::Output(_) => {}
+                Value::Nothing
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Size(_)
+                | Value::Duration(_)
+                | Value::Date(_)
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
+                | Value::Error(_)
+                | Value::List(_)
+                | Value::Output(_) => {}
             }
         }
         let first_cmd = upstream
@@ -3977,19 +3932,13 @@ fn infer_pipeline_columns(
                 ];
             }
             "env" => {
-                return vec![
-                    ("name".to_owned(), "string".to_owned()),
-                    ("value".to_owned(), "string".to_owned()),
-                ];
+                return vec![("name".to_owned(), "string".to_owned()), ("value".to_owned(), "string".to_owned())];
             }
             _ => {}
         }
     }
     // Fall back to columns of the most recently produced table in the session!
-    recent_cols
-        .iter()
-        .map(|c| (c.clone(), "col".to_owned()))
-        .collect()
+    recent_cols.iter().map(|c| (c.clone(), "col".to_owned())).collect()
 }
 
 fn update_reverse_search(rs: &mut ReverseSearch, entries: &[HistoryEntry]) {
@@ -4036,11 +3985,7 @@ fn update_reverse_search(rs: &mut ReverseSearch, entries: &[HistoryEntry]) {
         }
         // Mild recency preference so recent commands float near the bottom/top cleanly.
         let recency_bonus = 40 - i32::try_from(rev_rank / 4).unwrap_or(40).min(40);
-        scored.push((
-            score + recency_bonus,
-            rev_rank,
-            HistoryMatch { entry: entry.clone(), match_indices: idxs },
-        ));
+        scored.push((score + recency_bonus, rev_rank, HistoryMatch { entry: entry.clone(), match_indices: idxs }));
     }
 
     // When query is empty, preserve pure reverse-chronological order; otherwise rank by score then recency.
@@ -4100,9 +4045,17 @@ fn parse_history_jsonl_line(line: &str) -> Option<HistoryEntry> {
             ("dur", blaze_data::Value::Int(n)) => duration_ms = n.as_u64()?,
             ("exit", blaze_data::Value::Int(n)) => exit_code = i32::try_from(n.as_i64()?).ok()?,
             ("ts", blaze_data::Value::Int(n)) => timestamp_ns = n.as_i64()?,
-            (key, blaze_data::Value::Null | blaze_data::Value::Bool(_) | blaze_data::Value::Int(_)
-                | blaze_data::Value::Float(_) | blaze_data::Value::Text(_) | blaze_data::Value::Bytes(_)
-                | blaze_data::Value::List(_) | blaze_data::Value::Map(_)) => {
+            (
+                key,
+                blaze_data::Value::Null
+                | blaze_data::Value::Bool(_)
+                | blaze_data::Value::Int(_)
+                | blaze_data::Value::Float(_)
+                | blaze_data::Value::Text(_)
+                | blaze_data::Value::Bytes(_)
+                | blaze_data::Value::List(_)
+                | blaze_data::Value::Map(_),
+            ) => {
                 if matches!(key, "cmd" | "host" | "cwd" | "branch" | "dur" | "exit" | "ts") {
                     return None;
                 }
@@ -4112,22 +4065,11 @@ fn parse_history_jsonl_line(line: &str) -> Option<HistoryEntry> {
     if cmd.is_empty() {
         return None;
     }
-    Some(HistoryEntry {
-        command: cmd,
-        host,
-        cwd,
-        git_branch,
-        duration_ms,
-        exit_code,
-        timestamp_ns,
-        in_session: false,
-    })
+    Some(HistoryEntry { command: cmd, host, cwd, git_branch, duration_ms, exit_code, timestamp_ns, in_session: false })
 }
 
 fn active_stage_command(before_cursor: &str) -> Option<&str> {
-    let stage_start = before_cursor
-        .rfind(['|', ';', '\n'])
-        .map_or(0, |p| p + 1);
+    let stage_start = before_cursor.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
     before_cursor.get(stage_start..)?.split_whitespace().next()
 }
 
@@ -4179,11 +4121,7 @@ fn resolve_bgit_spec<'a>(words: &[&str]) -> &'static bgit::CliCommandSpec<'stati
         if w.starts_with('-') {
             continue;
         }
-        if let Some(sub) = cur
-            .subcommands
-            .iter()
-            .find(|s| s.name == w || s.aliases.contains(&w))
-        {
+        if let Some(sub) = cur.subcommands.iter().find(|s| s.name == w || s.aliases.contains(&w)) {
             cur = sub.spec;
         } else {
             break;
@@ -4449,8 +4387,7 @@ impl Editor {
             let active = resolve_bgit_spec(done_words);
             if !active.subcommands.is_empty() {
                 if let Some(exact) = active.subcommands.iter().find(|s| {
-                    !cur_prefix.is_empty() && !s.hidden
-                        && (s.name == cur_prefix || s.aliases.contains(&cur_prefix))
+                    !cur_prefix.is_empty() && !s.hidden && (s.name == cur_prefix || s.aliases.contains(&cur_prefix))
                 }) {
                     let matching_count = active
                         .subcommands
@@ -4488,13 +4425,10 @@ impl Editor {
                 }
                 return None;
             }
-            if let Some(meta) = GIT_SUBCOMMAND_SIGNATURES.iter()
-                .find(|m| !cur_prefix.is_empty() && m.name == cur_prefix)
+            if let Some(meta) =
+                GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| !cur_prefix.is_empty() && m.name == cur_prefix)
             {
-                let matching_count = GIT_SUBCOMMANDS
-                    .iter()
-                    .filter(|&&(name, _)| name.starts_with(cur_prefix))
-                    .count();
+                let matching_count = GIT_SUBCOMMANDS.iter().filter(|&&(name, _)| name.starts_with(cur_prefix)).count();
                 if matching_count <= 1 {
                     return Some(LiveHint::Signature {
                         anchor_byte: replace_start,
@@ -4533,7 +4467,9 @@ impl Editor {
             };
             let cmd = match blaze_target(words, cur_prefix)? {
                 CompleteTarget::SubcommandOrFlag { command, .. } => {
-                    command.subcommands.iter()
+                    command
+                        .subcommands
+                        .iter()
                         .find(|s| !s.hidden && (s.name == cur_prefix || s.aliases.contains(&cur_prefix)))?
                         .spec
                 }
@@ -4544,9 +4480,11 @@ impl Editor {
                 return None;
             }
             let mut signature = String::from("blaze ");
-            if let Some(parent) = BLAZE_APP.subcommands.iter().find(|parent| {
-                parent.spec.subcommands.iter().any(|child| child.spec == cmd)
-            }) {
+            if let Some(parent) = BLAZE_APP
+                .subcommands
+                .iter()
+                .find(|parent| parent.spec.subcommands.iter().any(|child| child.spec == cmd))
+            {
                 signature.push_str(parent.name);
                 signature.push(' ');
             }
@@ -4572,12 +4510,7 @@ impl Editor {
                 anchor_byte: replace_start,
                 signature: spec.signature.to_owned(),
                 about: spec.summary.to_owned(),
-                flags: spec
-                    .flags
-                    .iter()
-                    .take(4)
-                    .map(|&f| (f.to_owned(), String::new()))
-                    .collect(),
+                flags: spec.flags.iter().take(4).map(|&f| (f.to_owned(), String::new())).collect(),
             });
         }
 
@@ -4608,14 +4541,8 @@ impl Editor {
                 }
                 return None;
             }
-            if let Some(sc) = cli.subcommands.iter()
-                .find(|s| !cur_prefix.is_empty() && s.name.as_str() == cur_prefix)
-            {
-                let n_match = cli
-                    .subcommands
-                    .iter()
-                    .filter(|s| s.name.as_str().starts_with(cur_prefix))
-                    .count();
+            if let Some(sc) = cli.subcommands.iter().find(|s| !cur_prefix.is_empty() && s.name.as_str() == cur_prefix) {
+                let n_match = cli.subcommands.iter().filter(|s| s.name.as_str().starts_with(cur_prefix)).count();
                 if n_match <= 1 {
                     return Some(LiveHint::Signature {
                         anchor_byte: replace_start,
@@ -4636,11 +4563,7 @@ fn compact_flag_label(desc: &str) -> String {
     words.join(" ")
 }
 
-fn build_bgit_signature(
-    spec: &bgit::CliCommandSpec<'static>,
-    done_words: &[&str],
-    anchor_byte: usize,
-) -> LiveHint {
+fn build_bgit_signature(spec: &bgit::CliCommandSpec<'static>, done_words: &[&str], anchor_byte: usize) -> LiveHint {
     let mut sig = String::from("bgit");
     for &w in done_words {
         if !w.starts_with('-') && w != spec.name {
@@ -4692,8 +4615,7 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
     let mut seen: HashSet<String> = HashSet::new();
 
     if let Ok(root_text) = read_text_limited(ssh_dir.join("config"), MAX_SSH_BYTES) {
-        let mut loader =
-            blaze_ssh::ConfigLoader::new(&root_text, blaze_ssh::ConfigLimits::SHIPPED, alloc);
+        let mut loader = blaze_ssh::ConfigLoader::new(&root_text, blaze_ssh::ConfigLimits::SHIPPED, alloc);
         // Count attempted opens, including failed or oversized includes.
         let mut remaining = usize::from(blaze_ssh::ConfigLimits::SHIPPED.max_files).saturating_sub(1);
         for depth in 2..=blaze_ssh::ConfigLimits::SHIPPED.max_include_depth {
@@ -4749,20 +4671,12 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
     out
 }
 
-fn read_ssh_include_pattern(
-    ssh_dir: &Path,
-    home: &str,
-    raw_pat: &str,
-    remaining: &mut usize,
-) -> Vec<String> {
+fn read_ssh_include_pattern(ssh_dir: &Path, home: &str, raw_pat: &str, remaining: &mut usize) -> Vec<String> {
     if *remaining == 0 {
         return Vec::new();
     }
-    let expanded = if raw_pat.starts_with("~/") {
-        crate::host::resolve_path(raw_pat, home, home)
-    } else {
-        ssh_dir.join(raw_pat)
-    };
+    let expanded =
+        if raw_pat.starts_with("~/") { crate::host::resolve_path(raw_pat, home, home) } else { ssh_dir.join(raw_pat) };
     let s = expanded.to_string_lossy();
     if !s.contains('*') && !s.contains('?') {
         *remaining -= 1;
@@ -4792,19 +4706,10 @@ fn read_ssh_include_pattern(
     paths.sort();
     let count = paths.len().min(32).min(*remaining);
     *remaining -= count;
-    paths
-        .into_iter()
-        .take(count)
-        .filter_map(|p| read_text_limited(p, MAX_SSH_BYTES).ok())
-        .collect()
+    paths.into_iter().take(count).filter_map(|p| read_text_limited(p, MAX_SSH_BYTES).ok()).collect()
 }
 
-fn collect_path_completions(
-    cwd: &str,
-    prefix: &str,
-    dirs_only: bool,
-    out: &mut Vec<(i32, CompletionItem)>,
-) {
+fn collect_path_completions(cwd: &str, prefix: &str, dirs_only: bool, out: &mut Vec<(i32, CompletionItem)>) {
     let (dir_part, file_prefix) = match prefix.rfind('/') {
         Some(idx) => (prefix.get(..=idx).unwrap_or_default(), prefix.get(idx + 1..).unwrap_or_default()),
         None => ("", prefix),
@@ -4843,26 +4748,16 @@ fn collect_path_completions(
         let kind_str = if is_dir { Some("dir") } else { Some("file") };
         let icon = Some(icon_name_for_file(&name, kind_str));
         let label = if is_dir { format!("{name}/") } else { name.clone() };
-        let raw_insert = if is_dir {
-            format!("{dir_part}{name}/")
-        } else {
-            format!("{dir_part}{name}")
-        };
+        let raw_insert = if is_dir { format!("{dir_part}{name}/") } else { format!("{dir_part}{name}") };
         let insert = shell_quote_if_needed(&raw_insert);
         let detail = if is_dir {
             "dir".to_owned()
         } else if let Some(sz) = size_bytes {
-            crate::view::format_value_cell(&blaze_sh::Value::Size(Bytes(
-                i64::try_from(sz).unwrap_or(i64::MAX),
-            )))
+            crate::view::format_value_cell(&blaze_sh::Value::Size(Bytes(i64::try_from(sz).unwrap_or(i64::MAX))))
         } else {
             "file".to_owned()
         };
-        let doc = if dir_part.is_empty() {
-            format!("{cwd}/{label}")
-        } else {
-            raw_insert
-        };
+        let doc = if dir_part.is_empty() { format!("{cwd}/{label}") } else { raw_insert };
         // Direct children of the searched directory always outrank distant zoxide entries (<= 45)
         // while still staying below specialized column/subcommand completions on empty prefixes.
         let local_boost = if is_dir { 30 } else { 25 };
@@ -4876,14 +4771,9 @@ fn collect_path_completions(
                 kind: if is_dir { CompletionKind::Dir } else { CompletionKind::File },
                 icon,
                 avatar_path: None,
-                fs_meta: Some(CompletionFsMeta {
-                    path: full_fs_path,
-                    mtime_ns,
-                    size_bytes,
-                    is_direct_child: true,
-                }),
+                fs_meta: Some(CompletionFsMeta { path: full_fs_path, mtime_ns, size_bytes, is_direct_child: true }),
                 match_indices: idxs,
-                                    preview: None,
+                preview: None,
             },
         ));
     }
@@ -4931,11 +4821,7 @@ fn collect_path_completions(
             } else {
                 format!("git · {parent_hint}")
             };
-            let doc = if dir_part.is_empty() {
-                format!("{cwd}/{rel}")
-            } else {
-                raw_insert
-            };
+            let doc = if dir_part.is_empty() { format!("{cwd}/{rel}") } else { raw_insert };
             sub_hits.push((
                 adj_score,
                 CompletionItem {
@@ -4948,7 +4834,7 @@ fn collect_path_completions(
                     avatar_path: None,
                     fs_meta: None,
                     match_indices: idxs,
-                                    preview: None,
+                    preview: None,
                 },
             ));
         }
@@ -4962,11 +4848,7 @@ fn collect_path_completions(
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-            let size_bytes = if item.kind == CompletionKind::Dir {
-                None
-            } else {
-                meta.as_ref().map(|m| m.len())
-            };
+            let size_bytes = if item.kind == CompletionKind::Dir { None } else { meta.as_ref().map(|m| m.len()) };
             item.fs_meta = Some(CompletionFsMeta {
                 path: full.to_string_lossy().into_owned(),
                 mtime_ns,
@@ -5044,15 +4926,9 @@ fn nth_char_byte_offset(line: &str, n: usize) -> usize {
 /// Resolve the structured [`Value`] produced by pipeline stage(s) preceding `|` so typing
 /// `open Cargo.lock | .pack`, `$lock | .pack`, or `open Cargo.lock | .package | .ver` gives
 /// instant zero-Tab field/column completions with live value previews!
-fn resolve_piped_value_for_dot(
-    before_pipe: &str,
-    state: &EngineState<'_>,
-) -> Option<Value<'static>> {
+fn resolve_piped_value_for_dot(before_pipe: &str, state: &EngineState<'_>) -> Option<Value<'static>> {
     let stmt_start = before_pipe.rfind([';', '\n']).map_or(0, |p| p + 1);
-    let mut stages = before_pipe.get(stmt_start..)?
-        .split('|')
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let mut stages = before_pipe.get(stmt_start..)?.split('|').map(str::trim).filter(|s| !s.is_empty());
     let mut cur = resolve_stage0_value(stages.next()?, state)?;
     for stage in stages {
         if let Some(rest) = stage.strip_prefix('.') {
@@ -5066,10 +4942,22 @@ fn resolve_piped_value_for_dot(
                     cur = match &cur {
                         Value::Table(t) => t.row_record(index(t.nrows())?).map(Value::Record)?,
                         Value::List(l) => l.get(index(l.len())?).map(Share::share)?,
-                        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-                        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-                        | Value::CellPath(_) | Value::Error(_) | Value::Record(_) | Value::Output(_) => return None,
+                        Value::Nothing
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::String(_)
+                        | Value::Path { .. }
+                        | Value::Size(_)
+                        | Value::Duration(_)
+                        | Value::Date(_)
+                        | Value::Range(_)
+                        | Value::Binary(_)
+                        | Value::Closure(_)
+                        | Value::CellPath(_)
+                        | Value::Error(_)
+                        | Value::Record(_)
+                        | Value::Output(_) => return None,
                     };
                 }
                 "get" => {
@@ -5093,9 +4981,7 @@ fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'s
     if stage == "." {
         return state.get_var("_").and_then(|s| clone_value_global(&s.value));
     }
-    if let Some(rest) = stage.strip_prefix('.')
-        .filter(|rest| !rest.starts_with('/') && !rest.starts_with('.'))
-    {
+    if let Some(rest) = stage.strip_prefix('.').filter(|rest| !rest.starts_with('/') && !rest.starts_with('.')) {
         let root = state.get_var("_")?;
         let owned = clone_value_global(&root.value)?;
         return walk_dot_steps(&owned, rest);
@@ -5105,11 +4991,8 @@ fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'s
             Some((v, r)) => (v, Some(r)),
             None => (var_rest, None),
         };
-        let base = if var_name == "env" {
-            Value::Record(state.env_record())
-        } else {
-            state.get_var(var_name)?.value.share()
-        };
+        let base =
+            if var_name == "env" { Value::Record(state.env_record()) } else { state.get_var(var_name)?.value.share() };
         let owned = clone_value_global(&base)?;
         return match dot_steps {
             Some(steps) => walk_dot_steps(&owned, steps),
@@ -5121,11 +5004,7 @@ fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'s
     if let Some((file_part, rest)) = split_data_file_dot_prefix(stage) {
         let abs = resolve_preview_path(state.cwd.as_ref(), file_part, state.get_env("HOME"));
         let parsed = load_cached_open_preview(&abs)?;
-        return if rest.is_empty() {
-            Some(parsed)
-        } else {
-            walk_dot_steps(&parsed, rest)
-        };
+        return if rest.is_empty() { Some(parsed) } else { walk_dot_steps(&parsed, rest) };
     }
     if is_bare_data_file(stage) {
         let abs = resolve_preview_path(state.cwd.as_ref(), stage, state.get_env("HOME"));
@@ -5220,8 +5099,12 @@ fn copy_preview_value(val: &Value<'_>, depth: usize, remaining: &mut usize) -> O
             }
             Value::Table(out)
         }
-        Value::Path { .. } | Value::Range(_) | Value::Output(_) | Value::Closure(_)
-        | Value::CellPath(_) | Value::Error(_) => Value::Nothing,
+        Value::Path { .. }
+        | Value::Range(_)
+        | Value::Output(_)
+        | Value::Closure(_)
+        | Value::CellPath(_)
+        | Value::Error(_) => Value::Nothing,
     })
 }
 
@@ -5238,9 +5121,7 @@ fn walk_dot_steps(root: &Value<'static>, dotted: &str) -> Option<Value<'static>>
                 if let Ok(idx) = clean.parse::<usize>() {
                     t.row_record(idx).map(Value::Record)
                 } else {
-                    t.col_index(clean)
-                        .and_then(|ci| t.cols.get(ci))
-                        .map(|c| Value::List(c.share()))
+                    t.col_index(clean).and_then(|ci| t.cols.get(ci)).map(|c| Value::List(c.share()))
                 }
             }
             Value::List(items) => {
@@ -5261,10 +5142,20 @@ fn walk_dot_steps(root: &Value<'static>, dotted: &str) -> Option<Value<'static>>
                 "events" | "chunks" | "streams" => Some(Value::Table(o.events_table(Alloc::global()))),
                 _ => None,
             },
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_) => None,
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Path { .. }
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
+            | Value::Error(_) => None,
         };
         cur = next?;
     }
@@ -5284,9 +5175,7 @@ fn split_data_file_dot_prefix(tok: &str) -> Option<(&str, &str)> {
 
 fn is_bare_data_file(tok: &str) -> bool {
     !tok.contains(char::is_whitespace)
-        && [".toml", ".lock", ".json", ".jsonl", ".ndjson", ".csv", ".tsv"]
-            .iter()
-            .any(|ext| tok.ends_with(ext))
+        && [".toml", ".lock", ".json", ".jsonl", ".ndjson", ".csv", ".tsv"].iter().any(|ext| tok.ends_with(ext))
 }
 
 fn resolve_preview_path(cwd: &str, raw: &str, home: Option<&str>) -> PathBuf {
@@ -5302,12 +5191,8 @@ fn load_cached_open_preview(abs: &Path) -> Option<Value<'static>> {
     if !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES {
         return None;
     }
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let mtime_ns =
+        meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     let key = (abs.to_string_lossy().into_owned(), mtime_ns, meta.len());
 
     thread_local! {
@@ -5381,7 +5266,7 @@ fn collect_piped_command_schema_dot_completions(
                     avatar_path: None,
                     fs_meta: None,
                     match_indices: idxs,
-                                    preview: None,
+                    preview: None,
                 },
             ));
         }
@@ -5415,9 +5300,7 @@ fn collect_value_path_completions(
                 if let Ok(idx) = clean_seg.parse::<usize>() {
                     t.row_record(idx).map(Value::Record)
                 } else {
-                    t.col_index(clean_seg)
-                        .and_then(|ci| t.cols.get(ci))
-                        .map(|c| Value::List(c.share()))
+                    t.col_index(clean_seg).and_then(|ci| t.cols.get(ci)).map(|c| Value::List(c.share()))
                 }
             }
             Value::List(items) => {
@@ -5439,10 +5322,20 @@ fn collect_value_path_completions(
                 "events" | "chunks" | "streams" => Some(Value::Table(o.events_table(Alloc::global()))),
                 _ => None,
             },
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_) => None,
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Path { .. }
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
+            | Value::Error(_) => None,
         };
         let Some(nval) = next else {
             return;
@@ -5453,10 +5346,7 @@ fn collect_value_path_completions(
     }
 
     let preview_val = |v: &Value<'_>| -> (String, String, bool) {
-        let is_container = matches!(
-            v,
-            Value::Record(_) | Value::Table(_) | Value::List(_) | Value::Output(_)
-        );
+        let is_container = matches!(v, Value::Record(_) | Value::Table(_) | Value::List(_) | Value::Output(_));
         match v {
             Value::Record(r) => {
                 let mut ks = String::new();
@@ -5471,24 +5361,27 @@ fn collect_value_path_completions(
                 }
                 (format!("record{{{}}}", r.len()), ks, is_container)
             }
-            Value::Table(t) => (
-                format!("table[{}]", t.nrows()),
-                format!("{} rows × {} cols", t.nrows(), t.ncols()),
-                is_container,
-            ),
-            Value::List(items) => (
-                format!("list[{}]", items.len()),
-                format!("{} items", items.len()),
-                is_container,
-            ),
-            Value::Output(o) => (
-                "output".to_owned(),
-                format!("exit {} · {} B stdout", o.exit_code, o.stdout_len()),
-                is_container,
-            ),
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
-            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
-            | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
+            Value::Table(t) => {
+                (format!("table[{}]", t.nrows()), format!("{} rows × {} cols", t.nrows(), t.ncols()), is_container)
+            }
+            Value::List(items) => (format!("list[{}]", items.len()), format!("{} items", items.len()), is_container),
+            Value::Output(o) => {
+                ("output".to_owned(), format!("exit {} · {} B stdout", o.exit_code, o.stdout_len()), is_container)
+            }
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Path { .. }
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
+            | Value::Error(_) => {
                 let s = v.to_display_string(Alloc::global());
                 let mut preview = s.as_str().to_owned();
                 if preview.chars().count() > 52 {
@@ -5553,20 +5446,26 @@ fn collect_value_path_completions(
     if !leaf_prefix.is_empty() {
         let exact_col_val: Option<Value<'_>> = match &cur {
             Value::Record(r) => r.get(leaf_prefix).map(Share::share),
-            Value::Table(t) => t
-                .col_index(leaf_prefix)
-                .and_then(|ci| t.cols.get(ci))
-                .map(|c| Value::List(c.share())),
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_) | Value::List(_) | Value::Output(_) => None,
+            Value::Table(t) => t.col_index(leaf_prefix).and_then(|ci| t.cols.get(ci)).map(|c| Value::List(c.share())),
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Path { .. }
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
+            | Value::Error(_)
+            | Value::List(_)
+            | Value::Output(_) => None,
         };
         if let Some(Value::List(items)) = exact_col_val {
-            let has_nested_or_null = items
-                .iter()
-                .take(64)
-                .any(|v| matches!(v, Value::List(_) | Value::Nothing));
+            let has_nested_or_null = items.iter().take(64).any(|v| matches!(v, Value::List(_) | Value::Nothing));
             if has_nested_or_null {
                 let capacity = built_prefix.len().saturating_add(leaf_prefix.len()).saturating_add(3);
                 let mut flat_insert = String::with_capacity(capacity.min(MAX_INITIAL_TEXT_BYTES));
@@ -5597,10 +5496,22 @@ fn collect_value_path_completions(
                                 }
                             }
                         }
-                        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
-                        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
-                        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_)
-                        | Value::Error(_) | Value::Record(_) | Value::Table(_) | Value::Output(_) => {
+                        Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::String(_)
+                        | Value::Path { .. }
+                        | Value::Size(_)
+                        | Value::Duration(_)
+                        | Value::Date(_)
+                        | Value::Range(_)
+                        | Value::Binary(_)
+                        | Value::Closure(_)
+                        | Value::CellPath(_)
+                        | Value::Error(_)
+                        | Value::Record(_)
+                        | Value::Table(_)
+                        | Value::Output(_) => {
                             let Some(value) = copy_preview_value(it, 64, &mut remaining) else {
                                 return;
                             };
@@ -5608,10 +5519,8 @@ fn collect_value_path_completions(
                         }
                     }
                 }
-                let flat_preview = build_value_preview(
-                    &Value::List(flat_list),
-                    Some("flattened & nulls dropped · try `| uniq`"),
-                );
+                let flat_preview =
+                    build_value_preview(&Value::List(flat_list), Some("flattened & nulls dropped · try `| uniq`"));
                 scored.push((
                     500,
                     CompletionItem {
@@ -5647,12 +5556,9 @@ fn collect_value_path_completions(
             for (ci, name) in t.columns.iter().take(MAX_PREVIEW_FIELDS).enumerate() {
                 let cname = name.as_ref();
                 let col_list = t.cols.get(ci).map(|c| Value::List(c.share()));
-                let first_non_null = (0..t.nrows().min(64)).find_map(|ri| {
-                    t.cell(ri, ci).filter(|v| !matches!(v, Value::Nothing))
-                });
-                let sample = first_non_null
-                    .map(|v| format_preview_scalar(v, 44))
-                    .unwrap_or_default();
+                let first_non_null =
+                    (0..t.nrows().min(64)).find_map(|ri| t.cell(ri, ci).filter(|v| !matches!(v, Value::Nothing)));
+                let sample = first_non_null.map(|v| format_preview_scalar(v, 44)).unwrap_or_default();
                 let (col_type, col_preview) = if let Some(ref lv) = col_list {
                     let pv = build_value_preview(lv, None);
                     let short_ty = pv.type_tag.clone();
@@ -5660,11 +5566,8 @@ fn collect_value_path_completions(
                 } else {
                     ("col".to_owned(), None)
                 };
-                let doc = if sample.is_empty() {
-                    format!("{} rows (all null)", t.nrows())
-                } else {
-                    format!("e.g. {sample}")
-                };
+                let doc =
+                    if sample.is_empty() { format!("{} rows (all null)", t.nrows()) } else { format!("e.g. {sample}") };
                 let rank = i32::try_from(ncols.saturating_sub(ci)).unwrap_or(24).min(24) + 4;
                 push_field(scored, rank, cname, col_type, doc, false, col_preview);
             }
@@ -5724,10 +5627,20 @@ fn collect_value_path_completions(
                 push_field(scored, rank, name, detail.to_owned(), doc, false, pv);
             }
         }
-        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-        | Value::CellPath(_) | Value::Error(_) => {}
+        Value::Nothing
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::String(_)
+        | Value::Path { .. }
+        | Value::Size(_)
+        | Value::Duration(_)
+        | Value::Date(_)
+        | Value::Range(_)
+        | Value::Binary(_)
+        | Value::Closure(_)
+        | Value::CellPath(_)
+        | Value::Error(_) => {}
     }
 }
 
@@ -5781,9 +5694,20 @@ fn format_preview_part(v: &Value<'_>, max_chars: usize, remaining: &mut usize) -
             truncate_preview_str(&out, max_chars)
         }
         Value::Table(t) => format!("table[{} × {}]", t.nrows(), t.ncols()),
-        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
-        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
-        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) | Value::Output(_) => {
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::String(_)
+        | Value::Path { .. }
+        | Value::Size(_)
+        | Value::Duration(_)
+        | Value::Date(_)
+        | Value::Range(_)
+        | Value::Binary(_)
+        | Value::Closure(_)
+        | Value::CellPath(_)
+        | Value::Error(_)
+        | Value::Output(_) => {
             let s = v.to_display_string(Alloc::global());
             let single_line = s.as_str().replace('\n', " ↵ ");
             truncate_preview_str(&single_line, max_chars)
@@ -5808,26 +5732,17 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
     match val {
         Value::Table(t) => {
             let show_cols = t.ncols().min(3);
-            let table_headers: Vec<String> = t.columns.iter()
-                .take(show_cols)
-                .map(|name| name.as_ref().to_owned())
-                .collect();
+            let table_headers: Vec<String> =
+                t.columns.iter().take(show_cols).map(|name| name.as_ref().to_owned()).collect();
             let show_rows = t.nrows().min(MAX_PREVIEW_ROWS - 1);
             let mut rows = Vec::with_capacity(show_rows);
             for ri in 0..show_rows {
                 let mut cells = Vec::with_capacity(show_cols);
                 for ci in 0..show_cols {
-                    let cell = t
-                        .cell(ri, ci)
-                        .map(|v| format_preview_scalar(v, 22))
-                        .unwrap_or_else(|| "—".to_owned());
+                    let cell = t.cell(ri, ci).map(|v| format_preview_scalar(v, 22)).unwrap_or_else(|| "—".to_owned());
                     cells.push(cell);
                 }
-                rows.push(PreviewRow {
-                    key: ri.to_string(),
-                    cells,
-                    is_null: false,
-                });
+                rows.push(PreviewRow { key: ri.to_string(), cells, is_null: false });
             }
             let extra_rows = t.nrows().saturating_sub(show_rows);
             let extra_cols = t.ncols().saturating_sub(show_cols);
@@ -5859,18 +5774,10 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
             let mut rows = Vec::with_capacity(r.len().min(MAX_PREVIEW_ROWS));
             for (k, v) in r.iter().take(MAX_PREVIEW_ROWS) {
                 let is_null = matches!(v, Value::Nothing);
-                rows.push(PreviewRow {
-                    key: k.to_owned(),
-                    cells: vec![format_preview_scalar(v, 36)],
-                    is_null,
-                });
+                rows.push(PreviewRow { key: k.to_owned(), cells: vec![format_preview_scalar(v, 36)], is_null });
             }
             let extra = r.len().saturating_sub(rows.len());
-            let mut footer = if extra > 0 {
-                format!("+{extra} more fields")
-            } else {
-                String::new()
-            };
+            let mut footer = if extra > 0 { format!("+{extra} more fields") } else { String::new() };
             if let Some(hint) = footer_hint {
                 if !footer.is_empty() {
                     footer.push_str(" · ");
@@ -5912,17 +5819,9 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 }
             }
             let has_nulls = non_null < scan_n;
-            let inner_ty = if mixed_ty {
-                "any"
-            } else {
-                elem_ty.unwrap_or("null")
-            };
+            let inner_ty = if mixed_ty { "any" } else { elem_ty.unwrap_or("null") };
             let type_tag = if has_nested_list {
-                if has_nulls {
-                    "list<list?>".to_owned()
-                } else {
-                    "list<list>".to_owned()
-                }
+                if has_nulls { "list<list?>".to_owned() } else { "list<list>".to_owned() }
             } else if has_nulls && inner_ty != "null" {
                 format!("list<{inner_ty}?>")
             } else {
@@ -5952,18 +5851,10 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 if !is_null {
                     shown_non_null += 1;
                 }
-                rows.push(PreviewRow {
-                    key: idx.to_string(),
-                    cells: vec![format_preview_scalar(it, 40)],
-                    is_null,
-                });
+                rows.push(PreviewRow { key: idx.to_string(), cells: vec![format_preview_scalar(it, 40)], is_null });
             }
             let extra = total.saturating_sub(rows.len());
-            let mut footer = if extra > 0 {
-                format!("+{extra} more")
-            } else {
-                String::new()
-            };
+            let mut footer = if extra > 0 { format!("+{extra} more") } else { String::new() };
             let auto_hint = if footer_hint.is_none() && (has_nested_list || has_nulls) {
                 Some("[] flattens & drops nulls")
             } else {
@@ -5975,26 +5866,12 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 }
                 footer.push_str(hint);
             }
-            CompletionPreview {
-                type_tag,
-                meta,
-                table_headers: Vec::new(),
-                rows,
-                footer,
-            }
+            CompletionPreview { type_tag, meta, table_headers: Vec::new(), rows, footer }
         }
         Value::Output(o) => {
             let mut rows = vec![
-                PreviewRow {
-                    key: "exit".to_owned(),
-                    cells: vec![o.exit_code.to_string()],
-                    is_null: false,
-                },
-                PreviewRow {
-                    key: "stdout".to_owned(),
-                    cells: vec![format!("{} B", o.stdout_len())],
-                    is_null: false,
-                },
+                PreviewRow { key: "exit".to_owned(), cells: vec![o.exit_code.to_string()], is_null: false },
+                PreviewRow { key: "stdout".to_owned(), cells: vec![format!("{} B", o.stdout_len())], is_null: false },
             ];
             let s = o.stdout_value(Alloc::global());
             if let Some(txt) = s.as_str() {
@@ -6014,9 +5891,20 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
                 footer: footer_hint.unwrap_or("").to_owned(),
             }
         }
-        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
-        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
-        | Value::Range(_) | Value::Binary(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
+        Value::Nothing
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::String(_)
+        | Value::Path { .. }
+        | Value::Size(_)
+        | Value::Duration(_)
+        | Value::Date(_)
+        | Value::Range(_)
+        | Value::Binary(_)
+        | Value::Closure(_)
+        | Value::CellPath(_)
+        | Value::Error(_) => {
             let is_null = matches!(val, Value::Nothing);
             let txt = format_preview_scalar(val, 140);
             let mut rows = Vec::new();
@@ -6047,9 +5935,8 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
 #[cfg(test)]
 mod tests {
     use super::{
-        CompletionKind, Editor, LiveHint, collect_path_completions, completed_words,
-        is_known_command_prefix, parse_history_jsonl_line, parse_nuon_abbreviations,
-        remote_insert, shell_quote_if_needed, token_start_offset,
+        CompletionKind, Editor, LiveHint, collect_path_completions, completed_words, is_known_command_prefix,
+        parse_history_jsonl_line, parse_nuon_abbreviations, remote_insert, shell_quote_if_needed, token_start_offset,
     };
     use blaze_own::Alloc;
     use blaze_sh::lex::HighlightSpan;
@@ -6066,17 +5953,19 @@ mod tests {
         ] {
             assert!(parse_history_jsonl_line(bad).is_none());
         }
-        let Some(entry) = parse_history_jsonl_line(
-            r#"{"cmd":"x","dur":18446744073709551615,"branch":null,"future":true}"#,
-        ) else { panic!("valid history entry rejected") };
+        let Some(entry) =
+            parse_history_jsonl_line(r#"{"cmd":"x","dur":18446744073709551615,"branch":null,"future":true}"#)
+        else {
+            panic!("valid history entry rejected")
+        };
         assert_eq!(entry.duration_ms, u64::MAX);
     }
 
     #[test]
     fn inserted_text_lexes_as_one_literal() {
         for raw in [
-            "", " (echo hi) ", "\\(\"雪\")", "a#b", "x>y", "$env.X", "a\n\t\r\0b",
-            "001", "1..3", "..7", "..-1", "1kb", "true", "false", "null", "nothing",
+            "", " (echo hi) ", "\\(\"雪\")", "a#b", "x>y", "$env.X", "a\n\t\r\0b", "001", "1..3", "..7", "..-1", "1kb",
+            "true", "false", "null", "nothing",
         ] {
             let src = shell_quote_if_needed(raw);
             let Ok(tokens) = blaze_sh::lex::tokenize(&src, blaze_own::testing::heap().alloc()) else {
@@ -6185,9 +6074,7 @@ mod tests {
         let Some(insert) = remote_insert(&ed.text, start, &ctx, "org/tool".to_owned()) else {
             panic!("invalid remote insertion range");
         };
-        let item = CompletionKind::RemoteRepo.matched(
-            insert, String::new(), String::new(), Vec::new(),
-        );
+        let item = CompletionKind::RemoteRepo.matched(insert, String::new(), String::new(), Vec::new());
         ed.set_completions(start, vec![item]);
         assert!(ed.apply_selected_completion());
         assert_eq!(ed.text, "echo 雪 | blaze run github:org/tool");
@@ -6358,10 +6245,7 @@ mod tests {
     fn tab_completion_auto_completes_common_dir_prefix_and_populates_fs_meta() -> std::io::Result<()> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(std::io::Error::other)?
-            .as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?.as_nanos();
         let root = std::env::temp_dir().join(format!("blaze-tab-lcp-{}-{nanos}", std::process::id()));
         let vol = root.join("Volumes");
         let proj = vol.join("Projects");
@@ -6610,14 +6494,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let tmp_dir = std::env::temp_dir().join(format!("blaze-ac-overhaul-{}", std::process::id()));
         fs::create_dir_all(&tmp_dir)?;
-        fs::write(
-            tmp_dir.join("Cargo.lock"),
-            "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\n",
-        )?;
-        fs::write(
-            tmp_dir.join("Cargo.toml"),
-            "[package]\nname = \"hello\"\nversion = \"0.1.0\"\n",
-        )?;
+        fs::write(tmp_dir.join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\n")?;
+        fs::write(tmp_dir.join("Cargo.toml"), "[package]\nname = \"hello\"\nversion = \"0.1.0\"\n")?;
         let tmp_cwd = tmp_dir.to_string_lossy().into_owned();
         let state = EngineState::new(&tmp_cwd, &[], alloc);
         let mut ed = Editor::new();
@@ -6638,10 +6516,7 @@ mod tests {
             "ghost must match exact case (never `go-rm`), got {:?}",
             ed.ghost
         );
-        assert!(
-            is_known_command_prefix("Car", Some(&tmp_cwd), None),
-            "`Car` must not flash red while typing"
-        );
+        assert!(is_known_command_prefix("Car", Some(&tmp_cwd), None), "`Car` must not flash red while typing");
 
         // 2. Lexer highlights bare `Cargo.lock.package` as String + Punct + Var (never Command/red!).
         let spans = blaze_sh::lex::highlight("Cargo.lock.package", alloc);
@@ -6708,7 +6583,11 @@ mod tests {
             panic!("dependencies must carry list preview");
         };
         assert!(dep_pv.type_tag.starts_with("list<"), "got {}", dep_pv.type_tag);
-        assert!(ed.completions[dep_idx].doc.contains("cfg-if"), "expected non-null sample, got {}", ed.completions[dep_idx].doc);
+        assert!(
+            ed.completions[dep_idx].doc.contains("cfg-if"),
+            "expected non-null sample, got {}",
+            ed.completions[dep_idx].doc
+        );
 
         // Selecting `dependencies` and refreshing immediately offers `[]` flatten+drop-nulls with flattened preview!
         assert!(ed.apply_completion(dep_idx));

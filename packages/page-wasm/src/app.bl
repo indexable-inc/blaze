@@ -6,7 +6,9 @@ const CAP: usize = page::FRAME_BYTES;
 const SCALE: f64 = 0.9;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn scale() -> f64 { SCALE }
+pub extern "C" fn scale() -> f64 {
+    SCALE
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn visit(start_ms: f64) {
@@ -32,19 +34,30 @@ pub extern "C" fn animated(view: u32, reduced: u32, hovered: u32, t: f64) -> u32
     // The hill handles reduced motion by stopping its camera. Its grains
     // still need frames to respond to pouring and changes to the formula.
     // A pointer can play a single preview even with automatic motion off.
-    (reduced == 0 || view == 8 || view == 22 || view == 47 || view == 399 || (40..47).contains(&view) && hovered != 0 ||
-        view == 1 && browser(|s| t-s.flash < 1.5) ||
-        (30..=35).contains(&view) && browser(|s| page_diagrams::active(s.diagrams, view, t)) ||
-        view == 6 && browser(|s| s.over || s.motion.active())) as u32
+    (reduced == 0
+        || view == 8
+        || view == 22
+        || view == 47
+        || view == 399
+        || (40..47).contains(&view) && hovered != 0
+        || view == 1 && browser(|s| t - s.flash < 1.5)
+        || (30..=35).contains(&view) && browser(|s| page_diagrams::active(s.diagrams, view, t))
+        || view == 6 && browser(|s| s.over || s.motion.active())) as u32
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hold_surface(id: u32, x: f64, y: f64, width: f64, height: f64, pin: u32) -> u32 {
-    if id == 4 { return pin; }
-    if id != 6 || height <= 0.0 { return 0; }
+    if id == 4 {
+        return pin;
+    }
+    if id != 6 || height <= 0.0 {
+        return 0;
+    }
     browser(|s| {
-        if s.sheet == 0 { return 0; }
-        super::hit(s.sheet, (2.0*x-width)/(height*SCALE), (height-2.0*y)/(height*SCALE))
+        if s.sheet == 0 {
+            return 0;
+        }
+        super::hit(s.sheet, (2.0 * x - width) / (height * SCALE), (height - 2.0 * y) / (height * SCALE))
     })
 }
 
@@ -52,16 +65,27 @@ pub extern "C" fn hold_surface(id: u32, x: f64, y: f64, width: f64, height: f64,
 pub extern "C" fn leave_surface(id: u32) {
     browser(|s| {
         s.fx.leave(id as usize);
-        if (30..=35).contains(&id) { page_diagrams::leave(mut s.diagrams, id); }
+        if (30..=35).contains(&id) {
+            page_diagrams::leave(mut s.diagrams, id);
+        }
     });
-    if id == 8 { browser(|s| s.rotor.leave()); return; }
-    if id != 6 { return; }
+    if id == 8 {
+        browser(|s| s.rotor.leave());
+        return;
+    }
+    if id != 6 {
+        return;
+    }
     browser(|s| {
-        if s.sheet == 0 { return; }
+        if s.sheet == 0 {
+            return;
+        }
         s.over = false;
         s.held = false;
         super::release(s.sheet);
-        if super::torn(s.sheet) != 0 { super::again(s.sheet,s.pins); }
+        if super::torn(s.sheet) != 0 {
+            super::again(s.sheet, s.pins);
+        }
     })
 }
 
@@ -72,13 +96,17 @@ pub extern "C" fn prepare(view: u32, w: f64, h: f64, still: u32, coarse: u32) ->
     if view == 6 {
         return browser(|s| linen(mut *s, coarse, still, None) as u32);
     }
-    if !(40..47).contains(&view) || h <= 0.0 || w <= 0.0 { return 1; }
+    if !(40..47).contains(&view) || h <= 0.0 || w <= 0.0 {
+        return 1;
+    }
     browser(|s| page_games::prepare(mut s.games, view - 40, w / h) as u32)
 }
 type Frame(len: usize, bytes: [u8; CAP])
 impl core::fmt::Write for Frame {
     fn write_str(mut self, s: &str) -> core::fmt::Result {
-        if s.len() > CAP - self.len { return Err(core::fmt::Error); }
+        if s.len() > CAP - self.len {
+            return Err(core::fmt::Error);
+        }
         let end = self.len + s.len();
         self.bytes[self.len..end].copy_from_slice(s.as_bytes());
         self.len = end;
@@ -99,15 +127,37 @@ type Browser(
     helm: page_ship::helm::Helm,
     guns: page_ship::gunnery::Gunnery,
     standing: page_ship::standing::Standing,
-    frame: Frame, wind: u32, crew: u32, flash: f64, mask: u32,
-    query: u32, mobile: page_relations::Mobile, width: f64, height: f64,
-    city: page_city::Scene, town: page_city::Town,
-    sheet: usize, pins: usize, breeze: f64, held: bool, x: f64, y: f64, seconds: f64,
-    motion: cloth::Motion, over: bool,
-    blades: u32, twist: u32, rotor: page_cad::Motion, diagrams: page_diagrams::State,
-    lessons: page_lessons::Lessons, games: page_games::Arcade, play: page::play::Play, mixer: page_mixer::Mixer,
+    frame: Frame,
+    wind: u32,
+    crew: u32,
+    flash: f64,
+    mask: u32,
+    query: u32,
+    mobile: page_relations::Mobile,
+    width: f64,
+    height: f64,
+    city: page_city::Scene,
+    town: page_city::Town,
+    sheet: usize,
+    pins: usize,
+    breeze: f64,
+    held: bool,
+    x: f64,
+    y: f64,
+    seconds: f64,
+    motion: cloth::Motion,
+    over: bool,
+    blades: u32,
+    twist: u32,
+    rotor: page_cad::Motion,
+    diagrams: page_diagrams::State,
+    lessons: page_lessons::Lessons,
+    games: page_games::Arcade,
+    play: page::play::Play,
+    mixer: page_mixer::Mixer,
     choices: page::controls::Choices,
-    search: [u8; 512], size: usize,
+    search: [u8; 512],
+    size: usize,
 )
 static STATE: core::sync::atomic::AtomicPtr<Browser> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
@@ -118,11 +168,17 @@ fn start() -> *mut Browser {
     // SAFETY: reserve gives aligned, zeroed storage. Only the voyage needs
     // initialization before borrowing Browser. All other fields accept zero.
     // Calls are synchronous, and this module has no callbacks, imports or shared memory.
-    let Some((p,alloc)) = super::reserve::<Browser,81920>() else { core::arch::wasm32::unreachable(); };
-    let Ok(room) = (with alloc = alloc { page_ship::cabin::Interior::new() }) else { core::arch::wasm32::unreachable(); };
-    let field = unsafe(ptr) { &raw mut (*p).voyage };
-    unsafe(contract) { field.write(page_ocean::Voyage::furnished(move room)); }
-    configure(unsafe(ptr) { &mut *p });
+    let Some((p, alloc)) = super::reserve::<Browser, 81920>() else {
+        core::arch::wasm32::unreachable();
+    };
+    let Ok(room) = (with alloc = alloc { page_ship::cabin::Interior::new() }) else {
+        core::arch::wasm32::unreachable();
+    };
+    let field = unsafe (ptr) { &raw mut (*p).voyage };
+    unsafe (contract) {
+        field.write(page_ocean::Voyage::furnished(move room));
+    }
+    configure(unsafe (ptr) { &mut *p });
     STATE.store(p, RELAXED);
     p
 }
@@ -130,7 +186,7 @@ fn start() -> *mut Browser {
 // Keep the large defaults for the other exhibits off the stack while
 // constructing the ship. Publish the page only when all are ready.
 #[inline(never)]
-fn configure(s:&mut Browser) {
+fn configure(s: &mut Browser) {
     s.wind = 18;
     s.crew = 24;
     s.flash = -5.0;
@@ -146,28 +202,37 @@ fn configure(s:&mut Browser) {
 
 fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
     let mut p = STATE.load(RELAXED);
-    if p.is_null() { p = start(); }
+    if p.is_null() {
+        p = start();
+    }
     // SAFETY: start published an initialized Browser. Calls cannot overlap.
-    run(unsafe(ptr) { &mut *p })
+    run(unsafe (ptr) { &mut *p })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn navigate(id: u32, clicked: u32, marked: u32, still: u32, touch: u32, t: f64) -> usize {
-    let event = page::play::Navigation { id, clicked: clicked != 0, marked: marked != 0, still: still != 0, touch: touch != 0 };
+    let event =
+        page::play::Navigation { id, clicked: clicked != 0, marked: marked != 0, still: still != 0, touch: touch != 0 };
     browser(|s| {
         s.frame.len = 0;
         let entering = !s.play.active;
         let result = s.play.navigate(&mut s.frame, mut s.games, event, t);
-        if entering && s.play.active { s.fx.hush(); }
+        if entering && s.play.active {
+            s.fx.hush();
+        }
         s.frame.finish(result)
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn playing() -> u32 { browser(|s| s.play.active as u32) }
+pub extern "C" fn playing() -> u32 {
+    browser(|s| s.play.active as u32)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn mixer_event(id: u32) -> u32 { (200..=399).contains(&id) as u32 }
+pub extern "C" fn mixer_event(id: u32) -> u32 {
+    (200..=399).contains(&id) as u32
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mixer_blocked(hidden: u32) -> u32 {
@@ -193,11 +258,24 @@ pub extern "C" fn mixer_plan(now: f64, ready: u32) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn mixer_drive(i: u32) -> f32 { page_mixer::drive(i) }
+pub extern "C" fn mixer_drive(i: u32) -> f32 {
+    page_mixer::drive(i)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn mixer_samples(plane: usize, offset: usize, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) {
-    browser(|s| s.mixer.scope.observe(plane, offset, [a,b,c,d,e,f,g,h]))
+pub extern "C" fn mixer_samples(
+    plane: usize,
+    offset: usize,
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+    g: f32,
+    h: f32,
+) {
+    browser(|s| s.mixer.scope.observe(plane, offset, [a, b, c, d, e, f, g, h]))
 }
 
 // A worklet has its own instance of this module. Only reserve the processor
@@ -209,14 +287,16 @@ fn channel<R>(move run: impl FnOnce(&mut Channel) -> R) -> R {
     let mut p = CHANNEL.load(RELAXED);
     if p.is_null() {
         let pages = core::arch::wasm32::memory_grow::<0>(core::mem::size_of::<Channel>().div_ceil(PAGE_BYTES));
-        if pages == usize::MAX { core::arch::wasm32::unreachable(); }
+        if pages == usize::MAX {
+            core::arch::wasm32::unreachable();
+        }
         p = (pages * PAGE_BYTES) as *mut Channel;
         CHANNEL.store(p, RELAXED);
     }
     // SAFETY: the zeroed, aligned pages hold one Channel. Zero represents
     // Processor::ZERO and two silent planes. The instance has no imports or
     // shared memory, and the host reads the planes only between calls.
-    run(unsafe(ptr) { &mut *p })
+    run(unsafe (ptr) { &mut *p })
 }
 
 #[unsafe(no_mangle)]
@@ -231,26 +311,34 @@ pub extern "C" fn channel_trigger(now: f64, kind: u32, when: f64, level: f64, hz
 
 #[unsafe(no_mangle)]
 pub extern "C" fn channel_effect(kind: u32, a: f64, b: f64, c: f64, d: f64) -> u32 {
-    channel(|slot| slot.processor.effect(kind,a,b,c,d) as u32)
+    channel(|slot| slot.processor.effect(kind, a, b, c, d) as u32)
 }
 
 /// The worklet receives batches only when the controls or the scene changed.
 #[unsafe(no_mangle)]
-pub extern "C" fn effects() -> usize { browser(|s| s.fx.words()) }
+pub extern "C" fn effects() -> usize {
+    browser(|s| s.fx.words())
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn effect_words() -> usize { browser(|s| s.fx.take()) }
+pub extern "C" fn effect_words() -> usize {
+    browser(|s| s.fx.take())
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn effect_input(kind: u32, id: usize, t: f64, reduced: u32) {
     browser(|s| {
         s.fx.reduced = reduced != 0;
         match kind {
-            1 => s.fx.press(id,t),
+            1 => s.fx.press(id, t),
             2 => s.fx.release(t),
-            3 => s.fx.touch(id,t),
+            3 => s.fx.touch(id, t),
             4 => s.fx.hush(),
-            5 => if id == 22 { s.fx.send((5,0.4,1.2,0.0,0.0)); },
+            5 => {
+                if id == 22 {
+                    s.fx.send((5, 0.4, 1.2, 0.0, 0.0));
+                }
+            }
             _ => {}
         }
     })
@@ -258,38 +346,42 @@ pub extern "C" fn effect_input(kind: u32, id: usize, t: f64, reduced: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn slider_tick(min: f64, max: f64, prior: f64, value: f64) {
-    browser(|s| s.fx.slider(min,max,prior,value))
+    browser(|s| s.fx.slider(min, max, prior, value))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pouring(on: u32) { browser(|s| s.fx.pouring = on != 0) }
+pub extern "C" fn pouring(on: u32) {
+    browser(|s| s.fx.pouring = on != 0)
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn listening(id: usize, t: f64) -> u32 {
-    browser(|s| (matches!(id,6|8) && s.fx.gate(id,t) > 0.0 && !s.play.active) as u32)
+    browser(|s| (matches!(id, 6 | 8) && s.fx.gate(id, t) > 0.0 && !s.play.active) as u32)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ambience(id: usize, t: f64, top: f64, h: f64, window: f64) {
     browser(|s| {
-        let gate = if s.play.active { 0.0 } else { s.fx.gate(id,t) };
-        let d = (top+0.5*(h-window)).abs()/window.max(1.0);
-        let near = (1.5-2.0*d).clamp(0.0,1.0);
+        let gate = if s.play.active { 0.0 } else { s.fx.gate(id, t) };
+        let d = (top + 0.5 * (h - window)).abs() / window.max(1.0);
+        let near = (1.5 - 2.0 * d).clamp(0.0, 1.0);
         match id {
             1 => {
-                let [wind,surf] = s.voyage.levels();
-                s.fx.bed(16,gate*wind,0.0);
-                s.fx.bed(17,gate*surf,0.0);
+                let [wind, surf] = s.voyage.levels();
+                s.fx.bed(16, gate * wind, 0.0);
+                s.fx.bed(17, gate * surf, 0.0);
             }
-            6 => if s.sheet != 0 {
-                let dt = (t-s.fx.time).clamp(0.0,0.034);
-                s.fx.time = t;
-                s.fx.tear = (s.fx.tear+super::take_rip(s.sheet)).min(1.2)*math::exp(-dt*16.0);
-                s.fx.bed(12,gate*super::rush(s.sheet)*(0.35+0.65*near),0.0);
-                s.fx.bed(15,gate*s.fx.tear,0.0);
-            },
-            8 => s.fx.bed(14,gate*s.rotor.speed().abs()*near,2.0*s.blades as f64),
-            22 => s.fx.bed(13,if s.fx.pouring { gate*0.5 } else { 0.0 },0.0),
+            6 => {
+                if s.sheet != 0 {
+                    let dt = (t - s.fx.time).clamp(0.0, 0.034);
+                    s.fx.time = t;
+                    s.fx.tear = (s.fx.tear + super::take_rip(s.sheet)).min(1.2) * math::exp(-dt * 16.0);
+                    s.fx.bed(12, gate * super::rush(s.sheet) * (0.35 + 0.65 * near), 0.0);
+                    s.fx.bed(15, gate * s.fx.tear, 0.0);
+                }
+            }
+            8 => s.fx.bed(14, gate * s.rotor.speed().abs() * near, 2.0 * s.blades as f64),
+            22 => s.fx.bed(13, if s.fx.pouring { gate * 0.5 } else { 0.0 }, 0.0),
             _ => {}
         }
     })
@@ -297,7 +389,9 @@ pub extern "C" fn ambience(id: usize, t: f64, top: f64, h: f64, window: f64) {
 
 fn diagram_events(s: &mut Browser, heard: bool) {
     while let Some(event) = page_diagrams::next_effect(mut s.diagrams) {
-        if heard { s.fx.send(event); }
+        if heard {
+            s.fx.send(event);
+        }
     }
 }
 
@@ -309,7 +403,9 @@ pub extern "C" fn channel_plane(side: u32) -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn channel_render(n: usize) -> u32 {
     channel(|c| {
-        if n > c.left.len() || n > c.right.len() { return 0; }
+        if n > c.left.len() || n > c.right.len() {
+            return 0;
+        }
         c.processor.render(&mut c.left[..n], &mut c.right[..n]);
         1
     })
@@ -328,21 +424,32 @@ pub extern "C" fn control(id: u32, value: f32, t: f64) -> usize {
                 let v = if id == 157 || id == 158 || id == 161 { (value * 100.0 + 0.5) as u32 } else { n };
                 page_diagrams::control(mut s.diagrams, id, v, t);
                 Ok(())
-            },
+            }
             180..=183 => page_directory::update(mut *out, id, query),
             184 => page_lessons::hint(mut *out, query),
             200..=399 => s.mixer.update(mut *out, id, value, t),
             400..=409 => s.play.control(mut *out, mut s.games, id, n != 0, t),
-            6..=8 => { s.city.control(id, n, t); Ok(()) },
+            6..=8 => {
+                s.city.control(id, n, t);
+                Ok(())
+            }
             _ => action(mut *s, id, n),
         };
         match id {
-            3 => s.fx.send((5,0.35,1.1,0.0,0.0)),
-            6..=8 => if let Some(event) = s.city.next_effect() { s.fx.send(event); },
-            12 => s.fx.send((3,0.4,0.7,0.0,0.0)),
-            100..=149 => while let Some(event) = page_lessons::next_effect(mut s.lessons) {
-                if !(s.fx.reduced && id == 116 && event.0 == 6) { s.fx.send(event); }
-            },
+            3 => s.fx.send((5, 0.35, 1.1, 0.0, 0.0)),
+            6..=8 => {
+                if let Some(event) = s.city.next_effect() {
+                    s.fx.send(event);
+                }
+            }
+            12 => s.fx.send((3, 0.4, 0.7, 0.0, 0.0)),
+            100..=149 => {
+                while let Some(event) = page_lessons::next_effect(mut s.lessons) {
+                    if !(s.fx.reduced && id == 116 && event.0 == 6) {
+                        s.fx.send(event);
+                    }
+                }
+            }
             150..=161 => diagram_events(&mut *s, true),
             _ => {}
         }
@@ -359,11 +466,13 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
             s.query = n.min(3);
             s.mobile.sync(s.voyage.watch);
             s.mobile.ask(mut *out, s.crew, s.query)?;
-        },
-        10 => if s.sheet != 0 {
-            super::again(s.sheet, s.pins);
-            s.motion.wake();
-        },
+        }
+        10 => {
+            if s.sheet != 0 {
+                super::again(s.sheet, s.pins);
+                s.motion.wake();
+            }
+        }
         11 => s.breeze = n.min(10) as f64,
         12 => {
             s.pins = n.clamp(1, 8) as usize;
@@ -371,58 +480,75 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
                 super::pin(s.sheet, s.pins);
                 s.motion.wake();
             }
-        },
+        }
         15 => {
             let blades = n.clamp(3, 13);
-            if s.blades != blades { s.fx.send((4,0.16,0.55+blades as f64*0.05,0.0,0.0)); }
+            if s.blades != blades {
+                s.fx.send((4, 0.16, 0.55 + blades as f64 * 0.05, 0.0, 0.0));
+            }
             s.blades = blades;
         }
         16 => s.twist = n.min(90),
         18..=20 => {
             let bit = 1 << (id - 18);
             s.mask ^= bit;
-            write!(out, r##"<template data-target="[data-part][data-control='{id}']" data-attr="aria-checked">{}</template>"##,s.mask & bit == 0)?;
-        },
+            write!(
+                out,
+                r##"<template data-target="[data-part][data-control='{id}']" data-attr="aria-checked">{}</template>"##,
+                s.mask & bit == 0
+            )?;
+        }
         24..=28 => s.voyage.dress(id),
         23 => {
             s.voyage.mooring.down = !s.voyage.mooring.down;
-            s.voyage.panel(mut *out,s.voyage.last)?;
-        },
+            s.voyage.panel(mut *out, s.voyage.last)?;
+        }
         31 => {
             s.voyage.flood.ports_open = !s.voyage.flood.ports_open;
-            s.voyage.panel(mut *out,s.voyage.last)?;
-        },
+            s.voyage.panel(mut *out, s.voyage.last)?;
+        }
         32 => {
             s.voyage.reset_incidents();
             s.flash = -5.0;
-            s.voyage.panel(mut *out,s.voyage.last)?;
-        },
+            s.voyage.panel(mut *out, s.voyage.last)?;
+        }
         30 => {
             s.voyage.deck.change_level();
-            s.voyage.panel(mut *out,s.voyage.last)?;
-        },
+            s.voyage.panel(mut *out, s.voyage.last)?;
+        }
         29 if s.voyage.flood.sunk == 0.0 => {
-            if s.voyage.deck.walk.is_some() { s.voyage.deck.choose(0); } else { s.voyage.deck.explore(); }
-            s.voyage.panel(mut *out,s.voyage.last)?;
-        },
+            if s.voyage.deck.walk.is_some() {
+                s.voyage.deck.choose(0);
+            } else {
+                s.voyage.deck.explore();
+            }
+            s.voyage.panel(mut *out, s.voyage.last)?;
+        }
         21 | 22 if s.voyage.flood.sunk == 0.0 => {
             let select = if id == 21 && s.voyage.deck.selected == 0 && s.voyage.deck.walk.is_none() { 2 } else { 0 };
             s.voyage.deck.choose(select);
-            s.voyage.panel(mut *out,s.voyage.last)?;
-        },
-        _ => {},
+            s.voyage.panel(mut *out, s.voyage.last)?;
+        }
+        _ => {}
     }
     Ok(())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn walk_key(down:u32, reduced:u32) -> u32 {
+pub extern "C" fn walk_key(down: u32, reduced: u32) -> u32 {
     browser(|s| {
-        if down==2 { s.voyage.deck.keys=0; return 0; }
+        if down == 2 {
+            s.voyage.deck.keys = 0;
+            return 0;
+        }
         let label = core::str::from_utf8(&s.search[..s.size]).unwrap_or("");
-        if !s.voyage.deck.key(label,down!=0) { return 0; }
-        if down==1 && reduced!=0 {
-            if s.voyage.deck.follow(0.15,s.voyage.watch,mut s.voyage.cabin).is_err() { return 0; }
+        if !s.voyage.deck.key(label, down != 0) {
+            return 0;
+        }
+        if down == 1 && reduced != 0 {
+            if s.voyage.deck.follow(0.15, s.voyage.watch, mut s.voyage.cabin).is_err() {
+                return 0;
+            }
         }
         1
     })
@@ -437,7 +563,9 @@ pub extern "C" fn key(code: u32, down: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn search_byte(index: usize, byte: u32) {
     browser(|s| {
-        if index == 0 { s.size = 0; }
+        if index == 0 {
+            s.size = 0;
+        }
         if index == s.size && index < s.search.len() && byte < 256 {
             s.search[index] = byte as u8;
             s.size += 1;
@@ -446,40 +574,65 @@ pub extern "C" fn search_byte(index: usize, byte: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top: f64, width: f64, height: f64, t: f64, pin: u32, touch: u32, cancel: u32) {
-    if width <= 0.0 || height <= 0.0 { return; }
-    let (u, v, aspect) = ((x-left)/width, (y-top)/height, width/height);
+pub extern "C" fn pointer(
+    view: u32,
+    event: u32,
+    x: f64,
+    y: f64,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    t: f64,
+    pin: u32,
+    touch: u32,
+    cancel: u32,
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let (u, v, aspect) = ((x - left) / width, (y - top) / height, width / height);
     browser(|s| {
         if view == 1 && s.voyage.flood.sunk == 0.0 {
             let kind = if cancel != 0 { 3 } else { event };
             let pose = s.voyage.pose as f32;
-            if s.voyage.deck.pointer(kind,(2.0*u-1.0)*aspect,1.0-2.0*v,pose,s.crew,touch!=0) {
+            if s.voyage.deck.pointer(kind, (2.0 * u - 1.0) * aspect, 1.0 - 2.0 * v, pose, s.crew, touch != 0) {
                 s.flash = t;
                 s.voyage.deck.fittings(&s.helm.vertices);
                 s.voyage.deck.fittings(&s.guns.vertices);
                 s.voyage.deck.fittings(&s.standing.vertices);
                 s.voyage.lightning();
-                s.fx.send((9,0.9,(u-0.5)*aspect,0.0,0.0));
+                s.fx.send((9, 0.9, (u - 0.5) * aspect, 0.0, 0.0));
             }
         }
         if view == 2 {
             s.mobile.pointer(event, u * s.width, v * s.height);
-            if let Some(hit) = s.mobile.next_effect() { s.fx.send(hit); }
+            if let Some(hit) = s.mobile.next_effect() {
+                s.fx.send(hit);
+            }
         }
         if view == 4 {
             s.city.pointer(event, u * 960.0, v * 500.0, pin, t);
-            if let Some(hit) = s.city.next_effect() { s.fx.send(hit); }
+            if let Some(hit) = s.city.next_effect() {
+                s.fx.send(hit);
+            }
         }
         if view == 8 {
-            if event == 1 { s.fx.send((4,0.22+(s.rotor.speed().abs()*0.05).min(0.4),1.0,0.0,0.0)); }
+            if event == 1 {
+                s.fx.send((4, 0.22 + (s.rotor.speed().abs() * 0.05).min(0.4), 1.0, 0.0, 0.0));
+            }
             s.rotor.pointer(event, u, v, aspect);
         }
-        if view == 47 { page_games::pointer(mut s.games, s.play.game, event, u, v); }
+        if view == 47 {
+            page_games::pointer(mut s.games, s.play.game, event, u, v);
+        }
         if (30..=35).contains(&view) {
             page_diagrams::pointer(mut s.diagrams, view, event, u, v, aspect, t);
             diagram_events(&mut *s, true);
         }
-        if view != 6 || s.sheet == 0 { return; }
+        if view != 6 || s.sheet == 0 {
+            return;
+        }
         if event == 3 {
             s.over = s.held;
             return;
@@ -491,9 +644,13 @@ pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top:
             let held = super::grab(s.sheet, x, y);
             s.held = held != 0;
             s.fx.pin = held == 2;
-            if s.fx.pin { s.fx.send((3,0.3,0.9,0.0,0.0)); }
+            if s.fx.pin {
+                s.fx.send((3, 0.3, 0.9, 0.0, 0.0));
+            }
         } else if event == 2 {
-            if s.fx.pin { s.fx.send((3,0.4,0.7,0.0,0.0)); }
+            if s.fx.pin {
+                s.fx.send((3, 0.4, 0.7, 0.0, 0.0));
+            }
             s.fx.pin = false;
             super::release(s.sheet);
             s.held = false;
@@ -511,8 +668,12 @@ pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top:
 /// With no timestamp this is idle work. The first visible frame continues
 /// from the same drape, even if it arrives partway through preparation.
 fn linen(mut s: Browser, coarse: u32, still: u32, now: f64?) -> bool {
-    if s.sheet == 0 { s.sheet = super::new_sheet(coarse, s.pins); }
-    if s.sheet == 0 { return true; }
+    if s.sheet == 0 {
+        s.sheet = super::new_sheet(coarse, s.pins);
+    }
+    if s.sheet == 0 {
+        return true;
+    }
     super::access(s.sheet, |sheet| {
         sheet.wind = if still != 0 { 0.0 } else { s.breeze };
         if let Some(t) = now {
@@ -534,10 +695,22 @@ pub extern "C" fn mesh(t: f64, still: u32, coarse: u32) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn block_stage(id: u32, width: u32, height: u32, density: f64,
-    top: f64, extent: f64, window: f64, dark: u32, still: u32, entered: u32) -> usize {
+pub extern "C" fn block_stage(
+    id: u32,
+    width: u32,
+    height: u32,
+    density: f64,
+    top: f64,
+    extent: f64,
+    window: f64,
+    dark: u32,
+    still: u32,
+    entered: u32,
+) -> usize {
     let canvas = page_cad::canvas(width, height, density);
-    browser(|s| page_diagrams::stage(mut s.diagrams, id, canvas, top, extent, window, dark != 0, still != 0, entered != 0))
+    browser(|s| {
+        page_diagrams::stage(mut s.diagrams, id, canvas, top, extent, window, dark != 0, still != 0, entered != 0)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -551,10 +724,20 @@ pub extern "C" fn city_search() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn city_stage(t: f64, dark: u32, still: u32, width: f64, height: f64, density: f64, limit: f64) -> usize {
+pub extern "C" fn city_stage(
+    t: f64,
+    dark: u32,
+    still: u32,
+    width: f64,
+    height: f64,
+    density: f64,
+    limit: f64,
+) -> usize {
     browser(|s| {
-        let ptr = s.town.stage(s.city,t,dark!=0,still!=0);
-        if ptr != 0 { s.town.viewport(width,height,density,limit); }
+        let ptr = s.town.stage(s.city, t, dark != 0, still != 0);
+        if ptr != 0 {
+            s.town.viewport(width, height, density, limit);
+        }
         ptr
     })
 }
@@ -591,24 +774,26 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64, still: u32) -> usize {
         let out = &mut s.frame;
         out.len = 0;
         let result = match id {
-            1 => s.voyage.panel(mut *out,t),
+            1 => s.voyage.panel(mut *out, t),
             810 => page_ocean::wgsl(mut *out),
             2 => {
                 s.width = w;
                 s.height = h;
                 s.mobile.sync(s.voyage.watch);
-                s.mobile.draw(mut *out, t, s.crew, s.query, w, h).and_then(|_| {
-                    s.mobile.say(mut *out, s.crew, s.query)
-                })
-            },
-            870 => page_city::shader(mut *out,id),
-            881 => s.town.overlay(mut *out,s.city,t,w),
+                s.mobile.draw(mut *out, t, s.crew, s.query, w, h).and_then(|_| s.mobile.say(mut *out, s.crew, s.query))
+            }
+            870 => page_city::shader(mut *out, id),
+            881 => s.town.overlay(mut *out, s.city, t, w),
             4 => s.city.map(mut *out, t).and_then(|_| {
                 let count = s.city.trip();
                 out.write_str(r##"<template data-target="#route output">"##)?;
-                if count == u32::MAX { out.write_str("No route connects the pins. Reopen a street or move a pin.")?; }
-                else if count == 1 { out.write_str("1 street.")?; }
-                else { write!(out,"{count} streets.")?; }
+                if count == u32::MAX {
+                    out.write_str("No route connects the pins. Reopen a street or move a pin.")?;
+                } else if count == 1 {
+                    out.write_str("1 street.")?;
+                } else {
+                    write!(out, "{count} streets.")?;
+                }
                 out.write_str("</template>")
             }),
             803 => page_cad::wgsl(mut *out),
@@ -616,18 +801,22 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64, still: u32) -> usize {
             40..=47 => {
                 let game = if id == 47 { s.play.game } else { id - 40 };
                 page_games::draw(mut s.games, mut *out, game, t, w / h, id != 47).and_then(|_| {
-                    if id != 47 { return Ok(()); }
+                    if id != 47 {
+                        return Ok(());
+                    }
                     s.play.overlay(mut *out, s.games, t)
                 })
-            },
+            }
             399 => s.mixer.update(mut *out, id, 0.0, t),
             _ => Err(core::fmt::Error),
         };
         let ptr = out.finish(result);
         if id == 47 {
-            while let Some(event) = page_games::next_effect(mut s.games) { s.fx.send(event); }
+            while let Some(event) = page_games::next_effect(mut s.games) {
+                s.fx.send(event);
+            }
         } else if (30..=35).contains(&id) {
-            let heard = s.fx.gate(id as usize,t) > 0.05;
+            let heard = s.fx.gate(id as usize, t) > 0.05;
             diagram_events(&mut *s, heard);
         }
         ptr
@@ -635,24 +824,52 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64, still: u32) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn length() -> usize { browser(|s| s.frame.len) }
+pub extern "C" fn length() -> usize {
+    browser(|s| s.frame.len)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sea(t: f32, width: u32, height: u32, dark: u32, still: u32, pointer: f64, camera: u32,
-    density: f64, limit: u32, left: f64, top: f64, wide: f64, tall: f64, viewport: f64) -> usize {
+pub extern "C" fn sea(
+    t: f32,
+    width: u32,
+    height: u32,
+    dark: u32,
+    still: u32,
+    pointer: f64,
+    camera: u32,
+    density: f64,
+    limit: u32,
+    left: f64,
+    top: f64,
+    wide: f64,
+    tall: f64,
+    viewport: f64,
+) -> usize {
     browser(|s| {
         let out = &mut s.frame;
         out.len = 0;
         let age = (t as f64 - s.flash).max(0.0);
-        let flash = if age >= 1.4 { 0.0 } else { math::exp(-5.0*age) };
+        let flash = if age >= 1.4 { 0.0 } else { math::exp(-5.0 * age) };
         let steer = s.voyage.deck.steer;
         let aboard = s.voyage.deck.selected != 0;
         let print = if camera == 0 { None } else { Some(s.mobile.subject()) };
-        let surface = page_ocean::Surface { width, height, density, limit, left, top, wide, tall,
-            viewport, pointer, dark: dark != 0, still: still != 0 };
-        let result = surface.draw(mut *out, mut s.voyage, t as f64, s.wind, s.crew,
-            steer, flash, aboard, s.mask, print);
-        let gate = s.fx.gate(1,t as f64);
+        let surface = page_ocean::Surface {
+            width,
+            height,
+            density,
+            limit,
+            left,
+            top,
+            wide,
+            tall,
+            viewport,
+            pointer,
+            dark: dark != 0,
+            still: still != 0,
+        };
+        let result =
+            surface.draw(mut *out, mut s.voyage, t as f64, s.wind, s.crew, steer, flash, aboard, s.mask, print);
+        let gate = s.fx.gate(1, t as f64);
         while let Some(mut hit) = s.voyage.next_effect() {
             if gate > 0.05 {
                 hit.1 *= gate;
@@ -696,37 +913,65 @@ pub extern "C" fn helm_mesh() -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ship() -> usize { page_ship::hull().as_ptr() as usize }
+pub extern "C" fn ship() -> usize {
+    page_ship::hull().as_ptr() as usize
+}
 #[unsafe(no_mangle)]
-pub extern "C" fn solid() -> u32 { page_ship::SOLID }
+pub extern "C" fn solid() -> u32 {
+    page_ship::SOLID
+}
 #[unsafe(no_mangle)]
-pub extern "C" fn vertices() -> u32 { page_ship::COUNT }
+pub extern "C" fn vertices() -> u32 {
+    page_ship::COUNT
+}
 #[unsafe(no_mangle)]
-pub extern "C" fn capsule() -> usize { page_ship::capsule().as_ptr() as usize }
+pub extern "C" fn capsule() -> usize {
+    page_ship::capsule().as_ptr() as usize
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn limbs(_t: f32) -> usize {
     browser(|s| s.voyage.deck.actors.instances.as_ptr() as usize)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn limb_count(_t: f32) -> usize { browser(|s| s.voyage.deck.actors.count) }
+pub extern "C" fn limb_count(_t: f32) -> usize {
+    browser(|s| s.voyage.deck.actors.count)
+}
 
 /// Heights from the most recent completed GPU sample across the hull.
 #[unsafe(no_mangle)]
-pub extern "C" fn soundings(a:f32,b:f32,c:f32,d:f32,e:f32,f:f32,g:f32,h:f32,i:f32,j:f32,k:f32,probe:u32) -> u32 {
-    browser(|s| s.voyage.readback(probe,[a,b,c,d,e,f,g,h,i,j,k]) as u32)
+pub extern "C" fn soundings(
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+    g: f32,
+    h: f32,
+    i: f32,
+    j: f32,
+    k: f32,
+    probe: u32,
+) -> u32 {
+    browser(|s| s.voyage.readback(probe, [a, b, c, d, e, f, g, h, i, j, k]) as u32)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn button(game: u32, dial: u32) -> i32 {
     browser(|s| {
         let label = core::str::from_utf8(&s.search[..s.size]).unwrap_or("");
-        if game != 0 { page::controls::game_button(label) as i32 }
-        else { page::controls::slider_button(label, dial != 0) }
+        if game != 0 {
+            page::controls::game_button(label) as i32
+        } else {
+            page::controls::slider_button(label, dial != 0)
+        }
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn digits(step: f64) -> u32 { page::controls::digits(step) }
+pub extern "C" fn digits(step: f64) -> u32 {
+    page::controls::digits(step)
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hint_left(left: f64, width: f64, viewport: f64) -> f64 {

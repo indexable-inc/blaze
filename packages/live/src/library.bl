@@ -53,7 +53,8 @@ impl<F: Copy> Code<F> {
             let length = u64::from_le_bytes(at.cast::<[u8; 8]>().read()) as usize;
             std::slice::from_raw_parts(at.add(8), length)
         };
-        let theirs = std::str::from_utf8(theirs).map_err(|_| LoadError::NoModule("its description is not text".into()))?;
+        let theirs =
+            std::str::from_utf8(theirs).map_err(|_| LoadError::NoModule("its description is not text".into()))?;
         crate::compare::same(theirs, const { blaze_module_type::<F>() }).map_err(LoadError::Type)?;
         library.supply()?;
         let entry = library.find(c"blaze_module_entry")?;
@@ -85,7 +86,8 @@ impl Library {
     fn open(file: &Path) -> Result<Library, LoadError> {
         const NOW: c_int = 2;
         const LOCAL: c_int = 4;
-        let name = CString::new(file.as_os_str().as_encoded_bytes()).map_err(|_| LoadError::NoModule("its path has a zero byte".into()))?;
+        let name = CString::new(file.as_os_str().as_encoded_bytes())
+            .map_err(|_| LoadError::NoModule("its path has a zero byte".into()))?;
         // SAFETY: the name ends with a zero. The initializers of the image are none: the compiler refuses a module that has some.
         let handle = unsafe { dlopen(name.as_ptr(), NOW | LOCAL) };
         NonNull::new(handle).map(Library).ok_or_else(|| LoadError::NoModule(reason()))
@@ -105,9 +107,15 @@ impl Library {
     fn supply(&self) -> Result<(), LoadError> {
         let functions: [(&CStr, *const ()); 6] = [
             (c"blaze_module_needs___rust_alloc", allocate as unsafe fn(usize, Alignment) -> *mut u8 as *const ()),
-            (c"blaze_module_needs___rust_alloc_zeroed", allocate_zeroed as unsafe fn(usize, Alignment) -> *mut u8 as *const ()),
+            (
+                c"blaze_module_needs___rust_alloc_zeroed",
+                allocate_zeroed as unsafe fn(usize, Alignment) -> *mut u8 as *const (),
+            ),
             (c"blaze_module_needs___rust_dealloc", free as unsafe fn(NonNull<u8>, usize, Alignment) as *const ()),
-            (c"blaze_module_needs___rust_realloc", resize as unsafe fn(NonNull<u8>, usize, Alignment, usize) -> *mut u8 as *const ()),
+            (
+                c"blaze_module_needs___rust_realloc",
+                resize as unsafe fn(NonNull<u8>, usize, Alignment, usize) -> *mut u8 as *const (),
+            ),
             (c"blaze_module_needs___rust_alloc_error_handler", exhausted as fn(usize, usize) -> ! as *const ()),
             (c"blaze_module_needs_panic_impl", panicked as fn(&PanicInfo<'_>) -> ! as *const ()),
         ];
@@ -136,7 +144,11 @@ fn reason() -> String {
     // SAFETY: the text belongs to the loader and stays until this thread calls it again. It is copied here.
     unsafe {
         let text = dlerror();
-        if text.is_null() { "the loader gave no reason".into() } else { CStr::from_ptr(text).to_string_lossy().into_owned() }
+        if text.is_null() {
+            "the loader gave no reason".into()
+        } else {
+            CStr::from_ptr(text).to_string_lossy().into_owned()
+        }
     }
 }
 

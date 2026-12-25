@@ -304,10 +304,7 @@ pub fn try_zip_exact_mut<'a, 'b, A, B>(
 #[inline]
 #[track_caller]
 #[must_use]
-pub fn zip_exact_mut<'a, 'b, A, B>(
-    left: &'a mut [A],
-    right: &'b mut [B],
-) -> ZipExactMut<'a, 'b, A, B> {
+pub fn zip_exact_mut<'a, 'b, A, B>(left: &'a mut [A], right: &'b mut [B]) -> ZipExactMut<'a, 'b, A, B> {
     match try_zip_exact_mut(left, right) {
         Ok(iter) => iter,
         Err(err) => panic!("{err}"),
@@ -374,10 +371,7 @@ pub fn try_zip_exact_mut_left<'a, 'b, A, B>(
 #[inline]
 #[track_caller]
 #[must_use]
-pub fn zip_exact_mut_left<'a, 'b, A, B>(
-    left: &'a mut [A],
-    right: &'b [B],
-) -> ZipExactMutLeft<'a, 'b, A, B> {
+pub fn zip_exact_mut_left<'a, 'b, A, B>(left: &'a mut [A], right: &'b [B]) -> ZipExactMutLeft<'a, 'b, A, B> {
     match try_zip_exact_mut_left(left, right) {
         Ok(iter) => iter,
         Err(err) => panic!("{err}"),
@@ -595,9 +589,8 @@ mod zip_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        GenStep, ZipExactError, ZipExactIterError, from_step, reduce_assoc,
-        try_zip_exact, try_zip_exact_iter, zip_exact,
-        zip_exact_mut, zip_exact_mut_left,
+        GenStep, ZipExactError, ZipExactIterError, from_step, reduce_assoc, try_zip_exact, try_zip_exact_iter,
+        zip_exact, zip_exact_mut, zip_exact_mut_left,
     };
 
     #[test]

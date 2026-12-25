@@ -1,10 +1,7 @@
 //! What a reader asks a session to do. Each request occupies one JSON line.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub type FunctionRef(
-    pub digest: String,
-    pub path: String,
-)
+pub type FunctionRef(pub digest: String, pub path: String)
 
 #[rustc_intrinsic]
 const fn blaze_function_digest<F>() -> &'static str;
@@ -13,7 +10,9 @@ impl FunctionRef {
     /// A named function item retains its definition. A pointer or closure has no portable path.
     pub fn of<F: Fn()>(_function: F) -> Option<Self> {
         let digest = blaze_function_digest::<F>();
-        if digest.is_empty() { return None; }
+        if digest.is_empty() {
+            return None;
+        }
         Some(Self { digest: digest.to_string(), path: core::any::type_name::<F>().to_string() })
     }
 }

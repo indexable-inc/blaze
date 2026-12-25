@@ -11,11 +11,7 @@ pub type Event(
 )
 
 #[derive(Clone, Debug, PartialEq)]
-pub type FunctionCode(
-    pub digest: String,
-    pub name: String,
-    pub size_bytes: u64,
-)
+pub type FunctionCode(pub digest: String, pub name: String, pub size_bytes: u64)
 
 /// An immutable image held by the session that compiled it.
 #[derive(Clone, Debug, PartialEq)]

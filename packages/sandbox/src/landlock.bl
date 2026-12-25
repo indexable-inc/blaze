@@ -25,8 +25,8 @@
 //! call; `/proc/cpuinfo` is outside the plan and refused, but `uname` and `sysinfo` are not
 //! filtered), the kernel's version (`uname`), the pid, and randomness (`getrandom`).
 
-use core::ffi::CStr;
 use blaze_sandbox_plan::landlock::{SYSTEM, attributes, rule_rights};
+use core::ffi::CStr;
 
 use blaze_own::{Alloc, SharedAlloc, Vec as OwnVec, planted::NoPlant};
 use blaze_sys::{
@@ -39,16 +39,21 @@ use blaze_sys::{
 };
 
 use super::inode_record::{
-    DirInodeRecordIo, InodeRecord, InodeRecordIo, InodeRecordPlant, InodeStamp,
-    lookup_inode_record, publish_inode_record,
+    DirInodeRecordIo, InodeRecord, InodeRecordIo, InodeRecordPlant, InodeStamp, lookup_inode_record,
+    publish_inode_record,
 };
 
-use blaze_sandbox_plan::{Budget, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, Usage, Why};
-use super::{StartView, native::{Confiner, NativePort, run_spec},
-    retry_intr, run_through};
+use super::{
+    StartView,
+    native::{Confiner, NativePort, run_spec},
+    retry_intr, run_through,
+};
 use blaze_clock::Clock;
 use blaze_process::{Run, Spawner, Started, Streams};
 use blaze_runtime::cx::Cx;
+use blaze_sandbox_plan::{
+    Budget, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, Usage, Why,
+};
 
 fn open_input(path: &CStr, flags: OpenFlags) -> Result<OwnedFd, blaze_sys::Errno> {
     retry_intr(|| openat(CWD, blaze_sys::Path::new(path), flags, 0))
@@ -95,9 +100,11 @@ pub(super) fn prepare_with_exec(
     exec_fd: Option<Fd>,
     alloc: Option<Alloc<'_>>,
 ) -> Result<Prepared, Fault> {
-    let abi = landlock_abi().map_err(|errno| Fault::Host { call: "landlock_create_ruleset (version)", code: errno.raw() })?;
+    let abi =
+        landlock_abi().map_err(|errno| Fault::Host { call: "landlock_create_ruleset (version)", code: errno.raw() })?;
     let attr = attributes(abi)?;
-    let ruleset = landlock_create_ruleset(&attr).map_err(|errno| Fault::Host { call: "landlock_create_ruleset", code: errno.raw() })?;
+    let ruleset = landlock_create_ruleset(&attr)
+        .map_err(|errno| Fault::Host { call: "landlock_create_ruleset", code: errno.raw() })?;
     let has_helper_folder = plan.rules().any(|rule| rule.why == Why::HelperFolder);
     let mut name = [0u8; 4096];
     for (at, rule) in plan.rules().enumerate() {
@@ -134,7 +141,8 @@ pub(super) fn prepare_with_exec(
         };
         let granted = rule_rights(rule.access, rule.subtree && folder, rule.why);
         let pb = PathBeneath { allowed_access: granted, parent_fd: fd.fd().raw() };
-        landlock_add_rule_path(ruleset.fd(), &pb).map_err(|errno| Fault::Host { call: "landlock_add_rule", code: errno.raw() })?;
+        landlock_add_rule_path(ruleset.fd(), &pb)
+            .map_err(|errno| Fault::Host { call: "landlock_add_rule", code: errno.raw() })?;
         if matches!(rule.why, Why::Program | Why::Helper) {
             grant_nix_elf_closure(ruleset.fd(), path, None, plan, has_helper_folder, alloc)?;
         }
@@ -196,13 +204,25 @@ pub fn feed_nix_runtime_closure_with(
     let mut opt_feed = Some(feed);
     // `HermeticClangProbe` always launches the verified binary via anonymous sealed `memfd`
     // (`execveat(..., AT_EMPTY_PATH)`), so model the exact memfd `$ORIGIN` (`"/"`).
-    walk_nix_elf_closure(Some(reader), record_io, Some(cx), Some(alloc), None, cstr, &[], None, true, None, false, &mut opt_feed)
+    walk_nix_elf_closure(
+        Some(reader),
+        record_io,
+        Some(cx),
+        Some(alloc),
+        None,
+        cstr,
+        &[],
+        None,
+        true,
+        None,
+        false,
+        &mut opt_feed,
+    )
 }
 
 fn check_nix_cx(cx: Option<&Cx>) -> Result<(), Fault> {
     if let Some(cx) = cx {
-        super::remaining_for_cx(cx)
-            .map_err(|why| Fault::HostStopped { call: "nix runtime closure", why })?;
+        super::remaining_for_cx(cx).map_err(|why| Fault::HostStopped { call: "nix runtime closure", why })?;
     }
     Ok(())
 }
@@ -220,10 +240,8 @@ fn read_nix_at(
     } else {
         let mut filled = 0usize;
         while filled < out.len() {
-            let step_off = u64::try_from(filled)
-                .ok()
-                .and_then(|d| offset.checked_add(d))
-                .ok_or(Fault::Host { call, code: 75 })?;
+            let step_off =
+                u64::try_from(filled).ok().and_then(|d| offset.checked_add(d)).ok_or(Fault::Host { call, code: 75 })?;
             let Some(dst) = out.get_mut(filled..) else {
                 break;
             };
@@ -288,11 +306,7 @@ pub struct ElfClosureTarget<'a> {
 ///   `glibc-hwcaps`) and grants single-file `READ_FILE` on resolved libraries.
 /// - Refuses any dependency resolving outside authorized roots (`/nix/store/`, `nix-ld` lib
 ///   dir, standard FHS system dirs, or `/etc/ld.so.cache`).
-pub fn grant_elf_closure_rules(
-    ruleset: Fd,
-    target: ElfClosureTarget<'_>,
-    alloc: Alloc<'_>,
-) -> Result<(), Fault> {
+pub fn grant_elf_closure_rules(ruleset: Fd, target: ElfClosureTarget<'_>, alloc: Alloc<'_>) -> Result<(), Fault> {
     let bytes = target.program.as_bytes();
     if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= 4096 {
         return Err(Fault::Host { call: "landlock (invalid ELF closure program path)", code: 22 });
@@ -341,7 +355,20 @@ fn grant_nix_elf_closure(
 ) -> Result<(), Fault> {
     let mut no_feed: Option<&mut dyn FnMut(&[u8])> = None;
     let memfd_origin = verified_exec_fd.is_some();
-    let _ = walk_nix_elf_closure(None, None, None, alloc, Some(ruleset), program, &[], verified_exec_fd, memfd_origin, Some(plan), has_helper_folder, &mut no_feed)?;
+    let _ = walk_nix_elf_closure(
+        None,
+        None,
+        None,
+        alloc,
+        Some(ruleset),
+        program,
+        &[],
+        verified_exec_fd,
+        memfd_origin,
+        Some(plan),
+        has_helper_folder,
+        &mut no_feed,
+    )?;
     Ok(())
 }
 
@@ -437,7 +464,10 @@ fn classify_nix_interp(interp_path: &[u8], symlink_target: Option<&[u8]>) -> Nix
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal ELF closure walker shared between Landlock admission and strategy hashing")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal ELF closure walker shared between Landlock admission and strategy hashing"
+)]
 fn walk_nix_elf_closure(
     reader: Option<&super::RootReader>,
     record_io: Option<&dyn InodeRecordIo>,
@@ -459,7 +489,10 @@ fn walk_nix_elf_closure(
 
     check_nix_cx(cx)?;
     let now_sec = match reader {
-        Some(reader) => i64::try_from(reader.io_ref()?.offered_wall_ns().ok_or(Fault::Host { call: "clock withheld", code: 13 })? / 1_000_000_000).unwrap_or(0),
+        Some(reader) => i64::try_from(
+            reader.io_ref()?.offered_wall_ns().ok_or(Fault::Host { call: "clock withheld", code: 13 })? / 1_000_000_000,
+        )
+        .unwrap_or(0),
         None => 0,
     };
 
@@ -653,11 +686,7 @@ fn walk_nix_elf_closure(
     // ONLY with the executable itself, its `PT_INTERP`, and (for `nix-ld`) `NIX_LD_SO`.
     // For the primary program we always keep `program` (its shelf path) for `$ORIGIN` expansion
     // even when `verified_exec_fd` is an anonymous sealed `memfd`.
-    let host_ld_caps = if !is_nix {
-        HostLdCaps::detect()?
-    } else {
-        HostLdCaps { at_hwcap: 0, x86_64_level: 0 }
-    };
+    let host_ld_caps = if !is_nix { HostLdCaps::detect()? } else { HostLdCaps { at_hwcap: 0, x86_64_level: 0 } };
     let mut queue = [([0u8; PATH_CAP], 0usize, RpathChain::EMPTY); MAX_LIBS];
     let mut q_len = 0usize;
     let mut q_head = 0usize;
@@ -692,7 +721,8 @@ fn walk_nix_elf_closure(
             };
             let opened_cur = open_input(cur_cstr, OpenFlags::CLOSE_ON_EXEC)
                 .map_err(|errno| Fault::Host { call: "openat (nix ELF closure object)", code: errno.raw() })?;
-            let Some(summary) = load_or_compute_elf_record(reader, record_io, cx, now_sec, opened_cur.fd(), false)? else {
+            let Some(summary) = load_or_compute_elf_record(reader, record_io, cx, now_sec, opened_cur.fd(), false)?
+            else {
                 continue;
             };
             Some(summary)
@@ -754,8 +784,13 @@ fn walk_nix_elf_closure(
                 if !rp_raw.is_empty() {
                     for entry in rp_raw.split(|&b| b == b':') {
                         let mut exp = [0u8; PATH_CAP];
-                        let expanded_len = validate_rpath_entry(entry, origin_dir, lib_token, platform_token, &mut exp)?;
-                        let idx = intern_rpath_dir(exp.get(..expanded_len).unwrap_or(&[]), &mut rpath_pool, &mut rpath_pool_len)?;
+                        let expanded_len =
+                            validate_rpath_entry(entry, origin_dir, lib_token, platform_token, &mut exp)?;
+                        let idx = intern_rpath_dir(
+                            exp.get(..expanded_len).unwrap_or(&[]),
+                            &mut rpath_pool,
+                            &mut rpath_pool_len,
+                        )?;
                         eff_chain.push(idx)?;
                     }
                 }
@@ -793,11 +828,8 @@ fn walk_nix_elf_closure(
             if soname.contains(&b'/') {
                 let mut expanded = [0u8; PATH_CAP];
                 let exp_len = expand_rpath_tokens(soname, origin_dir, lib_token, platform_token, &mut expanded)?;
-                let file_len = if exp_len > 1 && expanded.get(exp_len - 1) == Some(&b'/') {
-                    exp_len - 1
-                } else {
-                    exp_len
-                };
+                let file_len =
+                    if exp_len > 1 && expanded.get(exp_len - 1) == Some(&b'/') { exp_len - 1 } else { exp_len };
                 let exp_slice = expanded.get(..file_len).unwrap_or(&[]);
                 if exp_slice.first() != Some(&b'/') {
                     return Err(Fault::Host {
@@ -806,26 +838,10 @@ fn walk_nix_elf_closure(
                     });
                 }
                 if !try_grant_and_enqueue_lib(
-                    reader,
-                    record_io,
-                    cx,
-                    now_sec,
-                    ruleset,
-                    b"",
-                    exp_slice,
-                    child_chain,
-                    NIX_LD_DIR,
-                    is_nix,
-                    false,
-                    plan,
-                    &mut queue,
-                    &mut q_len,
-                    feed,
+                    reader, record_io, cx, now_sec, ruleset, b"", exp_slice, child_chain, NIX_LD_DIR, is_nix, false,
+                    plan, &mut queue, &mut q_len, feed,
                 )? {
-                    return Err(Fault::Host {
-                        call: "landlock (NixOS ELF path-bearing DT_NEEDED not found)",
-                        code: 2,
-                    });
+                    return Err(Fault::Host { call: "landlock (NixOS ELF path-bearing DT_NEEDED not found)", code: 2 });
                 }
             } else {
                 enqueue_nix_soname(
@@ -928,8 +944,9 @@ fn load_or_compute_elf_record(
             let val = read_u64_le(&dyn_buf, pos + 8);
             pos += 16;
             match tag {
-                0 => break,                // DT_NULL
-                1 => {                     // DT_NEEDED
+                0 => break, // DT_NULL
+                1 => {
+                    // DT_NEEDED
                     let Some(slot) = needed_offs.get_mut(needed_count) else {
                         return Err(Fault::Host { call: "landlock (NixOS ELF DT_NEEDED exceeds cap)", code: 7 });
                     };
@@ -987,11 +1004,7 @@ fn load_or_compute_elf_record(
             }
         }
     }
-    let digest = if need_digest {
-        Some(stream_fd_sha256(reader, cx, fd)?)
-    } else {
-        None
-    };
+    let digest = if need_digest { Some(stream_fd_sha256(reader, cx, fd)?) } else { None };
     let rec_stamp = stamp.unwrap_or(InodeStamp {
         dev: 0,
         ino: 0,
@@ -1018,11 +1031,7 @@ fn load_or_compute_elf_record(
     Ok(Some(record))
 }
 
-fn parse_elf64_meta(
-    reader: Option<&super::RootReader>,
-    cx: Option<&Cx>,
-    fd: Fd,
-) -> Result<Option<Elf64Meta>, Fault> {
+fn parse_elf64_meta(reader: Option<&super::RootReader>, cx: Option<&Cx>, fd: Fd) -> Result<Option<Elf64Meta>, Fault> {
     // Batch ELF64 header + program header table into a single 4 KiB read (covers 99.9%+ of
     // ELF64 binaries and cuts ~12 async open+read round-trips per object down to 1).
     let mut head = [0u8; 4096];
@@ -1321,7 +1330,8 @@ fn is_authorized_nix_dep_path(path: &[u8], nix_ld_dir: &[u8], plan: &Plan) -> bo
 fn intern_rpath_dir(dir: &[u8], pool: &mut [([u8; 320], usize); 32], pool_len: &mut usize) -> Result<u8, Fault> {
     for idx in 0..*pool_len {
         if pool.get(idx).is_some_and(|(buf, len)| *len == dir.len() && buf.get(..*len) == Some(dir)) {
-            return u8::try_from(idx).map_err(|_| Fault::Host { call: "landlock (NixOS ELF RPATH pool index)", code: 7 });
+            return u8::try_from(idx)
+                .map_err(|_| Fault::Host { call: "landlock (NixOS ELF RPATH pool index)", code: 7 });
         }
     }
     let idx = *pool_len;
@@ -1366,9 +1376,9 @@ fn enqueue_nix_canonical_slice<const N: usize>(
     queue: &mut [([u8; 320], usize, RpathChain); N],
     q_len: &mut usize,
 ) -> Result<(), Fault> {
-    let seen_exact = queue
-        .get(..*q_len)
-        .is_some_and(|used| used.iter().any(|(b, l, c)| *l == slice.len() && b.get(..*l) == Some(slice) && *c == rpath_chain));
+    let seen_exact = queue.get(..*q_len).is_some_and(|used| {
+        used.iter().any(|(b, l, c)| *l == slice.len() && b.get(..*l) == Some(slice) && *c == rpath_chain)
+    });
     if seen_exact {
         return Ok(());
     }
@@ -1485,9 +1495,7 @@ fn read_proc_cpuinfo_x86_64_level() -> Result<u8, Fault> {
         filled += n;
     }
     let text = buf.get(..filled).unwrap_or(&[]);
-    let Some(flags_line) = text
-        .split(|&b| b == b'\n')
-        .find(|line| line.starts_with(b"flags") && line.contains(&b':'))
+    let Some(flags_line) = text.split(|&b| b == b'\n').find(|line| line.starts_with(b"flags") && line.contains(&b':'))
     else {
         return Err(Fault::Host { call: "parse (/proc/cpuinfo missing flags for x86-64 glibc-hwcaps)", code: 22 });
     };
@@ -1633,9 +1641,8 @@ pub fn parse_ld_so_cache_match(
         return Err(Fault::Host { call: "ld.so.cache (unrecognized magic)", code: 22 });
     };
 
-    let hdr_end = base_off
-        .checked_add(NEW_HDR_LEN)
-        .ok_or(Fault::Host { call: "ld.so.cache (header overflow)", code: 22 })?;
+    let hdr_end =
+        base_off.checked_add(NEW_HDR_LEN).ok_or(Fault::Host { call: "ld.so.cache (header overflow)", code: 22 })?;
     if hdr_end > cache_bytes.len() {
         return Err(Fault::Host { call: "ld.so.cache (truncated header)", code: 22 });
     }
@@ -1710,7 +1717,10 @@ pub fn parse_ld_so_cache_match(
     Ok(false)
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal SONAME lookup shared between Landlock admission and strategy hashing")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal SONAME lookup shared between Landlock admission and strategy hashing"
+)]
 fn enqueue_nix_soname<const N: usize>(
     reader: Option<&super::RootReader>,
     record_io: Option<&dyn InodeRecordIo>,
@@ -1733,18 +1743,27 @@ fn enqueue_nix_soname<const N: usize>(
 ) -> Result<(), Fault> {
     for (dir_buf, dir_len) in search_dirs {
         let dir = dir_buf.get(..*dir_len).unwrap_or(&[]);
-        if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+        if try_grant_and_enqueue_lib(
+            reader, record_io, cx, now_sec, ruleset, dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue,
+            q_len, feed,
+        )? {
             return Ok(());
         }
     }
     if is_nix {
         if is_nix_ld {
-                        if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, nix_ld_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
-                            return Ok(());
-                        }
+            if try_grant_and_enqueue_lib(
+                reader, record_io, cx, now_sec, ruleset, nix_ld_dir, soname, child_chain, nix_ld_dir, is_nix, false,
+                plan, queue, q_len, feed,
+            )? {
+                return Ok(());
+            }
         }
         if let Some(dir) = glibc_dir {
-            if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+            if try_grant_and_enqueue_lib(
+                reader, record_io, cx, now_sec, ruleset, dir, soname, child_chain, nix_ld_dir, is_nix, false, plan,
+                queue, q_len, feed,
+            )? {
                 return Ok(());
             }
         }
@@ -1756,21 +1775,8 @@ fn enqueue_nix_soname<const N: usize>(
         if let Some(cache_bytes) = ld_cache.filter(|bytes| !bytes.is_empty()) {
             let found = parse_ld_so_cache_match(cache_bytes, soname, host_caps, |resolved_path| {
                 try_grant_and_enqueue_lib(
-                    reader,
-                    record_io,
-                    cx,
-                    now_sec,
-                    ruleset,
-                    b"",
-                    resolved_path,
-                    child_chain,
-                    nix_ld_dir,
-                    is_nix,
-                    true,
-                    plan,
-                    queue,
-                    q_len,
-                    feed,
+                    reader, record_io, cx, now_sec, ruleset, b"", resolved_path, child_chain, nix_ld_dir, is_nix, true,
+                    plan, queue, q_len, feed,
                 )
             })?;
             if found {
@@ -1812,13 +1818,19 @@ fn enqueue_nix_soname<const N: usize>(
                         tail.copy_from_slice(sub);
                     }
                     if let Some(prefix) = joined.get(..jlen) {
-                        if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, prefix, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+                        if try_grant_and_enqueue_lib(
+                            reader, record_io, cx, now_sec, ruleset, prefix, soname, child_chain, nix_ld_dir, is_nix,
+                            false, plan, queue, q_len, feed,
+                        )? {
                             return Ok(());
                         }
                     }
                 }
             }
-            if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, fhs_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+            if try_grant_and_enqueue_lib(
+                reader, record_io, cx, now_sec, ruleset, fhs_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan,
+                queue, q_len, feed,
+            )? {
                 return Ok(());
             }
         }
@@ -1864,11 +1876,7 @@ impl PreloadScanner {
 /// Ranked `glibc-hwcaps` subdirectories searched before baseline FHS directories for a given
 /// x86-64 microarchitecture level (4 -> v4,v3,v2; 3 -> v3,v2; 2 -> v2; <=1 -> none).
 pub const fn x86_64_fhs_hwcap_subdirs(x86_64_level: u8) -> &'static [&'static [u8]] {
-    const ALL: &[&[u8]] = &[
-        b"glibc-hwcaps/x86-64-v4/",
-        b"glibc-hwcaps/x86-64-v3/",
-        b"glibc-hwcaps/x86-64-v2/",
-    ];
+    const ALL: &[&[u8]] = &[b"glibc-hwcaps/x86-64-v4/", b"glibc-hwcaps/x86-64-v3/", b"glibc-hwcaps/x86-64-v2/"];
     match x86_64_level {
         4.. => ALL,
         3 => &[b"glibc-hwcaps/x86-64-v3/", b"glibc-hwcaps/x86-64-v2/"],
@@ -1889,7 +1897,10 @@ fn fhs_hwcap_subdirs(host_caps: &HostLdCaps) -> &'static [&'static [u8]] {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal library candidate admission shared between Landlock and strategy hashing")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal library candidate admission shared between Landlock and strategy hashing"
+)]
 fn try_grant_and_enqueue_lib<const N: usize>(
     reader: Option<&super::RootReader>,
     record_io: Option<&dyn InodeRecordIo>,
@@ -2017,12 +2028,7 @@ fn feed_nix_file_by_path(
     feed_nix_elf_fd(reader, record_io, cx, now_sec, resolved.get(..res_len).unwrap_or(&[]), fd.fd(), feed)
 }
 
-fn feed_framed_digest(
-    canonical_path: &[u8],
-    sha256: &[u8; 32],
-    total_len: u64,
-    feed: &mut dyn FnMut(&[u8]),
-) {
+fn feed_framed_digest(canonical_path: &[u8], sha256: &[u8; 32], total_len: u64, feed: &mut dyn FnMut(&[u8])) {
     let path_len = u32::try_from(canonical_path.len()).unwrap_or(u32::MAX);
     feed(&path_len.to_le_bytes());
     feed(canonical_path);
@@ -2062,11 +2068,9 @@ fn read_ld_cache_bounded(
             if let Some(chunk) = buf.get(..n) {
                 raw.extend_from_slice(chunk);
             }
-            let step = u64::try_from(n)
-                .map_err(|_| Fault::Host { call: "pread (/etc/ld.so.cache overflow)", code: 75 })?;
-            off = off
-                .checked_add(step)
-                .ok_or(Fault::Host { call: "pread (/etc/ld.so.cache overflow)", code: 75 })?;
+            let step =
+                u64::try_from(n).map_err(|_| Fault::Host { call: "pread (/etc/ld.so.cache overflow)", code: 75 })?;
+            off = off.checked_add(step).ok_or(Fault::Host { call: "pread (/etc/ld.so.cache overflow)", code: 75 })?;
         }
     }
     if overflow {
@@ -2075,11 +2079,7 @@ fn read_ld_cache_bounded(
     Ok(raw)
 }
 
-fn stream_fd_sha256(
-    reader: Option<&super::RootReader>,
-    cx: Option<&Cx>,
-    fd: Fd,
-) -> Result<(u64, [u8; 32]), Fault> {
+fn stream_fd_sha256(reader: Option<&super::RootReader>, cx: Option<&Cx>, fd: Fd) -> Result<(u64, [u8; 32]), Fault> {
     let mut hasher = blaze_sha256::Sha256::new();
     let total_len = if let (Some(r), Some(cx)) = (reader, cx) {
         r.stream_fd(cx, fd, "blaze_file_system read (nix runtime closure hash)", |chunk| {
@@ -2098,11 +2098,10 @@ fn stream_fd_sha256(
             if let Some(chunk) = buf.get(..n) {
                 hasher.update(chunk);
             }
-            let step = u64::try_from(n)
-                .map_err(|_| Fault::Host { call: "pread (nix runtime closure overflow)", code: 75 })?;
-            offset = offset
-                .checked_add(step)
-                .ok_or(Fault::Host { call: "pread (nix runtime closure overflow)", code: 75 })?;
+            let step =
+                u64::try_from(n).map_err(|_| Fault::Host { call: "pread (nix runtime closure overflow)", code: 75 })?;
+            offset =
+                offset.checked_add(step).ok_or(Fault::Host { call: "pread (nix runtime closure overflow)", code: 75 })?;
         }
         offset
     };
@@ -2177,7 +2176,8 @@ fn add_nix_loader_rule(ruleset: Fd, path: &CStr) -> Result<(), Fault> {
     };
     let granted = AccessFs::READ_FILE.with(AccessFs::EXECUTE).bits();
     let pb = PathBeneath { allowed_access: granted, parent_fd: fd.fd().raw() };
-    landlock_add_rule_path(ruleset, &pb).map_err(|errno| Fault::Host { call: "landlock_add_rule (nix runtime loader)", code: errno.raw() })?;
+    landlock_add_rule_path(ruleset, &pb)
+        .map_err(|errno| Fault::Host { call: "landlock_add_rule (nix runtime loader)", code: errno.raw() })?;
     Ok(())
 }
 
@@ -2210,17 +2210,32 @@ pub(super) fn run<'a>(
 struct Landlock;
 
 impl Confiner for Landlock {
-    fn start(&mut self, spawner: &Spawner, cx: &Cx, start: &StartView<'_>, streams: Streams, alloc: Alloc<'_>) -> Result<Started<Run>, Fault> {
+    fn start(
+        &mut self,
+        spawner: &Spawner,
+        cx: &Cx,
+        start: &StartView<'_>,
+        streams: Streams,
+        alloc: Alloc<'_>,
+    ) -> Result<Started<Run>, Fault> {
         let spec = start.spec;
         let plan = start.plan()?;
         let Program::Stored { path, .. } = spec.program() else {
             return Err(Fault::RecordsNeedExecution);
         };
-        let prepared = prepare_with_exec(plan, spec.budget(), spec.starts_programs(), spec.verified_exec().map(super::VerifiedExec::fd), Some(alloc))?;
+        let prepared = prepare_with_exec(
+            plan,
+            spec.budget(),
+            spec.starts_programs(),
+            spec.verified_exec().map(super::VerifiedExec::fd),
+            Some(alloc),
+        )?;
         // `prepared` (the ruleset descriptor, the filter, the limits, and any verified exec fd)
         // lives until the start returns, by which time the child has exec'd (CLONE_VFORK) and
         // holds its own domain.
-        spawner.start_confined(cx, &run_spec(path, spec.args(), start, streams), &prepared.confine()).map_err(Fault::Run)
+        spawner
+            .start_confined(cx, &run_spec(path, spec.args(), start, streams), &prepared.confine())
+            .map_err(Fault::Run)
     }
 
     /// Nothing is read while it runs: the kernel holds CPU (`RLIMIT_CPU`: `SIGXCPU`, a budget
@@ -2255,9 +2270,7 @@ mod nix_closure_tests {
             ) == NixInterpKind::DirectNixStore
         );
         // Standard FHS regular-file PT_INTERP stays NonNix.
-        assert!(
-            classify_nix_interp(b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", None) == NixInterpKind::NonNix
-        );
+        assert!(classify_nix_interp(b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", None) == NixInterpKind::NonNix);
         assert!(classify_nix_interp(b"/lib64/ld-linux-x86-64.so.2", None) == NixInterpKind::NonNix);
         // NixOS `nix-ld` symlink PT_INTERP.
         assert!(
@@ -2283,16 +2296,12 @@ mod nix_closure_tests {
         // Path traversal (`..`) in either regular PT_INTERP or symlink target is refused as NonNix.
         assert!(classify_nix_interp(b"/nix/store/foo/../../etc/evil", None) == NixInterpKind::NonNix);
         assert!(
-            classify_nix_interp(
-                b"/nix/store/foo-glibc/lib/ld-linux-aarch64.so.1",
-                Some(b"../../../../etc/evil"),
-            ) == NixInterpKind::NonNix
+            classify_nix_interp(b"/nix/store/foo-glibc/lib/ld-linux-aarch64.so.1", Some(b"../../../../etc/evil"),)
+                == NixInterpKind::NonNix
         );
         assert!(
-            classify_nix_interp(
-                b"/lib64/ld-linux-x86-64.so.2",
-                Some(b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
-            ) == NixInterpKind::NonNix
+            classify_nix_interp(b"/lib64/ld-linux-x86-64.so.2", Some(b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),)
+                == NixInterpKind::NonNix
         );
     }
 
@@ -2303,10 +2312,7 @@ mod nix_closure_tests {
             b"/nix/store/nhphqkv18x8fpf3flz0bsm1h554pawn7-glibc-2.44-57/lib/libc.so.6",
             nix_ld,
         ));
-        assert!(is_authorized_system_dep_path(
-            b"/run/current-system/sw/share/nix-ld/lib/libz.so.1",
-            nix_ld,
-        ));
+        assert!(is_authorized_system_dep_path(b"/run/current-system/sw/share/nix-ld/lib/libz.so.1", nix_ld,));
         assert!(is_authorized_system_dep_path(b"/usr/lib/aarch64-linux-gnu/libc.so.6", nix_ld));
         assert!(is_authorized_system_dep_path(b"/usr/lib64/libc.so.6", nix_ld));
         assert!(is_authorized_system_dep_path(b"/lib/libc.so.6", nix_ld));
@@ -2331,8 +2337,9 @@ mod nix_closure_tests {
         enqueue_nix_resolved_path(b"/nix/store/aaa-liba/lib/liba.so", chain, &mut queue, &mut q_len).expect("dup");
         assert_eq!(q_len, 2);
         // Distinct path past cap MUST fail with named Fault::Host rather than silently dropping.
-        let err = enqueue_nix_resolved_path(b"/nix/store/ccc-libc/lib/libc.so", RpathChain::EMPTY, &mut queue, &mut q_len)
-            .expect_err("must refuse when queue cap is exceeded");
+        let err =
+            enqueue_nix_resolved_path(b"/nix/store/ccc-libc/lib/libc.so", RpathChain::EMPTY, &mut queue, &mut q_len)
+                .expect_err("must refuse when queue cap is exceeded");
         assert!(matches!(err, Fault::Host { code: 7, .. }));
     }
 
@@ -2378,7 +2385,8 @@ mod nix_closure_tests {
                 offsets.push((flags, hwcap, field(k_off), field(v_off)));
             }
             let mut subdir_offs = [0u32; 3];
-            for (slot, name) in subdir_offs.iter_mut().zip([b"x86-64-v2\0".as_slice(), b"x86-64-v3\0", b"x86-64-v4\0"]) {
+            for (slot, name) in subdir_offs.iter_mut().zip([b"x86-64-v2\0".as_slice(), b"x86-64-v3\0", b"x86-64-v4\0"])
+            {
                 *slot = field(str_base + strings.len());
                 strings.extend_from_slice(name);
             }
@@ -2424,12 +2432,23 @@ mod nix_closure_tests {
             ] {
                 let caps = HostLdCaps { at_hwcap: 0, x86_64_level: level };
                 let mut found: Vec<Vec<u8>> = Vec::new();
-                assert!(parse_ld_so_cache_match(buf, b"libz.so.1", &caps, |p| { found.push(p.to_vec()); Ok(true) }).expect("parse"));
+                assert!(
+                    parse_ld_so_cache_match(buf, b"libz.so.1", &caps, |p| {
+                        found.push(p.to_vec());
+                        Ok(true)
+                    })
+                    .expect("parse")
+                );
                 assert_eq!(found, alloc::vec![want.to_vec()]);
             }
         }
-        let err = parse_ld_so_cache_match(b"not-an-ld-cache", b"libz.so.1", &HostLdCaps { at_hwcap: 0, x86_64_level: 1 }, |_| Ok(true))
-            .expect_err("corrupt ld.so.cache must fail");
+        let err = parse_ld_so_cache_match(
+            b"not-an-ld-cache",
+            b"libz.so.1",
+            &HostLdCaps { at_hwcap: 0, x86_64_level: 1 },
+            |_| Ok(true),
+        )
+        .expect_err("corrupt ld.so.cache must fail");
         assert!(matches!(err, Fault::Host { code: 22, .. }));
     }
 }

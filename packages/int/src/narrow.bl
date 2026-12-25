@@ -881,11 +881,7 @@ impl Cast<u128, u8> {
     #[inline(always)]
     pub const fn narrow(x: u128) -> Result<u8, Narrowed> {
         let y = x as u8;
-        if y as u128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u8" })
-        }
+        if y as u128 == x { Ok(y) } else { Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u8" }) }
     }
 
     /// The value clamped to the target's range.
@@ -927,11 +923,7 @@ impl Cast<u128, u16> {
     #[inline(always)]
     pub const fn narrow(x: u128) -> Result<u16, Narrowed> {
         let y = x as u16;
-        if y as u128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u16" })
-        }
+        if y as u128 == x { Ok(y) } else { Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u16" }) }
     }
 
     /// The value clamped to the target's range.
@@ -973,11 +965,7 @@ impl Cast<u128, u32> {
     #[inline(always)]
     pub const fn narrow(x: u128) -> Result<u32, Narrowed> {
         let y = x as u32;
-        if y as u128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u32" })
-        }
+        if y as u128 == x { Ok(y) } else { Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u32" }) }
     }
 
     /// The value clamped to the target's range.
@@ -1019,11 +1007,7 @@ impl Cast<u128, u64> {
     #[inline(always)]
     pub const fn narrow(x: u128) -> Result<u64, Narrowed> {
         let y = x as u64;
-        if y as u128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u64" })
-        }
+        if y as u128 == x { Ok(y) } else { Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u64" }) }
     }
 
     /// The value clamped to the target's range.
@@ -1065,11 +1049,7 @@ impl Cast<u128, usize> {
     #[inline(always)]
     pub const fn narrow(x: u128) -> Result<usize, Narrowed> {
         let y = x as usize;
-        if y as u128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "usize" })
-        }
+        if y as u128 == x { Ok(y) } else { Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "usize" }) }
     }
 
     /// The value clamped to the target's range.
@@ -3181,11 +3161,7 @@ impl Cast<i128, u8> {
     #[inline(always)]
     pub const fn narrow(x: i128) -> Result<u8, Narrowed> {
         let y = x as u8;
-        if y as i128 == x && x >= 0 {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "u8" })
-        }
+        if y as i128 == x && x >= 0 { Ok(y) } else { Err(Narrowed { value: Value::Signed(x), from: "i128", to: "u8" }) }
     }
 
     /// The value clamped to the target's range.
@@ -3457,11 +3433,7 @@ impl Cast<i128, i8> {
     #[inline(always)]
     pub const fn narrow(x: i128) -> Result<i8, Narrowed> {
         let y = x as i8;
-        if y as i128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i8" })
-        }
+        if y as i128 == x { Ok(y) } else { Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i8" }) }
     }
 
     /// The value clamped to the target's range.
@@ -3503,11 +3475,7 @@ impl Cast<i128, i16> {
     #[inline(always)]
     pub const fn narrow(x: i128) -> Result<i16, Narrowed> {
         let y = x as i16;
-        if y as i128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i16" })
-        }
+        if y as i128 == x { Ok(y) } else { Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i16" }) }
     }
 
     /// The value clamped to the target's range.
@@ -3549,11 +3517,7 @@ impl Cast<i128, i32> {
     #[inline(always)]
     pub const fn narrow(x: i128) -> Result<i32, Narrowed> {
         let y = x as i32;
-        if y as i128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i32" })
-        }
+        if y as i128 == x { Ok(y) } else { Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i32" }) }
     }
 
     /// The value clamped to the target's range.
@@ -3595,11 +3559,7 @@ impl Cast<i128, i64> {
     #[inline(always)]
     pub const fn narrow(x: i128) -> Result<i64, Narrowed> {
         let y = x as i64;
-        if y as i128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i64" })
-        }
+        if y as i128 == x { Ok(y) } else { Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i64" }) }
     }
 
     /// The value clamped to the target's range.
@@ -3641,11 +3601,7 @@ impl Cast<i128, isize> {
     #[inline(always)]
     pub const fn narrow(x: i128) -> Result<isize, Narrowed> {
         let y = x as isize;
-        if y as i128 == x {
-            Ok(y)
-        } else {
-            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "isize" })
-        }
+        if y as i128 == x { Ok(y) } else { Err(Narrowed { value: Value::Signed(x), from: "i128", to: "isize" }) }
     }
 
     /// The value clamped to the target's range.

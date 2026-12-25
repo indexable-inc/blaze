@@ -92,7 +92,8 @@ impl Skills {
     /// # Errors
     /// The kernel's root is unknown, its skills folder can't be read, or a skill breaks a rule (named with its file).
     pub fn discover(cwd: &Path) -> err::Result<Self> {
-        let mut dirs = vec![(Source::Harness, paths::root()?.join("skills")), (Source::User, paths::home().join("skills"))];
+        let mut dirs =
+            vec![(Source::Harness, paths::root()?.join("skills")), (Source::User, paths::home().join("skills"))];
         if let Some(git) = cwd.ancestors().find(|d| d.join(".git").exists()) {
             dirs.push((Source::Project, git.join(".agents/skills")));
             dirs.push((Source::Project, git.join(".claude/skills")));
@@ -109,12 +110,14 @@ impl Skills {
                 match by_name.get(&skill.name) {
                     // A project may link both folders to the same files.
                     Some(had) if same_file(&had.path, &skill.path) => {}
-                    Some(had) if had.source == skill.source => return Err(Error::msg(format!(
-                        "two {source:?} skills named {:?}: {} and {}; a name means one skill, so rename or remove one",
-                        skill.name,
-                        had.path.display(),
-                        skill.path.display()
-                    ))),
+                    Some(had) if had.source == skill.source => {
+                        return Err(Error::msg(format!(
+                            "two {source:?} skills named {:?}: {} and {}; a name means one skill, so rename or remove one",
+                            skill.name,
+                            had.path.display(),
+                            skill.path.display()
+                        )))
+                    }
                     Some(_) | None => {
                         by_name.insert(skill.name.clone(), skill);
                     }
@@ -172,7 +175,9 @@ fn read_dir(source: Source, dir: &Path) -> err::Result<Vec<Skill>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && source != Source::Harness => return Ok(Vec::new()),
-        Err(e) => return Err(Error::msg(format!("skills: reading the {source:?} skills folder {}: {e}", dir.display()))),
+        Err(e) => {
+            return Err(Error::msg(format!("skills: reading the {source:?} skills folder {}: {e}", dir.display())))
+        }
     };
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries {
@@ -205,7 +210,10 @@ fn read_dir(source: Source, dir: &Path) -> err::Result<Vec<Skill>> {
             )));
         }
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-            return Err(Error::msg(format!("skill {}: its name {name:?} must be lower-case letters, digits and '-'", path.display())));
+            return Err(Error::msg(format!(
+                "skill {}: its name {name:?} must be lower-case letters, digits and '-'",
+                path.display()
+            )));
         }
         out.push(Skill { name, description: fm.description, source, path });
     }
@@ -222,7 +230,10 @@ struct FrontMatter {
 fn front_matter(text: &str) -> Result<FrontMatter, String> {
     let mut lines = text.lines();
     if lines.next().map(str::trim_end) != Some("---") {
-        return Err("no front matter: a skill starts with a `---` line, then `name:` and `description:` lines, then `---`".into());
+        return Err(
+            "no front matter: a skill starts with a `---` line, then `name:` and `description:` lines, then `---`"
+                .into(),
+        );
     }
     let (mut name, mut description) = (None, None);
     let mut last: Option<&str> = None;
@@ -241,7 +252,8 @@ fn front_matter(text: &str) -> Result<FrontMatter, String> {
             }
             continue;
         }
-        let (key, value) = line.split_once(':').ok_or_else(|| format!("front matter line {line:?} is not `key: value`"))?;
+        let (key, value) =
+            line.split_once(':').ok_or_else(|| format!("front matter line {line:?} is not `key: value`"))?;
         let key = key.trim();
         last = Some(key);
         let slot = match key {
@@ -260,7 +272,9 @@ fn front_matter(text: &str) -> Result<FrontMatter, String> {
     match (name, description) {
         (Some(name), Some(description)) => Ok(FrontMatter { name, description }),
         (None, Some(_) | None) => Err("its front matter has no `name:`".into()),
-        (Some(_), None) => Err("its front matter has no `description:` (one line: what it covers and when to read it)".into()),
+        (Some(_), None) => {
+            Err("its front matter has no `description:` (one line: what it covers and when to read it)".into())
+        }
     }
 }
 

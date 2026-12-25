@@ -22,12 +22,12 @@ use blaze_own::{Alloc, Brand, DropWith, FixedVec, LinearGuard, Share, cap::Vec, 
 use super::{FileOps, OpenFileEntry, OsError, OsErrorKind, Path, PathBuf, fmt_into, resolve_path};
 
 use crate::handle::{
-    Dir, DirKind, ExitKind, File, FileId, FileKind, FixedFileSlot, Flushed, HandleError, HandleTable,
-    HandleTableOpts, LeakedHandles, ReadOnly, ReadWrite, TaskId, Unflushed,
+    Dir, DirKind, ExitKind, File, FileId, FileKind, FixedFileSlot, Flushed, HandleError, HandleTable, HandleTableOpts,
+    LeakedHandles, ReadOnly, ReadWrite, TaskId, Unflushed,
 };
 use crate::request::{
-    BufError, ByteLen, Close, DmaBuf, FilledBuf, FixedBufIndex, Flush, FlushedProof, FsError,
-    OpenRead, OpenWrite, ReadInto, RenameFlushed, Stat, SyncDir, WriteFrom,
+    BufError, ByteLen, Close, DmaBuf, FilledBuf, FixedBufIndex, Flush, FlushedProof, FsError, OpenRead, OpenWrite,
+    ReadInto, RenameFlushed, Stat, SyncDir, WriteFrom,
 };
 use crate::sim::Sim;
 use crate::{DirName, FileName, Meta};
@@ -146,10 +146,7 @@ impl UringSqePlan {
     }
 
     #[inline]
-    pub fn plan_read_into_with<P: Planted<SqePlanPlant>>(
-        req: &ReadInto<'_, '_>,
-        plant: P,
-    ) -> PlannedSqe {
+    pub fn plan_read_into_with<P: Planted<SqePlanPlant>>(req: &ReadInto<'_, '_>, plant: P) -> PlannedSqe {
         plan_read_into_with(req, plant)
     }
 
@@ -159,10 +156,7 @@ impl UringSqePlan {
     }
 
     #[inline]
-    pub fn plan_write_from_with<P: Planted<SqePlanPlant>>(
-        req: &WriteFrom<'_, '_>,
-        plant: P,
-    ) -> PlannedSqe {
+    pub fn plan_write_from_with<P: Planted<SqePlanPlant>>(req: &WriteFrom<'_, '_>, plant: P) -> PlannedSqe {
         plan_write_from_with(req, plant)
     }
 
@@ -195,10 +189,7 @@ impl UringSqePlan {
     }
 
     #[inline]
-    pub fn plan_sync_dir_with<P: Planted<SqePlanPlant>>(
-        req: &SyncDir<'_>,
-        plant: P,
-    ) -> PlannedSqe {
+    pub fn plan_sync_dir_with<P: Planted<SqePlanPlant>>(req: &SyncDir<'_>, plant: P) -> PlannedSqe {
         plan_sync_dir_with(req, plant)
     }
 
@@ -208,10 +199,7 @@ impl UringSqePlan {
     }
 
     #[inline]
-    pub fn plan_rename_flushed_with<P: Planted<SqePlanPlant>>(
-        req: &RenameFlushed<'_>,
-        plant: P,
-    ) -> PlannedSqe {
+    pub fn plan_rename_flushed_with<P: Planted<SqePlanPlant>>(req: &RenameFlushed<'_>, plant: P) -> PlannedSqe {
         plan_rename_flushed_with(req, plant)
     }
 
@@ -229,9 +217,7 @@ impl UringSqePlan {
     }
 
     #[inline]
-    pub fn plan_chain_rename_sync_dir(
-        req: &Chain<RenameFlushed<'_>, SyncDir<'_>>,
-    ) -> [PlannedSqe; 2] {
+    pub fn plan_chain_rename_sync_dir(req: &Chain<RenameFlushed<'_>, SyncDir<'_>>) -> [PlannedSqe; 2] {
         plan_chain_rename_sync_dir(req)
     }
 
@@ -254,9 +240,7 @@ impl UringSqePlan {
     }
 
     #[inline]
-    pub fn plan_batch_stat<const CAP: usize>(
-        batch: &Batch<Stat<'_>, CAP>,
-    ) -> FixedVec<PlannedSqe, CAP> {
+    pub fn plan_batch_stat<const CAP: usize>(batch: &Batch<Stat<'_>, CAP>) -> FixedVec<PlannedSqe, CAP> {
         plan_batch_stat(batch)
     }
 
@@ -278,28 +262,15 @@ pub fn plan_read_into(req: &ReadInto<'_, '_>) -> PlannedSqe {
 
 /// Plant-parameterized version of [`plan_read_into`].
 #[inline]
-pub fn plan_read_into_with<P: Planted<SqePlanPlant>>(
-    req: &ReadInto<'_, '_>,
-    plant: P,
-) -> PlannedSqe {
+pub fn plan_read_into_with<P: Planted<SqePlanPlant>>(req: &ReadInto<'_, '_>, plant: P) -> PlannedSqe {
     let want = if !req.buf.is_empty() { req.buf.len() } else { req.buf.capacity() };
     let len = u32::try_from(want).unwrap_or(u32::MAX);
     let (opcode, buf_index) = match req.buf.registered_index() {
-        Some(idx) if !plant.has(SqePlanPlant::SkipFixedBufOpcode) => {
-            (SqeOpcode::ReadFixed, Some(idx))
-        }
+        Some(idx) if !plant.has(SqePlanPlant::SkipFixedBufOpcode) => (SqeOpcode::ReadFixed, Some(idx)),
         Some(_) | None => (SqeOpcode::Read, None),
     };
-    let flags =
-        if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
-    PlannedSqe {
-        opcode,
-        flags,
-        fd_slot: Some(req.file.fixed_file_slot()),
-        buf_index,
-        offset: req.at.0,
-        len,
-    }
+    let flags = if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
+    PlannedSqe { opcode, flags, fd_slot: Some(req.file.fixed_file_slot()), buf_index, offset: req.at.0, len }
 }
 
 /// Lowers [`WriteFrom`] into a [`PlannedSqe`], selecting `WriteFixed` when the DMA buffer carries
@@ -311,27 +282,14 @@ pub fn plan_write_from(req: &WriteFrom<'_, '_>) -> PlannedSqe {
 
 /// Plant-parameterized version of [`plan_write_from`].
 #[inline]
-pub fn plan_write_from_with<P: Planted<SqePlanPlant>>(
-    req: &WriteFrom<'_, '_>,
-    plant: P,
-) -> PlannedSqe {
+pub fn plan_write_from_with<P: Planted<SqePlanPlant>>(req: &WriteFrom<'_, '_>, plant: P) -> PlannedSqe {
     let len = u32::try_from(req.buf.len()).unwrap_or(u32::MAX);
     let (opcode, buf_index) = match req.buf.registered_index() {
-        Some(idx) if !plant.has(SqePlanPlant::SkipFixedBufOpcode) => {
-            (SqeOpcode::WriteFixed, Some(idx))
-        }
+        Some(idx) if !plant.has(SqePlanPlant::SkipFixedBufOpcode) => (SqeOpcode::WriteFixed, Some(idx)),
         Some(_) | None => (SqeOpcode::Write, None),
     };
-    let flags =
-        if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
-    PlannedSqe {
-        opcode,
-        flags,
-        fd_slot: Some(req.file.fixed_file_slot()),
-        buf_index,
-        offset: req.at.0,
-        len,
-    }
+    let flags = if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
+    PlannedSqe { opcode, flags, fd_slot: Some(req.file.fixed_file_slot()), buf_index, offset: req.at.0, len }
 }
 
 /// Lowers [`Flush`] into an `Fsync` [`PlannedSqe`] targeting the file's registered fixed-file slot.
@@ -343,8 +301,7 @@ pub fn plan_flush(req: &Flush<'_>) -> PlannedSqe {
 /// Plant-parameterized version of [`plan_flush`].
 #[inline]
 pub fn plan_flush_with<P: Planted<SqePlanPlant>>(req: &Flush<'_>, plant: P) -> PlannedSqe {
-    let flags =
-        if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
+    let flags = if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
     PlannedSqe {
         opcode: SqeOpcode::Fsync,
         flags,
@@ -386,8 +343,7 @@ pub fn plan_sync_dir(req: &SyncDir<'_>) -> PlannedSqe {
 /// Plant-parameterized version of [`plan_sync_dir`].
 #[inline]
 pub fn plan_sync_dir_with<P: Planted<SqePlanPlant>>(req: &SyncDir<'_>, plant: P) -> PlannedSqe {
-    let flags =
-        if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
+    let flags = if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
     PlannedSqe {
         opcode: SqeOpcode::Fsync,
         flags,
@@ -407,12 +363,8 @@ pub fn plan_rename_flushed(req: &RenameFlushed<'_>) -> PlannedSqe {
 
 /// Plant-parameterized version of [`plan_rename_flushed`].
 #[inline]
-pub fn plan_rename_flushed_with<P: Planted<SqePlanPlant>>(
-    req: &RenameFlushed<'_>,
-    plant: P,
-) -> PlannedSqe {
-    let flags =
-        if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
+pub fn plan_rename_flushed_with<P: Planted<SqePlanPlant>>(req: &RenameFlushed<'_>, plant: P) -> PlannedSqe {
+    let flags = if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
     PlannedSqe {
         opcode: SqeOpcode::RenameAt,
         flags,
@@ -474,8 +426,7 @@ pub fn plan_stat(req: &Stat<'_>) -> PlannedSqe {
 /// Plant-parameterized version of [`plan_stat`].
 #[inline]
 pub fn plan_stat_with<P: Planted<SqePlanPlant>>(req: &Stat<'_>, plant: P) -> PlannedSqe {
-    let flags =
-        if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
+    let flags = if plant.has(SqePlanPlant::SkipFixedFileFlag) { SqeFlags::NONE } else { SqeFlags::FIXED_FILE };
     PlannedSqe {
         opcode: SqeOpcode::Statx,
         flags,
@@ -487,9 +438,7 @@ pub fn plan_stat_with<P: Planted<SqePlanPlant>>(req: &Stat<'_>, plant: P) -> Pla
 }
 
 /// Lowers every entry of `Batch<Stat, CAP>` into `Statx` SQEs for a single `io_uring_enter`.
-pub fn plan_batch_stat<const CAP: usize>(
-    batch: &Batch<Stat<'_>, CAP>,
-) -> FixedVec<PlannedSqe, CAP> {
+pub fn plan_batch_stat<const CAP: usize>(batch: &Batch<Stat<'_>, CAP>) -> FixedVec<PlannedSqe, CAP> {
     plan_batch_stat_with(batch, NoPlant)
 }
 
@@ -577,13 +526,7 @@ impl Drop for InMemoryDirectFs<'_> {
 impl<'a> InMemoryDirectFs<'a> {
     /// Creates an empty crash-simulable in-memory filesystem in `alloc`.
     pub fn new(alloc: Alloc<'a>) -> Self {
-        Self {
-            alloc,
-            live: Vec::new(),
-            durable: Vec::new(),
-            next_ino: 1,
-            tick: 1,
-        }
+        Self { alloc, live: Vec::new(), durable: Vec::new(), next_ino: 1, tick: 1 }
     }
 
     /// Simulates a sudden power loss: discards all volatile state and restores only flushed bytes
@@ -628,10 +571,9 @@ impl<'a> InMemoryDirectFs<'a> {
 
     fn next_ino(&mut self) -> Result<u64, FsError> {
         let ino = self.next_ino;
-        self.next_ino = ino.checked_add(1).ok_or_else(|| FsError::Io {
-            path: None,
-            message: "in-memory inode numbers exhausted".into(),
-        })?;
+        self.next_ino = ino
+            .checked_add(1)
+            .ok_or_else(|| FsError::Io { path: None, message: "in-memory inode numbers exhausted".into() })?;
         Ok(ino)
     }
 
@@ -676,19 +618,12 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
     }
 
     fn open_read(&mut self, path: &FileName) -> Result<(), FsError> {
-        if self.find_live(path).is_some() {
-            Ok(())
-        } else {
-            Err(FsError::NotFound { path: path.share() })
-        }
+        if self.find_live(path).is_some() { Ok(()) } else { Err(FsError::NotFound { path: path.share() }) }
     }
 
     fn read_at(&mut self, path: &FileName, at: u64, dst: &mut [u8]) -> Result<usize, FsError> {
         if !crate::valid_positional_span(at, dst.len()) {
-            return Err(FsError::Io {
-                path: Some(path.share()),
-                message: "read offset overflow".into(),
-            });
+            return Err(FsError::Io { path: Some(path.share()), message: "read offset overflow".into() });
         }
         let Some(entry) = self.live.as_slice().iter().find(|e| &e.path == path) else {
             return Err(FsError::NotFound { path: path.share() });
@@ -708,10 +643,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
 
     fn write_at(&mut self, path: &FileName, at: u64, src: &[u8]) -> Result<(), FsError> {
         if !crate::valid_positional_span(at, src.len()) {
-            return Err(FsError::Io {
-                path: Some(path.share()),
-                message: "write offset overflow".into(),
-            });
+            return Err(FsError::Io { path: Some(path.share()), message: "write offset overflow".into() });
         }
         let Some(idx) = self.find_live(path) else {
             return Err(FsError::NotFound { path: path.share() });
@@ -719,14 +651,11 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         if src.is_empty() {
             return Ok(());
         }
-        let start = usize::try_from(at).map_err(|_| FsError::Io {
-            path: Some(path.share()),
-            message: "write offset overflow".into(),
-        })?;
-        let end = start.checked_add(src.len()).ok_or_else(|| FsError::Io {
-            path: Some(path.share()),
-            message: "write end overflow".into(),
-        })?;
+        let start = usize::try_from(at)
+            .map_err(|_| FsError::Io { path: Some(path.share()), message: "write offset overflow".into() })?;
+        let end = start
+            .checked_add(src.len())
+            .ok_or_else(|| FsError::Io { path: Some(path.share()), message: "write end overflow".into() })?;
         let tick = self.next_tick();
         let Some(entry) = self.live.get_mut_at(idx) else {
             return Err(FsError::NotFound { path: path.share() });
@@ -789,10 +718,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
             let target_idx = if to_idx == self.live.len() { from_idx } else { to_idx };
             let Some(target) = self.live.get_mut_at(target_idx) else {
                 source.drop_with(self.alloc);
-                return Err(FsError::Io {
-                    path: Some(to.share()),
-                    message: "lost in-memory rename target".into(),
-                });
+                return Err(FsError::Io { path: Some(to.share()), message: "lost in-memory rename target".into() });
             };
             replace_linear(target, source).drop_with(self.alloc);
         }
@@ -928,10 +854,7 @@ impl NativeDirectFs {
     fn map_dir_io_err(dir: &DirName, error: OsError) -> FsError {
         match dir {
             DirName::Named(path) => Self::map_io_err(path, error),
-            DirName::Root => FsError::Io {
-                path: None,
-                message: fmt_into(format_args!("{error}")),
-            },
+            DirName::Root => FsError::Io { path: None, message: fmt_into(format_args!("{error}")) },
         }
     }
 }
@@ -981,16 +904,13 @@ impl DirectFsBackend for NativeDirectFs {
 
     #[inline(never)]
     fn flush(&mut self, path: &FileName) -> Result<(), FsError> {
-        crate::threads::at(&self.root, path, crate::fs::sync_existing)
-            .map_err(|e| Self::map_io_err(path, e))
+        crate::threads::at(&self.root, path, crate::fs::sync_existing).map_err(|e| Self::map_io_err(path, e))
     }
 
     #[inline(never)]
     fn rename(&mut self, from: &FileName, to: &FileName) -> Result<(), FsError> {
         crate::threads::at(&self.root, from, |from_path| {
-            crate::threads::at(&self.root, to, |to_path| {
-                crate::fs::rename_unsynced(from_path, to_path)
-            })
+            crate::threads::at(&self.root, to, |to_path| crate::fs::rename_unsynced(from_path, to_path))
         })
         .map_err(|e| {
             if e.kind() == OsErrorKind::NotFound {
@@ -1003,14 +923,12 @@ impl DirectFsBackend for NativeDirectFs {
 
     #[inline(never)]
     fn sync_dir(&mut self, dir: &DirName) -> Result<(), FsError> {
-        crate::threads::at_dir(&self.root, dir, crate::fs::sync_dir)
-            .map_err(|e| Self::map_dir_io_err(dir, e))
+        crate::threads::at_dir(&self.root, dir, crate::fs::sync_dir).map_err(|e| Self::map_dir_io_err(dir, e))
     }
 
     #[inline(never)]
     fn stat(&mut self, path: &FileName) -> Result<Option<Meta>, FsError> {
-        crate::threads::at(&self.root, path, |p| crate::fs::stat(p, true))
-            .map_err(|e| Self::map_io_err(path, e))
+        crate::threads::at(&self.root, path, |p| crate::fs::stat(p, true)).map_err(|e| Self::map_io_err(path, e))
     }
 }
 
@@ -1042,18 +960,10 @@ pub struct DirectFsHandler<'io, 'b, B: DirectFsBackend> {
 
 impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
     /// Creates a `DirectFsHandler` bound to `backend`, branded with `brand`, and backed by `alloc`.
-    pub fn new(
-        backend: &'b mut B,
-        task: TaskId,
-        brand: Brand<'io>,
-        alloc: Alloc<'io>,
-    ) -> Self {
+    pub fn new(backend: &'b mut B, task: TaskId, brand: Brand<'io>, alloc: Alloc<'io>) -> Self {
         let files = HandleTable::new(HandleTableOpts { brand, max_slots: 256, alloc });
-        let (dirs, root_id) = HandleTable::with_initial(
-            HandleTableOpts { brand, max_slots: 64, alloc },
-            task,
-            DirName::Root,
-        );
+        let (dirs, root_id) =
+            HandleTable::with_initial(HandleTableOpts { brand, max_slots: 64, alloc }, task, DirName::Root);
         let root_dir = Dir::from_id(root_id);
         Self { backend, task, files, dirs, root_dir }
     }
@@ -1080,10 +990,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         match exit {
             ExitKind::Cancelled => Ok(count),
             ExitKind::Normal if count == 0 => Ok(0),
-            ExitKind::Normal => Err(DirectFsHandlerError::LeakedHandles(LeakedHandles {
-                task: self.task,
-                count,
-            })),
+            ExitKind::Normal => Err(DirectFsHandlerError::LeakedHandles(LeakedHandles { task: self.task, count })),
         }
     }
 
@@ -1154,10 +1061,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         }
         let result = match buf.as_mut_slice().get_mut(..want) {
             Some(dst) => self.backend.read_at(&path, at.0, dst),
-            None => Err(FsError::Io {
-                path: Some(path.share()),
-                message: "read exceeds DMA buffer".into(),
-            }),
+            None => Err(FsError::Io { path: Some(path.share()), message: "read exceeds DMA buffer".into() }),
         };
         let error = match result {
             Ok(n) => {
@@ -1181,10 +1085,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
     }
 
     #[inline(never)]
-    fn exec_stat(
-        &mut self,
-        req: Stat<'io>,
-    ) -> Result<Result<Option<Meta>, FsError>, DirectFsHandlerError> {
+    fn exec_stat(&mut self, req: Stat<'io>) -> Result<Result<Option<Meta>, FsError>, DirectFsHandlerError> {
         let Stat { dir, path } = req;
         let base = match self.dirs.get(dir.id()) {
             Ok(d) => d.share(),
@@ -1198,17 +1099,16 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
     fn exec_batch_stat<const CAP: usize>(
         &mut self,
         batch: Batch<Stat<'io>, CAP>,
-    ) -> Result<
-        blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>,
-        DirectFsHandlerError,
-    > {
+    ) -> Result<blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>, DirectFsHandlerError> {
         let mut ready: blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> =
             blaze_machine::FixedVec::new();
         let items = super::handler::indexed_stats(batch).map_err(DirectFsHandlerError::TableFull)?;
         for (index, req) in items {
             let answer = self.exec_stat(req)?;
-            ready.push(BatchReady { index, answer })
-                .map_err(super::handler::batch_full).map_err(DirectFsHandlerError::TableFull)?;
+            ready
+                .push(BatchReady { index, answer })
+                .map_err(super::handler::batch_full)
+                .map_err(DirectFsHandlerError::TableFull)?;
         }
         Ok(ready)
     }
@@ -1232,10 +1132,7 @@ impl<'io, 'b, B: DirectFsBackend> FileOps<'io> for DirectFsHandler<'io, 'b, B> {
             Ok(entry) => {
                 return Ok(Err(BufError {
                     buf,
-                    error: FsError::Io {
-                        path: Some(entry.path.share()),
-                        message: "file handle is read-only".into(),
-                    },
+                    error: FsError::Io { path: Some(entry.path.share()), message: "file handle is read-only".into() },
                 }));
             }
             Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
@@ -1250,10 +1147,7 @@ impl<'io, 'b, B: DirectFsBackend> FileOps<'io> for DirectFsHandler<'io, 'b, B> {
     fn exec_flush(
         &mut self,
         req: Flush<'io>,
-    ) -> Result<
-        Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-        DirectFsHandlerError,
-    > {
+    ) -> Result<Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>, DirectFsHandlerError> {
         let Flush { file } = req;
         let path = match self.files.get(file.id()) {
             Ok(entry) => entry.path.share(),
@@ -1269,10 +1163,7 @@ impl<'io, 'b, B: DirectFsBackend> FileOps<'io> for DirectFsHandler<'io, 'b, B> {
     }
 
     #[inline(never)]
-    fn exec_rename_flushed(
-        &mut self,
-        req: RenameFlushed<'io>,
-    ) -> Result<Result<(), FsError>, DirectFsHandlerError> {
+    fn exec_rename_flushed(&mut self, req: RenameFlushed<'io>) -> Result<Result<(), FsError>, DirectFsHandlerError> {
         let RenameFlushed { dir, flushed, to } = req;
         let base = match self.dirs.get(dir.id()) {
             Ok(d) => d.share(),
@@ -1283,10 +1174,7 @@ impl<'io, 'b, B: DirectFsBackend> FileOps<'io> for DirectFsHandler<'io, 'b, B> {
     }
 
     #[inline(never)]
-    fn exec_sync_dir(
-        &mut self,
-        req: SyncDir<'io>,
-    ) -> Result<Result<(), FsError>, DirectFsHandlerError> {
+    fn exec_sync_dir(&mut self, req: SyncDir<'io>) -> Result<Result<(), FsError>, DirectFsHandlerError> {
         let dir = req.into_dir();
         let dir_name = match self.dirs.get(dir.id()) {
             Ok(d) => d.share(),
@@ -1371,9 +1259,7 @@ impl<'a, 'io, 'b, B: DirectFsBackend> Handler<WriteFrom<'io, 'a>> for DirectFsHa
     fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: WriteFrom<'io, 'a>,
-        #[blaze::consumes] deliver: impl FnOnce(
-            Perform<<WriteFrom<'io, 'a> as Request>::Answer<'_>>,
-        ) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<WriteFrom<'io, 'a> as Request>::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let answer = self.exec_write_from(request)?;
         Ok(deliver(Perform::Answered(answer)))
@@ -1404,9 +1290,7 @@ impl<'io, 'b, B: DirectFsBackend> Handler<RenameFlushed<'io>> for DirectFsHandle
     fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: RenameFlushed<'io>,
-        #[blaze::consumes] deliver: impl FnOnce(
-            Perform<<RenameFlushed<'io> as Request>::Answer<'_>>,
-        ) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<RenameFlushed<'io> as Request>::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let answer = self.exec_rename_flushed(request)?;
         Ok(deliver(Perform::Answered(answer)))
@@ -1439,9 +1323,7 @@ impl<'io, 'b, B: DirectFsBackend> Handler<Stat<'io>> for DirectFsHandler<'io, 'b
     }
 }
 
-impl<'a, 'io, 'b, B: DirectFsBackend> Handler<Chain<WriteFrom<'io, 'a>, Flush<'io>>>
-    for DirectFsHandler<'io, 'b, B>
-{
+impl<'a, 'io, 'b, B: DirectFsBackend> Handler<Chain<WriteFrom<'io, 'a>, Flush<'io>>> for DirectFsHandler<'io, 'b, B> {
     type Error = DirectFsHandlerError;
 
     fn discard(&mut self, #[blaze::consumes] req: Chain<WriteFrom<'io, 'a>, Flush<'io>>) -> Result<(), Self::Error> {
@@ -1463,9 +1345,7 @@ impl<'a, 'io, 'b, B: DirectFsBackend> Handler<Chain<WriteFrom<'io, 'a>, Flush<'i
     }
 }
 
-impl<'io, 'b, B: DirectFsBackend> Handler<Chain<Flush<'io>, SyncDir<'io>>>
-    for DirectFsHandler<'io, 'b, B>
-{
+impl<'io, 'b, B: DirectFsBackend> Handler<Chain<Flush<'io>, SyncDir<'io>>> for DirectFsHandler<'io, 'b, B> {
     type Error = DirectFsHandlerError;
 
     fn discard(&mut self, #[blaze::consumes] req: Chain<Flush<'io>, SyncDir<'io>>) -> Result<(), Self::Error> {
@@ -1477,18 +1357,14 @@ impl<'io, 'b, B: DirectFsBackend> Handler<Chain<Flush<'io>, SyncDir<'io>>>
     fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: Chain<Flush<'io>, SyncDir<'io>>,
-        #[blaze::consumes] deliver: impl FnOnce(
-            Perform<<Chain<Flush<'io>, SyncDir<'io>> as Request>::Answer<'_>>,
-        ) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Chain<Flush<'io>, SyncDir<'io>> as Request>::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let answer = self.exec_chain_flush_sync_dir(request)?;
         Ok(deliver(Perform::Answered(answer)))
     }
 }
 
-impl<'io, 'b, B: DirectFsBackend> Handler<Chain<RenameFlushed<'io>, SyncDir<'io>>>
-    for DirectFsHandler<'io, 'b, B>
-{
+impl<'io, 'b, B: DirectFsBackend> Handler<Chain<RenameFlushed<'io>, SyncDir<'io>>> for DirectFsHandler<'io, 'b, B> {
     type Error = DirectFsHandlerError;
 
     fn perform<#[blaze::linear] Out>(
@@ -1503,17 +1379,13 @@ impl<'io, 'b, B: DirectFsBackend> Handler<Chain<RenameFlushed<'io>, SyncDir<'io>
     }
 }
 
-impl<'io, 'b, B: DirectFsBackend, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
-    for DirectFsHandler<'io, 'b, B>
-{
+impl<'io, 'b, B: DirectFsBackend, const CAP: usize> Handler<Batch<Stat<'io>, CAP>> for DirectFsHandler<'io, 'b, B> {
     type Error = DirectFsHandlerError;
 
     fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: Batch<Stat<'io>, CAP>,
-        #[blaze::consumes] deliver: impl FnOnce(
-            Perform<<Batch<Stat<'io>, CAP> as Request>::Answer<'_>>,
-        ) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Batch<Stat<'io>, CAP> as Request>::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let answer = self.exec_batch_stat(request)?;
         Ok(deliver(Perform::Answered(answer)))

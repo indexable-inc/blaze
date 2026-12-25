@@ -3,18 +3,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-mod deck;
-mod obstacles;
-pub mod walk;
-pub mod cabin;
-pub mod helm;
-pub mod gunnery;
-pub mod planks;
-pub mod standing;
-pub mod fire;
-mod watch;
-mod pose;
 mod body;
+pub mod cabin;
+mod deck;
+pub mod fire;
+pub mod gunnery;
+pub mod helm;
+mod obstacles;
+pub mod planks;
+mod pose;
+pub mod standing;
+pub mod walk;
+mod watch;
 pub use watch::Watch;
 mod formation;
 pub use formation::Formation;
@@ -26,9 +26,9 @@ pub const COUNT: u32 = 100444;
 // Full triangle streams can exceed the test thread's stack. Grow the
 // same interleaved rows on the test heap, one small value at a time.
 #[cfg(test)]
-fn test_vertices(count:usize) -> own::Vec<[f32;14],own::Alloc<'static>> {
-    let mut rows = own::Vec::try_with_capacity_in(count,own::testing::heap().alloc()).unwrap();
-    rows.resize(count,[0.0;14]);
+fn test_vertices(count: usize) -> own::Vec<[f32; 14], own::Alloc<'static>> {
+    let mut rows = own::Vec::try_with_capacity_in(count, own::testing::heap().alloc()).unwrap();
+    rows.resize(count, [0.0; 14]);
     rows
 }
 
@@ -56,16 +56,17 @@ pub fn velocity() -> [f32; 3] {
 // Foremast and mainmast each carry four courses. The mizzen has no lower course.
 // Each pair gives the wind limit in m/s and relative area when set.
 const CANVAS: [(f32, u32); 11] = [
-    (26.0, 4), (99.0, 3), (23.0, 2), (20.0, 1),
-    (26.0, 4), (99.0, 3), (23.0, 2), (20.0, 1),
-    (29.0, 3), (22.0, 2), (19.0, 1),
+    (26.0, 4), (99.0, 3), (23.0, 2), (20.0, 1), (26.0, 4), (99.0, 3), (23.0, 2), (20.0, 1), (29.0, 3), (22.0, 2),
+    (19.0, 1),
 ];
 
 /// The settled rig for this wind. The shader reserves a twelfth slot.
 pub fn sails(_time: f32, wind: f32) -> [f32; 12] {
     let mut set = [0.0; 12];
     for i in 0..11 {
-        if wind <= CANVAS[i].0 { set[i] = 1.0; }
+        if wind <= CANVAS[i].0 {
+            set[i] = 1.0;
+        }
     }
     set
 }
@@ -75,7 +76,9 @@ pub fn area(wind: f32) -> f32 {
     let mut total = 0;
     for (limit, weight) in CANVAS {
         total += weight;
-        if wind <= limit { carrying += weight; }
+        if wind <= limit {
+            carrying += weight;
+        }
     }
     carrying as f32 / total as f32
 }
@@ -89,12 +92,11 @@ fn draws_the_full_frigate() {
     assert_eq!(sails(0.0, 18.0).iter().sum::<f32>(), 11.0);
     let start = start();
     // The opening trough is rising as the ship sails through it.
-    assert!((start[0]+1.6065617).abs()<0.0001);
-    assert!((start[1]+0.0123747).abs()<0.00001);
-    assert!((start[2]+0.0168581).abs()<0.00001);
-    assert!((velocity()[0]-0.492382).abs()<0.0001);
+    assert!((start[0] + 1.6065617).abs() < 0.0001);
+    assert!((start[1] + 0.0123747).abs() < 0.00001);
+    assert!((start[2] + 0.0168581).abs() < 0.00001);
+    assert!((velocity()[0] - 0.492382).abs() < 0.0001);
 }
-
 
 #[test]
 fn a_full_watch_and_a_squall() {

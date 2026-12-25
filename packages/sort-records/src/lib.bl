@@ -60,7 +60,9 @@ fn word_at(text: &[u8], start: usize) -> Option<u64> {
 pub fn head(bytes: &[u8]) -> u64 {
     match bytes.first_chunk::<8>() {
         Some(word) => u64::from_be_bytes(*word),
-        None => bytes.iter().zip([56u32, 48, 40, 32, 24, 16, 8]).fold(0, |word, (&byte, at)| word | u64::from(byte) << at),
+        None => {
+            bytes.iter().zip([56u32, 48, 40, 32, 24, 16, 8]).fold(0, |word, (&byte, at)| word | u64::from(byte) << at)
+        }
     }
 }
 
@@ -118,7 +120,11 @@ fn refine<V: Copy>(records: &mut [Keyed<V>], spare: &mut [Keyed<V>]) {
     // Two keys differ, so there are such bits.
     let bits = (any ^ all).trailing_zeros()..64 - (any ^ all).leading_zeros();
     let low = bits.start;
-    let known = if records.len() < MANY { by_one_digit(mut records, mut spare, bits) } else { by_wide_digits(mut records, mut spare, bits) };
+    let known = if records.len() < MANY {
+        by_one_digit(mut records, mut spare, bits)
+    } else {
+        by_wide_digits(mut records, mut spare, bits)
+    };
     // What is equal so far is most often a few records, so all are nearly in order.
     if known == low || insert(mut records, FEW) {
         return;
@@ -149,7 +155,10 @@ fn by_wide_digits<V: Copy>(records: &mut [Keyed<V>], spare: &mut [Keyed<V>], bit
 /// most `DIGITS` digits of at most `N` values, and `counts` are zeros.
 #[inline(always)]
 fn spread<V: Copy, const N: usize, const DIGITS: usize>(
-    records: &mut [Keyed<V>], spare: &mut [Keyed<V>], bits: core::ops::Range<u32>, counts: &mut [[usize; N]; DIGITS],
+    records: &mut [Keyed<V>],
+    spare: &mut [Keyed<V>],
+    bits: core::ops::Range<u32>,
+    counts: &mut [[usize; N]; DIGITS],
 ) -> u32 {
     let width = (records.len().ilog2() + 1).min(N.ilog2());
     let mut digits = [Digit::default(); DIGITS];
@@ -187,7 +196,11 @@ fn spread<V: Copy, const N: usize, const DIGITS: usize>(
         for place in &mut counts[..digit.keep + 1] {
             sum += core::mem::replace(mut place, sum);
         }
-        if here { digit.scatter(records, mut spare, mut counts) } else { digit.scatter(spare, mut records, mut counts) }
+        if here {
+            digit.scatter(records, mut spare, mut counts)
+        } else {
+            digit.scatter(spare, mut records, mut counts)
+        }
         here = !here;
     }
     if !here {
@@ -273,7 +286,8 @@ impl Squeeze {
     fn shut<V: Copy, const COUNT: usize>(self, records: &mut [Keyed<V>]) {
         for record in records {
             let key = record.key;
-            record.key = self.pieces.iter().take(COUNT).fold(0, |shut, &(down, keep)| shut | key.wrapping_shr(down) & keep);
+            record.key =
+                self.pieces.iter().take(COUNT).fold(0, |shut, &(down, keep)| shut | key.wrapping_shr(down) & keep);
         }
     }
 
@@ -367,9 +381,11 @@ fn deepen(text: &[u8], records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], d
             let count = records[start..].iter().take_while(|record| record.key == first.key).count();
             let end = start + count;
             // Equal pieces that end here are in order as they are.
-            let same = first.value.len as usize <= depth && records[start..end].iter().all(|record| record.value.len == first.value.len);
+            let same = first.value.len as usize <= depth
+                && records[start..end].iter().all(|record| record.value.len == first.value.len);
             if count > 1 && !same {
-                let ended = if continuing { 0 } else { end_first(&mut records[start..end], &mut spare[..count], depth) };
+                let ended =
+                    if continuing { 0 } else { end_first(&mut records[start..end], &mut spare[..count], depth) };
                 let mut group = start + ended..end;
                 if group.len() > largest.len() {
                     core::mem::swap(&mut group, &mut largest);

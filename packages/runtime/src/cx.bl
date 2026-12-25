@@ -43,8 +43,6 @@ use blaze_core::{Done, Tag, wait::Deadline};
 use blaze_mem::Frame;
 use blaze_own::planted::NoPlant;
 
-use blaze_stop::Stopped;
-use blaze_telemetry::{Begun, Slot as OpenSlot, SpanPath};
 use crate::{
     Plant,
     io::{Ends, Io},
@@ -56,6 +54,8 @@ use crate::{
     trace::RecordKind,
     workers::{Lease, Worker, WorkerId, Workers, charge_wait_at},
 };
+use blaze_stop::Stopped;
+use blaze_telemetry::{Begun, Slot as OpenSlot, SpanPath};
 
 /// A reading of the world's clock as nanoseconds: what the telemetry hooks record.
 #[inline]
@@ -245,7 +245,15 @@ enum Seat {
 }
 
 impl Placed {
-    fn on(worker: u32, pool: Option<Pool>, here: Here, seat: Seat, frame: Option<Frame>, scratch: usize, world: Io) -> Placement {
+    fn on(
+        worker: u32,
+        pool: Option<Pool>,
+        here: Here,
+        seat: Seat,
+        frame: Option<Frame>,
+        scratch: usize,
+        world: Io,
+    ) -> Placement {
         // alloc: once per task, where it runs, its world handle, and its frame.
         Placement::Task(Rc::new(TaskPlaced { placed: Placed::new(worker, pool, here, seat, frame, scratch), world }))
     }
@@ -267,7 +275,9 @@ impl Placed {
             Seat::Root(lease) => lease
                 .get_or_init(|| match workers.lease() {
                     Ok(lease) => lease,
-                    Err(error) => panic!("blaze_runtime::cx {span}: no worker cell for a thread outside the pool: {error}"),
+                    Err(error) => {
+                        panic!("blaze_runtime::cx {span}: no worker cell for a thread outside the pool: {error}")
+                    }
                 })
                 .id(),
         }
@@ -305,8 +315,14 @@ impl Placed {
     }
 
     /// The task's frame, made now if this is its first use.
-    #[blaze::limit(alloc, trusted = "Frame::with_reserve stores scratch as a limit and initializes inline cells; no blocks are reserved until the first allocation")]
-    #[blaze::limit(block, trusted = "core::cell::OnceCell is unsynchronized; Frame::empty fills inline cells and the frame ID is claimed by atomic compare-exchange")]
+    #[blaze::limit(
+        alloc,
+        trusted = "Frame::with_reserve stores scratch as a limit and initializes inline cells; no blocks are reserved until the first allocation"
+    )]
+    #[blaze::limit(
+        block,
+        trusted = "core::cell::OnceCell is unsynchronized; Frame::empty fills inline cells and the frame ID is claimed by atomic compare-exchange"
+    )]
     fn frame(&self) -> &Frame {
         self.frame.get_or_init(|| match Frame::with_reserve(self.scratch, blaze_mem::Tag::Frames) {
             Ok(frame) => frame,
@@ -391,9 +407,7 @@ impl CxBound {
     /// Returns [`Stopped::Cancelled`] if the caller's scope was cancelled, or
     /// [`Stopped::Deadline`] if the caller's deadline has already passed on its clock.
     pub fn check(&self) -> Result<(), Stopped> {
-        if self.plant != Plant::WaitIgnoresCancel
-            && self.cancel.as_ref().is_some_and(Canceller::is_set)
-        {
+        if self.plant != Plant::WaitIgnoresCancel && self.cancel.as_ref().is_some_and(Canceller::is_set) {
             return Err(Stopped::Cancelled { span: self.span });
         }
         if let Some(deadline) = self.deadline {
@@ -423,12 +437,7 @@ impl CxBound {
 
     /// Derives a child [`Cx`] on `world` bounded by BOTH `max_budget` and this caller's
     /// cancellation lineage and deadline.
-    pub fn child_on(
-        &self,
-        world: &Io,
-        max_budget: core::time::Duration,
-        scratch: usize,
-    ) -> Result<Cx, Stopped> {
+    pub fn child_on(&self, world: &Io, max_budget: core::time::Duration, scratch: usize) -> Result<Cx, Stopped> {
         // Sample `world.now()` BEFORE `self.remaining(max_budget)` so any preemption between the
         // two clock reads can only narrow (never widen) the derived child deadline.
         let target_now = world.now();
@@ -658,9 +667,7 @@ impl Default for CancelSource {
 
 impl core::fmt::Debug for CancelSource {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("CancelSource")
-            .field("cancelled", &self.is_cancelled())
-            .finish()
+        f.debug_struct("CancelSource").field("cancelled", &self.is_cancelled()).finish()
     }
 }
 
@@ -693,11 +700,7 @@ impl CancelToken {
     /// Returns [`Stopped::Cancelled`] naming `span` once this token is cancelled.
     #[blaze::limit(alloc, block)]
     pub fn check(&self, span: &'static str) -> Result<(), Stopped> {
-        if self.is_cancelled() {
-            Err(Stopped::Cancelled { span })
-        } else {
-            Ok(())
-        }
+        if self.is_cancelled() { Err(Stopped::Cancelled { span }) } else { Ok(()) }
     }
 
     /// Creates an independently cancellable child [`CancelSource`] beneath this token:
@@ -722,9 +725,7 @@ impl Default for CancelToken {
 
 impl core::fmt::Debug for CancelToken {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("CancelToken")
-            .field("cancelled", &self.is_cancelled())
-            .finish()
+        f.debug_struct("CancelToken").field("cancelled", &self.is_cancelled()).finish()
     }
 }
 
@@ -752,18 +753,12 @@ impl TimeoutError {
     /// Maps a [`Stopped`] stop into [`TimeoutError`], turning [`Stopped::Deadline`] into
     /// [`TimeoutError::Elapsed`] and preserving every other variant losslessly.
     #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
-    pub const fn from_stopped(
-        stopped: Stopped,
-        requested: core::time::Duration,
-        parent_tighter: bool,
-    ) -> Self {
+    pub const fn from_stopped(stopped: Stopped, requested: core::time::Duration, parent_tighter: bool) -> Self {
         match stopped {
-            Stopped::Deadline { span, at } => {
-                Self::Elapsed { span, requested, at, parent_tighter }
+            Stopped::Deadline { span, at } => Self::Elapsed { span, requested, at, parent_tighter },
+            other @ (Stopped::Cancelled { .. } | Stopped::OutOfMemory { .. } | Stopped::Stalled { .. }) => {
+                Self::Stopped(other)
             }
-            other @ (Stopped::Cancelled { .. }
-            | Stopped::OutOfMemory { .. }
-            | Stopped::Stalled { .. }) => Self::Stopped(other),
         }
     }
 
@@ -784,10 +779,7 @@ impl core::fmt::Display for TimeoutError {
                         "blaze_runtime::cx {span}: timed out at {at:?} (enclosing parent deadline was tighter than requested {requested:?})"
                     )
                 } else {
-                    write!(
-                        f,
-                        "blaze_runtime::cx {span}: timed out after {requested:?} (deadline {at:?} passed)"
-                    )
+                    write!(f, "blaze_runtime::cx {span}: timed out after {requested:?} (deadline {at:?} passed)")
                 }
             }
             TimeoutError::Stopped(stopped) => write!(f, "blaze_runtime::cx timeout stopped: {stopped}"),
@@ -866,7 +858,16 @@ impl Cx {
     pub(crate) fn hosted_root(deadline: Option<Deadline>, world: Io) -> Cx {
         let plant = world.plant();
         world.record_trace("main", RecordKind::Opened { parent: "main" });
-        Cx { deadline, cancel: None, span: "main", plant, class: Class::Foreground, placed: Placement::HostedRoot(world), path: SpanPath::ROOT, end: None }
+        Cx {
+            deadline,
+            cancel: None,
+            span: "main",
+            plant,
+            class: Class::Foreground,
+            placed: Placement::HostedRoot(world),
+            path: SpanPath::ROOT,
+            end: None,
+        }
     }
 
     /// Where its task runs: shared by the task's contexts, or the hosted run's root's.
@@ -896,7 +897,11 @@ impl Cx {
     pub fn until(&self, deadline: Deadline) -> Cx {
         let deadline = match self.plant {
             Plant::UntilWidens => deadline,
-            Plant::None | Plant::WaitIgnoresDeadline | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline().min(deadline),
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited
+            | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce
+            | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => {
+                self.deadline().min(deadline)
+            }
         };
         Cx { deadline: Some(deadline), ..self.child() }
     }
@@ -907,7 +912,15 @@ impl Cx {
     pub fn on_beside(&self, world: Io, deadline: Deadline) -> Cx {
         Cx {
             deadline: Some(deadline),
-            placed: Placed::on(0, None, Here::Outside, Seat::Root(OnceCell::new()), None, crate::mem::TASK_FRAME, world),
+            placed: Placed::on(
+                0,
+                None,
+                Here::Outside,
+                Seat::Root(OnceCell::new()),
+                None,
+                crate::mem::TASK_FRAME,
+                world,
+            ),
             ..self.child()
         }
     }
@@ -949,11 +962,9 @@ impl Cx {
             cell.span_open(&parent, name, wall, at)
         });
         match opened {
-            Some((slot, path)) => Cx {
-                path,
-                end: Some(SpanEnd { slot, placed: self.placed.clone(), span: self.span }),
-                ..child
-            },
+            Some((slot, path)) => {
+                Cx { path, end: Some(SpanEnd { slot, placed: self.placed.clone(), span: self.span }), ..child }
+            }
             None => child,
         }
     }
@@ -1041,7 +1052,15 @@ impl Cx {
             span: self.span,
             plant: self.plant,
             class: self.class,
-            placed: Placed::on(placed.worker.get(), placed.pool.clone(), placed.here, seat, Some(frame), scratch, io.clone()),
+            placed: Placed::on(
+                placed.worker.get(),
+                placed.pool.clone(),
+                placed.here,
+                seat,
+                Some(frame),
+                scratch,
+                io.clone(),
+            ),
             path: self.path,
             end: None,
         };
@@ -1187,10 +1206,7 @@ impl Cx {
         let result = blaze_machine::drive(&mut guarded, machine_cx, machine, opts);
         if guarded.performed == 0 && result.is_ok() {
             if let Err(stopped) = child.stopped(child.io()) {
-                return Err(blaze_machine::DriveError::Stopped(stopped_to_machine(
-                    stopped,
-                    guarded.grace,
-                )));
+                return Err(blaze_machine::DriveError::Stopped(stopped_to_machine(stopped, guarded.grace)));
             }
         }
         result
@@ -1213,10 +1229,7 @@ impl Cx {
         let child = self.span(span_name);
         if let Err(stopped) = child.stopped(child.io()) {
             handler.discard(request).map_err(RunError::Handler)?;
-            return Err(RunError::Stopped(stopped_to_machine(
-                stopped,
-                blaze_machine::GraceBudget::NONE,
-            )));
+            return Err(RunError::Stopped(stopped_to_machine(stopped, blaze_machine::GraceBudget::NONE)));
         }
         match handler.perform(request, |perf| match perf {
             blaze_machine::Perform::Answered(ans) => Ok(deliver(ans)),
@@ -1271,11 +1284,7 @@ impl Cx {
     }
 
     fn wait_any_now(&self, io: &Io, tags: &[Tag]) -> Result<(usize, Done), Stopped> {
-        let deadline = if self.plant == Plant::WaitIgnoresDeadline {
-            Deadline::NEVER
-        } else {
-            self.deadline()
-        };
+        let deadline = if self.plant == Plant::WaitIgnoresDeadline { Deadline::NEVER } else { self.deadline() };
         self.waits();
         // Build once outside the world lock, then reuse across every poll.
         let mut positions = blaze_own::Vec::new_in(self.frame());
@@ -1346,7 +1355,11 @@ impl Cx {
     fn wait_now(&self, io: &Io, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
         let deadline = match self.plant {
             Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline(),
+            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited
+            | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce
+            | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => {
+                self.deadline()
+            }
         };
         self.waits();
         let mut idle = 0;
@@ -1416,7 +1429,11 @@ impl Cx {
     fn wait_for_now<T>(&self, io: &Io, mut ready: impl FnMut() -> Option<T>) -> Result<T, Stopped> {
         let deadline = match self.plant {
             Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline(),
+            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited
+            | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce
+            | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => {
+                self.deadline()
+            }
         };
         self.waits();
         let mut idle = 0;
@@ -1532,7 +1549,8 @@ impl Cx {
         let io = self.io();
         io.record_trace(name, RecordKind::Opened { parent: self.span });
         let seat = self.placed().child_seat(io.workers(), self.span);
-        let placed = Placed::on(worker, self.placed().pool.clone(), self.placed().here, seat, Some(frame), 0, io.clone());
+        let placed =
+            Placed::on(worker, self.placed().pool.clone(), self.placed().here, seat, Some(frame), 0, io.clone());
         Cx { span: name, placed, ..self.child() }
     }
 
@@ -1615,7 +1633,10 @@ impl Cx {
     fn cancellation(&self) -> &Arc<Cancel> {
         match &self.cancel {
             Some(cancel) => cancel.arc(),
-            None => panic!("blaze_runtime::cx {}: cancelled outside a scope (a root is never cancelled; std.md, \"Cancellation\")", self.span),
+            None => panic!(
+                "blaze_runtime::cx {}: cancelled outside a scope (a root is never cancelled; std.md, \"Cancellation\")",
+                self.span
+            ),
         }
     }
 
@@ -1735,10 +1756,7 @@ impl<H: core::fmt::Debug + core::fmt::Display> core::error::Error for RunError<H
 
 /// Translates a runtime [`Stopped`] into a [`blaze_machine::Stopped`] under `grace`.
 #[inline]
-const fn stopped_to_machine(
-    stopped: Stopped,
-    grace: blaze_machine::GraceBudget,
-) -> blaze_machine::Stopped {
+const fn stopped_to_machine(stopped: Stopped, grace: blaze_machine::GraceBudget) -> blaze_machine::Stopped {
     match stopped {
         Stopped::Cancelled { .. } => blaze_machine::Stopped::cancelled(grace),
         Stopped::Deadline { .. } | Stopped::Stalled { .. } | Stopped::OutOfMemory { .. } => {
@@ -1806,9 +1824,7 @@ impl core::fmt::Debug for CxSpawn {
 mod drive_machine_tests {
     use core::time::Duration;
 
-    use blaze_machine::{
-        CancelAction, CancelReason, DriveError, DriveOpts, Machine, Request, Script, Stopped, Turn,
-    };
+    use blaze_machine::{CancelAction, CancelReason, DriveError, DriveOpts, Machine, Request, Script, Stopped, Turn};
 
     use crate::{
         io::{Io, Limits, SimWorld},
@@ -1849,16 +1865,17 @@ mod drive_machine_tests {
                     request: OpReq::Fetch(handle),
                     next: DemoMachine::WaitingFetch { handle, cleanup_on_cancel },
                 },
-                DemoMachine::WaitingFetch { .. } | DemoMachine::Closing { .. } => unreachable!("start called on non-Init state"),
+                DemoMachine::WaitingFetch { .. } | DemoMachine::Closing { .. } => {
+                    unreachable!("start called on non-Init state")
+                }
             }
         }
 
         fn resume(self, answer: OpAns, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
             match (self, answer) {
-                (DemoMachine::WaitingFetch { handle, .. }, OpAns::Value(v)) => Turn::Ask {
-                    request: OpReq::Close(handle),
-                    next: DemoMachine::Closing { out: Ok(v) },
-                },
+                (DemoMachine::WaitingFetch { handle, .. }, OpAns::Value(v)) => {
+                    Turn::Ask { request: OpReq::Close(handle), next: DemoMachine::Closing { out: Ok(v) } }
+                }
                 (DemoMachine::Closing { out: Ok(v) }, OpAns::Closed) => Turn::Done(v),
                 (DemoMachine::Closing { out: Err(reason) }, OpAns::Closed) => Turn::Fail(reason),
                 (DemoMachine::Init { .. }, _)
@@ -1873,13 +1890,12 @@ mod drive_machine_tests {
             _cx: &mut (),
         ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
             match self {
-                DemoMachine::WaitingFetch { handle, cleanup_on_cancel: true } => {
-                    CancelAction::Cleanup(Turn::Ask {
-                        request: OpReq::Close(handle),
-                        next: DemoMachine::Closing { out: Err(stopped.reason) },
-                    })
-                }
-                DemoMachine::Init { .. } | DemoMachine::Closing { .. }
+                DemoMachine::WaitingFetch { handle, cleanup_on_cancel: true } => CancelAction::Cleanup(Turn::Ask {
+                    request: OpReq::Close(handle),
+                    next: DemoMachine::Closing { out: Err(stopped.reason) },
+                }),
+                DemoMachine::Init { .. }
+                | DemoMachine::Closing { .. }
                 | DemoMachine::WaitingFetch { cleanup_on_cancel: false, .. } => CancelAction::Abandon,
             }
         }
@@ -1905,10 +1921,9 @@ mod drive_machine_tests {
         assert_eq!(script.finish(), Ok(()));
 
         let saw_span = io.trace(|t| {
-            t.records().iter().any(|rec| {
-                rec.span == "demo.machine"
-                    && matches!(rec.kind, RecordKind::Opened { parent: "main" })
-            })
+            t.records()
+                .iter()
+                .any(|rec| rec.span == "demo.machine" && matches!(rec.kind, RecordKind::Opened { parent: "main" }))
         });
         assert!(saw_span, "Cx::drive_machine must open its named span in the world trace");
     }
@@ -1940,10 +1955,7 @@ mod drive_machine_tests {
     fn drive_machine_translates_expired_deadline_to_machine_stopped() {
         let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
         let root = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
-        let short = root.until(blaze_core::wait::Deadline::after(
-            io.now(),
-            Duration::from_millis(10),
-        ));
+        let short = root.until(blaze_core::wait::Deadline::after(io.now(), Duration::from_millis(10)));
         let done = io.call(&root, |tag| blaze_core::Effect::Timer { after: Duration::from_millis(25), tag });
         assert!(matches!(done, Ok(blaze_core::Done::Fired)));
 
@@ -1956,10 +1968,7 @@ mod drive_machine_tests {
             DriveOpts { max_steps: 8 },
         );
         assert!(
-            matches!(
-                res,
-                Err(DriveError::Stopped(Stopped { reason: CancelReason::Deadline, .. }))
-            ),
+            matches!(res, Err(DriveError::Stopped(Stopped { reason: CancelReason::Deadline, .. }))),
             "expected Deadline stop, got {res:?}"
         );
         assert_eq!(script.finish(), Ok(()));
@@ -1978,9 +1987,9 @@ mod drive_machine_tests {
         assert_eq!(ok_script.finish(), Ok(()));
 
         let saw_span = io.trace(|t| {
-            t.records().iter().any(|rec| {
-                rec.span == "req.fetch" && matches!(rec.kind, RecordKind::Opened { parent: "main" })
-            })
+            t.records()
+                .iter()
+                .any(|rec| rec.span == "req.fetch" && matches!(rec.kind, RecordKind::Opened { parent: "main" }))
         });
         assert!(saw_span, "Cx::run must open its named span in the world trace");
 
@@ -1990,10 +1999,7 @@ mod drive_machine_tests {
             let mut cancel_script: Script<OpReq, OpAns> = Script::new();
             let res = scope.cx().run("req.cancelled", &mut cancel_script, OpReq::Fetch(1));
             assert!(
-                matches!(
-                    res,
-                    Err(super::RunError::Stopped(Stopped { reason: CancelReason::Cancelled, .. }))
-                ),
+                matches!(res, Err(super::RunError::Stopped(Stopped { reason: CancelReason::Cancelled, .. }))),
                 "expected Cancelled stop, got {res:?}"
             );
             assert_eq!(cancel_script.steps_run(), 0);
@@ -2002,20 +2008,14 @@ mod drive_machine_tests {
         .expect("scope ok");
 
         // 3. Expired deadline: refuses before dispatching to handler.
-        let short = root.until(blaze_core::wait::Deadline::after(
-            io.now(),
-            Duration::from_millis(10),
-        ));
+        let short = root.until(blaze_core::wait::Deadline::after(io.now(), Duration::from_millis(10)));
         let done = io.call(&root, |tag| blaze_core::Effect::Timer { after: Duration::from_millis(25), tag });
         assert!(matches!(done, Ok(blaze_core::Done::Fired)));
 
         let mut expired_script: Script<OpReq, OpAns> = Script::new();
         let res = short.run("req.expired", &mut expired_script, OpReq::Fetch(2));
         assert!(
-            matches!(
-                res,
-                Err(super::RunError::Stopped(Stopped { reason: CancelReason::Deadline, .. }))
-            ),
+            matches!(res, Err(super::RunError::Stopped(Stopped { reason: CancelReason::Deadline, .. }))),
             "expected Deadline stop, got {res:?}"
         );
         assert_eq!(expired_script.steps_run(), 0);
@@ -2053,31 +2053,21 @@ mod drive_machine_tests {
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
 
         let mut ok_handler = ScratchHandler { data: b"blaze", stop: None };
-        let summary = cx.run_with("req.borrow", &mut ok_handler, BorrowRead, |bytes| {
-            (bytes.len(), bytes[0], bytes[4])
-        });
+        let summary = cx.run_with("req.borrow", &mut ok_handler, BorrowRead, |bytes| (bytes.len(), bytes[0], bytes[4]));
         assert_eq!(summary, Ok((5, b'b', b'e')));
 
         let saw_span = io.trace(|t| {
-            t.records().iter().any(|rec| {
-                rec.span == "req.borrow"
-                    && matches!(rec.kind, RecordKind::Opened { parent: "main" })
-            })
+            t.records()
+                .iter()
+                .any(|rec| rec.span == "req.borrow" && matches!(rec.kind, RecordKind::Opened { parent: "main" }))
         });
         assert!(saw_span, "Cx::run_with must open its named span in the world trace");
 
-        let mut stopped_handler = ScratchHandler {
-            data: b"blaze",
-            stop: Some(Stopped::cancelled(blaze_machine::GraceBudget::NONE)),
-        };
-        let stopped_res = cx.run_with("req.borrow_stopped", &mut stopped_handler, BorrowRead, |b| {
-            b.len()
-        });
+        let mut stopped_handler =
+            ScratchHandler { data: b"blaze", stop: Some(Stopped::cancelled(blaze_machine::GraceBudget::NONE)) };
+        let stopped_res = cx.run_with("req.borrow_stopped", &mut stopped_handler, BorrowRead, |b| b.len());
         assert!(
-            matches!(
-                stopped_res,
-                Err(super::RunError::Stopped(Stopped { reason: CancelReason::Cancelled, .. }))
-            ),
+            matches!(stopped_res, Err(super::RunError::Stopped(Stopped { reason: CancelReason::Cancelled, .. }))),
             "expected handler Stopped propagation, got {stopped_res:?}"
         );
     }
@@ -2088,8 +2078,11 @@ mod structured_cx_tests {
     use core::time::Duration;
 
     use super::{CancelSource, CancelToken};
+    use crate::{
+        io::{Io, Limits, SimWorld},
+        mem::TASK_FRAME,
+    };
     use blaze_stop::Stopped;
-    use crate::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME};
 
     #[test]
     fn cancel_token_tree_propagates_downward_only() {

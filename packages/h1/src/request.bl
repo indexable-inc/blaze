@@ -113,13 +113,16 @@ pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Res
         }
     }
     // Reserve only the emitted bytes so a bounded Out can accept an exact fit.
-    let mut len = request.method.len().saturating_add(t.len()).saturating_add(h.len())
+    let mut len = request
+        .method
+        .len()
+        .saturating_add(t.len())
+        .saturating_add(h.len())
         .saturating_add(b"  HTTP/1.1\r\nHost: \r\n\r\n".len());
-    let digit_count = |n: u64| {
-        usize::try_from(n.checked_ilog10().unwrap_or(0)).unwrap_or(usize::MAX).saturating_add(1)
-    };
+    let digit_count = |n: u64| usize::try_from(n.checked_ilog10().unwrap_or(0)).unwrap_or(usize::MAX).saturating_add(1);
     if let Some(range) = request.range {
-        len = len.saturating_add(b"Range: bytes=-\r\n".len())
+        len = len
+            .saturating_add(b"Range: bytes=-\r\n".len())
             .saturating_add(digit_count(range.first))
             .saturating_add(range.last.map_or(0, digit_count));
     }

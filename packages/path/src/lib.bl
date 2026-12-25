@@ -11,7 +11,7 @@ extern crate alloc;
 #[cfg(test)]
 mod names;
 
-use alloc::{format, borrow::ToOwned, string::String};
+use alloc::{borrow::ToOwned, format, string::String};
 use core::fmt;
 
 use blaze_core::FileName;
@@ -175,7 +175,7 @@ const fn device_stem(part: &[u8], len: usize) -> bool {
         return matches!(
             (len, part),
             (6, [_, _, _, b'I' | b'i', b'N' | b'n', b'$', ..])
-            | (7, [_, _, _, b'O' | b'o', b'U' | b'u', b'T' | b't', b'$', ..])
+                | (7, [_, _, _, b'O' | b'o', b'U' | b'u', b'T' | b't', b'$', ..])
         );
     }
     // Windows also recognizes the superscript digits ¹, ² and ³.
@@ -267,8 +267,13 @@ const fn refused(raw: &str, parent: bool) -> Option<PathWhy> {
         Err(RelPathError::Rooted | RelPathError::Colon) => Some(PathWhy::Rooted),
         Err(RelPathError::ParentDir) => Some(PathWhy::Parent),
         Err(RelPathError::EmptySegment | RelPathError::CurrentDir) => Some(PathWhy::NotCanonical),
-        Err(RelPathError::Backslash | RelPathError::Nul | RelPathError::Control
-            | RelPathError::Device | RelPathError::TrailingDotOrSpace) => Some(PathWhy::Forbidden),
+        Err(
+            RelPathError::Backslash
+            | RelPathError::Nul
+            | RelPathError::Control
+            | RelPathError::Device
+            | RelPathError::TrailingDotOrSpace,
+        ) => Some(PathWhy::Forbidden),
     }
 }
 
@@ -306,9 +311,7 @@ pub const fn check_literal(raw: &str) {
 /// and `blaze-consteval` until migrated in the cross-crate cleanup pass.
 #[macro_export]
 macro_rules! path {
-    ($raw:literal) => {{
-        const { $crate::Path::literal($raw) }
-    }};
+    ($raw:literal) => {{ const { $crate::Path::literal($raw) } }};
 }
 
 impl RelPath<'_> {
@@ -322,7 +325,14 @@ impl RelPath<'_> {
 impl Path {
     /// Converts a compile-time- or runtime-validated [`RelPath`] into an owned [`Path`]
     /// without re-running lexical validation.
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "blaze_core::FileName::new only allocates an immutable name for a pre-validated relative path")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "blaze_core::FileName::new only allocates an immutable name for a pre-validated relative path"
+    )]
     #[blaze::limit(block, trusted = "blaze_core::FileName::new never blocks")]
     pub fn from_rel(path: RelPath<'_>) -> Path {
         Self::validated(path.as_str())
@@ -346,7 +356,14 @@ impl Path {
         }
     }
 
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "blaze_core::FileName::new only validates UTF-8 bytes and allocates; never blocks, suspends, or mutates ambient state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "blaze_core::FileName::new only validates UTF-8 bytes and allocates; never blocks, suspends, or mutates ambient state"
+    )]
     #[blaze::limit(block, trusted = "blaze_core::FileName::new never blocks")]
     pub fn new(raw: &str) -> Result<Path, PathError> {
         if let Some(why) = refused(raw, false) {
@@ -395,7 +412,10 @@ impl Path {
     }
 
     /// The last part (std's `file_name`): always there, since a path is never empty.
-    #[blaze::limit(panic, trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
+    #[blaze::limit(
+        panic,
+        trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics"
+    )]
     #[blaze::limit(alloc, block)]
     pub fn file_name(&self) -> &str {
         let text = self.as_str();
@@ -409,7 +429,10 @@ impl Path {
     /// a relative path's parent is the directory it is joined to, which is no path. The text
     /// is a path by [`Path::new`]'s rule (a prefix of whole parts), and borrowed, so asking
     /// allocates nothing; `Path::new` of it makes one when a caller must own it.
-    #[blaze::limit(panic, trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
+    #[blaze::limit(
+        panic,
+        trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics"
+    )]
     #[blaze::limit(alloc, block)]
     pub fn parent_str(&self) -> Option<&str> {
         let text = self.as_str();
@@ -418,7 +441,10 @@ impl Path {
 
     /// The last part's text after its last `.` (std's `extension`): `None` when it has no `.`,
     /// or its only `.` is its first byte (`.profile` is a name, not an extension).
-    #[blaze::limit(panic, trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
+    #[blaze::limit(
+        panic,
+        trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics"
+    )]
     #[blaze::limit(alloc, block)]
     pub fn extension(&self) -> Option<&str> {
         let name = self.file_name();
@@ -429,7 +455,10 @@ impl Path {
     }
 
     /// The last part without its [`Path::extension`] and that `.` (std's `file_stem`).
-    #[blaze::limit(panic, trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
+    #[blaze::limit(
+        panic,
+        trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics"
+    )]
     #[blaze::limit(alloc, block)]
     pub fn file_stem(&self) -> &str {
         let name = self.file_name();
@@ -442,7 +471,10 @@ impl Path {
     /// The rest of the path after `base`'s parts, when `base` is its first whole parts (std's
     /// `strip_prefix`): `a/bc` is not beneath `a/b`. `None` when it is not beneath `base`, and
     /// when it is `base` itself (the rest would be empty, which is no path).
-    #[blaze::limit(panic, trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics")]
+    #[blaze::limit(
+        panic,
+        trusted = "str::get returns Option and core::str::is_char_boundary's internal check never panics"
+    )]
     #[blaze::limit(alloc, block)]
     pub fn strip_prefix(&self, base: &Path) -> Option<&str> {
         let text = self.as_str();
@@ -534,8 +566,8 @@ mod tests {
     #[test]
     fn portable_paths_borrow_segments_and_join_beneath_a_path() -> Result<(), RelPathError> {
         for raw in [
-            "a", "a/b/c.txt", "foo.bar/baz_1-2", "con_file", "my.con", "com0",
-            "com10", "lpt0", "lpt10", ".profile", "a..b", "résumé/日本語",
+            "a", "a/b/c.txt", "foo.bar/baz_1-2", "con_file", "my.con", "com0", "com10", "lpt0", "lpt10", ".profile",
+            "a..b", "résumé/日本語",
         ] {
             let path = crate::RelPath::try_from(raw)?;
             assert_eq!(path.as_str(), raw);
@@ -554,19 +586,36 @@ mod tests {
     #[test]
     fn portable_paths_reject_ambiguous_or_escaping_names() {
         use RelPathError::{
-            Backslash, Colon, Control, CurrentDir, Empty, EmptySegment, Nul, ParentDir, Rooted,
-            TrailingDotOrSpace,
+            Backslash, Colon, Control, CurrentDir, Empty, EmptySegment, Nul, ParentDir, Rooted, TrailingDotOrSpace,
         };
         for (raw, why) in [
-            ("", Empty), ("/a", Rooted), ("//server/share", Rooted),
-            (r"\a", Backslash), (r"\\server\share", Backslash), (r"a\b", Backslash),
-            (r"\\?\C:\file", Backslash), (r"\\.\C:\file", Backslash),
-            ("a/", EmptySegment), ("a//b", EmptySegment),
-            (".", CurrentDir), ("./a", CurrentDir), ("a/./b", CurrentDir), ("a/.", CurrentDir),
-            ("..", ParentDir), ("../a", ParentDir), ("a/../b", ParentDir), ("a/..", ParentDir),
-            ("C:foo", Colon), ("c:/foo", Colon), ("Z:", Colon), ("dir/a:stream", Colon),
-            ("a\0b", Nul), ("a\x7fb", Control), ("a./b", TrailingDotOrSpace),
-            ("a/b ", TrailingDotOrSpace), (".. /x", TrailingDotOrSpace),
+            ("", Empty),
+            ("/a", Rooted),
+            ("//server/share", Rooted),
+            (r"\a", Backslash),
+            (r"\\server\share", Backslash),
+            (r"a\b", Backslash),
+            (r"\\?\C:\file", Backslash),
+            (r"\\.\C:\file", Backslash),
+            ("a/", EmptySegment),
+            ("a//b", EmptySegment),
+            (".", CurrentDir),
+            ("./a", CurrentDir),
+            ("a/./b", CurrentDir),
+            ("a/.", CurrentDir),
+            ("..", ParentDir),
+            ("../a", ParentDir),
+            ("a/../b", ParentDir),
+            ("a/..", ParentDir),
+            ("C:foo", Colon),
+            ("c:/foo", Colon),
+            ("Z:", Colon),
+            ("dir/a:stream", Colon),
+            ("a\0b", Nul),
+            ("a\x7fb", Control),
+            ("a./b", TrailingDotOrSpace),
+            ("a/b ", TrailingDotOrSpace),
+            (".. /x", TrailingDotOrSpace),
         ] {
             assert_eq!(RelPath::parse(raw), Err(why), "{raw:?}");
         }
@@ -590,9 +639,8 @@ mod tests {
     #[test]
     fn device_stems_are_reserved_in_every_segment() {
         for raw in [
-            "CON", "PRN", "AUX", "NUL", "con", "PrN", "con.txt", "CON .txt",
-            "nul.tar.gz", "dir/aux.rs", "dir/NuL  .ext/file", "Com¹", "lpt².txt", "COM³",
-            "CONIN$", "dir/cOnOuT$.txt", "ConIn$ .txt", "conout$",
+            "CON", "PRN", "AUX", "NUL", "con", "PrN", "con.txt", "CON .txt", "nul.tar.gz", "dir/aux.rs",
+            "dir/NuL  .ext/file", "Com¹", "lpt².txt", "COM³", "CONIN$", "dir/cOnOuT$.txt", "ConIn$ .txt", "conout$",
         ] {
             assert_eq!(RelPath::parse(raw), Err(RelPathError::Device), "{raw}");
         }

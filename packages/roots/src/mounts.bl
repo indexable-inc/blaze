@@ -195,7 +195,9 @@ fn canonical_absolute(spelling: &[u8]) -> bool {
         b"/" => true,
         [b'/', rest @ ..] => {
             !rest.is_empty()
-                && rest.split(|b| *b == b'/').all(|segment| !matches!(segment, b"" | b"." | b"..") && !segment.contains(&0))
+                && rest
+                    .split(|b| *b == b'/')
+                    .all(|segment| !matches!(segment, b"" | b"." | b"..") && !segment.contains(&0))
                 && core::str::from_utf8(rest).is_ok()
         }
         _ => false,

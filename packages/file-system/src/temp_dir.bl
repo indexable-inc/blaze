@@ -20,13 +20,10 @@ use core::convert::Infallible;
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 use super::{Dir, FsError, FsKind, ReadWrite, RemoveAllOpts, RemovedAll, TempTag, Unsynced, WalkError};
+use blaze_path::{Path, PathError};
+use blaze_runtime::{cx::Cx, mem::Bytes};
 use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
-use blaze_path::{Path, PathError};
-use blaze_runtime::{
-    cx::Cx,
-    mem::Bytes,
-};
 
 /// The longest prefix [`Dir::temp_dir`] takes, in bytes.
 pub const TEMP_PREFIX_MOST: usize = 64;
@@ -49,7 +46,11 @@ impl Show for TempDirError {
         out.str("blaze_file_system temp_dir: ");
         match self {
             TempDirError::Prefix { prefix } => {
-                out.str("the prefix \"").str(prefix).str("\" is empty, longer than ").int(TEMP_PREFIX_MOST).str(" bytes, or no one part of a name");
+                out.str("the prefix \"")
+                    .str(prefix)
+                    .str("\" is empty, longer than ")
+                    .int(TEMP_PREFIX_MOST)
+                    .str(" bytes, or no one part of a name");
             }
             TempDirError::Stopped(stopped) => {
                 out.str("no room for its name: ").put_display(stopped);
@@ -88,7 +89,10 @@ impl Dir<ReadWrite> {
     /// [`TempDirError::Prefix`] before any effect; a refusal is [`TempDirError::Fs`].
     #[track_caller]
     pub fn temp_dir(&self, cx: &Cx, prefix: &'static str, unsynced: Unsynced) -> Result<TempDir<'_>, TempDirError> {
-        let refused = prefix.is_empty() || prefix.len() > TEMP_PREFIX_MOST || prefix.starts_with('.') || prefix.bytes().any(|b| matches!(b, b'/' | b'\\' | 0));
+        let refused = prefix.is_empty()
+            || prefix.len() > TEMP_PREFIX_MOST
+            || prefix.starts_with('.')
+            || prefix.bytes().any(|b| matches!(b, b'/' | b'\\' | 0));
         if refused {
             return Err(TempDirError::Prefix { prefix });
         }
@@ -128,7 +132,12 @@ impl Dir<ReadWrite> {
             }
             Err(err) => return Err(TempDirError::Fs(err)),
         };
-        Ok(TempDir { parent: self, path, dir, unfinished: Unfinished::new("fs::TempDir", "finish(cx, opts) or keep()") })
+        Ok(TempDir {
+            parent: self,
+            path,
+            dir,
+            unfinished: Unfinished::new("fs::TempDir", "finish(cx, opts) or keep()"),
+        })
     }
 }
 
@@ -203,7 +212,9 @@ mod tests {
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
         let Ok(fs) = crate::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let nested = fs.root().subdir(&path(".blaze/store/extents"));
-        let Ok(stage) = nested.temp_dir(&cx, "bzex", Unsynced::No) else { panic!("temp_dir creates absent lazy parents") };
+        let Ok(stage) = nested.temp_dir(&cx, "bzex", Unsynced::No) else {
+            panic!("temp_dir creates absent lazy parents")
+        };
         if stage.dir().publish_synced(&cx, &path("image"), Content::bytes(b"ok")).is_err() {
             panic!("publish inside temp_dir");
         }
@@ -218,7 +229,10 @@ mod tests {
         drop(cx);
         assert!(io.crash());
         let Ok(after) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("after crash frame") };
-        assert!(matches!(nested.stat(&after, &path("image")), Ok(Some(_))), "published file survives crash under lazily created parents");
+        assert!(
+            matches!(nested.stat(&after, &path("image")), Ok(Some(_))),
+            "published file survives crash under lazily created parents"
+        );
     }
 
     #[test]

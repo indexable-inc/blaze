@@ -43,25 +43,20 @@ use blaze_own::{Alloc, Erased, String as OwnString, cap, replace_linear};
 
 pub use comptime::{ConstExpr, ConstGraph};
 pub use diff::{
-    AlgebraPlant, Dual, active_vars, diff, eval_dual, grad, grad_reverse, grad_reverse_with_plant,
-    hessian, hvp, jacobian, jvp, nth_diff, taylor,
+    AlgebraPlant, Dual, active_vars, diff, eval_dual, grad, grad_reverse, grad_reverse_with_plant, hessian, hvp,
+    jacobian, jvp, nth_diff, taylor,
 };
 pub use egraph::{
-    CostModel, EGraph, PatNode, RewriteMode, RewriteRule, SimplifyOpts, SimplifyStats, expr_cost,
-    expr_cost_with, simplify, simplify_with, simplify_with_rules,
+    CostModel, EGraph, PatNode, RewriteMode, RewriteRule, SimplifyOpts, SimplifyStats, expr_cost, expr_cost_with,
+    simplify, simplify_with, simplify_with_rules,
 };
 pub use emit::{emit_rust_fn, emit_rust_multi_fn, format_expr};
 pub use interval::{Interval, eval_interval, eval_intervals, prune_branches};
-pub use poly::{
-    Monomial, Poly, PolyError, PolyPlant, Rat, expr_to_poly, poly_to_expr, simplify_poly_expr,
-};
+pub use poly::{Monomial, Poly, PolyError, PolyPlant, Rat, expr_to_poly, poly_to_expr, simplify_poly_expr};
 pub use rules::{
-    AlgebraicRule, DERIV_RULES, DerivRule, STANDARD_REWRITE_RULES, export_lean_theorems,
-    standard_rewrite_rules,
+    AlgebraicRule, DERIV_RULES, DerivRule, STANDARD_REWRITE_RULES, export_lean_theorems, standard_rewrite_rules,
 };
-pub use solve::{
-    NewtonOpts, NewtonResult, Solution, eval_newton, newton_step, solve_for, solve_linear_system,
-};
+pub use solve::{NewtonOpts, NewtonResult, Solution, eval_newton, newton_step, solve_for, solve_linear_system};
 
 /// Typed variable index inside an [`ExprGraph`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -192,10 +187,23 @@ impl Op {
     pub const fn as_const(self) -> Option<f64> {
         match self {
             Self::Const(bits) => Some(f64::from_bits(bits)),
-            Self::Var(_) | Self::Neg(_) | Self::Add(..) | Self::Sub(..) | Self::Mul(..)
-            | Self::Div(..) | Self::Pow(..) | Self::Sin(_) | Self::Cos(_) | Self::Tan(_)
-            | Self::Exp(_) | Self::Ln(_) | Self::Sqrt(_) | Self::Tanh(_) | Self::Abs(_)
-            | Self::Select(..) | Self::Fma(..) => None,
+            Self::Var(_)
+            | Self::Neg(_)
+            | Self::Add(..)
+            | Self::Sub(..)
+            | Self::Mul(..)
+            | Self::Div(..)
+            | Self::Pow(..)
+            | Self::Sin(_)
+            | Self::Cos(_)
+            | Self::Tan(_)
+            | Self::Exp(_)
+            | Self::Ln(_)
+            | Self::Sqrt(_)
+            | Self::Tanh(_)
+            | Self::Abs(_)
+            | Self::Select(..)
+            | Self::Fma(..) => None,
         }
     }
 
@@ -203,10 +211,18 @@ impl Op {
     const fn validate_children(self, node_count: usize) -> Result<(), AlgebraError> {
         let expr = match self {
             Self::Const(_) | Self::Var(_) => return Ok(()),
-            Self::Neg(a) | Self::Sin(a) | Self::Cos(a) | Self::Tan(a) | Self::Exp(a)
-            | Self::Ln(a) | Self::Sqrt(a) | Self::Tanh(a) | Self::Abs(a) => a,
-            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b)
-            | Self::Pow(a, b) => if a.0 > b.0 { a } else { b },
+            Self::Neg(a)
+            | Self::Sin(a)
+            | Self::Cos(a)
+            | Self::Tan(a)
+            | Self::Exp(a)
+            | Self::Ln(a)
+            | Self::Sqrt(a)
+            | Self::Tanh(a)
+            | Self::Abs(a) => a,
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b) | Self::Pow(a, b) => {
+                if a.0 > b.0 { a } else { b }
+            }
             Self::Select(a, b, c) | Self::Fma(a, b, c) => {
                 let larger = if a.0 > b.0 { a } else { b };
                 if larger.0 > c.0 { larger } else { c }
@@ -248,8 +264,7 @@ fn expansion_budget(n: usize) -> impl FnMut(usize) -> Result<(), AlgebraError> {
     let limit = n.saturating_mul(16).max(u32_to_usize(1 << 20));
     let mut remaining = limit;
     move |cost| {
-        remaining = remaining.checked_sub(cost)
-            .ok_or(AlgebraError::SaturationBoundHit { limit })?;
+        remaining = remaining.checked_sub(cost).ok_or(AlgebraError::SaturationBoundHit { limit })?;
         Ok(())
     }
 }
@@ -262,8 +277,7 @@ fn table_limit<T>(len: usize) -> Result<usize, AlgebraError> {
     Ok(limit)
 }
 
-fn filled_table<T: Copy>(len: usize, value: T) -> Result<cap::Vec<T>, AlgebraError>
-using alloc: Alloc<'_> {
+fn filled_table<T: Copy>(len: usize, value: T) -> Result<cap::Vec<T>, AlgebraError> using alloc: Alloc<'_> {
     let limit = table_limit::<T>(len)?;
     let mut table = cap::Vec::new();
     let Ok(()) = table.try_reserve_exact(len.min(INITIAL_CAPACITY)) else {
@@ -297,11 +311,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             nodes: cap::Vec::new(),
-            intern_map: Map::new(MapOpts {
-                hasher: FixedState,
-                alloc: alloc,
-                capacity: None,
-            }),
+            intern_map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
             var_names: OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None }),
             alloc,
         }
@@ -380,7 +390,9 @@ impl<A: Allocator + Copy> ExprGraph<A> {
             return id;
         }
         let storage = Erased::new(self.alloc);
-        with alloc = storage.handle() { self.nodes.push(normalized); }
+        with alloc = storage.handle() {
+            self.nodes.push(normalized);
+        }
         self.intern_map.insert(normalized, id);
         id
     }
@@ -530,9 +542,8 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                 if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
                     return Op::const_f64(ca - cb);
                 }
-                if let Some(&aop) = (self.const_of(b).map(f64::to_bits) == Some(0))
-                    .then(|| self.nodes.get(u32_to_usize(a.0)))
-                    .flatten()
+                if let Some(&aop) =
+                    (self.const_of(b).map(f64::to_bits) == Some(0)).then(|| self.nodes.get(u32_to_usize(a.0))).flatten()
                 {
                     return aop;
                 }
@@ -642,9 +653,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                 Op::Select(c, t, e)
             }
             Op::Fma(a, b, c) => {
-                if let (Some(av), Some(bv), Some(cv)) =
-                    (self.const_of(a), self.const_of(b), self.const_of(c))
-                {
+                if let (Some(av), Some(bv), Some(cv)) = (self.const_of(a), self.const_of(b), self.const_of(c)) {
                     return Op::const_f64(blaze_math::mul_add(av, bv, cv));
                 }
                 Op::Fma(a, b, c)
@@ -697,11 +706,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                         | Op::Abs(a) => {
                             stack.extend_from_slice(&[(id, 1), (a, 0)]);
                         }
-                        Op::Add(a, b)
-                        | Op::Sub(a, b)
-                        | Op::Mul(a, b)
-                        | Op::Div(a, b)
-                        | Op::Pow(a, b) => {
+                        Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                             stack.extend_from_slice(&[(id, 1), (b, 0), (a, 0)]);
                         }
                         Op::Select(c, _, _) => {
@@ -728,9 +733,9 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                 }
                 let val = match op {
                     Op::Const(bits) => f64::from_bits(bits),
-                    Op::Var(v) => *env
-                        .get(u32_to_usize(v.0))
-                        .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?,
+                    Op::Var(v) => {
+                        *env.get(u32_to_usize(v.0)).ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?
+                    }
                     Op::Neg(a) => -get_v(&cache, a),
                     Op::Add(a, b) => get_v(&cache, a) + get_v(&cache, b),
                     Op::Sub(a, b) => get_v(&cache, a) - get_v(&cache, b),
@@ -749,11 +754,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                         let branch = if get_v(&cache, c) > 0.0 { t } else { e };
                         get_v(&cache, branch)
                     }
-                    Op::Fma(a, b, c) => blaze_math::mul_add(
-                        get_v(&cache, a),
-                        get_v(&cache, b),
-                        get_v(&cache, c),
-                    ),
+                    Op::Fma(a, b, c) => blaze_math::mul_add(get_v(&cache, a), get_v(&cache, b), get_v(&cache, c)),
                 };
                 if let Some(slot) = cache.get_mut(idx) {
                     *slot = Some(val);
@@ -810,11 +811,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                         | Op::Abs(a) => {
                             stack.extend_from_slice(&[(id, true), (a, false)]);
                         }
-                        Op::Add(a, b)
-                        | Op::Sub(a, b)
-                        | Op::Mul(a, b)
-                        | Op::Div(a, b)
-                        | Op::Pow(a, b) => {
+                        Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                             stack.extend_from_slice(&[(id, true), (b, false), (a, false)]);
                         }
                         Op::Select(a, b, c) | Op::Fma(a, b, c) => {

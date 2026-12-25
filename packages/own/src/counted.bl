@@ -49,10 +49,7 @@ impl<C: Count, T> Inner<C, T> {
 }
 
 /// A new block of `alloc` that holds `value` with its first owner, or `value` back.
-pub(crate) fn try_block<C: Count, T, A: Allocator>(
-    value: T,
-    alloc: &A,
-) -> Result<NonNull<Inner<C, T>>, Refused<T>> {
+pub(crate) fn try_block<C: Count, T, A: Allocator>(value: T, alloc: &A) -> Result<NonNull<Inner<C, T>>, Refused<T>> {
     let layout = Layout::new::<Inner<C, T>>();
     let Ok(block) = alloc.allocate(layout) else {
         let why = AllocFailure::Refused { what: type_name::<T>(), layout };
@@ -83,10 +80,8 @@ pub(crate) fn try_slice_block<C: Count, T: Clone, A: Allocator>(
         let what = type_name::<T>();
         return Err(AllocFailure::CapacityOverflow { what, len: 0, additional: len });
     };
-    let block = alloc
-        .allocate(layout)
-        .map_err(|_| AllocFailure::Refused { what: type_name::<[T]>(), layout })?
-        .cast::<u8>();
+    let block =
+        alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what: type_name::<[T]>(), layout })?.cast::<u8>();
     // A slice's metadata is its length, and a struct with a slice last takes the slice's.
     let inner = ptr::slice_from_raw_parts_mut(block.as_ptr().cast::<T>(), len) as *mut Inner<C, [T]>;
     // SAFETY: `inner` is the fresh block, laid out as `Inner<C, [T]>` of `len` (`slice_layout`);

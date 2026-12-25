@@ -66,68 +66,49 @@ impl Canvas {
     }
 }
 
-const TERM_PAL: Palette = &[(b'#', [96, 100, 112]), (b'-', [58, 62, 74]), (b'o', [14, 15, 20]), (b'g', [112, 224, 122]), (b'r', [240, 110, 110]), (b'y', [240, 200, 90])];
+const TERM_PAL: Palette = &[
+    (b'#', [96, 100, 112]),
+    (b'-', [58, 62, 74]),
+    (b'o', [14, 15, 20]),
+    (b'g', [112, 224, 122]),
+    (b'r', [240, 110, 110]),
+    (b'y', [240, 200, 90]),
+];
 const TERM: Sprite = &[
-    "############",
-    "#ry--------#",
-    "############",
-    "#oooooooooo#",
-    "#ogoooooooo#",
-    "#oogooooooo#",
-    "#ogoooooooo#",
-    "#oooooooooo#",
-    "#oooooooooo#",
-    "############",
+    "############", "#ry--------#", "############", "#oooooooooo#", "#ogoooooooo#", "#oogooooooo#", "#ogoooooooo#",
+    "#oooooooooo#", "#oooooooooo#", "############",
 ];
 
-const BOOK_PAL: Palette = &[(b'#', [112, 74, 44]), (b'p', [236, 228, 204]), (b'l', [150, 138, 116]), (b's', [196, 186, 160]), (b'r', [200, 70, 60])];
+const BOOK_PAL: Palette = &[
+    (b'#', [112, 74, 44]),
+    (b'p', [236, 228, 204]),
+    (b'l', [150, 138, 116]),
+    (b's', [196, 186, 160]),
+    (b'r', [200, 70, 60]),
+];
 const BOOK: Sprite = &[
-    ".pppp..pppp.",
-    "pppppppppppp",
-    "pllllsslllp.",
-    "pppppsspppp.",
-    "pllllsslllp.",
-    "pppppsspppp.",
-    "pllllsslllp.",
-    "pppppsspppp.",
-    "############",
-    ".####rr####.",
+    ".pppp..pppp.", "pppppppppppp", "pllllsslllp.", "pppppsspppp.", "pllllsslllp.", "pppppsspppp.", "pllllsslllp.",
+    "pppppsspppp.", "############", ".####rr####.",
 ];
 /// A page standing mid-turn, over the spine.
 const BOOK_PAGE: Sprite = &["p", "p", "p", "p", "p", "p", "p", "p"];
 
 const PAPER_PAL: Palette = &[(b'p', [236, 232, 220]), (b's', [200, 196, 184]), (b'l', [130, 134, 146])];
 const PAPER: Sprite = &[
-    "ppppppppps..",
-    "pppppppppps.",
-    "ppppppppppp.",
-    "ppppppppppp.",
-    "ppppppppppp.",
-    "ppppppppppp.",
-    "ppppppppppp.",
-    "ppppppppppp.",
-    "ppppppppppp.",
-    "ppppppppppp.",
+    "ppppppppps..", "pppppppppps.", "ppppppppppp.", "ppppppppppp.", "ppppppppppp.", "ppppppppppp.", "ppppppppppp.",
+    "ppppppppppp.", "ppppppppppp.", "ppppppppppp.",
 ];
-const PENCIL_PAL: Palette = &[(b'y', [250, 204, 80]), (b'o', [214, 150, 50]), (b'w', [232, 206, 170]), (b'k', [50, 44, 40]), (b'r', [232, 120, 130])];
-const PENCIL: Sprite = &[
-    "....rr",
-    "...yyr",
-    "..yoy.",
-    ".yoy..",
-    "woy...",
-    "kw....",
+const PENCIL_PAL: Palette = &[
+    (b'y', [250, 204, 80]),
+    (b'o', [214, 150, 50]),
+    (b'w', [232, 206, 170]),
+    (b'k', [50, 44, 40]),
+    (b'r', [232, 120, 130]),
 ];
-const LENS_PAL: Palette = &[(b'#', [70, 76, 92]), (b'g', [150, 200, 250]), (b'w', [236, 246, 255]), (b'h', [120, 90, 60])];
-const LENS: Sprite = &[
-    ".###...",
-    "#gwg#..",
-    "#wgg#..",
-    "#ggg#..",
-    ".###h..",
-    ".....h.",
-    "......h",
-];
+const PENCIL: Sprite = &["....rr", "...yyr", "..yoy.", ".yoy..", "woy...", "kw...."];
+const LENS_PAL: Palette =
+    &[(b'#', [70, 76, 92]), (b'g', [150, 200, 250]), (b'w', [236, 246, 255]), (b'h', [120, 90, 60])];
+const LENS: Sprite = &[".###...", "#gwg#..", "#wgg#..", "#ggg#..", ".###h..", ".....h.", "......h"];
 
 /// The world's land, wrapped round: a row of the globe reads this from where it has turned to.
 const LAND: [&str; 10] = [
@@ -146,98 +127,52 @@ const LAND: [&str; 10] = [
 const DISC: [i32; 10] = [2, 4, 5, 5, 5, 5, 5, 5, 4, 2];
 
 const ANVIL_PAL: Palette = &[(b'#', [86, 90, 100]), (b'l', [132, 136, 148]), (b'd', [54, 56, 64])];
-const ANVIL: Sprite = &[
-    "llllllllll..",
-    "##########l.",
-    ".########...",
-    "...####.....",
-    "...####.....",
-    "..######....",
-    ".dddddddd...",
-];
+const ANVIL: Sprite =
+    &["llllllllll..", "##########l.", ".########...", "...####.....", "...####.....", "..######....", ".dddddddd..."];
 const HAMMER_PAL: Palette = &[(b'#', [150, 154, 166]), (b'l', [196, 200, 210]), (b'h', [150, 104, 60])];
-const HAMMER_UP: Sprite = &[
-    ".ll...",
-    "l##h..",
-    ".##.h.",
-    ".....h",
-];
-const HAMMER_DOWN: Sprite = &[
-    "......",
-    "lll...",
-    "###hhh",
-    "###...",
-];
+const HAMMER_UP: Sprite = &[".ll...", "l##h..", ".##.h.", ".....h"];
+const HAMMER_DOWN: Sprite = &["......", "lll...", "###hhh", "###..."];
 const SPARK_PAL: Palette = &[(b'y', [255, 226, 110]), (b'o', [255, 158, 44])];
 const SPARK: Sprite = &["y.o.y", ".yoy.", "o.y.o"];
 
-const ROCKET_PAL: Palette = &[(b'w', [236, 238, 244]), (b's', [176, 180, 192]), (b'r', [214, 70, 60]), (b'b', [90, 160, 240]), (b'y', [255, 226, 110]), (b'o', [255, 140, 44])];
-const ROCKET: Sprite = &[
-    "..rr..",
-    ".rwwr.",
-    ".wbbw.",
-    ".wbbw.",
-    ".wwws.",
-    "rwwwsr",
-    "r.ss.r",
+const ROCKET_PAL: Palette = &[
+    (b'w', [236, 238, 244]),
+    (b's', [176, 180, 192]),
+    (b'r', [214, 70, 60]),
+    (b'b', [90, 160, 240]),
+    (b'y', [255, 226, 110]),
+    (b'o', [255, 140, 44]),
 ];
+const ROCKET: Sprite = &["..rr..", ".rwwr.", ".wbbw.", ".wbbw.", ".wwws.", "rwwwsr", "r.ss.r"];
 const FLAME_A: Sprite = &[".yy.", ".oy.", "..o."];
 const FLAME_B: Sprite = &[".yy.", ".yo.", ".o.."];
 
 const GLASS_PAL: Palette = &[(b'#', [130, 96, 56]), (b'g', [200, 224, 240]), (b's', [232, 200, 120])];
 const GLASS: Sprite = &[
-    "########",
-    ".gssssg.",
-    ".gssssg.",
-    "..gssg..",
-    "...gg...",
-    "...gg...",
-    "..g..g..",
-    ".g....g.",
-    ".gssssg.",
+    "########", ".gssssg.", ".gssssg.", "..gssg..", "...gg...", "...gg...", "..g..g..", ".g....g.", ".gssssg.",
     "########",
 ];
 
-const DRUM_PAL: Palette = &[(b'#', [60, 96, 190]), (b'l', [120, 156, 236]), (b'd', [40, 66, 140]), (b'w', [226, 234, 252])];
+const DRUM_PAL: Palette =
+    &[(b'#', [60, 96, 190]), (b'l', [120, 156, 236]), (b'd', [40, 66, 140]), (b'w', [226, 234, 252])];
 const DRUM: Sprite = &[
-    ".llllll.",
-    "llllllll",
-    "########",
-    "dddddddd",
-    "########",
-    "dddddddd",
-    "########",
-    "dddddddd",
-    "########",
+    ".llllll.", "llllllll", "########", "dddddddd", "########", "dddddddd", "########", "dddddddd", "########",
     ".######.",
 ];
 
-const GEM_PAL: Palette = &[(b'#', [124, 90, 196]), (b'l', [176, 150, 240]), (b'd', [84, 58, 150]), (b'w', [244, 236, 255])];
+const GEM_PAL: Palette =
+    &[(b'#', [124, 90, 196]), (b'l', [176, 150, 240]), (b'd', [84, 58, 150]), (b'w', [244, 236, 255])];
 const GEM: Sprite = &[
-    "...ll...",
-    "..l##l..",
-    ".ll###d.",
-    ".l####d.",
-    "ll####dd",
-    "l#####dd",
-    ".l###dd.",
-    ".l###dd.",
-    "..##dd..",
+    "...ll...", "..l##l..", ".ll###d.", ".l####d.", "ll####dd", "l#####dd", ".l###dd.", ".l###dd.", "..##dd..",
     "...dd...",
 ];
 
 /// A cup of green tea on its saucer: the work is done.
-const CUP: [&str; 6] = [
-    ".wwwwwww..",
-    ".wtttttwww",
-    ".wtttttw.w",
-    ".wwwwwwwww",
-    "..wwwww...",
-    ".sssssss..",
-];
+const CUP: [&str; 6] = [".wwwwwww..", ".wtttttwww", ".wtttttw.w", ".wwwwwwwww", "..wwwww...", ".sssssss.."];
 const CUP_PAL: Palette = &[(b'w', [236, 232, 220]), (b't', [150, 190, 110]), (b's', [176, 172, 160])];
 /// A cross: the work ended on an error.
-const CROSS: [&str; 8] = ["rr....rr", "rrr..rrr", ".rrrrrr.", "..rrrr..", "..rrrr..", ".rrrrrr.", "rrr..rrr", "rr....rr"];
+const CROSS: [&str; 8] =
+    ["rr....rr", "rrr..rrr", ".rrrrrr.", "..rrrr..", "..rrrr..", ".rrrrrr.", "rrr..rrr", "rr....rr"];
 const CROSS_PAL: Palette = &[(b'r', [240, 110, 110])];
 
 /// The side of an item's picture, in texels.
@@ -348,7 +283,12 @@ fn draw(c: &mut Canvas, name: &str, n: usize, lift: i32) {
         "wait" => {
             c.blit(GLASS, GLASS_PAL, 4, y + 1);
             // A grain falls through the neck into the lower bulb.
-            c.put(7 + i32::try_from(n % 2).unwrap_or(0), y + 5 + i32::try_from(n % 4).unwrap_or(0), [232, 200, 120], 255);
+            c.put(
+                7 + i32::try_from(n % 2).unwrap_or(0),
+                y + 5 + i32::try_from(n % 4).unwrap_or(0),
+                [232, 200, 120],
+                255,
+            );
         }
         "sql" => {
             c.blit(DRUM, DRUM_PAL, 4, y + 1);
@@ -490,17 +430,40 @@ mod tests {
     /// something, a change starts as the old item and ends as the new one, and an item moves from step to step.
     #[test]
     fn items_are_whole_and_a_change_goes_from_one_to_the_other() {
-        for (name, s) in [("TERM", TERM), ("BOOK", BOOK), ("PAPER", PAPER), ("PENCIL", PENCIL), ("LENS", LENS), ("ANVIL", ANVIL), ("ROCKET", ROCKET), ("GLASS", GLASS), ("DRUM", DRUM), ("GEM", GEM), ("CUP", &CUP), ("CROSS", &CROSS)] {
+        for (name, s) in [
+            ("TERM", TERM),
+            ("BOOK", BOOK),
+            ("PAPER", PAPER),
+            ("PENCIL", PENCIL),
+            ("LENS", LENS),
+            ("ANVIL", ANVIL),
+            ("ROCKET", ROCKET),
+            ("GLASS", GLASS),
+            ("DRUM", DRUM),
+            ("GEM", GEM),
+            ("CUP", &CUP),
+            ("CROSS", &CROSS),
+        ] {
             assert!(s.iter().all(|r| r.len() == s[0].len()), "{name}'s rows are not one width");
         }
         assert!(LAND.iter().all(|r| r.len() == 24));
-        for face in ["exec", "read", "edit", "search", "net", "build", "spawn", "wait", "sql", "think", "done", "fail", "no such kind"] {
+        for face in [
+            "exec", "read", "edit", "search", "net", "build", "spawn", "wait", "sql", "think", "done", "fail",
+            "no such kind",
+        ] {
             let px = render(item(face), item(face), 1.0, 0.0);
             assert!(px.chunks_exact(4).filter(|p| p[3] == 255).count() > 20, "{face} draws next to nothing");
         }
         assert_eq!(item("no such kind"), "build");
-        assert_eq!(render("exec", "net", 1.0, 0.0), render("net", "net", 1.0, 0.0), "a change ends as the item it shows");
-        assert!(render("exec", "net", 0.25, 0.0) != render("exec", "exec", 1.0, 0.0), "mid-change the old item has sunk");
+        assert_eq!(
+            render("exec", "net", 1.0, 0.0),
+            render("net", "net", 1.0, 0.0),
+            "a change ends as the item it shows"
+        );
+        assert!(
+            render("exec", "net", 0.25, 0.0) != render("exec", "exec", 1.0, 0.0),
+            "mid-change the old item has sunk"
+        );
         assert!(render("net", "net", 1.0, 0.0) != render("net", "net", 1.0, 1.0), "the world turns");
     }
 }

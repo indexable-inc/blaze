@@ -17,7 +17,8 @@ impl Colors {
     /// The usual codes, with those that `spec` names in their place: codes with `:` between, in the
     /// order above. Nothing if it is no such list.
     fn new(spec: &str) -> Option<Colors> {
-        let mut codes: Vec<String> = "0;90:0;39:0;39:0;39:0;32:1;39:1;39:1;34".split(':').map(|code| code.to_string()).collect();
+        let mut codes: Vec<String> =
+            "0;90:0;39:0;39:0;39:0;32:1;39:1;39:1;34".split(':').map(|code| code.to_string()).collect();
         for (at, code) in spec.split(':').enumerate() {
             if !code.bytes().all(|byte| byte.is_ascii_digit() || byte == b';') {
                 return None;

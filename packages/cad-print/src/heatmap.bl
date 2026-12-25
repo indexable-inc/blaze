@@ -20,9 +20,9 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::NoPlant};
 use blaze_text::{Put, Show, Writes};
 
 use crate::dfm::{
-    DfmOpts, DfmSeverity, detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m,
-    boxes_overlap, measure_face_wall_m, mesh_point, overhang_degrees, validate_opts, validate_rotation, wall_severity,
-    with_tri_geom, with_triangle_adjacency,
+    DfmOpts, DfmSeverity, boxes_overlap, detect_bridges_and_ceilings_faces, detect_floating_islands_faces,
+    effective_layer_height_m, measure_face_wall_m, mesh_point, overhang_degrees, validate_opts, validate_rotation,
+    wall_severity, with_tri_geom, with_triangle_adjacency,
 };
 use crate::{MAX_VERTICES, PrintError, PrintLimits, f64_floor_to_i32, f64_to_u8_clamped, filled, push, work_vec};
 
@@ -247,7 +247,9 @@ fn check_face_count(count: usize) -> Result<(), PrintError> {
     let most = PrintLimits::SHIPPED.most_triangles;
     if count > idx(most) {
         return Err(PrintError::LimitExceeded {
-            what: "heatmap faces", got: count.widen_to::<u64>(), most: u64::from(most),
+            what: "heatmap faces",
+            got: count.widen_to::<u64>(),
+            most: u64::from(most),
         });
     }
     Ok(())
@@ -273,7 +275,9 @@ pub fn render_heatmap_rgba(
     let vcount = view.positions().len();
     if vcount > idx(MAX_VERTICES) {
         return Err(PrintError::LimitExceeded {
-            what: "heatmap vertices", got: vcount.widen_to::<u64>(), most: u64::from(MAX_VERTICES),
+            what: "heatmap vertices",
+            got: vcount.widen_to::<u64>(),
+            most: u64::from(MAX_VERTICES),
         });
     }
     if opts.width == 0 || opts.height == 0 || opts.width > 0x7fff_ffff || opts.height > 0x7fff_ffff {
@@ -321,11 +325,13 @@ pub fn render_heatmap_rgba(
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    let camera_point = |i| cam_pts.get(idx(i)).copied().ok_or(PrintError::Argument {
-        function: "render_heatmap_rgba",
-        arg: "triangles",
-        accepted: "indices into mesh positions",
-    });
+    let camera_point = |i| {
+        cam_pts.get(idx(i)).copied().ok_or(PrintError::Argument {
+            function: "render_heatmap_rgba",
+            arg: "triangles",
+            accepted: "indices into mesh positions",
+        })
+    };
     for &i in view.triangles().iter().flatten() {
         let p = camera_point(i)?;
         min_x = min_x.min(p.x);
@@ -433,18 +439,8 @@ pub fn render_heatmap_png(
     let pixels = render_heatmap_rgba(view, audits, opts, scratch, scratch)?;
     let pixels = LinearGuard::new(pixels, |v| v.drop_with(scratch));
     let bytes = png_planted(
-        Image {
-            width: opts.width,
-            height: opts.height,
-            kind: PngKind::Rgba8,
-            pixels: &pixels,
-        },
-        PngOpts {
-            level: opts.compression,
-            limits: OutLimits::SHIPPED,
-            alloc,
-            scratch,
-        },
+        Image { width: opts.width, height: opts.height, kind: PngKind::Rgba8, pixels: &pixels },
+        PngOpts { level: opts.compression, limits: OutLimits::SHIPPED, alloc, scratch },
         NoPlant,
     )?;
     Ok(bytes)

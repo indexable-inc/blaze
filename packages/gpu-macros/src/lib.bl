@@ -108,8 +108,8 @@ fn check_input(input: &TokenStream) -> Result<(), Error> {
             stack.pop().ok_or_else(|| Error::new(Span::call_site(), "missing GPU token frame"))?;
             continue;
         };
-        remaining = remaining.checked_sub(1)
-            .ok_or_else(|| Error::new(token.span(), "GPU macro input exceeds 65536 tokens"))?;
+        remaining =
+            remaining.checked_sub(1).ok_or_else(|| Error::new(token.span(), "GPU macro input exceeds 65536 tokens"))?;
         if let TokenTree::Group(group) = token {
             if stack.len() > 64 {
                 return Err(Error::new(group.span(), "GPU macro input exceeds 64 nested groups"));
@@ -242,7 +242,9 @@ fn is_ellipsis(tokens: &[TokenTree]) -> bool {
 fn skip_outer_attrs(tokens: &mut &[TokenTree]) -> Result<Vec<Group>, Error> {
     let mut attrs = Vec::new();
     while let [hash, TokenTree::Group(g), rest @ ..] = *tokens {
-        if !is_punct(hash, '#') || g.delimiter() != Delimiter::Bracket { break; }
+        if !is_punct(hash, '#') || g.delimiter() != Delimiter::Bracket {
+            break;
+        }
         push_parsed(&mut attrs, g.clone(), g.span())?;
         *tokens = rest;
     }
@@ -299,8 +301,7 @@ fn split_separator(tokens: &[TokenTree], separator: char) -> Option<(&[TokenTree
     let mut iter = tokens.iter().enumerate().peekable();
     while let Some((i, token)) = iter.next() {
         if iter.peek().is_some_and(|(_, next)| {
-            (is_joint_punct(token, '-') && is_punct(next, '>'))
-                || (is_joint_punct(token, ':') && is_punct(next, ':'))
+            (is_joint_punct(token, '-') && is_punct(next, '>')) || (is_joint_punct(token, ':') && is_punct(next, ':'))
         }) {
             iter.next()?;
             continue;
@@ -385,9 +386,8 @@ struct KernelAttr {
 }
 
 fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Result<KernelAttr, Error> {
-    let usage = || {
-        format!("{what}: write `#[gpu::kernel(threads = 64)]`, `(8, 8)`, `(4, 4, 4)` (with optional `, ir`)")
-    };
+    let usage =
+        || format!("{what}: write `#[gpu::kernel(threads = 64)]`, `(8, 8)`, `(4, 4, 4)` (with optional `, ir`)");
     check_input(&attr)?;
     let tokens = collect_tokens(attr)?;
     let parts = split_top_level_commas(&tokens);
@@ -427,7 +427,9 @@ fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Resu
     };
     let parse_axis = |tt: &TokenTree| -> Result<u32, Error> {
         match tt {
-            TokenTree::Literal(lit) => parse_u32_literal(&lit.to_string()).ok_or_else(|| Error::new(lit.span(), usage())),
+            TokenTree::Literal(lit) => {
+                parse_u32_literal(&lit.to_string()).ok_or_else(|| Error::new(lit.span(), usage()))
+            }
             TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Group(_) => Err(Error::new(tt.span(), usage())),
         }
     };
@@ -451,7 +453,9 @@ fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Resu
                 *axis = parse_axis(literal)?;
             }
         }
-        TokenTree::Punct(_) | TokenTree::Ident(_) | TokenTree::Group(_) => return Err(Error::new(value.span(), usage())),
+        TokenTree::Punct(_) | TokenTree::Ident(_) | TokenTree::Group(_) => {
+            return Err(Error::new(value.span(), usage()))
+        }
     }
     Ok(KernelAttr { threads: size, emit_ir })
 }
@@ -656,13 +660,7 @@ fn entry_type_name(entry: &str, index: usize) -> String {
     format!("__Gpu{index}For{entry}")
 }
 
-fn entry_type(
-    out: &mut TokenStream,
-    entry: &str,
-    index: usize,
-    ty: &[TokenTree],
-    span: Span,
-) -> TokenStream {
+fn entry_type(out: &mut TokenStream, entry: &str, index: usize, ty: &[TokenTree], span: Span) -> TokenStream {
     let name = entry_type_name(entry, index);
     push_ident(out, "type", span);
     push_ident(out, &name, span);
@@ -676,13 +674,7 @@ fn entry_type(
     path
 }
 
-fn emit_entry(
-    original: TokenStream,
-    f: ParsedFn,
-    stage: TokenStream,
-    emit_ir: bool,
-    is_vertex: bool,
-) -> TokenStream {
+fn emit_entry(original: TokenStream, f: ParsedFn, stage: TokenStream, emit_ir: bool, is_vertex: bool) -> TokenStream {
     let mut out = original;
     let span = f.name.span();
     let name_s = f.name.to_string();
@@ -967,13 +959,7 @@ fn emit_entry(
         push_ident(&mut fields, "IR_BODY", span);
         push_group(&mut body, Delimiter::Brace, fields, span);
         push_punct(&mut body, ';', Spacing::Alone, span);
-        match ir::emit_ir_body_const(
-            &mut bindings,
-            entry,
-            f.body_stream,
-            is_vertex.then_some(name_s.as_str()),
-            span,
-        ) {
+        match ir::emit_ir_body_const(&mut bindings, entry, f.body_stream, is_vertex.then_some(name_s.as_str()), span) {
             Ok(ir) => body.extend(ir),
             Err(message) => return Error::new(span, message).into_tokens(),
         }
@@ -1063,10 +1049,16 @@ fn parse_derive_input(input: TokenStream, derive_name: &str) -> Result<ParsedStr
                 };
                 let Some((_, ty)) = after_id.split_first().filter(|(tt, _)| is_punct(tt, ':')) else {
                     let sp = after_id.first().map_or_else(|| fid.span(), TokenTree::span);
-                    return Err(Error::new(sp, format!("#[derive(gpu::{derive_name})] {name}: expected `:` after field `{fid}`")));
+                    return Err(Error::new(
+                        sp,
+                        format!("#[derive(gpu::{derive_name})] {name}: expected `:` after field `{fid}`"),
+                    ));
                 };
                 if ty.is_empty() {
-                    return Err(Error::new(fid.span(), format!("#[derive(gpu::{derive_name})] {name}: expected type for field `{fid}`")));
+                    return Err(Error::new(
+                        fid.span(),
+                        format!("#[derive(gpu::{derive_name})] {name}: expected type for field `{fid}`"),
+                    ));
                 }
                 let ty = collect_tokens(ty.iter().cloned())?;
                 push_parsed(&mut parsed, ParsedField { ident: Some(fid.clone()), ty }, fid.span())?;
@@ -1080,7 +1072,10 @@ fn parse_derive_input(input: TokenStream, derive_name: &str) -> Result<ParsedStr
                 let _fattrs = skip_outer_attrs(&mut raw)?;
                 let _fvis = parse_visibility(&mut raw)?;
                 if raw.is_empty() {
-                    return Err(Error::new(g.span(), format!("#[derive(gpu::{derive_name})] {name}: expected field type")));
+                    return Err(Error::new(
+                        g.span(),
+                        format!("#[derive(gpu::{derive_name})] {name}: expected field type"),
+                    ));
                 }
                 let ty = collect_tokens(raw.iter().cloned())?;
                 push_parsed(&mut parsed, ParsedField { ident: None, ty }, g.span())?;

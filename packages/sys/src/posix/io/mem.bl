@@ -16,22 +16,16 @@ use crate::Errno;
 
 // ---- Linux: the raw-system-call layer's own items. ----
 
-/// replaces libc::mmap, libc::MAP_FAILED (the `Err`). Linux: [`crate::linux::mmap`].
+/// replaces libc::MADV_DONTNEED, libc::MADV_WILLNEED, libc::MADV_SEQUENTIAL,
+/// libc::MADV_RANDOM, libc::MADV_HUGEPAGE, libc::MADV_NOHUGEPAGE, libc::MADV_DONTFORK
+/// (`Advice::DontFork`: the variant linux/mem.bl lacks, an edit of this lane's report).
+/// Linux: [`crate::linux::Advice`].
+/// replaces libc::MADV_HUGEPAGE (blaze_sys::posix::io::Advice::HugePage; Linux only)
+/// replaces libc::MADV_NOHUGEPAGE (blaze_sys::posix::io::Advice::NoHugePage; Linux only)
+/// replaces libc::MADV_DONTFORK (blaze_sys::posix::io::Advice::DontFork; Linux only)
+/// replaces libc::MADV_FREE (blaze_sys::posix::io::Advice::Free; both systems, each its own number)
 #[cfg(target_os = "linux")]
-pub use crate::linux::{mmap, mmap_anonymous};
-/// replaces libc::munmap. Linux: [`crate::linux::munmap`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::munmap;
-/// replaces libc::mprotect. Linux: [`crate::linux::mprotect`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::mprotect;
-/// replaces libc::madvise. Linux: [`crate::linux::madvise`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::madvise;
-/// replaces libc::PROT_NONE (`Prot::NONE`), libc::PROT_READ, libc::PROT_WRITE, libc::PROT_EXEC.
-/// Linux: [`crate::linux::Prot`].
-#[cfg(target_os = "linux")]
-pub use crate::linux::Prot;
+pub use crate::linux::Advice;
 /// replaces libc::MAP_SHARED, libc::MAP_PRIVATE, libc::MAP_FIXED, libc::MAP_ANONYMOUS,
 /// libc::MAP_ANON (both `MapFlags::ANONYMOUS`), libc::MAP_NORESERVE (`NO_RESERVE`),
 /// libc::MAP_POPULATE, libc::MAP_HUGETLB and libc::MAP_HUGE_2MB (`HUGETLB`, `HUGE_2MB`: the
@@ -43,21 +37,27 @@ pub use crate::linux::Prot;
 /// replaces libc::MAP_JIT (blaze_sys::posix::io::MapFlags::JIT; macOS only)
 #[cfg(target_os = "linux")]
 pub use crate::linux::MapFlags;
-/// replaces libc::MADV_DONTNEED, libc::MADV_WILLNEED, libc::MADV_SEQUENTIAL,
-/// libc::MADV_RANDOM, libc::MADV_HUGEPAGE, libc::MADV_NOHUGEPAGE, libc::MADV_DONTFORK
-/// (`Advice::DontFork`: the variant linux/mem.bl lacks, an edit of this lane's report).
-/// Linux: [`crate::linux::Advice`].
-/// replaces libc::MADV_HUGEPAGE (blaze_sys::posix::io::Advice::HugePage; Linux only)
-/// replaces libc::MADV_NOHUGEPAGE (blaze_sys::posix::io::Advice::NoHugePage; Linux only)
-/// replaces libc::MADV_DONTFORK (blaze_sys::posix::io::Advice::DontFork; Linux only)
-/// replaces libc::MADV_FREE (blaze_sys::posix::io::Advice::Free; both systems, each its own number)
+/// replaces libc::PROT_NONE (`Prot::NONE`), libc::PROT_READ, libc::PROT_WRITE, libc::PROT_EXEC.
+/// Linux: [`crate::linux::Prot`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::Advice;
+pub use crate::linux::Prot;
+/// replaces libc::madvise. Linux: [`crate::linux::madvise`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::madvise;
+/// replaces libc::mprotect. Linux: [`crate::linux::mprotect`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::mprotect;
+/// replaces libc::munmap. Linux: [`crate::linux::munmap`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::munmap;
+/// replaces libc::mmap, libc::MAP_FAILED (the `Err`). Linux: [`crate::linux::mmap`].
+#[cfg(target_os = "linux")]
+pub use crate::linux::{mmap, mmap_anonymous};
 
 #[cfg(target_os = "macos")]
 pub use on_macos::{
-    Advice, MapFlags, MapFlagsDomain, MsyncFlags, MsyncFlagsDomain, Prot, ProtDomain, madvise,
-    mmap, mmap_anonymous, mprotect, munmap,
+    Advice, MapFlags, MapFlagsDomain, MsyncFlags, MsyncFlagsDomain, Prot, ProtDomain, madvise, mmap, mmap_anonymous,
+    mprotect, munmap,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -88,7 +88,14 @@ pub(in crate::posix::io) mod on_macos {
         unsafe extern "C" {
             /// sys/mman.h: `void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)`.
             #[blaze::limit(panic, alloc, trusted = "POSIX mmap C syscall")]
-            pub(in crate::posix::io) fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: off_t) -> *mut c_void;
+            pub(in crate::posix::io) fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: c_int,
+                flags: c_int,
+                fd: c_int,
+                offset: off_t,
+            ) -> *mut c_void;
             /// sys/mman.h: `int munmap(void *addr, size_t len)`.
             #[blaze::limit(panic, alloc, trusted = "POSIX munmap C syscall")]
             pub(in crate::posix::io) fn munmap(addr: *mut c_void, len: usize) -> c_int;
@@ -216,7 +223,10 @@ pub(in crate::posix::io) mod on_macos {
         Err(Errno::NoMem)
     }
 
-    #[blaze::limit(panic, trusted = "NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it")]
+    #[blaze::limit(
+        panic,
+        trusted = "NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it"
+    )]
     #[blaze::may(panic)]
     fn non_null(at: *mut c_void) -> Option<NonNull<u8>> {
         NonNull::new(at.cast::<u8>())

@@ -261,8 +261,7 @@ fn case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let view = func.view();
     let out = scalar_replace_planted(view, plant, TestHeap)
         .map_err(|e| Broke::Oracle(format!("the pass refused a verified function: {e}\n{}", print(view))))?;
-    verify(out.view())
-        .map_err(|e| Broke::Oracle(format!("the output does not verify: {e}\n{}", print(out.view()))))?;
+    verify(out.view()).map_err(|e| Broke::Oracle(format!("the output does not verify: {e}\n{}", print(out.view()))))?;
     if out.slots.len() != 1 {
         return Err(Broke::Oracle(format!(
             "{} slots kept, where only the escaping one must be\n{}",
@@ -790,8 +789,12 @@ fn accumulator(escape: Escape) -> (Func<TestHeap>, Block) {
     must_ok_msg(verify(v), "partial promotion verifies");
     let before = observe_sum(&input);
     let after = observe_sum(&out);
-    let report =
-        super::validate::test_report(super::validate_equivalence(before.view(), after.view(), super::ValidationOpts::default_fast(), TestHeap));
+    let report = super::validate::test_report(super::validate_equivalence(
+        before.view(),
+        after.view(),
+        super::ValidationOpts::default_fast(),
+        TestHeap,
+    ));
     assert!(report.is_valid(), "{:?}\n{}", &*report, print(v));
     assert!(v.block(exit).any(|at| v.op(at) == Op::Call));
     if matches!(escape, Escape::Exit | Escape::SharedExit) {
@@ -870,7 +873,12 @@ fn dynamic_offset_observes_both_fields_after_escape() {
     assert_eq!(v.blocks(), 3);
     assert_eq!(count(&out, Op::Load), 1);
     assert_eq!(v.block(Block(2)).filter(|&i| v.op(i) == Op::Store).count(), 2);
-    let report = super::validate::test_report(super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap));
+    let report = super::validate::test_report(super::validate_equivalence(
+        input.view(),
+        v,
+        super::ValidationOpts::default_fast(),
+        TestHeap,
+    ));
     assert!(report.is_valid(), "{:?}", &*report);
 }
 
@@ -917,7 +925,12 @@ fn write_only_loop_before_escape_stays_live_out_without_loads() {
     assert_eq!(count(&out, Op::Store), 1);
     let before = observe_sum(&input);
     let after = observe_sum(&out);
-    let report = super::validate::test_report(super::validate_equivalence(before.view(), after.view(), super::ValidationOpts::default_fast(), TestHeap));
+    let report = super::validate::test_report(super::validate_equivalence(
+        before.view(),
+        after.view(),
+        super::ValidationOpts::default_fast(),
+        TestHeap,
+    ));
     assert!(report.is_valid(), "{:?}\n{}", &*report, print(v));
 }
 
@@ -953,7 +966,12 @@ fn overlapping_subfields_before_escape_refuse_partial_promotion() {
     must_ok(verify(v));
     assert_eq!(v.blocks(), 2, "must not promote overlapping 3-byte span:\n{}", print(v));
     assert_eq!(count(&out, Op::Store), 3);
-    let report = super::validate::test_report(super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap));
+    let report = super::validate::test_report(super::validate_equivalence(
+        input.view(),
+        v,
+        super::ValidationOpts::default_fast(),
+        TestHeap,
+    ));
     assert!(report.is_valid(), "{:?}\n{}", &*report, print(v));
 }
 
