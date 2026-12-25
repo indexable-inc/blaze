@@ -1,6 +1,6 @@
 //! Two-bone inverse kinematics and instanced capsule geometry for the crew.
 //! One frame contains every visible body, its clothes and any tools in hand.
-use math::{Vec3,sin,cos};
+use math::Vec3;
 use crate::watch::{Watch,Sailor,EAT,PUMP};
 use crate::pose::Pose;
 type Color = [f64;3];
@@ -68,16 +68,36 @@ fn bend(root: Vec3, target: Vec3, upper: f64, lower: f64, pole: Vec3) -> (Vec3,V
 
 type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool)
 
+/// The palm, thumb and all four fingers share a frame. A tangent supplied by
+/// the pose runs along the object in hand. Otherwise let the arm hang loose.
+#[derive(Clone,Copy,Default)]
+type Hand(palm:Vec3, arm:Vec3, span:Vec3, fingers:Vec3, normal:Vec3, closed:bool)
+
+impl Hand {
+    fn new(palm:Vec3, elbow:Vec3, tangent:Vec3, side:f64) -> Self {
+        let arm = unit(palm-elbow);
+        if let Some(span) = tangent.normalized() {
+            let fingers = AHEAD.cross(span).normalized().unwrap_or(UP);
+            let normal = span.cross(fingers);
+            Self { palm, arm, span, fingers, normal, closed:true }
+        } else {
+            let span = arm.cross(LEFT).normalized().unwrap_or(UP);
+            let normal = arm.cross(span)*side;
+            Self { palm, arm, span, fingers:arm, normal, closed:false }
+        }
+    }
+}
+
 impl Rig {
     fn new(q: Sailor, up: Vec3, scale: f64) -> Self {
         let climbing = match q.path.next() {
             Some(leg) => leg.mode >= 2,
             None => (2..13).contains(&q.slot),
         };
-        let plumb = Vec3::new(0.0,0.0,1.0);
         let tilt = if q.slot == 0 { 0.15 } else if climbing { 0.25 } else { 0.8 };
-        let up = unit(plumb+(up-plumb)*tilt);
-        let dir = Vec3::new(cos(q.path.facing),sin(q.path.facing),0.0);
+        let up = unit(UP+(up-UP)*tilt);
+        let (s,c) = math::sin_cos(q.path.facing);
+        let dir = Vec3::new(c,s,0.0);
         let front = unit(dir-up*dir.dot(up));
         let left = up.cross(front);
         let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
@@ -100,6 +120,25 @@ impl Rig {
 
     fn tube(mut self, mut buf:[Limb], a:Vec3, b:Vec3, r:f64, s:f64, color:Color) {
         self.limb(mut buf,a,b,r,s,color,LEFT,1.0,0.0);
+    }
+
+    fn fingers(mut self, mut buf:[Limb], hand:Hand, side:f64, skin:Color) {
+        let Hand { palm, span, fingers, normal, closed, .. } = hand;
+        let thumb = palm-span*(side*0.030)-fingers*0.008;
+        let tip = if closed {
+            palm-fingers*0.044+normal*0.026-span*(side*0.018)
+        } else {
+            thumb+fingers*0.053+normal*0.026-span*0.014
+        };
+        self.tube(mut buf,thumb,tip,0.019,0.013,skin);
+        for digit in 0..4 {
+            let index = digit as f64-1.5;
+            let length = 0.076-0.006*index.abs();
+            let base = palm+span*(index*0.021)+fingers*0.042;
+            let tip = if closed { base+normal*length }
+                else { base+fingers*(length-0.017)+normal*0.015 };
+            self.tube(mut buf,base,tip,0.011,0.009,skin);
+        }
     }
 
     fn draw(mut self, mut buf:[Limb], q: Sailor, z: Pose, boss: bool) {
@@ -142,7 +181,7 @@ impl Rig {
                 if boss { HAT } else { BAND });
             self.limb(mut buf,cap+crown*0.021,cap+crown*0.085,0.101,0.085,hat,look,1.09,FOLD);
         }
-        let mut hands = [Vec3::ZERO;2];
+        let mut hands = [Hand::default();2];
         let mut elbows = [Vec3::ZERO;2];
         let mut ankles = [Vec3::ZERO;2];
         let mut knees = [Vec3::ZERO;2];
@@ -153,19 +192,16 @@ impl Rig {
             let (knee,ankle) = bend(hip,foot,0.425,0.42,Vec3::new(1.0,sign*0.12,0.15));
             let shoulder = sh+LEFT*(sign*0.185);
             let (elbow,palm) = bend(shoulder,z.hands[i],0.305,0.333,Vec3::new(-0.70,sign*0.55,-0.55));
-            let axis = unit(palm-elbow);
-            let wrist = palm-axis*0.068;
-            let grip = z.tangent[i];
-            let grasp = grip.dot(grip)>0.1;
-            let across = if grasp { unit(grip) } else { axis };
+            let hand = Hand::new(palm,elbow,z.tangent[i],sign);
+            let wrist = palm-hand.arm*0.043;
             self.tube(mut buf,hip,knee,0.091,0.065,o.legs);
             self.tube(mut buf,knee,ankle,0.067,0.045,o.legs);
             self.limb(mut buf,ankle-AHEAD*0.014-UP*0.026,ankle+AHEAD*0.136-UP*0.042,
                 0.058,0.054,LEATHER,UP,0.59,SHOE);
             self.limb(mut buf,shoulder,elbow,0.079,0.060,o.shirt,AHEAD,1.0,o.pattern);
-            self.limb(mut buf,elbow,wrist,0.055,0.036,if boss { o.shirt } else { o.skin },LEFT,0.97,0.0);
-            self.limb(mut buf,palm,palm+across*0.026,0.053,0.043,o.skin,axis,0.82,0.0);
-            hands[i] = palm;
+            self.limb(mut buf,elbow,wrist,0.056,0.037,if boss { o.shirt } else { o.skin },LEFT,0.97,0.0);
+            self.limb(mut buf,palm,palm+hand.fingers*0.033,0.049,0.042,o.skin,hand.normal,0.62,0.0);
+            hands[i] = hand;
             elbows[i] = elbow;
             knees[i] = knee;
             ankles[i] = ankle;
@@ -200,27 +236,14 @@ impl Rig {
                 self.limb(mut buf,ankle-UP*0.024,ankle+shaft*0.16,0.060,0.070,LEATHER,LEFT,1.0,FOLD);
                 self.limb(mut buf,ankle-AHEAD*0.023-UP*0.064,ankle+AHEAD*0.137-UP*0.064,
                     0.059,0.056,dark,UP,0.22,SHOE);
-                let palm = hands[i];
                 let elbow = elbows[i];
-                let reach = unit(palm-elbow);
+                let reach = hands[i].arm;
                 self.limb(mut buf,elbow-reach*0.017,elbow+reach*0.051,0.069,0.062,
                     if boss { BRASS } else { o.shirt },LEFT,1.0,BAND);
-                let tangent = z.tangent[i];
-                let grasp = tangent.dot(tangent)>0.1;
-                let across = if grasp { unit(tangent) } else { unit(reach.cross(LEFT)+UP*0.01) };
-                let curl = unit(across.cross(reach)+AHEAD*0.01)*side;
-                self.tube(mut buf,palm-across*0.033-reach*0.016,palm-across*0.028+curl*0.040,
-                    0.019,0.015,o.skin);
-                for finger in 0..4 {
-                    let span = finger as f64-1.5;
-                    let base = palm+across*(span*0.020)+reach*0.030;
-                    let end = if grasp { base+curl*0.039-reach*0.009 }
-                        else { base+reach*(0.049-0.007*span.abs())+curl*0.010 };
-                    self.tube(mut buf,base,end,0.011,0.009,o.skin);
-                }
+                self.fingers(mut buf,hands[i],side,o.skin);
             }
         }
-        if q.path.left == 0 { self.tools(mut buf,q.slot,hands[0],hands[1]); }
+        if q.path.left == 0 { self.tools(mut buf,q.slot,hands[0].palm,hands[1].palm); }
     }
 
     fn tools(mut self, mut buf:[Limb], slot:usize, a:Vec3, b:Vec3) {

@@ -131,6 +131,22 @@ fn hands_follow_the_helm_and_the_lookout() {
                 let z = p[2] as f64-5.390;
                 assert!((math::sqrt(y*y+z*z)-0.575).abs()<0.00001);
                 if (p[0]+13.13).abs()<0.00001 { touch = true; }
+                if scale==1.0 {
+                    // Four fingers curl past the inside bevel. The opposing
+                    // thumb rests beyond the outside edge of the rim.
+                    let half = if n==12 {sailor.end-11} else {sailor.end};
+                    let thumb = half-5;
+                    let radial = |v:Limb| {
+                        let y = v[5] as f64;
+                        let z = v[6] as f64-5.390;
+                        math::sqrt(y*y+z*z)
+                    };
+                    assert!(radial(*frame.instances.get(thumb).unwrap()) > 0.612);
+                    for digit in frame.instances.get(thumb+1..thumb+5).unwrap() {
+                        assert!(radial(*digit) < 0.538);
+                        assert!(digit[4] > p[0]+0.055);
+                    }
+                }
             }
             assert!(touch);
             let lookout = frame.station(2).unwrap();
@@ -167,7 +183,9 @@ fn head_and_hands_overlap_the_neck_and_wrists_on_both_cameras() {
                 let delta = math::Vec3::new((first[4]-next[0]) as f64,
                     (first[5]-next[1]) as f64,(first[6]-next[2]) as f64);
                 let reach = first[7]*first[11].min(1.0)+next[3]*next[11].min(1.0);
-                assert!(delta.length() < reach as f64);
+                // Two centimetres of overlap still hides the joint when the
+                // faceted cap is viewed edge-on.
+                assert!(delta.length() + 0.020 < reach as f64);
             }
         }
         assert_eq!(frame.count,end);
