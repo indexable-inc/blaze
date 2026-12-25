@@ -85,6 +85,19 @@ fn portEdge(i: Model) -> vec2f {
     return vec2f(1.);
 }
 
+// The gallery projects beyond the hull. Its curved outer wall uses
+// angle along the arc, while its planked back follows the sloping stern.
+fn galleryOffset(p: vec3f) -> f32 {
+    let centre = -18.15-1.37635*pow((p.z+.4)/6.6,1.15);
+    return abs(p.x-centre);
+}
+
+fn galleryFrame(i: Model) -> f32 {
+    let angle = abs(i.x.x-.5)*3.14159265;
+    let dz = min(abs(i.l.z-2.54),abs(i.l.z-3.70));
+    return max(min(angle,abs(angle-.8))-.247,dz-.291);
+}
+
 // Apertures are measured in the hull's own coordinates. Cut through the
 // backing planks as well as the outer skin, including the coaming under
 // the skylight. The whole quarter gallery looks into one furnished room.
@@ -111,12 +124,10 @@ fn backing(i: Model, view: vec3f) -> bool {
         if abs(i.m-1.)<.5 && abs(p.x+15.90)<.84 && abs(p.y)<.74 { return true; }
         if abs(i.m-7.)<.5 && abs(abs(p.x+15.90)-.4)<.29 && abs(p.y)<.54 { return true; }
     }
-    if abs(p.y)<3.20 || p.z<2.2 || p.z>4.05 { return false; }
-    if i.m<.5 || (abs(i.m-7.)<.5 && abs(i.tint.r-.075)<.003) {
-        let b = (p.x+18.15+1.37635*pow((p.z+.4)/6.6,1.15))/1.45;
-        let angle = abs(asin(clamp(b,-1.,1.)));
-        let dz = min(abs(p.z-2.54),abs(p.z-3.70));
-        return min(angle,abs(angle-.8)) < .235 && dz < .275;
+    if abs(p.y)<3.20 || p.z<1.82 || p.z>4.31 { return false; }
+    if i.m==0. { return galleryOffset(p)<1.36; }
+    if i.m==7. && abs(i.tint.r-.075)<.003 {
+        return galleryFrame(i)<0.;
     }
     return false;
 }
@@ -164,6 +175,20 @@ fn lantern(p: vec3f, n: vec3f, light: vec3f) -> f32 {
     return (.22+.78*max(dot(n,normalize(toLight)),0.))/(.18+r2);
 }
 
+// Use the side of the surface facing the ray, even through the opposite
+// window. The ship's mirrored sides have opposite triangle winding.
+fn lining(i: Model, view: vec3f) -> bool {
+    let p = i.l;
+    if p.x> -13.9 || p.z<1.34 || p.z>4.76 { return false; }
+    let n = (u.hull*i.n)*dot(i.n,view);
+    if i.m==6. { return n.x>0.; }
+    if i.m==1. { return n.z<0.; }
+    // The sill behind the glazing narrows with the gallery.
+    if i.m==0. && p.z<1.82 && galleryOffset(p)<min(1.36,3.6*(p.z-1.35)) { return true; }
+    let side = i.m==0. || (i.m==7. && abs(i.tint.r-.075)<.003);
+    return side && n.y*p.y<0.;
+}
+
 fn cabinLight(i: Model, view: vec3f) -> vec3f {
     if i.tint.r>2. { return i.tint; }
     let p = i.l;
@@ -175,6 +200,16 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
     let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
     let boards = timber(grain,vec2f(.016,.06));
     let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
+    if i.m<10.5 {
+        var trim = min(abs(p.z-2.09),abs(p.z-4.13));
+        if i.m==7. { trim=min(trim,galleryFrame(i)); }
+        if i.m==6. {
+            let cell = fract(vec2f(i.x.x*7.,(i.x.y-.505)/.155));
+            trim = min(trim,abs(max(abs(cell.x-.5),abs(cell.y-.5))-.35));
+        }
+        let oak = mix(vec3f(.053,.017,.006),vec3f(.13,.068,.035),smoothstep(.033,.047,trim));
+        return oak*(.18+.82*boards)*(vec3f(.19,.19,.20)+glow*vec3f(.65,.71,.76));
+    }
     let floor = smoothstep(1.46,1.60,p.z);
     let under = 1.-smoothstep(.0,.28,length(max(abs(p.xy-vec2f(-18.38,0))-vec2f(.77,1.23),vec2f(0))));
     let foot = length(abs(p.xy-vec2f(-18.37,0))-vec2f(.595,1.06));
@@ -612,7 +647,7 @@ fn deckVisibility(p: vec3f) -> f32 {
     let view = normalize(u.eye-i.w);
     if backing(i,view) { discard; }
     let depth = dot(i.w-u.eye,u.F);
-    if i.m>10.5 {
+    if i.m>10.5 || lining(i,view) {
         return vec4f(min(cabinLight(i,view),vec3f(2.)),depth);
     }
     let n = normalize(select(-i.n,i.n,dot(i.n,view)>=0.));
@@ -739,10 +774,10 @@ fn runoff(p: vec2f, pixel: f32, base: vec3f, view: vec3f, sun: vec3f, open: f32)
 }
 
 fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {
-    if i.m>10.5 {
+    if i.m>10.5 || lining(i,view) {
         let light = cabinLight(i, view);
         if i.tint.r>2. { return light; }
-        return light*mix(.38,1.,incoming.w)+incoming.rgb*i.tint;
+        return light*mix(.38,1.,incoming.w)+incoming.rgb*select(i.tint,vec3f(.153,.061,.027),i.m<10.5);
     }
     var n = normalize(select(-i.n, i.n, facing));
     if dot(n, view) < 0. { n = -n; }
