@@ -165,6 +165,17 @@ fn tone(k: vec3f) -> vec3f {
     return vec4f(sky(d, 0., pixel.pos.xy), 1.);
 }
 
+// Invert the dome projection for both the water and the ship. The
+// longitude wraps, and the horizon occupies the first row of texels.
+@group(0) @binding(9) var domeTex: texture_2d<f32>;
+@group(0) @binding(14) var horizonSampler: sampler;
+
+fn domeColor(ray: vec3f, mip: f32) -> vec3f {
+    let longitude = atan2(ray.y, select(ray.x,1.,all(ray.xy==vec2f(0.))));
+    let uv = vec2f(longitude / 6.2831853 + .5, sqrt(saturate(ray.z)));
+    return textureSampleLevel(domeTex, horizonSampler, uv, mip).rgb;
+}
+
 @fragment fn heaven(pixel: Quad) -> @location(0) vec4f {
     let p = (pixel.v * 2. - 1.) * vec2f(u.A, 1.);
     if slash(p) > .05 { discard; }

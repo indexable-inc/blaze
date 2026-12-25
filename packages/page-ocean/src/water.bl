@@ -3,12 +3,10 @@
 pub const SOURCE: &str = r#"
 @group(0) @binding(7) var disp: texture_2d_array<f32>;
 @group(0) @binding(8) var slope: texture_2d_array<f32>;
-@group(0) @binding(9) var domeTex: texture_2d<f32>;
 @group(0) @binding(10) var mirror: texture_2d<f32>;
 @group(0) @binding(11) var foamTex: texture_2d<f32>;
 @group(0) @binding(12) var wake: texture_2d<f32>;
 @group(0) @binding(13) var tileSampler: sampler;
-@group(0) @binding(14) var horizonSampler: sampler;
 
 // Metres per repeat of the broad cells, shared by the crest and its foam.
 const foamSpan = 13.7;
@@ -275,9 +273,8 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     let ray = reflect(-V, N);
     let low = 1. - smoothstep(-.12, .10, ray.z);
     let R = normalize(vec3f(ray.xy, abs(ray.z) + .015));
-    let uv = vec2f(atan2(R.y, R.x) / 6.2831853 + .5, sqrt(R.z));
     let mip = clamp(log2(roughness * 90.), 0., 6.);
-    let reflected = textureSampleLevel(domeTex, horizonSampler, uv, mip).rgb * (1. - .67 * low);
+    let reflected = domeColor(R,mip) * (1. - .67 * low);
     // Intersect the reflected ray with a plane through the ship and
     // reproject from the mirrored camera. Far-side facets see only sky.
     // The half-resolution hull image cannot resolve capillary ripples.
