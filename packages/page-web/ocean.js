@@ -86,8 +86,10 @@ async function renderer(gpu,canvas,wasm,graph,code) {
   const depthFormat = 'depth24plus';
   function compile(name,[vertex,fragment,bindings,range,options={}],type,paired,count,depth) {
     if (pipes[name]) return;
-    const [buffer,start,n,topology='triangle-list',factor=1] = graph.ranges[range] ?? [null,0,3];
-    const mesh = meshes[buffer];
+    const specRange = graph.ranges[range] ?? [null,0,3];
+    const ranges = Array.isArray(specRange[0]) ? specRange : [specRange];
+    const draws = ranges.map(([buffer,start,n,,factor=1]) => ({mesh:meshes[buffer],start,n,factor}));
+    const topology = ranges[0][3] ?? 'triangle-list';
     const primitive = {topology,frontFace:options.face ?? 'ccw'};
     const targets = [{format:type}];
     if (paired) targets.push({format:type});
@@ -97,13 +99,13 @@ async function renderer(gpu,canvas,wasm,graph,code) {
       targets[0].blend = {color:blend,alpha:blend};
     }
     const spec = {label:name,layout:'auto',primitive,multisample:{count},
-      vertex:{module,entryPoint:vertex,buffers:mesh?.layouts ?? []}};
+      vertex:{module,entryPoint:vertex,buffers:draws[0].mesh?.layouts ?? []}};
     if (fragment) spec.fragment = {module,entryPoint:fragment,targets};
     if (depth) spec.depthStencil = {
       format:depthFormat,depthWriteEnabled:options.depth!==false && options.write!==false,
       depthCompare:options.depth===false?'always':'less-equal',depthBias:options.bias ?? 0,depthBiasSlopeScale:options.slope ?? 0
     };
-    const pipe = pipes[name] = {mesh,start,n,factor,bindings,sources:options.sources ?? {}};
+    const pipe = pipes[name] = {draws,bindings,sources:options.sources ?? {}};
     pending.push(gpu.createRenderPipelineAsync(spec).then(pipeline => {
       pipe.pipeline = pipeline;
       if (bindings.length) pipe.layout = pipeline.getBindGroupLayout(0);
@@ -241,14 +243,16 @@ async function renderer(gpu,canvas,wasm,graph,code) {
       } else if (op==='draw') {
         const pass = encoder.beginRenderPass(attachment(name,other,layer));
         for (const [key,params] of list) {
-          const pipe = pipes[key], {mesh,n,factor,start} = pipe;
-          const count = typeof n==='number'?n:frame[n];
+          const pipe = pipes[key];
           pass.setPipeline(pipe.pipeline);
           bind(pipe,pass,params);
-          if (!count || mesh?.count===0) continue;
-          if (mesh) pass.setVertexBuffer(0,mesh.buffer);
-          if (mesh?.instances) pass.setVertexBuffer(1,mesh.instances);
-          pass.draw(count*factor,mesh?.count ?? 1,start);
+          for (const {mesh,start,n,factor} of pipe.draws) {
+            const count = typeof n==='number'?n:frame[n];
+            if (!count || mesh?.count===0) continue;
+            if (mesh) pass.setVertexBuffer(0,mesh.buffer);
+            if (mesh?.instances) pass.setVertexBuffer(1,mesh.instances);
+            pass.draw(count*factor,mesh?.count ?? 1,start);
+          }
         }
         pass.end();
       } else throw Error('Unknown render command '+op);

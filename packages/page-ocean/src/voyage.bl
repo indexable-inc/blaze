@@ -59,7 +59,7 @@ type Voyage(
     sea: Waterline, rising: Waterline, sampled: bool, sampled_at: f64, fixed_hull: bool,
     pan: f64, tilt: f64, board: f64, aim: [f64; 3],
     subject: usize, mark: [f64; 3], exposure: f64,
-    spray: [[f32; 4]; 24], next: usize, last_impact: f64, splash: Option<f64>,
+    spray: [[f32; 4]; 24], next: usize, last_impact: f64, strike: f64, splash: Option<f64>,
 )
 
 impl Voyage {
@@ -160,8 +160,15 @@ impl Voyage {
         let impact = self.bow_impact();
         let hit = impact > 1.1;
         // More than five rounded drops. The second lens and paused frames do not advance the bow.
-        if moved && hit && (impact-0.8)*5.0 >= 5.5 {
-            self.splash = Some((impact*0.14).min(0.7));
+        if moved {
+            // Release below the spray threshold. A much stronger second
+            // strike can break through before the bow clears the crest.
+            if !hit { self.strike = 0.0; }
+            let level = (impact*0.14).min(0.7);
+            if impact >= 1.9 && level >= self.strike*2.0 {
+                self.strike = level;
+                self.splash = Some(level);
+            }
         }
         if moved && hit && self.seconds-self.last_impact >= 1.0/15.0 {
             self.last_impact = self.seconds;
@@ -313,6 +320,9 @@ fn splash_follows_the_bow_not_the_spray_pool_or_camera() {
     ship.lift.v = -2.0;
     ship.spray(mut out,0.0,true).unwrap();
     assert_eq!(ship.next_effect(),Some((8,0.28,-0.2,0.0,0.0)));
+    // One continuous entry can span many render frames.
+    ship.spray(mut out,0.0,true).unwrap();
+    assert_eq!(ship.next_effect(),None);
     ship.spray(mut out,0.0,false).unwrap();
     assert_eq!(ship.next_effect(),None);
     ship.lift.v = -8.0;
@@ -321,6 +331,26 @@ fn splash_follows_the_bow_not_the_spray_pool_or_camera() {
     ship.lift.x = 2.5;
     ship.spray(mut out,0.0,true).unwrap();
     assert_eq!(ship.next_effect(),None);
+    ship.lift.x = 0.0;
+    ship.spray(mut out,0.0,true).unwrap();
+    assert_eq!(ship.next_effect(),Some((8,0.7,-0.2,0.0,0.0)));
+}
+
+#[test]
+fn moving_air_and_water_drive_independent_levels() {
+    let mut ship = Voyage::default();
+    let [calm,still] = ship.levels();
+    ship.wind = 12.0;
+    let [breeze,wash] = ship.levels();
+    ship.speed = 7.0;
+    let [following,underway] = ship.levels();
+    assert!(calm < following && following < breeze);
+    assert!(still < wash && wash < underway);
+    ship.rate = -0.4;
+    ship.lift.v = -8.0;
+    ship.soundings([0.0;11]);
+    let [_,slam] = ship.levels();
+    assert!(slam > underway && slam<=1.0);
 }
 
 #[test]

@@ -17,14 +17,19 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let solid = page_ship::SOLID;
     let all = page_ship::COUNT;
     let inside = page_ship::cabin::VERTICES;
+    let wheel = page_ship::helm::VERTICES;
+    let first = page_ship::helm::FIRST;
+    let end = page_ship::helm::END;
+    let rest = solid as usize-end;
     let limb = page_ship::capsule().len()/core::mem::size_of::<[f32;4]>();
     write!(out, r#"{{"buffers":{{
   "ship":[{all},[3,3,2,2,4]],
   "cabin":[{inside},[3,3,2,2,4]],
+  "helm_mesh":[{wheel},[3,3,2,2,4]],
   "capsule":[{limb},[4],[4,4,4,4],"limbs","limb_count"]
 }},
 "ranges":{{
-  "solid":["ship",0,{solid}],
+  "solid":[["ship",0,{first}],["ship",{end},{rest}],["helm_mesh",0,{wheel}]],
   "room":["cabin",0,{inside}],
   "rope":["ship",{solid},{},"line-list"],
   "crew":["capsule",0,{limb}],

@@ -11,8 +11,12 @@ type Surface(
 
 impl Surface {
     fn resolution(self) -> [u32; 2] {
+        self.scaled(self.density.min(1.6))
+    }
+
+    fn scaled(self, density: f64) -> [u32; 2] {
         let limit = self.limit.max(1) as f64 / self.width.max(self.height).max(1) as f64;
-        let scale = self.density.min(1.6).min(limit);
+        let scale = density.min(limit);
         let pixels = |n: u32| math::round(n as f64 * scale).max(1.0) as u32;
         [pixels(self.width), pixels(self.height)]
     }
@@ -29,7 +33,8 @@ impl Surface {
 
     fn draw(self, out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind: u32, crew: u32,
         steer: f64, flash: f64, aboard: bool, mask: u32, print: Option<usize>) -> core::fmt::Result {
-        let [w,h] = self.resolution();
+        // The small live portrait is downsampled to keep fine lines visible.
+        let [w,h] = if print.is_some() { self.scaled(2.0) } else { self.resolution() };
         let display = self.dark as u32 | (self.still as u32) << 1;
         frame(mut *out, mut *ship, t, wind, crew, steer, flash, w as f64, h as f64, display,
             self.parallax(), self.mouse(), aboard, mask, print)
@@ -137,17 +142,23 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let over = if close > 0.0 { 0.42*(1.0-close*5.0).max(0.0) } else { 9.0 };
     let aim = if photo { ship.mark } else { ship.aim };
     let up = ramp(6.0,11.0,aim[2]);
-    let angle = -0.95 + up*0.42 + pan*2.2;
-    let distance = if photo { 10.5 } else { 10.5 - up*0.3 };
+    // Frame the subject in hull space so that a change of course cannot
+    // put the camera behind the helm. Keep the horizon level in world space.
+    let angle = 1.08 - up*0.42 + pan*1.6;
+    let distance = if photo { 5.75 } else { 6.4 };
     let blend = |a: f64,b: f64| if print == Some(0) { a } else { a+(b-a)*close };
-    let x = aim[0]*body[0]+aim[1]*body[3]+aim[2]*body[6];
-    let y = aim[0]*body[1]+aim[1]*body[4]+aim[2]*body[7];
-    let z = aim[0]*body[2]+aim[1]*body[5]+aim[2]*body[8]+lift;
-    let eye = [blend(side-88.0*sin(az),x+cos(angle)*distance),
-        blend(-88.0*cos(az),y+sin(angle)*distance),
-        blend((high*0.62+5.4).max(7.5)-tilt*3.0,(z+3.7-up*1.9).max(high+2.5))];
+    let tall = blend(tall,if photo { 0.20 } else { 0.225*(1.1/aspect).max(1.0) });
+    let local = |x: f64,y: f64,z: f64| {
+        let (a,b,c) = (aim[0]+x,aim[1]+y,aim[2]+z);
+        [a*body[0]+b*body[3]+c*body[6],a*body[1]+b*body[4]+c*body[7],
+            a*body[2]+b*body[5]+c*body[8]+lift]
+    };
+    let [x,y,z] = local(cos(angle)*distance,sin(angle)*distance,2.18-up*1.25);
+    let eye = [blend(side-88.0*sin(az),x),blend(-88.0*cos(az),y),
+        blend((high*0.62+5.4).max(7.5)-tilt*3.0,z)];
+    let [x,y,z] = local(0.0,0.0,1.08);
     let to = [blend(side+sin(az)*10.0,x),blend(0.0,y),
-        if photo { blend(16.0+lift*0.45,z+1.25) } else { blend(15.2+lift*0.45,z+0.9) }];
+        blend((if photo { 16.0 } else { 15.2 })+lift*0.45,z)];
     let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);
     let q = unit(f[1],-f[0],0.0);
     let up = cross(q,f);

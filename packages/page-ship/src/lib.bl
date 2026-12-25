@@ -5,6 +5,7 @@
 
 mod deck;
 pub mod cabin;
+pub mod helm;
 mod watch;
 mod pose;
 mod body;
