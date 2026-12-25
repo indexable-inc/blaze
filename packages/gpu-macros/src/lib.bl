@@ -8,6 +8,8 @@
 //! - `#[gpu::vertex]`, `#[gpu::fragment]`, `#[gpu::kernel(threads = ...)]`: the function
 //!   forwarded verbatim, and beside it a module of its name holding `ENTRY: gpu::EntryDesc`,
 //!   `PARAMS`, and one `gpu::Slot` per parameter, named like it.
+//!   With `ir`, use `name::IR` as a complete entry in a `gpu::emit::ShaderModule`.
+//!   The host types determine its buffer element types through `gpu::emit::ShaderType`.
 //! - `#[derive(gpu::Varyings)]`: `gpu::Varyings` (the fields and their locations), and `gpu::Param`
 //!   and `gpu::Output`, so the struct is what a vertex stage returns and a fragment stage takes.
 //! - `#[derive(gpu::Pod)]`: `gpu::Pod` for a `#[repr(C)]` or `#[repr(transparent)]` struct whose
@@ -729,16 +731,36 @@ fn emit_entry(
     push_group(&mut body, Delimiter::Bracket, kinds_ty, span);
     push_punct(&mut body, '=', Spacing::Alone, span);
     let mut kinds_arr = TokenStream::new();
+    let mut ir_types = TokenStream::new();
     for (i, p) in f.params.iter().enumerate() {
         let pspan = p.ident.span();
         push_punct(&mut kinds_arr, '<', Spacing::Alone, pspan);
-        let ty = if let Some(pointee) = strip_shared_ref(&p.ty) {
+        let reference = strip_shared_ref(&p.ty);
+        let ty = if let Some(pointee) = reference {
             push_punct(&mut kinds_arr, '&', Spacing::Alone, pspan);
             pointee
         } else {
             &p.ty
         };
-        kinds_arr.extend(entry_type(&mut bindings, entry, i, ty, pspan));
+        let alias = entry_type(&mut bindings, entry, i, ty, pspan);
+        if emit_ir {
+            if matches!(p.name.strip_prefix("r#").unwrap_or(&p.name), "IR" | "IR_BODY") {
+                return Error::new(pspan, "IR and IR_BODY are reserved for shader metadata").into_tokens();
+            }
+            if reference.is_some() {
+                push_punct(&mut ir_types, '<', Spacing::Alone, pspan);
+                ir_types.extend(alias.clone());
+                push_ident(&mut ir_types, "as", pspan);
+                push_path(&mut ir_types, &["gpu", "emit", "ShaderType"], pspan);
+                push_punct(&mut ir_types, '>', Spacing::Alone, pspan);
+                push_colon2(&mut ir_types, pspan);
+                push_ident(&mut ir_types, "IR_TYPE", pspan);
+            } else {
+                push_path(&mut ir_types, &["gpu", "emit", "IrTy", "Void"], pspan);
+            }
+            push_punct(&mut ir_types, ',', Spacing::Alone, pspan);
+        }
+        kinds_arr.extend(alias);
         push_ident(&mut kinds_arr, "as", pspan);
         push_path(&mut kinds_arr, &["gpu", "Param"], pspan);
         push_punct(&mut kinds_arr, '>', Spacing::Alone, pspan);
@@ -916,6 +938,35 @@ fn emit_entry(
     push_group(&mut body, Delimiter::Brace, typed_body, span);
 
     if emit_ir {
+        // The signature supplies the ordering and the types, including aliases.
+        // No host-side reconstruction from the spelling of parameter types.
+        push_ident(&mut body, "pub", span);
+        push_ident(&mut body, "const", span);
+        push_ident(&mut body, "IR", span);
+        push_punct(&mut body, ':', Spacing::Alone, span);
+        push_path(&mut body, &["gpu", "emit", "IrEntry"], span);
+        push_punct(&mut body, '<', Spacing::Alone, span);
+        push_punct(&mut body, '\'', Spacing::Joint, span);
+        push_ident(&mut body, "static", span);
+        push_punct(&mut body, '>', Spacing::Alone, span);
+        push_punct(&mut body, '=', Spacing::Alone, span);
+        push_path(&mut body, &["gpu", "emit", "IrEntry"], span);
+        let mut fields = TokenStream::new();
+        push_ident(&mut fields, "desc", span);
+        push_punct(&mut fields, ':', Spacing::Alone, span);
+        push_punct(&mut fields, '&', Spacing::Alone, span);
+        push_ident(&mut fields, "ENTRY", span);
+        push_punct(&mut fields, ',', Spacing::Alone, span);
+        push_ident(&mut fields, "param_types", span);
+        push_punct(&mut fields, ':', Spacing::Alone, span);
+        push_punct(&mut fields, '&', Spacing::Alone, span);
+        push_group(&mut fields, Delimiter::Bracket, ir_types, span);
+        push_punct(&mut fields, ',', Spacing::Alone, span);
+        push_ident(&mut fields, "body", span);
+        push_punct(&mut fields, ':', Spacing::Alone, span);
+        push_ident(&mut fields, "IR_BODY", span);
+        push_group(&mut body, Delimiter::Brace, fields, span);
+        push_punct(&mut body, ';', Spacing::Alone, span);
         match ir::emit_ir_body_const(
             &mut bindings,
             entry,
