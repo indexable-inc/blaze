@@ -128,7 +128,7 @@ pub(crate) enum ItemBody {
     TableHead,
     TableRow,
     TableCell,
-    DeferredLine,
+    DeferredLines,
 }
 
 impl ItemBody {
@@ -2305,7 +2305,7 @@ impl<'a, F: BrokenLinkCallback<'a>> Parser<'a, F> {
             debug_assert!(item.start <= item.end);
             let span = item.start..item.end;
             let event = match item.body {
-                ItemBody::DeferredLine => {
+                ItemBody::DeferredLines => {
                     let parent = self.tree.peek_up().unwrap();
                     self.paragraph = Some(ParagraphMark {
                         parent,
@@ -2508,6 +2508,39 @@ mod test {
             let eager: Vec<_> = Parser::new_ext(text, Extension::ENABLE_TABLES)
                 .into_offset_iter()
                 .collect();
+            assert_eq!(deferred, eager, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn wrapped_paragraph_uses_one_range_and_preserves_breaks() {
+        let text = "x\n".repeat(4096);
+        let parser = Parser::new(&text);
+        // Sentinel, paragraph, one contiguous source range.
+        assert_eq!(parser.tree.len(), 3);
+        let mut events = parser.into_offset_iter();
+        assert_eq!(events.next(), Some((Event::Start(Tag::Paragraph), 0..text.len())));
+        for start in (0..text.len()).step_by(2) {
+            assert_eq!(events.next(), Some((Event::Text("x".into()), start..start + 1)));
+            if start + 2 < text.len() {
+                assert_eq!(events.next(), Some((Event::SoftBreak, start + 1..start + 2)));
+            }
+        }
+        assert_eq!(events.next(), Some((Event::End(TagEnd::Paragraph), 0..text.len())));
+        assert_eq!(events.next(), None);
+    }
+
+    #[test]
+    fn wrapped_ranges_stop_at_prefixes_and_preserve_task_offsets() {
+        for text in [
+            "> *first\r\nlazy  \r\nline*\r\n> second\\\r\ncontinued\r\n> end\r\n",
+            "- [x] first\n  task\n- [ ] second\n\n  next\nlazy\nline\n  indented\n",
+            "one\rtwo\\\rthree\\\r===\r\rfour\nfive\\\n\nsix\nseven",
+        ] {
+            let mut options = Extension::ENABLE_TASKLISTS;
+            let deferred: Vec<_> = Parser::new_ext(text, options).into_offset_iter().collect();
+            options.insert(Extension::ENABLE_TABLES);
+            let eager: Vec<_> = Parser::new_ext(text, options).into_offset_iter().collect();
             assert_eq!(deferred, eager, "{text:?}");
         }
     }
