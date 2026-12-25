@@ -169,9 +169,9 @@ jobs:
           if [[ -d .zig-cache ]]; then mkdir -p .zig-cache/tmp; fi
           args=("test-$PART" --summary all)
           if [[ -n "$SHARD" ]]; then args+=("-Dshard=$SHARD"); fi
-          # Linking the Mac debug info almost doubles a cold build. Keep Debug
-          # checks and replay failures with symbols and the original seed.
-          if [[ "$RUNNER_OS" == macOS && "$PART" == suite && -n "$SHARD" ]]; then
+          # Linux ARM suite links have reached 14 GiB. Keep Debug checks,
+          # and replay failures with symbols and the original seed.
+          if [[ "$PART" == suite && -n "$SHARD" && ( "$RUNNER_OS" == macOS || "$RUNNER_OS" == Linux ) ]]; then
             zig build "${args[@]}" -Dstrip=true || {
               first_status=$?
               echo "Repeating shard $SHARD with debug information for diagnostics."

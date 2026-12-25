@@ -83,7 +83,7 @@ impl Crowd {
         }
     }
 
-    fn hurt(mut self, mut s: Turn, i: usize, hit: i32) {
+    fn hurt(mut self, mut s: Turn, i: usize, hit: i32, mut effects: Effects) {
         let p = &mut self.foes[i/26%20][i%26];
         p.hp -= hit;
         p.flash = 0.08;
@@ -93,9 +93,10 @@ impl Crowd {
         self.sparks.burst(mut s,p.x,p.y,color,if p.r > 0.7 { 14 } else { 5 },false);
         self.gems[self.gem/32%8][self.gem%32] = Gem(x:p.x,y:p.y,value:if p.r > 0.7 { 5 } else { 1 });
         self.gem = (self.gem+1)%256;
+        if effects.active {effects.beep(130.0+60.0*s.effect_random(),0.05,0.05);}
     }
 
-    fn update(mut self, mut s: Turn, f: Frame) {
+    fn update(mut self, mut s: Turn, f: Frame, mut effects: Effects) {
         self.walk(s,f);
         self.wave(mut s,f);
         self.safe -= f.dt;
@@ -130,9 +131,14 @@ impl Crowd {
         if hurt {
             self.hp -= 1;
             self.shake = 1.0;
+            effects.beep(90.0,0.25,0.25);
             self.sparks.burst(mut s,self.x,self.y,3,16,false);
             self.safe = 1.1;
-            if self.hp == 0 { s.over = 0.001; self.sparks.burst(mut s,self.x,self.y,3,60,false); }
+            if self.hp == 0 {
+                s.over = 0.001;
+                self.sparks.burst(mut s,self.x,self.y,3,60,false);
+                effects.beep(60.0,0.35,0.8);
+            }
             for i in 0..self.end {
                 let p = &mut self.foes[i/26%20][i%26];
                 let dx = p.x-self.x;
@@ -163,6 +169,7 @@ impl Crowd {
                 self.shots[self.shot/32%2][self.shot%32] = Shot(x:self.x+x*0.7,y:self.y+y*0.7,vx:x*24.0,vy:y*24.0,left:self.pierce,time:0.7,hits:[0;9]);
                 self.shot = (self.shot+1)%64;
             }
+            effects.beep(720.0,0.025,0.03);
         }
         let hit = self.hit;
         for j in 0..64 {
@@ -178,7 +185,7 @@ impl Crowd {
             for i in 0..self.end {
                 let p = self.foes[i/26%20][i%26];
                 if p.hp <= 0 || b.hits[i/64%9] & (1_u64 << (i%64)) != 0 || norm(p.x-b.x,p.y-b.y) >= p.r+0.28 { continue; }
-                self.hurt(mut s,i,hit);
+                self.hurt(mut s,i,hit,mut effects);
                 self.foes[i/26%20][i%26].x += b.vx*0.012;
                 self.foes[i/26%20][i%26].y += b.vy*0.012;
                 b.hits[i/64%9] |= 1_u64 << (i%64);
@@ -193,7 +200,7 @@ impl Crowd {
             let y = self.y+math::sin(a)*2.7;
             for i in 0..self.end {
                 let p = self.foes[i/26%20][i%26];
-                if p.hp > 0 && p.flash < 0.0 && norm(p.x-x,p.y-y) < p.r+0.4 { self.hurt(mut s,i,hit); }
+                if p.hp > 0 && p.flash < 0.0 && norm(p.x-x,p.y-y) < p.r+0.4 { self.hurt(mut s,i,hit,mut effects); }
             }
         }
         for i in 0..256 {
@@ -219,15 +226,17 @@ impl Crowd {
                 4 => self.hit += 1,
                 _ => self.pull += 2.0,
             }
+            effects.beep(520.0,0.2,0.12);
+            effects.beep(780.0,0.2,0.24);
             for i in 0..self.end {
                 let p = self.foes[i/26%20][i%26];
-                if p.hp > 0 && norm(p.x-self.x,p.y-self.y) < 5.0 { self.hurt(mut s,i,2); }
+                if p.hp > 0 && norm(p.x-self.x,p.y-self.y) < 5.0 { self.hurt(mut s,i,2,mut effects); }
             }
         }
         if f.demo && s.t > 75.0 { s.over = 3.0; }
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         if f.first {
             self = Self::default();
             self.hp = 5;
@@ -239,7 +248,7 @@ impl Crowd {
         }
         self.sparks.tick(f.dt,false);
         self.shake *= math::exp(-f.dt*9.0);
-        if s.over == 0.0 { self.update(mut s,f); }
+        if s.over == 0.0 { self.update(mut s,f,mut effects); }
         if f.skip { return Ok(()); }
         let shake = self.shake*0.4;
         write!(out,r#"<g transform="translate({:.2} {:.2})">"#,shake*math::sin(s.t*94.0),shake*math::cos(s.t*123.0))?;
