@@ -42,6 +42,7 @@ fn main() -> Result<(), Failure> {
         "array15m.json" => suites::array(scale),
         "rows500k.tsv" => suites::table(scale, '\t'),
         "rows500k.csv" => suites::table(scale, ','),
+        "quoted500k.csv" => suites::quoted(scale),
         "old50k.txt" => suites::edited(scale, false),
         "new50k.txt" => suites::edited(scale, true),
         "nums500k.txt" => suites::numbers(scale),

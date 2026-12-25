@@ -339,7 +339,14 @@ pub const rows = [_]Row{
     } //
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //
     ++ missing("packages", &.{"shader"}, "we have no parser of a shading language") //
-    ++ missing("packages", &.{"xz"}, "we have no xz package");
+    ++ missing("packages", &.{"xz"}, "we have no xz package") //
+    ++ [_]Row{
+        // Exercise the planned RFC 4180 suite with quoted commas, doubled quotes and multiline fields.
+        cli("bcsv", "select", "csv-rows", "bcsv", &.{ "select", "note,id,region", quoted }, &.{quoted}, 3),
+        cli("bcsv", "to-json", "csv-rows", "bcsv", &.{ "to-json", quoted }, &.{quoted}, 3),
+    };
+
+const quoted = "quoted500k.csv";
 
 fn wordFile(comptime name: S, comptime scale: u64, comptime note: S) Row {
     return with(pair(name, scale), .{ .args = &.{"ordered-insert"}, .inputs = &.{"ordered-insert"}, .note = note });
@@ -409,6 +416,23 @@ test "Mach-O UUIDs, cross products and varint lengths compare a whole file in or
         count += 1;
     }
     try std.testing.expectEqual(3, count);
+}
+
+test "quoted CSV projection and JSON conversion compare all rows in order" {
+    const commands = [_]S{ "select", "to-json" };
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "bcsv")) continue;
+        if (row.inputs.len != 1 or !std.mem.eql(u8, row.inputs[0], "quoted500k.csv")) continue;
+        try std.testing.expect(count < commands.len);
+        try std.testing.expectEqualStrings(commands[count], row.args[0]);
+        try std.testing.expectEqualStrings(row.inputs[0], row.args[row.args.len - 1]);
+        try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
+        try std.testing.expect(row.our_args == null and row.check_args == null);
+        try std.testing.expect(row.scale >= 1);
+        count += 1;
+    }
+    try std.testing.expectEqual(commands.len, count);
 }
 
 test "Zoekt compares every byte range on the same documents and queries" {
