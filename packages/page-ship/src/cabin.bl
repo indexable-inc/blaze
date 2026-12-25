@@ -2,6 +2,11 @@
 //! stern so a single table can be seen through several panes and the skylight.
 use math::{Aabb3,Vec3};
 
+/// Lantern suspension points in ship space, in metres, followed by
+/// each drop from the pivot to the centre of its light.
+pub const PIVOTS: [[f64;3];3] = [[-18.44,0.0,4.35],[-17.29,2.25,4.20],[-17.29,-2.25,4.20]];
+pub const DROPS: [f64;3] = [0.97,0.70,0.70];
+
 type Board = ([f64;3],[f64;3],[f32;3]);
 const OAK: [f32;3] = [0.34,0.15,0.053];
 const BEAM: [f32;3] = [0.087,0.032,0.013];
