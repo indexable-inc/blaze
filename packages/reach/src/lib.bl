@@ -197,9 +197,9 @@ unsafe impl<T, F> Owns<Mutably> for LazyCell<T, F> {}
 unsafe impl<T: AtomicPrimitive> Owns<Mutably> for Atomic<T> {}
 // SAFETY: blaze-core's `Lock` holds its value in place behind its mutex; `lock` through a
 // shared reference gives `&mut T`.
-unsafe impl<T: ?Sized> Owns<Mutably> for blaze_core::lock::Lock<T> {}
+unsafe impl<T: ?Sized> Owns<Mutably> for blaze_lock::Lock<T> {}
 // SAFETY: as `Lock`: the value in place, `write` through a shared reference gives `&mut T`.
-unsafe impl<T: ?Sized> Owns<Mutably> for blaze_core::lock::ReadLock<T> {}
+unsafe impl<T: ?Sized> Owns<Mutably> for blaze_lock::ReadLock<T> {}
 // SAFETY: a `TokenCell` is an `UnsafeCell<T>` its kind's token opens: `get_mut` through
 // `&TokenCell` gives `&mut T`. The kind `K` is a marker (no value of it is held), walked as
 // the contents are, which only refuses more.

@@ -8,7 +8,8 @@
 //! | 0..8 | how far the step moves on: all codes of the entry and their extra bits. Nothing else is in the way of a shift by the entry |
 //! | 8..12 | the code's length: where the extra bits begin. Of a pair, the first code's; of a match, the bits before the distance's extra ones; with [`SUB`] the subtable's index bits |
 //! | 12..25 | mask for the extra bits of a length or distance |
-//! | 25..32 | the kind, one bit each |
+//! | 25..31 | the kind, one bit each |
+//! | 31 | [`COMMON`] marks literals and whole matches that fit in one lane |
 //! | 32..48 | a length's or distance's base, a literal's byte (a pair's second in 40..48), a reserved symbol, or a subtable's start |
 //! | 48..64 | how many bytes the step writes: a match's length, 1 for a literal, 2 for a pair |
 //!
@@ -36,6 +37,10 @@ pub(crate) const VALUE: u64 = 1 << 27;
 pub(crate) const END: u64 = 1 << 28;
 pub(crate) const RESERVED: u64 = 1 << 29;
 pub(crate) const SUB: u64 = 1 << 30;
+pub(crate) const COMMON: u64 = 1 << 31;
+
+/// The bytes that a common step copies at once. Most matches are no longer.
+pub(crate) const LANE: usize = 16;
 
 pub(crate) type Literals = Code<11, 2342>;
 pub(crate) type Distances = Code<8, 402>;
@@ -216,8 +221,9 @@ impl<const WIDTH: u32, const SLOTS: usize> Code<WIDTH, SLOTS> {
                     continue;
                 }
                 let length = base(entry) + extra_bits(at.widen_to::<u64>(), entry);
+                let common = if length <= LANE { COMMON } else { 0 };
                 // The distance's entry, with the length's bits before its own.
-                (after ^ (VALUE | MATCH)) + u64::from(len + (len << 8)) + (length.widen_to::<u64>() << 48)
+                (after ^ (VALUE | MATCH | common)) + u64::from(len + (len << 8)) + (length.widen_to::<u64>() << 48)
             } else {
                 continue;
             };
@@ -237,7 +243,7 @@ fn entry(tree: Tree, symbol: usize) -> u64 {
     };
     match (tree, symbol) {
         (Tree::Distances, _) => value(DIST_BASE.get(symbol), DIST_EXTRA.get(symbol)),
-        (Tree::Precode | Tree::Literals, 0..256) => LITERAL | (1 << 48) | upper,
+        (Tree::Precode | Tree::Literals, 0..256) => LITERAL | COMMON | (1 << 48) | upper,
         (Tree::Precode | Tree::Literals, 256) => END,
         (Tree::Precode | Tree::Literals, _) => value(LEN_BASE.get(symbol - 257), LEN_EXTRA.get(symbol - 257)),
     }

@@ -50,9 +50,18 @@ mod numeric;
 /// Backend-specific reserved words are outside this lexical check.
 #[blaze::limit(block, suspend, positions, state)]
 pub(crate) fn valid_gpu_identifier(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    let [head, tail @ ..] = name.as_bytes() else { return false };
+    if !head.is_ascii_alphabetic() && *head != b'_' {
+        return false;
+    }
+    let mut remaining = tail;
+    while let [byte, rest @ ..] = remaining {
+        if !byte.is_ascii_alphanumeric() && *byte != b'_' {
+            return false;
+        }
+        remaining = rest;
+    }
+    true
 }
 
 #[cfg(test)]

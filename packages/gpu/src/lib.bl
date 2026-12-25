@@ -102,6 +102,7 @@ pub mod emit_abi;
 pub mod emit_lir;
 pub mod entry;
 pub mod fft;
+pub mod fullscreen;
 pub mod intrinsic;
 pub mod layout;
 pub mod mat;

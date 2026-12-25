@@ -336,10 +336,10 @@ fn dst_gpu_air_kernels_verify_spirv_and_cpu_oracle() {
                 })
             ));
             let gpu_lir = lower_func_to_lir(&module, &verified, portable, &counting)
-                .map_err(|err| oracle_error(err))?;
+                .map_err(|err| Broke::oracle(err.describe()))?;
             let _verified = blaze_lir::verify_in(gpu_lir.view(), &counting).map_err(|err| oracle_error(err))?;
             let cpu_lir = lower_func_to_lir(&module, &verified, cpu, &counting)
-                .map_err(|err| oracle_error(err))?;
+                .map_err(|err| Broke::oracle(err.describe()))?;
             let _verified = blaze_lir::verify_in(cpu_lir.view(), &counting).map_err(|err| oracle_error(err))?;
             let result = run_in(
                 cpu_lir.view(),

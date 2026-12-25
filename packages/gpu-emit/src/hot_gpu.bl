@@ -1128,11 +1128,8 @@ mod tests {
                     Uniformity::Uniform,
                     EffectMask::PURE,
                 ),
-                (
-                    AirGpuTy::Ptr { elem: ScalarTy::I32, space: AddrSpace::Uniform },
-                    Uniformity::Uniform,
-                    EffectMask::PURE,
-                ),
+                // Both WGSL and MSL can bind a statically sized uniform value.
+                (AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE),
                 (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
             ],
         );
@@ -1147,26 +1144,6 @@ mod tests {
             NumericPolicy::STRICT,
             &[(AirGpuTy::U32, Uniformity::Divergent, EffectMask::PURE)],
         );
-        let idx0 = m.push_node(
-            NodeKind::ConstU32(0),
-            EffectMask::PURE,
-            Uniformity::Uniform,
-            NumericPolicy::STRICT,
-            &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
-        );
-        let u_ld = m.push_node(
-            NodeKind::Load { buf: uni, idx: m.node_outputs(idx0)[0], state: s0 },
-            EffectMask::READ_MEM,
-            Uniformity::Uniform,
-            NumericPolicy::STRICT,
-            &[
-                (AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE),
-                (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
-            ],
-        );
-        let u_val = m.node_outputs(u_ld)[0];
-        let s1 = m.node_outputs(u_ld)[1];
-
         let k = m.push_node(
             NodeKind::ConstI32(add_const),
             EffectMask::PURE,
@@ -1175,7 +1152,7 @@ mod tests {
             &[(AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE)],
         );
         let sum = m.push_node(
-            NodeKind::Binary { op: BinaryOp::Add, lhs: u_val, rhs: m.node_outputs(k)[0] },
+            NodeKind::Binary { op: BinaryOp::Add, lhs: uni, rhs: m.node_outputs(k)[0] },
             EffectMask::PURE,
             Uniformity::Uniform,
             NumericPolicy::STRICT,
@@ -1186,7 +1163,7 @@ mod tests {
                 buf,
                 idx: m.node_outputs(gid)[0],
                 val: m.node_outputs(sum)[0],
-                state: s1,
+                state: s0,
             },
             EffectMask::WRITE_MEM,
             Uniformity::Divergent,
@@ -1194,7 +1171,7 @@ mod tests {
             &[(AirGpuTy::State, Uniformity::Divergent, EffectMask::WRITE_MEM)],
         );
         let s2 = m.node_outputs(st)[0];
-        m.seal_region(root, &[gid, idx0, u_ld, k, sum, st], &[s2]);
+        m.seal_region(root, &[gid, k, sum, st], &[s2]);
         m.push_func("compute_main", root, true, [64, 1, 1]);
         m
     }
@@ -1398,7 +1375,8 @@ mod tests {
             .map_err(EmitError::Allocation)?;
             assert!(!incompat_delta.all_live_hot_swappable());
             assert_eq!(incompat_delta.shader_changes.len(), 1);
-            match &incompat_delta.shader_changes.as_slice()[0].kind {
+            let kind = &incompat_delta.shader_changes.as_slice()[0].kind;
+            match kind {
                 ShaderChangeKind::UniformSchemaMismatch(change) => {
                     assert_eq!(change.old_schema_hash, u_hash_v1);
                     assert_eq!(change.new_schema_hash, u_hash_v2);
@@ -1419,7 +1397,9 @@ mod tests {
                         }
                     );
                 }
-                other => panic!("expected UniformSchemaMismatch, got {other:?}"),
+                ShaderChangeKind::HotSwapLive | ShaderChangeKind::Added | ShaderChangeKind::Removed => {
+                    panic!("expected UniformSchemaMismatch, got {kind:?}")
+                }
             }
             incompat_delta.drop_with(handle);
         }

@@ -454,10 +454,8 @@ mod tests {
             AffineAccess::write_2d(2, m, n),
         ];
         let proof = with alloc = alloc { prove_level_independence(&domain, &accesses, 0b011) }?;
-        assert_eq!(
-            with alloc = alloc { prove_loop_independence(&domain, &accesses) },
-            Err(PolyhedralError::DependenceFound { level: 2 }),
-        );
+        let all_levels = with alloc = alloc { prove_loop_independence(&domain, &accesses) };
+        assert_eq!(all_levels, Err(PolyhedralError::DependenceFound { level: 2 }));
         let mut nest = LoopNest::new();
         for name in ["m", "n", "k"] {
             nest.push_loop(LoopAxis::seq(name, 32, true)).map_err(PolyhedralBridgeError::Rewrite)?;
@@ -576,10 +574,8 @@ mod tests {
         ];
         let target = &TargetModel::NVIDIA_SM90;
         let schedule = schedule(Swizzle::xor(5, 0, 5));
-        assert_eq!(
-            with alloc = alloc { prove_loop_independence(&domain, &accesses) },
-            Err(PolyhedralError::DependenceFound { level: 0 }),
-        );
+        let all_levels = with alloc = alloc { prove_loop_independence(&domain, &accesses) };
+        assert_eq!(all_levels, Err(PolyhedralError::DependenceFound { level: 0 }));
         let independence =
             with alloc = alloc { prove_level_independence(&domain, &accesses, 0) }?;
         assert_eq!(
