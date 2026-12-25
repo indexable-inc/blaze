@@ -410,6 +410,9 @@ fn placeShip(vertex: ShipVertex) -> Model {
         let swing = mat3x3f(x,cross(axis,x),axis);
         r.l = pivot+swing*(p-pivot);
         r.n = swing*r.n;
+    } else if m==11. && vertex.material.y>=pillow && uv.x>0. {
+        let rise = settleLayer(p,uv.x,vertex.material.y,&r.n);
+        r.l.z += rise;
     } else if m==13. || m==14. {
         let spin = u.winch;
         let pivot = vec2f(12.7,0.);

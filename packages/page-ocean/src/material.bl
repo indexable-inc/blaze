@@ -18,7 +18,8 @@ pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     for p in ports {
         write!(out,"vec3f({},{},{}),",p.x as f32,p.y as f32,p.z as f32)?;
     }
-    out.write_str(");\n")
+    out.write_str(");\n")?;
+    crate::bedding::emit(mut *out)
 }
 
 pub const SOURCE: &str = r#"
@@ -213,9 +214,12 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
         + lantern(p,n,u.lamps[3].xyz)*1.8
         + lantern(p,n,u.lamps[5].xyz)*1.8;
     let sky = saturate(n.z)*exp(-.8*dot(p.xy+vec2f(15.9,0),p.xy+vec2f(15.9,0)));
+    let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
+    if i.m>10.5 && round(i.x.x)>=ticking {
+        return bedLight(i,n,view,glow);
+    }
     let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
     let boards = timber(grain,vec2f(.016,.06));
-    let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
     if i.m<10.5 {
         var trim = min(abs(p.z-2.09),abs(p.z-4.13));
         if i.m==7. { trim=min(trim,galleryFrame(i)); }

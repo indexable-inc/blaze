@@ -1,0 +1,70 @@
+//! Ship-local metres keep the fabric fixed to the berth through a roll.
+//! Reuse the mesh's support planes, seam positions and finish numbers.
+use page_ship::cabin::berth::*;
+
+pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    for (name,kind) in [("ticking",MATTRESS),("pillow",PILLOW),("blanket",BLANKET)] {
+        writeln!(out,"const {name}: f32 = {kind};")?;
+    }
+    for (name,[x,y,z]) in [("matLo",MAT_LO),("matHi",MAT_HI),("caseLo",PILLOW_LO),
+                           ("caseHi",PILLOW_HI),("coverLo",COVER_LO),("coverHi",COVER_HI)] {
+        writeln!(out,"const {name} = vec3f({x},{y},{z});")?;
+    }
+    out.write_str(SOURCE)
+}
+
+const SOURCE: &str = r#"
+// Filling settles toward the low side. Subtract the sideways acceleration
+// of the hull from projected gravity. Heavy wool has less freedom than down.
+// The mesh gives zero travel to the straps, seams and all bearing faces.
+fn settleLayer(p: vec3f, give: f32, kind: f32, n: ptr<function,vec3f>) -> f32 {
+    let wool = kind==blanket;
+    let lo = select(caseLo,coverLo,wool);
+    let hi = select(caseHi,coverHi,wool);
+    let halfSpan = .5*(hi.xy-lo.xy);
+    let slope = (-9.81*u.hull[2].xy-vec2f(0.,.65*u.strain.z)) /
+                (halfSpan*select(1.8,3.2,wool));
+    let load = dot(p.xy-.5*(lo.xy+hi.xy),slope);
+    let response = inverseSqrt(1.+load*load);
+    let travel = min(give,max(0.,p.z-matHi.z));
+    // Differentiate the bounded response so the lamp follows the folds.
+    let tilt = travel*response*response*response*slope;
+    *n = normalize(vec3f((*n).xy-(*n).z*tilt,(*n).z));
+    return travel*load*response;
+}
+
+// Fuzz catches light at grazing angles. Anchor the weave in the cut and
+// filter the threads in the same units as the sail panels.
+fn fabric(uv: vec2f, px: vec2f, facing: f32, roughness: f32) -> f32 {
+    let rim = 1.-saturate(facing);
+    return (1.+woven(uv,px))*(1.+.32*roughness*rim*rim*rim);
+}
+
+fn bedLight(i: Model, n: vec3f, view: vec3f, glow: vec3f) -> vec3f {
+    let kind = round(i.x.x);
+    let wool = kind==blanket;
+    let mat = kind==ticking;
+    let lo = select(select(caseLo,coverLo,wool),matLo,mat);
+    let hi = select(select(caseHi,coverHi,wool),matHi,mat);
+    let p = i.l;
+    let facing = abs(dot(n,u.hull*view));
+    let pixel = 2.*u.T*length(i.w-u.eye)/(u.view.y*max(.18,facing));
+    let edgeDist = min(p.xy-lo.xy,hi.xy-p.xy);
+    let along = select(p.x,p.y,edgeDist.x<edgeDist.y);
+    let uv = select(p.xy,vec2f(along,p.z),abs(n.z)<.45);
+    let scale = select(2.4,1.1,wool);
+    var fibre = fabric(uv*scale,vec2f(pixel*scale),facing,select(.68,.94,wool));
+    let seam = stripe(min(edgeDist.x,edgeDist.y)-.012,.002,pixel);
+    let stitch = repeating_stripe(along*120.,.32,pixel*120.);
+    fibre *= 1.+seam*(.64*stitch-.25);
+    var contact = smoothstep(0.,.04,p.z-lo.z);
+    if mat {
+        fibre *= 1.-.29*repeating_stripe(uv.y*32.,.09,pixel*32.);
+        // Occlusion on the exposed ticking falls off from the two layers.
+        let a = length(max(max(caseLo.xy-p.xy,p.xy-caseHi.xy),vec2f(0)));
+        let b = length(max(max(coverLo.xy-p.xy,p.xy-coverHi.xy),vec2f(0)));
+        contact *= smoothstep(0.,.06,min(a,b));
+    }
+    return i.tint*fibre*(.53+.47*contact)*(vec3f(.14,.12,.105)+glow);
+}
+"#;
