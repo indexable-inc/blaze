@@ -223,10 +223,11 @@ fn insert(mut mesh: Mesh<'_>, base: usize) {
     let [w,h] = LOWER_SIZE;
     let throat = frame(root+out*0.13,w,h);
     // Intersect the four jambs with the lower shell. Only the strakes
-    // crossing the battery can meet a corner. Lap the curved skin.
+    // crossing the battery can meet a corner. A straight board meets
+    // up to 41 mm of crown between corners at the ends of the ship.
     let rim = throat.map(|p| {
         let (_,y) = skins(p+out*0.36,0.32,10*90*6,16*90*6);
-        Vec3::new(p.x,out.y*(y+0.026),p.z)
+        Vec3::new(p.x,out.y*(y+0.046),p.z)
     });
     let back = frame(root,0.48,0.44);
     let timber = mesh.material;
