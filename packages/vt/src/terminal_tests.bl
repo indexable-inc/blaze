@@ -422,6 +422,24 @@ fn print_over_wide_char_at_col_0_keeps_previous_row() {
 }
 
 #[test]
+fn sgr_resets_the_pen_but_a_malformed_zero_group_keeps_it() {
+    let input = b"\x1b[1;31ma\x1b[0:mb\x1b[0mc\x1b[1;31md\x1b[me";
+    for split in 0..=input.len() {
+        let mut t = term(8, 1);
+        t.feed(&input[..split]);
+        t.feed(&input[split..]);
+        let red = cell(&t, 0, 0).style_id();
+        assert_ne!(red, 0);
+        assert_eq!(cell(&t, 1, 0).style_id(), red);
+        assert_eq!(cell(&t, 2, 0).style_id(), 0);
+        assert_eq!(cell(&t, 3, 0).style_id(), red);
+        assert_eq!(cell(&t, 4, 0).style_id(), 0);
+        assert_eq!(t.screen().styles.refs(red), 3);
+        assert_eq!(t.screen().cursor.style_id, 0);
+    }
+}
+
+#[test]
 fn print_over_wide_char_with_bold_releases_the_style() {
     // Terminal.zig:4279
     let mut t = fed(80, 80, "\x1b[1m\u{1F600}".as_bytes());
