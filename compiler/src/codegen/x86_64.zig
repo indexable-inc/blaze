@@ -20,6 +20,7 @@ const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
 const assert = std.debug.assert;
+const lang = std.lang;
 
 /// The system the code is for: what C means there, and how its stack grows. A function or a call can
 /// name another convention.
@@ -1502,7 +1503,7 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var arena = try @import("jit.zig").JitArena.load(a, &code);
             defer arena.deinit();
-            const abi: std.lang.CallingConvention = if (mode == .native)
+            const abi: lang.CallingConvention = if (mode == .native)
                 .{ .x86_64_sysv = .{} }
             else
                 .{ .x86_64_win = .{} };
@@ -1756,7 +1757,7 @@ test "x86 direct scalar ALU, rematerialized constants, aliasing, and direct memo
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var arena = try @import("jit.zig").JitArena.load(a, &code);
             defer arena.deinit();
-            const abi: std.lang.CallingConvention = if (mode == .native)
+            const abi: lang.CallingConvention = if (mode == .native)
                 .{ .x86_64_sysv = .{} }
             else
                 .{ .x86_64_win = .{} };
@@ -1862,7 +1863,7 @@ test "x86 direct lowering handles destructive self-xor, sub aliasing, mixed-widt
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var arena = try @import("jit.zig").JitArena.load(a, &code);
             defer arena.deinit();
-            const abi: std.lang.CallingConvention = if (mode == .native)
+            const abi: lang.CallingConvention = if (mode == .native)
                 .{ .x86_64_sysv = .{} }
             else
                 .{ .x86_64_win = .{} };
@@ -1891,5 +1892,41 @@ test "x86 direct lowering handles destructive self-xor, sub aliasing, mixed-widt
     _ = try bad_u16.addFunction(a, try bad_b.finish());
     inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
         try t.expectError(error.UnsupportedOp, compileModule(a, &bad_u16, mode));
+    }
+}
+
+test "x86 direct zero-count shift across block boundary passes regalloc_check" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    for ([_]ssa.Op{ .shl, .lsr, .asr }) |op| {
+        var b = try ssa.SsaBuilder.init(a, "zero_shift", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const b0 = try b.createBlock();
+        const b1 = try b.createBlock();
+        b.switchToBlock(b0);
+        const diff = try b.sub(try b.param(0), try b.param(1));
+        const shifted = try b.binop(op, .u64, diff, try b.constU64(0));
+        try b.jump(b1);
+        b.switchToBlock(b1);
+        try b.ret(shifted);
+        _ = try m.addFunction(a, try b.finish());
+    }
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            for (0..3) |fn_id| {
+                const run = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, @intCast(fn_id));
+                try t.expectEqual(@as(u64, 30), run(42, 12));
+            }
+        }
     }
 }
