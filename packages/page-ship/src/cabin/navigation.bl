@@ -1,0 +1,98 @@
+//! Objects used at sea. A rose on the chart and on the rug below the
+//! skylight share the same eight points. Distances are in metres.
+use super::*;
+
+const TABLE: &[(Point,Point,Finish)] = &[
+    ([-19.15,-1.24,2.20],[-17.60,1.24,2.32],OAK),
+    ([-19.17,-1.25,2.26],[-19.11,1.25,2.35],BEAM),
+    ([-17.64,-1.25,2.26],[-17.58,1.25,2.35],BEAM),
+    ([-18.98,-0.87,2.32],[-17.78,0.87,2.329],LINEN),
+    ([-19.06,-1.06,2.32],[-18.79,-0.92,2.43],INK),
+    ([-19.07,-1.075,2.425],[-18.78,-0.905,2.45],BRASS),
+    ([-18.61,0.92,2.32],[-18.10,1.18,2.385],RED),
+    ([-18.58,0.93,2.385],[-18.16,1.16,2.44],TEAL),
+    ([-17.37,-0.99,1.47],[-15.16,0.99,1.484],RED),
+    ([-17.26,-0.89,1.484],[-15.27,0.89,1.489],LINEN),
+    ([-17.22,-0.85,1.489],[-15.31,0.85,1.494],TEAL),
+];
+
+const CLOCK: &[Section] = &[
+    (0.0,0.0,BEAM),(0.0,0.35,WALNUT),(0.12,0.35,BRASS),(0.14,0.31,BRASS),
+    (0.17,0.31,BRONZE),(0.17,0.275,BRONZE),(0.151,0.275,LINEN),(0.151,0.0,LINEN),
+];
+const GLASS: &[Section] = &[
+    (0.0,0.0,INK),(0.0,0.047,BRASS),(0.074,0.047,BRONZE),(0.074,0.039,INK),
+    (0.38,0.039,BRASS),(0.38,0.055,BRASS),(0.46,0.055,INK),(0.46,0.0,INK),
+];
+const BOOKENDS: usize = 2*(2+2+2);
+const NOTES: usize = 5;
+const RAYS: usize = 8;
+const TICKS: usize = 12;
+pub const COUNT: usize = (TABLE.len()+BOOKENDS+2+NOTES)*36
+    +math::revolution_vertices(24,CLOCK).unwrap()+math::revolution_vertices(8,GLASS).unwrap()
+    +2*RAYS*6+(TICKS+2+2)*6;
+
+impl Mesh<'_> {
+    fn rose(mut self, center:Vec3, radius:f64, light:Finish, dark:Finish) {
+        for i in 0..RAYS {
+            let (s,c) = math::sin_cos(i as f64*core::f64::consts::TAU/RAYS as f64);
+            let d = Vec3::new(c,s,0.0)*radius;
+            let tip = center+d*if i%2==0 { 1.0 } else { 0.58 };
+            let shoulder = center+d*0.234;
+            let reach = Z.cross(d)*0.096;
+            for (p,q,color) in [(shoulder-reach,tip,dark),(tip,shoulder+reach,light)] {
+                for v in [center,p,q] { self.emit(v,Z,color); }
+            }
+        }
+    }
+
+    // Thin inlaid marks are drawn as ribbons along the face of a panel.
+    fn mark(mut self, a:Vec3, b:Vec3, across:Vec3, color:Finish) {
+        self.face(a-across,b-across,b+across,a+across,color);
+    }
+
+    fn timepiece(mut self) {
+        let wall = Vec3::new(-14.798,1.249,3.07);
+        self.turn(wall,X*(-1.0),Y,24,CLOCK);
+        let dial = wall-X*0.154;
+        for i in 0..TICKS {
+            let (s,c) = math::sin_cos(i as f64*core::f64::consts::TAU/TICKS as f64);
+            let d = Y*c+Z*s;
+            let from = if i%3==0 { 0.18 } else { 0.218 };
+            self.mark(dial+d*from,dial+d*0.258,d.cross(X)*0.009,INK);
+        }
+        let pin = dial-X*0.003;
+        self.mark(pin,pin+Y*0.104+Z*0.098,(Y-Z)*0.012,INK);
+        let end = pin-X*0.003;
+        self.mark(end,end-Y*0.168+Z*0.106,(Y+Z)*0.009,INK);
+    }
+
+    fn navigation(mut self) {
+        for &(lo,hi,finish) in TABLE { self.board(lo,hi,finish); }
+        // Framed table with a retaining edge, foot rails and shoes.
+        for y in [-1.06,1.06] {
+            for x in [-18.965,-17.775] {
+                self.board([x-0.066,y-0.066,1.47],[x+0.066,y+0.066,2.20],WALNUT);
+                self.board([x-0.079,y-0.079,1.47],[x+0.079,y+0.079,1.54],BRONZE);
+            }
+            self.board([-18.935,y-0.038,1.65],[-17.80,y+0.038,1.73],BEAM);
+            self.board([-19.08,y-0.049,2.06],[-17.66,y+0.049,2.20],WALNUT);
+        }
+        for x in [-18.965,-17.775] {
+            self.board([x-0.038,-1.025,2.06],[x+0.038,1.025,2.20],WALNUT);
+        }
+        self.rose(Vec3::new(-16.10,0.0,1.497),0.67,LINEN,RED);
+        self.rose(Vec3::new(-18.41,0.406,2.332),0.285,RED,INK);
+        for j in 0..NOTES {
+            let y = -0.732+0.105*j as f64;
+            self.board([-18.84,y,2.329],[-18.54+0.042*(j%3) as f64,y+0.013,2.331],INK);
+        }
+        let hinge = Vec3::new(-18.02,-0.57,2.334);
+        let a = X*(-0.40)+Y*0.40;
+        let b = X*(-0.55)+Y*0.14;
+        self.mark(hinge,hinge+a,Z.cross(a)*0.022,BRASS);
+        self.mark(hinge+Z*0.001,hinge+b+Z*0.001,Z.cross(b)*0.022,BRASS);
+        self.timepiece();
+        self.turn(Vec3::new(-15.88,2.935,2.435),X,Z,8,GLASS);
+    }
+}

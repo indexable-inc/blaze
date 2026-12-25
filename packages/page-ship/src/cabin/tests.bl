@@ -1,0 +1,23 @@
+use super::*;
+
+#[test]
+fn cabin_faces_have_unit_normals_and_sit_below_the_quarterdeck() {
+    let mut cabin = Cabin { vertices:[[0.0;14];VERTICES] };
+    cabin.furnish();
+    let mut lamps = [0;3];
+    for v in cabin.vertices.iter() {
+        assert!(v.iter().all(|c|c.is_finite()));
+        assert!((v[3]*v[3]+v[4]*v[4]+v[5]*v[5]-1.0).abs()<0.00001);
+        assert_eq!(v[8],11.0);
+        assert!(v[2]>1.0 && v[2]<4.49);
+        assert!((0.0..=2.0).contains(&v[9]));
+        if v[13]>0.0 {
+            let i = v[13] as usize-1;
+            let [x,y,top] = *PIVOTS.get(i).unwrap();
+            let d = (v[0] as f64-x).hypot(v[1] as f64-y);
+            assert!(d<=0.161 && v[2] as f64<=top+0.00001);
+            if v[10]>2.0 { *lamps.get_mut(i).unwrap()+=1; }
+        }
+    }
+    assert!(lamps.iter().all(|n|*n>0));
+}
