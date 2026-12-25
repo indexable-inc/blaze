@@ -91,6 +91,19 @@ fn portEdge(i: Model) -> vec2f {
 fn backing(i: Model, view: vec3f) -> bool {
     let p = i.l;
     if i.m==7.25 { return dot(i.n,view)<0.; }
+    // The raised decks lap the 13 cm rail. Trim their ends and
+    // bulkheads between its skins, leaving the narrow bow deck intact.
+    if i.m==1. && p.z>2.20 && p.z<5. && p.x<11. && abs(i.x.y-.5)>.485 { return true; }
+    // At the quarterdeck step the bulkhead and its 30 cm cap share
+    // the deck's width. Seat both ends halfway into the rail.
+    if abs(p.x+8.30)<.16 && p.z<4.26 && abs(p.y)>3.93 {
+        if i.m==1. || (i.m==7. && abs(i.tint.r-.41)<.011) { return true; }
+    }
+    if i.m==7. {
+        // Only the inboard side of the liner should be visible. The
+        // mirrored sides of the model use opposite winding.
+        if abs(i.tint.r-.30)<.003 && dot(view,i.n)*(u.hull*i.n).y*p.y>0. { return true; }
+    }
     let edge = portEdge(i);
     if max(edge.x,edge.y)<0. { return true; }
     if p.x > -14.8 || i.m > 8.5 { return false; }
