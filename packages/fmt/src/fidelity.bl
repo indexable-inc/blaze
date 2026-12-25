@@ -1,0 +1,152 @@
+//! Whether a formatted Blaze file still says what its source says. The formatter rewrites a file
+//! from its syntax tree, so a rule that forgets a part drops it in silence. This compares the
+//! two texts token by token and comment by comment, and the file is refused if they differ.
+//!
+//! What may differ is only layout: white space, commas and braces (`|x| { x }` is `|x| x`), but
+//! not the comma before a `.`, as `{ .. } .Name` is a field of the block, and the order of `use` and `mod` declarations that stand together, which the formatter sorts.
+
+use syntax::{Edition, LexedStr, SyntaxKind};
+
+/// The first place where the formatted text says something else than the source.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Difference {
+    /// The line in the source, from 1.
+    pub line: usize,
+    /// What stands there, or nothing at the end of the file.
+    pub source: String,
+    /// What the formatted text has in its place.
+    pub formatted: String,
+}
+
+impl core::fmt::Display for Difference {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "line {}: the source has `{}` where the formatted text has `{}`",
+            self.line, self.source, self.formatted
+        )
+    }
+}
+
+/// A token or comment that formatting has to keep.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Word {
+    /// The text. A comment is without its white space, which moves with its indentation.
+    text: String,
+    at: usize,
+}
+
+/// Compares `formatted` with `source`.
+pub(crate) fn compare(source: &str, formatted: &str) -> Result<(), Difference> {
+    let before = words(source);
+    let after = words(formatted);
+    let mut pairs = before.iter().zip(&after);
+    let (kept, lost) = match pairs.position(|(old, new)| old.text != new.text) {
+        Some(at) => (before.get(at), after.get(at)),
+        None if before.len() == after.len() => return Ok(()),
+        None => {
+            let shared = before.len().min(after.len());
+            (before.get(shared), after.get(shared))
+        }
+    };
+    let text = |word: Option<&Word>| word.map_or(String::new(), |word| word.text.clone());
+    let at = kept.map_or(source.len(), |word| word.at);
+    Err(Difference {
+        line: 1 + source.bytes().take(at).filter(|byte| *byte == b'\n').count(),
+        source: text(kept),
+        formatted: text(lost),
+    })
+}
+
+/// What `text` says, with neighbouring `use` and `mod` declarations in one fixed order.
+fn words(text: &str) -> Vec<Word> {
+    let lexed = LexedStr::new(Edition::Edition2024, text);
+    let mut words = Vec::new();
+    // Where the current run of `use` and `mod` declarations started, and the end of its last.
+    let mut run: Option<(usize, usize)> = None;
+    // Whether the declaration that the current words belong to is a `use` or `mod`.
+    let mut statement = 0;
+    let mut sortable = false;
+    let mut fresh = true;
+    let mut after_comma = false;
+    for index in 0..lexed.len() {
+        let kind = lexed.kind(index);
+        let token = lexed.text(index);
+        if kind == SyntaxKind::WHITESPACE {
+            continue;
+        }
+        if fresh && kind != SyntaxKind::COMMENT {
+            fresh = false;
+            sortable = false;
+        }
+        sortable |= matches!(kind, SyntaxKind::USE_KW | SyntaxKind::MOD_KW);
+        match kind {
+            SyntaxKind::COMMENT => words.push(Word {
+                text: token.chars().filter(|c| !c.is_whitespace()).collect(),
+                at: lexed.text_start(index),
+            }),
+            SyntaxKind::COMMA | SyntaxKind::L_CURLY | SyntaxKind::R_CURLY => {}
+            SyntaxKind::DOT if after_comma => {
+                words.push(Word { text: ",.".to_owned(), at: lexed.text_start(index) });
+            }
+            _ => words.push(Word { text: token.to_owned(), at: lexed.text_start(index) }),
+        }
+        if kind != SyntaxKind::COMMENT {
+            after_comma = kind == SyntaxKind::COMMA;
+        }
+        let ends = kind == SyntaxKind::SEMICOLON
+            || (!sortable && matches!(kind, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY));
+        if !ends {
+            continue;
+        }
+        run = match run {
+            Some((start, end)) if sortable && end == statement => Some((start, words.len())),
+            earlier => {
+                sort_run(&mut words, earlier);
+                sortable.then_some((statement, words.len()))
+            }
+        };
+        statement = words.len();
+        fresh = true;
+    }
+    sort_run(&mut words, run);
+    words
+}
+
+fn sort_run(words: &mut [Word], run: Option<(usize, usize)>) {
+    if let Some(run) = run.and_then(|(start, end)| words.get_mut(start..end)) {
+        run.sort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare;
+
+    #[test]
+    fn layout_commas_braces_and_sorted_uses_are_the_same_text() {
+        for (source, formatted) in [
+            ("fn f(a:u8,)->u8{a}", "fn f(a: u8) -> u8 { a }"),
+            ("let f = |x| { x };", "let f = |x| x;"),
+            ("use b;\nuse a::{d, c};\nfn f() {}", "use a::{c, d};\nuse b;\nfn f() {}"),
+            ("/* a\n   b */ fn f() {}", "/* a\n * b */\nfn f() {}".replace(" * b", " b").as_str()),
+        ] {
+            assert_eq!(compare(source, formatted), Ok(()), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_lost_token_comment_or_argument_is_found_with_its_line() {
+        for (source, formatted, line) in [
+            ("fn f() {}\nfn g(move x: T) {}", "fn f() {}\nfn g(x: T) {}", 2),
+            ("fn f() {\n    // Why.\n    1\n}", "fn f() {\n    1\n}", 2),
+            ("f(a, b)", "f(a)", 1),
+            ("f(a - b)", "f(b - a)", 1),
+            ("use a;\nuse b;", "use a;", 2),
+            ("match x {\n.A => {},\n.B => {}}", "match x {\n.A => {}\n.B => {}}", 3),
+        ] {
+            let difference = compare(source, formatted).expect_err(source);
+            assert_eq!(difference.line, line, "{source}: {difference}");
+        }
+    }
+}

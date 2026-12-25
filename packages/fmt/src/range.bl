@@ -16,7 +16,7 @@ fn needs_space_before_range(context: &RewriteContext<'_>, lhs: &ast::Expr) -> bo
         E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
         | E::Move(..) | E::Cast(..) | E::Type(..) | E::Let(..) | E::If(..) | E::While(..)
         | E::ForLoop(..) | E::Loop(..) | E::Match(..) | E::Closure(..) | E::Block(..)
-        | E::Gen(..) | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
+        | E::Gen(..) | E::Await(..) | E::Use(..) | E::PrefixedBlock(..) | E::Assign(..)
         | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..) | E::Underscore
         | E::Path(..) | E::AddrOf(..) | E::Break(..) | E::Continue(..) | E::Ret(..)
         | E::InlineAsm(..) | E::OffsetOf(..) | E::MacCall(..) | E::Struct(..) | E::Repeat(..)

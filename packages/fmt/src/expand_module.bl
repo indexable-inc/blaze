@@ -28,12 +28,13 @@ pub(crate) enum ModError {
     MultipleCandidates(PathBuf, PathBuf),
 }
 
-/// Returns a path to a module.
+/// Returns a path to a module, which has the `extension` of the file that names it.
 // Public for rustfmt usage.
 pub(crate) fn default_submod_path(
     ident: Ident,
     relative: Option<Ident>,
     dir_path: &Path,
+    extension: &str,
 ) -> Result<ModulePathSuccess, ModError> {
     // If we're in a foo.rs file instead of a mod.rs file,
     // we need to look for submodules in
@@ -47,13 +48,9 @@ pub(crate) fn default_submod_path(
         ""
     };
 
-    let default_path_str = format!("{}{}.rs", relative_prefix, ident.name);
-    let secondary_path_str = format!(
-        "{}{}{}mod.rs",
-        relative_prefix,
-        ident.name,
-        path::MAIN_SEPARATOR
-    );
+    let default_path_str = format!("{relative_prefix}{}.{extension}", ident.name);
+    let secondary_path_str =
+        format!("{relative_prefix}{}{}mod.{extension}", ident.name, path::MAIN_SEPARATOR);
     let default_path = dir_path.join(&default_path_str);
     let secondary_path = dir_path.join(&secondary_path_str);
     // Only a confirmed absence permits retrying in the parent directory.

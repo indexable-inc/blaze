@@ -128,10 +128,10 @@ mod tests {
         );
     }
 
-    /// The strict read refuses a list item that is not a string, naming its path.
+    /// The strict read refuses a list item that is not a string, naming its place.
     #[test]
-    fn a_selector_that_is_not_a_string_is_refused_at_its_path() {
+    fn a_selector_that_is_not_a_string_is_refused_at_its_place() {
         let refused = r#"["a", 1]"#.parse::<MacroSelectors>().unwrap_err().to_string();
-        assert_eq!(refused, "[1]: expected text, found integer");
+        assert_eq!(refused, "'1' where a string was wanted at byte 6");
     }
 }

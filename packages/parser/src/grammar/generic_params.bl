@@ -339,6 +339,10 @@ pub(super) fn opt_where_clause_with_delegation<S: Sink>(
         }
         at_clause = at_where_tail(p);
         if !comma && !at_clause {
+            // `type Pair<T>(T, T) where T: Copy` ends without a `;`, at the next item or the end.
+            if p.at(crate::SyntaxKind::EOF) || p.blaze_enabled_at(0) {
+                break;
+            }
             p.error("expected comma");
         }
     }
@@ -381,6 +385,10 @@ fn where_predicate<S: Sink>(p: &mut Parser<'_, S>) {
                 //    for<'a> F: Fn(&'a str)
                 // { }
                 types::for_binder(p);
+            }
+            // `where each T: Wire`: every type of a list.
+            if p.blaze_enabled_at(0) && p.at(IDENT) && p.nth_at(1, IDENT) {
+                p.bump(IDENT);
             }
             types::type_(p);
         }

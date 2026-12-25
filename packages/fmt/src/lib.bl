@@ -73,6 +73,7 @@ mod emitter;
 mod expand_module;
 mod expr;
 mod feature;
+mod fidelity;
 mod format_report_formatter;
 pub(crate) mod formatting;
 mod getopts;
@@ -83,6 +84,7 @@ mod iter;
 mod items;
 mod lists;
 mod macros;
+mod manifest;
 mod matches;
 mod missed_spans;
 pub(crate) mod modules;
@@ -141,6 +143,11 @@ pub enum ErrorKind {
     VersionMismatch,
     /// If we had formatted the given node, then we would have lost a comment.
     LostComment,
+    /// The formatted text would say something else than the source, which is a defect in the
+    /// formatter. The file stays as it is.
+    Unfaithful { file: config::FileName, difference: fidelity::Difference },
+    /// A `package.bl` or `project.bl` that is not `name: value,` fields.
+    Manifest { file: config::FileName, error: manifest::ManifestError },
     /// Invalid glob pattern in `ignore` configuration option.
     InvalidGlobPattern(ignore_path::IgnoreUnsupported),
 }
@@ -163,6 +170,10 @@ impl fmt::Display for ErrorKind {
             ErrorKind::ParseError => f.write_str("parse error"),
             ErrorKind::VersionMismatch => f.write_str("version mismatch"),
             ErrorKind::LostComment => f.write_str("not formatted because a comment would be lost"),
+            ErrorKind::Manifest { file, error } => write!(f, "{file}: {error}"),
+            ErrorKind::Unfaithful { file, difference } => {
+                write!(f, "{file} is left as it is, as formatting would change its code: {difference}")
+            }
             ErrorKind::InvalidGlobPattern(e) => {
                 write!(f, "Invalid glob pattern found in ignore list: {e}")
             }
@@ -182,6 +193,8 @@ impl core::error::Error for ErrorKind {
             | ErrorKind::ParseError
             | ErrorKind::VersionMismatch
             | ErrorKind::LostComment
+            | ErrorKind::Unfaithful { .. }
+            | ErrorKind::Manifest { .. }
             | ErrorKind::InvalidGlobPattern(_) => None,
         }
     }
@@ -327,6 +340,8 @@ impl FormatReport {
                 ErrorKind::IoError(_)
                 | ErrorKind::ModuleResolutionError(_)
                 | ErrorKind::ParseError
+                | ErrorKind::Unfaithful { .. }
+                | ErrorKind::Manifest { .. }
                 | ErrorKind::InvalidGlobPattern(_) => {}
             }
         }

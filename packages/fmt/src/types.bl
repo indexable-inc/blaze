@@ -327,6 +327,8 @@ fn format_function_type(
                 && crate::items::ends_in_callable_without_effects(ty)
             {
                 (" -> (", ")")
+            } else if matches!(ty.kind, ast::TyKind::Yields(_)) {
+                (" ", "")
             } else {
                 (" -> ", "")
             };
@@ -476,9 +478,13 @@ impl Rewrite for ast::WherePredicate {
                 ref bound_generic_params,
                 ref bounded_ty,
                 ref bounds,
-                ..
+                quantifier,
             }) => {
                 let type_str = bounded_ty.rewrite_result(context, shape)?;
+                let type_str = match quantifier {
+                    Some(before) => format!("{before}{type_str}"),
+                    None => type_str,
+                };
                 let colon = type_bound_colon(context).trim_end();
                 let lhs = if let Some(binder_str) =
                     rewrite_bound_params(context, shape, bound_generic_params)
@@ -494,6 +500,7 @@ impl Rewrite for ast::WherePredicate {
                 ref lifetime,
                 ref bounds,
             }) => rewrite_bounded_lifetime(lifetime, bounds, self.span, context, shape)?,
+            ast::WherePredicateKind::ConstPredicate(ref condition) => condition.rewrite_result(context, shape)?,
         };
 
         let mut result = String::with_capacity(attrs_str.len().saturating_add(pred_str.len()).min(crate::MAX_INITIAL_CAPACITY));
@@ -929,6 +936,18 @@ impl Rewrite for ast::Ty {
                     indent_str
                 ))
             }
+            ast::TyKind::Yields(ref ty) => {
+                const WORD: &str = "yields ";
+                let inner = ty.rewrite_result(context, shape.offset_left(WORD.len(), self.span())?)?;
+                Ok(format!("{WORD}{inner}"))
+            }
+            ast::TyKind::Optional(ref ty) => {
+                let inner = ty.rewrite_result(context, shape.sub_width(1, self.span())?)?;
+                Ok(format!("{inner}?"))
+            }
+            ast::TyKind::Written(ref text) => {
+                Some(text.clone()).filter(|text| text.len() <= shape.width).max_width_error(shape.width, self.span())
+            }
             ast::TyKind::Slice(ref ty) => {
                 let budget = shape
                     .width
@@ -1088,6 +1107,9 @@ fn rewrite_fn_ptr(
         context.config.force_explicit_abi(),
     ));
 
+    if fn_ptr.is_pure {
+        result.push_str("pure ");
+    }
     result.push_str("fn");
 
     let func_ty_shape = if context.use_block_indent() {
@@ -1325,6 +1347,9 @@ pub(crate) fn can_be_overflowed_type(
         | ast::TyKind::FieldOf(..)
         | ast::TyKind::View(..)
         | ast::TyKind::GcaMacro(..)
+        | ast::TyKind::Yields(..)
+        | ast::TyKind::Optional(..)
+        | ast::TyKind::Written(..)
         | ast::TyKind::Dummy
         | ast::TyKind::Err(..) => false,
     }

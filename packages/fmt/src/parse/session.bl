@@ -71,19 +71,21 @@ impl ParseSess {
     ///   If relative is Some, resolve the submodule at {dir_path}/{symbol}/{id}.rs
     ///   or {dir_path}/{symbol}/{id}/mod.rs. if None, resolve the module at {dir_path}/{id}.rs.
     /// *  `dir_path` - Module resolution will occur relative to this directory.
+    /// *  `extension` - That of the file that declares the module: `rs` or `bl`.
     pub(crate) fn default_submod_path(
         &self,
         id: symbol::Ident,
         relative: Option<symbol::Ident>,
         dir_path: &Path,
+        extension: &str,
     ) -> Result<ModulePathSuccess, ModError> {
-        crate::expand_module::default_submod_path(id, relative, dir_path).or_else(|e| {
+        crate::expand_module::default_submod_path(id, relative, dir_path, extension).or_else(|e| {
             // If resolving a module relative to {dir_path}/{symbol} fails because a file
             // could not be found, then try to resolve the module relative to {dir_path}.
             // If we still can't find the module after searching for it in {dir_path},
             // surface the original error.
             if matches!(e, ModError::FileNotFound(..)) && relative.is_some() {
-                crate::expand_module::default_submod_path(id, None, dir_path).map_err(
+                crate::expand_module::default_submod_path(id, None, dir_path, extension).map_err(
                     |fallback_err| match fallback_err {
                         ModError::FileNotFound(..) => e,
                         ModError::MultipleCandidates(..) | ModError::Resolve { .. } => fallback_err,

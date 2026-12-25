@@ -55,7 +55,7 @@ pub use self::{
             TypeBoundList, TypeParam, UnderscoreExpr, Union, UnionType, UnsafeBinderCastExpr,
             UnsafeBinderType, UnsafeMeta, Use, UseBoundGenericArg, UseBoundGenericArgs, UseTree,
             UseTreeList, Variant, VariantDef, VariantList, Visibility, VisibilityInner, WhereClause,
-            WherePred, WhileExpr, WildcardPat, YeetExpr, YieldExpr,
+            WherePred, WhileExpr, WildcardPat, WithExpr, YeetExpr, YieldExpr,
         },
         tokens::{
             Byte, ByteString, CString, Char, Comment, FloatNumber, Ident, IntNumber, String,

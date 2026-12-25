@@ -1,6 +1,6 @@
 //! `blaze fmt`: blaze's formatter, run in this process; no rustfmt or cargo-fmt is started.
 //!
-//! - Given `.rs` files before any `--` it is rustfmt over them ([`crate::cli::main`]): `blaze
+//! - Given `.rs` or `.bl` files or directories before any `--` it is rustfmt over them ([`crate::cli::main`]): `blaze
 //!   fmt [--check] src/main.rs`. Each file is formatted with the edition of the package of the
 //!   workspace it belongs to (each target takes its package's: [`crate::workspace`]), unless
 //!   `--edition` is passed. A file in no package gets rustfmt's own rule: rustfmt.toml's
@@ -10,7 +10,11 @@
 //!   dependencies), `--check` (exit 1 with the diff), `--manifest-path`, `-v`/`-q`, and
 //!   rustfmt's own options and files after `--`.
 //!
-//! Either way the nearest rustfmt.toml or .rustfmt.toml is read for each file; an option in it
+//! A `.bl` file has one style, `Config::for_blaze`, and one edition. No flag and no rustfmt.toml
+//! changes either. A directory, written with a `/` at its end, stands for every `.bl` file below
+//! it: `blaze fmt packages/`.
+//!
+//! For `.rs` files the nearest rustfmt.toml or .rustfmt.toml is read for each file; an option in it
 //! that blaze fmt does not run is an error naming the option and the file
 //! (`Config::from_toml_for_style_edition`), never ignored.
 
@@ -20,8 +24,10 @@ use std::path::{Path, PathBuf};
 use blaze_own::Alloc;
 use edition::Edition;
 
-use crate::FmtError;
-use crate::workspace;
+use crate::{FmtError, source_file, workspace};
+
+/// The Rust edition whose words and rules a `.bl` file's Rust forms have.
+const BLAZE_EDITION: Edition = Edition::Edition2024;
 
 /// Runs `blaze fmt` with `args`, the words after `fmt`, and returns its exit code. Workspaces
 /// are read, and each run takes its allocator, in `alloc`: the caller's, from its entry.
@@ -34,7 +40,7 @@ pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
 }
 
 /// Whether `args` name source files before `--`. cargo-fmt takes no positional argument, and
-/// none of its values (a package, a manifest, a message format) ends in `.rs`.
+/// none of its values (a package, a manifest, a message format) ends in `.rs`, `.bl` or `/`.
 fn names_files(args: &[String]) -> bool {
     split_args(args).0.iter().any(|word| is_file(word))
 }
@@ -48,7 +54,7 @@ fn split_args(args: &[String]) -> (&[String], &[String]) {
 }
 
 fn is_file(word: &str) -> bool {
-    !word.starts_with('-') && word.ends_with(".rs")
+    !word.starts_with('-') && (word.ends_with(".rs") || word.ends_with(".bl") || is_directory(word))
 }
 
 /// Whether the command line says the edition itself, or prints instead of formatting: then
@@ -60,6 +66,12 @@ fn picks_edition(args: &[String]) -> bool {
             || it == "--print-config"
             || it.starts_with("--print-config=")
     })
+}
+
+/// A directory is written with a `/` at its end: `blaze fmt packages/`. Without it the word could
+/// be a package's name.
+pub(crate) fn is_directory(word: &str) -> bool {
+    word == "." || word.ends_with('/')
 }
 
 enum EditionError {
@@ -120,6 +132,9 @@ impl Packages {
     /// (a target takes its package's edition: [`crate::workspace`]); `None` when it is in no
     /// package, or does not exist (rustfmt then says so, as for any file it can't open).
     fn edition_of(&mut self, file: &Path, alloc: Alloc<'_>) -> Result<Option<Edition>, EditionError> {
+        if source_file::is_blaze(file) {
+            return Ok(Some(BLAZE_EDITION));
+        }
         let file = match file.canonicalize() {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -199,6 +214,9 @@ mod tests {
     fn files_are_rustfmt_and_the_rest_cargo_fmt() {
         assert!(names_files(&words("src/main.rs")));
         assert!(names_files(&words("--check --edition 2021 a.rs b.rs")));
+        assert!(names_files(&words("src/lib.bl")));
+        assert!(names_files(&words("packages/")));
+        assert!(names_files(&words("--check .")));
         assert!(!names_files(&words("--check -p ripgrep")));
         assert!(!names_files(&words("--all -- --config max_width=60 x.rs")));
         assert!(!names_files(&words("--manifest-path a/Cargo.toml")));

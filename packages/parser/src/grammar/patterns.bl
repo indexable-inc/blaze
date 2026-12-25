@@ -424,7 +424,7 @@ fn atom_pat<S: Sink>(
         && !p.nth_at(1, COLON2)
     {
         ident_pat(p, true, context)
-    } else if paths::is_path_start(p) {
+    } else if paths::is_path_start(p) || paths::at_short_path(p) {
         // test type_path_in_pattern
         // fn main() { let <_>::Foo = (); }
         path_or_macro_pat(p, forbid_structs)
@@ -496,9 +496,12 @@ fn regex_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let Bar(..) = ();
 // }
 fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>, forbid_structs: bool) -> CompletedMarker {
-    assert!(paths::is_path_start(p));
     let m = p.start();
-    paths::expr_path(p);
+    if paths::at_short_path(p) {
+        paths::short_path(p);
+    } else {
+        paths::expr_path(p);
+    }
     if p.at(BANG) && !p.at(NEQ) && !p.at_ret_effect_bang() {
         // test marco_pat
         // fn main() {
@@ -710,7 +713,22 @@ fn tuple_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
             break;
         }
         has_rest |= !p.at(DOT2EQ) && p.at(DOT2) && !RANGE_PAT_END_FIRST.contains(p.nth(2));
-        p.with_typed_pats(true, pattern_top_guard);
+        if p.blaze_enabled_at(0)
+            && p.at(IDENT)
+            && p.nth_at(1, COLON)
+            && !p.nth_at(1, COLON2)
+        {
+            // `(width: w, height:)`: the second binds the field to its own name.
+            let field = p.start();
+            name_r(p, TokenSet::EMPTY);
+            p.bump(COLON);
+            if !matches!(p.current(), COMMA | R_PAREN) {
+                pattern_top_guard(p);
+            }
+            field.complete(p, IDENT_PAT);
+        } else {
+            p.with_typed_pats(true, pattern_top_guard);
+        }
         if !p.at(R_PAREN) {
             has_comma = true;
             p.expect_token(COMMA);
