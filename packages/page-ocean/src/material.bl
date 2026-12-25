@@ -687,11 +687,16 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     var c = f.albedo * (ambient * visibility + direct * s);
     c += f.albedo * sun * (f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + rim * .08 * s);
     let halfVector = normalize(u.S + view);
-    let shine = pow(max(dot(n, halfVector), 0.), mix(47., 94., f.metal));
-    let spec = mix(vec3f(.38), f.albedo * 2.7, f.metal);
-    c += sun * spec * shine * s * (f.sheen + f.metal * .81);
-    let gleam = exp(-abs(reflect(-view, n).z - .1) * 9.);
-    c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
+    let hair = i.m==10. && abs(i.x.y+5.)<.98;
+    if hair {
+        c = hairLight(i,pixel,n,halfVector,sun*s,c);
+    } else {
+        let shine = pow(max(dot(n, halfVector), 0.), mix(47., 94., f.metal));
+        let spec = mix(vec3f(.38), f.albedo * 2.7, f.metal);
+        c += sun * spec * shine * s * (f.sheen + f.metal * .81);
+        let gleam = exp(-abs(reflect(-view, n).z - .1) * 9.);
+        c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
+    }
     c += f.emission;
     if i.m==10. {
         // Cool fill from the sky, warm reflected light from the deck and
@@ -700,7 +705,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*incoming.w;
         let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
-        let rimWeight = select(1.,.38,abs(i.x.y+5.)<.98);
+        let rimWeight = select(1.,.38,hair);
         c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*vec3f(1.,.73,.42);
     }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
