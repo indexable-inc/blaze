@@ -2,7 +2,8 @@ use super::*;
 
 #[test]
 fn cabin_faces_have_unit_normals_and_sit_below_the_quarterdeck() {
-    let mut cabin = Cabin { vertices:[[0.0;14];VERTICES] };
+    let mut data = [[0.0;14];VERTICES];
+    let mut cabin = Mesh { vertices:&mut data, cursor:0, joint:0.0 };
     cabin.furnish();
     let mut lamps = [0;3];
     let mut p = Vec3::ZERO;
@@ -25,7 +26,7 @@ fn cabin_faces_have_unit_normals_and_sit_below_the_quarterdeck() {
         }
         assert_eq!(v[8],11.0);
         assert!(v[2]>1.0 && v[2]<4.49);
-        assert!((0.0..=2.0).contains(&v[9]));
+        assert!([0.0,1.0,2.0,berth::MATTRESS,berth::PILLOW,berth::BLANKET].contains(&v[9]));
         if v[13]>0.0 {
             let i = v[13] as usize-1;
             let [x,y,top] = *PIVOTS.get(i).unwrap();
@@ -35,4 +36,29 @@ fn cabin_faces_have_unit_normals_and_sit_below_the_quarterdeck() {
         }
     }
     assert!(lamps.iter().all(|n|*n>0));
+}
+
+#[test]
+fn the_three_layers_rest_on_the_berth_clear_of_the_walkway() {
+    let mut data = [[0.0;14];VERTICES];
+    let mut cabin = Mesh { vertices:&mut data, cursor:0, joint:0.0 };
+    cabin.furnish();
+    let mut supported = [false;3];
+    let mut free = [false;3];
+    for v in cabin.vertices.iter() {
+        if v[9]<3.0 { continue; }
+        let layer = v[9] as usize-3;
+        assert!(layer<3);
+        let z = [2.03,2.17,2.17][layer];
+        assert!(v[6]>=0.0 && v[2]-v[6]>=z-0.00001);
+        assert!((-17.16..=-15.20).contains(&v[0]) && (-3.10..=-2.18).contains(&v[1]));
+        assert_eq!(v[13],0.0);
+        if (v[2]-z).abs()<0.00001 {
+            supported[layer] = true;
+            assert_eq!(v[6],0.0);
+        }
+        if v[6]>0.0 { free[layer] = true; }
+    }
+    assert_eq!(supported,[true;3]);
+    assert_eq!(free,[false,true,true]);
 }
