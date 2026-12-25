@@ -534,6 +534,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64, still: u32) -> usize {
         out.len = 0;
         let result = match id {
             1 => s.voyage.panel(mut *out,t),
+            810 => page_ocean::wgsl(mut *out),
             2 => {
                 s.width = w;
                 s.height = h;
@@ -552,9 +553,6 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64, still: u32) -> usize {
                 else { write!(out,"{count} streets.")?; }
                 out.write_str("</template>")
             }),
-            800 => out.write_str(page_cad::VERTEX),
-            801 => page_cad::look(mut *out),
-            802 => out.write_str(page_cad::PASTE),
             803 => page_cad::wgsl(mut *out),
             30..=35 | 850..=857 => page_diagrams::draw(mut *out, mut s.diagrams, id, t, still != 0),
             40..=47 => {
