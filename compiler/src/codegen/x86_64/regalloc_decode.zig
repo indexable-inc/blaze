@@ -308,23 +308,7 @@ fn instruction(r: *Reader) ?Step {
         0xe9 => return .{ .kind = .jump, .target = r.branch(i32) },
         0xe8 => return .{ .kind = .call, .target = r.branch(i32) },
         0x70...0x7f => return .{ .kind = .cond, .flags_in = true, .target = r.branch(i8) },
-        0xc4 => {
-            // VFMADD213PD, the only VEX instruction.
-            const x = r.byte();
-            const y = r.byte();
-            if (x & 0x5f != 0x42 or y & 0x87 != 0x81 or r.byte() != 0xa8) return null;
-            const m = modrm(r) orelse return null;
-            if (m.rm == NO) return null;
-            const r_bit: u8 = (~x >> 7 & 1) << 3;
-            const b_bit: u8 = (~x >> 5 & 1) << 3;
-            return .{
-                .kind = .op,
-                .rd = vec(m.reg | r_bit),
-                .a = vec(m.reg | r_bit),
-                .b = vec(~y >> 3 & 15),
-                .c = vec(m.rm | b_bit),
-            };
-        },
+        0xc4 => return if (prefix != .none or r.rex != null) null else decodeVex(r),
         0x01,
         0x29,
         0x21,
@@ -509,6 +493,20 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x80...0x8f => return .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) },
         // BSWAP of RAX, the only one that is written.
         0xc8 => return if (prefix == .none and r.bit(0) == 0) .{ .kind = .op, .rd = RAX, .a = RAX } else null,
+        // 3-byte 66 0F 38 opcodes (SSSE3 pshufb, SSE4.1 pmulld).
+        0x38 => {
+            if (prefix != .op16) return null;
+            const op3 = r.byte();
+            const m3 = modrm(r) orelse return null;
+            if (m3.rm == NO) return null;
+            const d3 = vec(m3.reg);
+            const n3 = vec(m3.rm);
+            return switch (op3) {
+                0x00 => .{ .kind = .op, .rd = d3, .a = d3, .b = n3, .order = .arith },
+                0x40 => .{ .kind = .op, .rd = d3, .a = d3, .b = n3 },
+                else => null,
+            };
+        },
         else => {},
     }
     const m = modrm(r) orelse return null;
@@ -557,6 +555,11 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     if (prefix == .f3) switch (op) {
         0x6f => return m.load(d, 16),
         0x7f => return m.store(d, 16),
+        // POPCNT, TZCNT, LZCNT.
+        0xb8, 0xbc, 0xbd => return if (m.rm == NO)
+            null
+        else
+            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .flags_out = true },
         else => {},
     };
     if (m.rm == NO) return null;
@@ -616,7 +619,115 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     };
 }
 
+/// 3-byte 128-bit VEX (L=0): FMA3 `vfmadd213pd`, VEX loads/stores/moves, 3-op vector ALU, shifts, and AVX2 variable
+/// shifts.
+fn decodeVex(r: *Reader) ?Step {
+    const x = r.byte();
+    const y = r.byte();
+    // Require X'=1 (no SIB index) and L=0 (128-bit XMM).
+    if (x & 0x40 == 0 or y & 4 != 0) return null;
+    const map = x & 0x1f;
+    const pp = y & 3;
+    const w = y >> 7 & 1;
+    const vvvv: u8 = ~y >> 3 & 15;
+    const r_bit: u8 = (~x >> 7 & 1) << 3;
+    const b_bit: u8 = (~x >> 5 & 1) << 3;
+    // Provide R/B extension bits to `modrm()` for memory bases (`vmovdqu`).
+    r.rex = ((r_bit >> 3) << 2) | (b_bit >> 3);
+    const op = r.byte();
+    const m = modrm(r) orelse return null;
+    if (map == 1 and pp == 2 and w == 0 and vvvv == 0) {
+        if (op == 0x6f) return m.load(vec(m.reg), 16);
+        if (op == 0x7f) return m.store(vec(m.reg), 16);
+    }
+    if (m.rm == NO) return null;
+    const reg_x = vec(m.reg);
+    const rm_x = vec(m.rm);
+    const vvvv_x = vec(vvvv);
+    if (map == 2 and pp == 1) {
+        if (op == 0xa8 and w == 1) {
+            return .{ .kind = .op, .rd = reg_x, .a = reg_x, .b = vvvv_x, .c = rm_x };
+        }
+        return switch (op) {
+            0x00 => if (w == 0) .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .order = .arith } else null,
+            0x40 => if (w == 0) .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x } else null,
+            0x45, 0x47 => .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .order = .arith },
+            0x46 => if (w == 0) .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .order = .arith } else null,
+            else => null,
+        };
+    }
+    if (map != 1) return null;
+    if (pp == 1 and vvvv == 0) switch (op) {
+        0x6e => return .{ .kind = .move, .rd = reg_x, .a = gpr(m.rm) },
+        0x7e => return .{ .kind = .move, .rd = gpr(m.rm), .a = reg_x },
+        0x6f => if (w == 0) return .{ .kind = .move, .rd = reg_x, .a = rm_x },
+        0x70 => if (w == 0) return .{ .kind = .op, .rd = reg_x, .a = rm_x, .upper = r.byte() == 0xee },
+        0xd7 => if (w == 0) return .{ .kind = .op, .rd = gpr(m.reg), .a = rm_x },
+        else => {},
+    };
+    if (w != 0) return null;
+    if (pp == 0 or pp == 1 or pp == 3) switch (op) {
+        0x58, 0x59 => return .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x },
+        0x5c, 0x5e => return .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .order = .arith },
+        0xc6 => if (pp == 0) {
+            _ = r.byte();
+            return .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .order = .arith };
+        },
+        else => {},
+    };
+    if (pp != 1) return null;
+    return switch (op) {
+        0x71, 0x72, 0x73 => blk: {
+            const ext = m.reg & 7;
+            const valid = ext == 2 or ext == 6 or (ext == 4 and op != 0x73) or ((ext == 3 or ext == 7) and op == 0x73);
+            if (!valid) break :blk null;
+            const count = r.byte();
+            break :blk .{
+                .kind = .op,
+                .rd = vvvv_x,
+                .a = rm_x,
+                .upper = op == 0x73 and ext == 3 and count == 8,
+            };
+        },
+        0xef => if (vvvv == m.rm) .{ .kind = .imm, .rd = reg_x, .imm = 0 } else .{
+            .kind = .op,
+            .rd = reg_x,
+            .a = vvvv_x,
+            .b = rm_x,
+        },
+        0x74...0x76, 0xd4, 0xd5, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => .{
+            .kind = .op,
+            .rd = reg_x,
+            .a = vvvv_x,
+            .b = rm_x,
+        },
+        0x60...0x62, 0x64...0x6b, 0x6c, 0x6d, 0xd8, 0xd9, 0xdf, 0xe8, 0xe9, 0xf8...0xfb => .{
+            .kind = .op,
+            .rd = reg_x,
+            .a = vvvv_x,
+            .b = rm_x,
+            .order = .arith,
+            .joins = op == 0x6c,
+        },
+        else => null,
+    };
+}
+
 fn comparison(m: Operands) ?Step {
     if (m.rm == NO) return null;
     return .{ .kind = .op, .a = vec(m.reg), .b = vec(m.rm), .order = .compare, .flags_out = true };
+}
+
+test "x86_64 decoder rejects malformed VEX prefixes and reserved fields" {
+    const t = std.testing;
+    // 66 or REX before C4 (#UD), L=1 (256-bit), and non-zero vvvv on unary vmovdqa must all fail to decode.
+    for ([_][]const u8{
+        "\x66\xc4\xe1\x59\xfe\xf5",
+        "\x48\xc4\xe1\x59\xfe\xf5",
+        "\xc4\xe1\x5d\xfe\xf5", // L=1
+        "\xc4\xe1\x71\x6f\xc1", // vmovdqa with vvvv != 0
+    }) |bad| {
+        const d: Decoder = .{ .code = bad };
+        try t.expectEqual(@as(?Step, null), d.decode(0));
+    }
 }

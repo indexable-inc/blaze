@@ -13,7 +13,15 @@ pub const CpuFeatures = packed struct(u64) {
     mte4: bool = false,
     mte: bool = false,
     mte_canonical_tags: bool = false,
-    reserved: u23 = 0,
+    ssse3: bool = false,
+    sse4_1: bool = false,
+    popcnt: bool = false,
+    bmi1: bool = false,
+    lzcnt: bool = false,
+    avx: bool = false,
+    avx2: bool = false,
+    fma: bool = false,
+    reserved: u15 = 0,
     perflevel0_cpus: u8 = 0,
     l1d_bytes: u24 = 0,
 
@@ -23,7 +31,7 @@ pub const CpuFeatures = packed struct(u64) {
     }
 
     pub fn native() CpuFeatures {
-        if (comptime builtin.cpu.arch != .aarch64) return .{};
+        if (comptime builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return .{};
         return (snapshot.get(probe) catch unreachable).*;
     }
 };
@@ -32,6 +40,7 @@ pub const native = CpuFeatures.native;
 var snapshot: @import("fast/sync.zig").Once(CpuFeatures) = .{};
 
 fn probe() error{}!CpuFeatures {
+    if (comptime builtin.cpu.arch == .x86_64) return probeX86();
     return switch (builtin.os.tag) {
         .macos => probeDarwin(),
         .linux => probeLinux(),
@@ -99,12 +108,100 @@ fn decodeLinux(hw: u64, hw2: u64) CpuFeatures {
     };
 }
 
+fn cpuid(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32, edx: u32 } {
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+          [edx] "={edx}" (edx),
+        : [leaf] "{eax}" (leaf),
+          [subleaf] "{ecx}" (subleaf),
+    );
+    return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+}
+
+fn xgetbv0() u64 {
+    var lo: u32 = undefined;
+    var hi: u32 = undefined;
+    asm volatile ("xgetbv"
+        : [lo] "={eax}" (lo),
+          [hi] "={edx}" (hi),
+        : [idx] "{ecx}" (@as(u32, 0)),
+    );
+    return (@as(u64, hi) << 32) | lo;
+}
+
+fn probeX86() CpuFeatures {
+    if (comptime builtin.cpu.arch != .x86_64) return .{};
+    const max_leaf = cpuid(0, 0).eax;
+    const leaf1_ecx = if (max_leaf >= 1) cpuid(1, 0).ecx else 0;
+    const xcr0: u64 = if (leaf1_ecx & (1 << 27) != 0) xgetbv0() else 0;
+    const leaf7_ebx = if (max_leaf >= 7) cpuid(7, 0).ebx else 0;
+    const max_ext = cpuid(0x8000_0000, 0).eax;
+    const ext1_ecx = if (max_ext >= 0x8000_0001) cpuid(0x8000_0001, 0).ecx else 0;
+    return decodeX86(leaf1_ecx, leaf7_ebx, ext1_ecx, xcr0);
+}
+
+fn decodeX86(leaf1_ecx: u32, leaf7_ebx: u32, ext1_ecx: u32, xcr0: u64) CpuFeatures {
+    const os_avx = (leaf1_ecx & (1 << 27) != 0) and (xcr0 & 0x6 == 0x6);
+    const avx = os_avx and (leaf1_ecx & (1 << 28) != 0);
+    return .{
+        .ssse3 = leaf1_ecx & (1 << 9) != 0,
+        .sse4_1 = leaf1_ecx & (1 << 19) != 0,
+        .popcnt = leaf1_ecx & (1 << 23) != 0,
+        .bmi1 = leaf7_ebx & (1 << 3) != 0,
+        .lzcnt = ext1_ecx & (1 << 5) != 0,
+        .avx = avx,
+        .avx2 = avx and (leaf7_ebx & (1 << 5) != 0),
+        .fma = avx and (leaf1_ecx & (1 << 12) != 0),
+    };
+}
+
 test "main.cpu_features CpuFeatures mask excludes scheduling facts" {
     const topology: CpuFeatures = .{ .perflevel0_cpus = 6, .l1d_bytes = 65536 };
     try testing.expectEqual((CpuFeatures{}).mask(), topology.mask());
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag == .windows) {
+    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) {
         try testing.expectEqual((CpuFeatures{}).mask(), native().mask());
     }
+}
+
+test "main.cpu_features CpuFeatures x86 decode gates AVX, AVX2 and FMA on OSXSAVE and XCR0" {
+    const all_ecx: u32 = (1 << 9) | (1 << 12) | (1 << 19) | (1 << 23) | (1 << 27) | (1 << 28);
+    const all_ebx: u32 = (1 << 3) | (1 << 5);
+    const all_ext: u32 = 1 << 5;
+    const enabled = decodeX86(all_ecx, all_ebx, all_ext, 0x6);
+    try testing.expect(enabled.ssse3 and enabled.sse4_1 and enabled.popcnt and enabled.bmi1 and enabled.lzcnt);
+    try testing.expect(enabled.avx and enabled.avx2 and enabled.fma);
+    try testing.expect(enabled.mask() != 0);
+    // Without OS YMM state (XCR0 bit 2), AVX/AVX2/FMA must stay off while SSSE3/SSE4.1/POPCNT/BMI1/LZCNT stay on.
+    const no_os_avx = decodeX86(all_ecx, all_ebx, all_ext, 0x2);
+    try testing.expect(no_os_avx.ssse3 and
+        no_os_avx.sse4_1 and
+        no_os_avx.popcnt and
+        no_os_avx.bmi1 and
+        no_os_avx.lzcnt);
+    try testing.expect(!no_os_avx.avx and !no_os_avx.avx2 and !no_os_avx.fma);
+    // Without OSXSAVE (leaf1 ECX bit 27), XCR0 is ignored.
+    const no_osxsave = decodeX86(all_ecx & ~@as(u32, 1 << 27), all_ebx, all_ext, 0x6);
+    try testing.expect(!no_osxsave.avx and !no_osxsave.avx2 and !no_osxsave.fma);
+    // Missing XMM OS state (XCR0 bit 1) or missing CPUID AVX bit also disables AVX/AVX2/FMA.
+    const no_xmm_os = decodeX86(all_ecx, all_ebx, all_ext, 0x4);
+    try testing.expect(!no_xmm_os.avx and !no_xmm_os.avx2 and !no_xmm_os.fma);
+    const no_avx_cpuid = decodeX86(all_ecx & ~@as(u32, 1 << 28), all_ebx, all_ext, 0x6);
+    try testing.expect(!no_avx_cpuid.avx and !no_avx_cpuid.avx2 and !no_avx_cpuid.fma);
+    // Persisted mask bit positions for x86 flags start at bit 9 (after the 9 ARM64 flags).
+    try testing.expectEqual(@as(u64, 1 << 9), (CpuFeatures{ .ssse3 = true }).mask());
+    try testing.expectEqual(@as(u64, 1 << 10), (CpuFeatures{ .sse4_1 = true }).mask());
+    try testing.expectEqual(@as(u64, 1 << 11), (CpuFeatures{ .popcnt = true }).mask());
+    try testing.expectEqual(@as(u64, 1 << 12), (CpuFeatures{ .bmi1 = true }).mask());
+    try testing.expectEqual(@as(u64, 1 << 13), (CpuFeatures{ .lzcnt = true }).mask());
+    try testing.expectEqual(@as(u64, 1 << 14), (CpuFeatures{ .avx = true }).mask());
+    try testing.expectEqual(@as(u64, 1 << 15), (CpuFeatures{ .avx2 = true }).mask());
+    try testing.expectEqual(@as(u64, 1 << 16), (CpuFeatures{ .fma = true }).mask());
 }
 
 test "main.cpu_features CpuFeatures Linux high bits and MTE generations" {

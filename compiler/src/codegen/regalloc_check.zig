@@ -801,7 +801,9 @@ pub fn For(comptime Isa: type) type {
                     false,
                 .vshl_u8x16 => bits == 0xf0f0_f0f0 or bits == 0xfcfc_fcfc or bits == 0xfefe_fefe,
                 .vshr_u8x16 => bits == 0x0f0f_0f0f or bits == 0x3f3f_3f3f or bits == 0x7f7f_7f7f,
-                .tbl => bits == 0 or (bits <= 0x0f0f_0f0f and bits % 0x0101_0101 == 0),
+                .vshl_u32x4, .vshr_u32x4, .vshr_i32x4 => bits == 31,
+                .vshl_u64x2, .vshr_u64x2 => bits == 63,
+                .tbl => bits == 0 or bits == 0x7070_7070 or (bits <= 0x0f0f_0f0f and bits % 0x0101_0101 == 0),
                 else => false,
             };
         }
