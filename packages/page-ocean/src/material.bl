@@ -519,7 +519,7 @@ fn coating(i: Model, pixel: Footprint, height: f32, view: vec3f, n: ptr<function
         }
         return light;
     }
-    return dressed(i, pixel, n);
+    return dressed(i, pixel, view, n);
 }
 
 @group(0) @binding(16) var dark: texture_depth_2d;

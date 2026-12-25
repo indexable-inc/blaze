@@ -41,20 +41,31 @@ fn softOval(p: vec2f, radius: vec2f, pixel: vec2f) -> f32 {
     return 1.-smoothstep(1.-blur,1.+blur,length(p/radius));
 }
 
-fn complexion(color: vec3f) -> Finish {
-    var f = surface(color,.058);
-    // Warm bounce from the deck still reaches the shaded side of the face.
-    f.scatter = .32;
-    f.emission = color*vec3f(.205,.16,.132);
+fn complexion(color: vec3f, normal: vec3f) -> Finish {
+    // Average the clamped cosine over a wider lobe for red than blue.
+    // For |cosine| < width the excess over direct light is
+    // (width - |cosine|)^2 / (4 * width), zero elsewhere.
+    let width = vec3f(.44,.24,.16);
+    let gap = max(width-abs(dot(normal,u.S)),vec3f(0.));
+    var f = surface(color*(1.+gap*gap/(4.*width)),.058);
+    // The shared ship shader supplies the deck bounce and sky fill.
+    f.scatter = .38;
+    f.transmission = .09;
     return f;
 }
 
-fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f, tangent: vec3f, n: ptr<function,vec3f>) -> Finish {
+fn lidClosure(t: f32) -> f32 {
+    return 1.-smoothstep(.012,select(.14,.065,t<0.),abs(t));
+}
+
+fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f, tangent: vec3f, time: f32, view: vec3f, n: ptr<function,vec3f>) -> Finish {
     let p = vec2f(abs(pos.x),pos.y);
     let detail = 1.-smoothstep(.09,.42,pixel.y);
+    let head = *n;
+    let up = cross(head,tangent);
     let dx = relief(pos.x+.04,p.y)-relief(pos.x-.04,p.y);
     let dy = relief(pos.x,p.y+.04)-relief(pos.x,p.y-.04);
-    let groove = tangent*dx+cross(*n,tangent)*dy;
+    let groove = tangent*dx+up*dy;
     *n = normalize(*n-11.0*detail*groove);
     let ink = vec3f(.021,.012,.009);
     let eye = p-vec2f(.418,.067);
@@ -65,23 +76,28 @@ fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f, tangent: vec3f, n: ptr<functi
     let ridge = 1.-smoothstep(.04,1.,length((p-vec2f(.34,.214))/vec2f(.40,.16)));
     var color = skin*(1.-.46*socket-.21*beard+.23*ridge);
     color *= mix(vec3f(1.),vec3f(1.23,.79,.68),cheek);
-    let glint = 1.-smoothstep(.01,1.,length((p-vec2f(.67,-.084))/vec2f(.21,.062)));
-    color += skin*vec3f(.29,.22,.15)*glint;
-    // Tight upper lid, raised outer corner and a small catchlight on the
-    // same side of each pupil. The iris stays clipped to the eye opening.
-    let blink = smoothstep(.982,1.,cos(1.72*(u.time-46.3)+1.+skin.r*4.));
-    let lid = vec2f(eye.x,angle+.42*eye.x*eye.x+.028*blink);
-    let white = softOval(lid,vec2f(.194,.063-.060*blink),pixel)*(1.-blink);
-    let lash = softOval(lid-vec2f(0.,.016),vec2f(.227,.078-.052*blink),pixel);
-    let gaze = eye+vec2f(.016-.015*sign(pos.x)*sin(u.time*1.1),-.009);
-    let iris = softOval(gaze,vec2f(.098,.088),pixel);
-    let pupil = softOval(gaze,vec2f(.055,.049),pixel);
+    // Hold a line of sight in the head frame. Two quick glances between
+    // fixations, each with a faster lid closure than reopening.
+    let scan = smoothstep(1.22,1.31,time)-smoothstep(2.10,2.20,time);
+    let down = smoothstep(4.85,4.94,time)-smoothstep(5.46,5.58,time);
+    let blink = lidClosure(time-1.25)+lidClosure(time-4.90);
+    let side = sign(pos.x);
+    let gaze = eye+vec2f(.012-side*(.041*scan-.027*down),.031*down-.005);
+    let lid = vec2f(eye.x,angle+.45*eye.x*eye.x+.022*blink+.010*down);
+    let height = (.055-.053*blink)*(1.-.43*saturate(abs(eye.x)*5.));
+    let white = softOval(lid,vec2f(.177,height),pixel)*(1.-blink);
+    let lash = softOval(lid-vec2f(0.,.010),vec2f(.202,height+.012),pixel);
+    let iris = softOval(gaze,vec2f(.083,.078),pixel);
+    let pupil = softOval(gaze,vec2f(.037,.036),pixel);
     let lower = softOval(lid+vec2f(0.,.070),vec2f(.153,.016),pixel);
     color *= 1.+.26*lower;
-    color = mix(color,ink,lash*.92);
-    let sclera = vec3f(.63,.56,.45)*(1.-.47*smoothstep(-.012,.061,angle));
-    let brown = mix(vec3f(.14,.076,.029),ink,pupil);
-    color = mix(color,mix(sclera,brown,iris),white*detail);
+    color = mix(color,ink,lash*.79*detail);
+    let shade = 1.-.45*smoothstep(-.016,.052,lid.y)-.26*smoothstep(.09,.18,abs(lid.x));
+    let sclera = vec3f(.54,.49,.43)*shade;
+    let rim = smoothstep(.053,.081,length(gaze));
+    let brown = mix(vec3f(.18,.091,.036)*shade,ink,max(pupil,rim));
+    let wet = white*detail;
+    color = mix(color,mix(sclera,brown,iris),wet);
     let brow = eye.y-.138-.073*eye.x+.81*eye.x*eye.x+.009*sign(pos.x);
     let hair = softOval(vec2f(eye.x,brow),vec2f(.282,.049),pixel);
     color = mix(color,ink,hair*.62);
@@ -95,19 +111,25 @@ fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f, tangent: vec3f, n: ptr<functi
     let chin = 1.-smoothstep(.0,1.,length(vec2f(p.x,lip+.109)/vec2f(.22,.062)));
     let nose = 1.-smoothstep(.0,1.,length((p-vec2f(.022,-.226))/vec2f(.174,.082)));
     color *= 1.-.32*nose-.20*chin;
-    let light = softOval(gaze-vec2f(.027*sign(pos.x),.017),vec2f(.023,.016),pixel);
-    var f = complexion(color);
-    f.emission += vec3f(.93,.82,.69)*light*white*detail;
+    var f = complexion(color,*n);
+    // A curved clear surface catches the moving sun and skyline. Bring
+    // both optical axes forward from the round sides of the head.
+    let cornea = normalize(head+tangent*side*(6.4*gaze.x-.43)+up*(9.6*gaze.y+.11));
+    *n = normalize(mix(*n,cornea,wet));
+    let sky = smoothstep(.18,.37,reflect(-view,cornea).z);
+    f.sheen = mix(f.sheen+.055*cheek,.12+.95*sky,wet);
+    f.scatter *= 1.-wet;
+    f.transmission *= 1.-wet;
     return f;
 }
 
-fn dressed(i: Model, pixel: Footprint, n:ptr<function,vec3f>) -> Finish {
+fn dressed(i: Model, pixel: Footprint, view: vec3f, n:ptr<function,vec3f>) -> Finish {
     let kind = i.x.y;
     if kind < -1.02 && kind > -2.98 {
-        if i.furl<0. { return complexion(i.tint); }
-        return portrait(i.x+vec2f(0.,2.),pixel.uv,i.tint,pixel.weft,n);
+        if i.furl<0. { return complexion(i.tint,*n); }
+        return portrait(i.x+vec2f(0.,2.),pixel.uv,i.tint,pixel.weft,i.furl,view,n);
     }
-    if abs(kind+3.)<.015 { return complexion(i.tint); }
+    if abs(kind+3.)<.015 { return complexion(i.tint,*n); }
     var f = surface(i.tint,.035);
     if abs(kind+5.)<.98 {
         let t = i.x.y+5.;
