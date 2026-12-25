@@ -18,9 +18,12 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let all = page_ship::COUNT;
     let inside = page_ship::cabin::VERTICES;
     let wheel = page_ship::helm::VERTICES;
-    let first = page_ship::helm::FIRST;
+    let guns = page_ship::gunnery::VERTICES;
+    let first = page_ship::gunnery::FIRST;
     let end = page_ship::helm::END;
-    let rest = solid as usize-end;
+    // Keep the cathead between the old bower and its strop.
+    let ahead = 66666-end;
+    let rest = solid-66936;
     let lines = (all-solid)/2;
     let offset = solid*56;
     let curve = crate::rope::VERTICES;
@@ -29,13 +32,15 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   "ship":[{all},[3,3,2,2,4]],
   "cabin":[{inside},[3,3,2,2,4]],
   "helm_mesh":[{wheel},[3,3,2,2,4]],
+  "gun_mesh":[{guns},[3,3,2,2,4]],
   "capsule":[{limb},[4],[4,4,4,4],"limbs","limb_count"]
 }},
 "views":{{"lines":["ship",{offset},{lines},{{"arrayStride":112,"stepMode":"instance","attributes":[
   {{"shaderLocation":0,"offset":0,"format":"float32x3"}},
   {{"shaderLocation":1,"offset":56,"format":"float32x3"}}]}}]}},
 "ranges":{{
-  "solid":[["ship",0,{first}],["ship",{end},{rest}],["helm_mesh",0,{wheel}]],
+  "solid":[["ship",0,{first}],["ship",{end},{ahead}],["ship",66858,48],["ship",66936,{rest}],["helm_mesh",0,{wheel}],["gun_mesh",0,{guns}]],
+  "anchor":[null,0,"iron"],
   "room":["cabin",0,{inside}],
   "rope":["lines",0,{curve}],
   "crew":["capsule",0,{limb}],
@@ -84,14 +89,15 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
 // Offsets in floats. A mat3 and an array of vec2 use 16-byte column strides.
 // The same layout serves static uniforms, frame values and per-pass overrides.
 const SETUP: &str = r#"
-"floats":260,
+"floats":268,
 "layout":{
   "eye":[0],"A":[3],"F":[4],"T":[7],"Q":[8],"flash":[11],"U":[12],"gale":[15],"S":[16],"time":[19],
   "view":[20],"grid":[22],"body":[24,3],"hull":[36,3],"light":[48,3],
   "lift":[60],"over":[61],"night":[62],"wind":[63],"lean":[64],"highlight":[66],
   "dt":[68],"high":[69],"speed":[70],"went":[71],"blow":[72],"helm":[73],"close":[74],"dir":[75],
   "bolt":[76],"run":[80],"by":[82],"size":[84],"chop":[87],"cut":[88],
-  "stage":[92],"flat_":[93],"layer":[94],"part":[95],"off":[96,2],"spray":[108],"set":[204],"trim":[216]
+  "stage":[92],"flat_":[93],"layer":[94],"part":[95],"off":[96,2],"spray":[108],"set":[204],"trim":[216],
+  "scope":[260],"cable":[264]
 },
 "defaults":{"dir":-2.35,"size":[397,61,9.7],"chop":1.12,"cut":[0,0.618018226935697,3.886506375575002,10000]},
 "samplers":{
@@ -113,6 +119,9 @@ const SETUP: &str = r#"
   "veil":["veilShip","veil",[0],"solid"],
   "dome":["full","dome",[0]],
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
+  "shadeanchor":["darkAnchor",null,[0],"anchor",{"bias":3,"slope":2}],
+  "mirroranchor":["downAnchor","glass",[0,16,17],"anchor",{"face":"cw"}],
+  "anchor":["lookAnchor","front",[0,16,17],"anchor"],
   "shademan":["darkMan",null,[0],"crew",{"bias":3,"slope":2}],
   "mirrorroom":["downShip","glass",[0,16,17],"room",{"face":"cw"}],
   "mirrorship":["downShip","glass",[0,16,17],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
@@ -153,10 +162,10 @@ const PASSES: &str = r#"],
   ["draw","ghost",[["veil"]]],
   ["draw","dome",[["dome"]]],
   ["mips","dome"],
-  ["draw","dark",[["shadeship"],["shademan"]]],
-  ["draw","mirror",[["mirrorroom"],["mirrorship"],["mirrorman"]]],
+  ["draw","dark",[["shadeship"],["shadeanchor"],["shademan"]]],
+  ["draw","mirror",[["mirrorroom"],["mirrorship"],["mirroranchor"],["mirrorman"]]],
   ["draw",null,[["heaven"],["water"],["cut",{"part":0}],["paper",{"part":1}],
-    ["room"],["frontship"],["rope"],["frontman"],["spray"]]],
+    ["room"],["frontship"],["anchor"],["rope"],["frontman"],["spray"]]],
   ["swap","past","disp"],
   ["swap","trail","wake"]
 ]

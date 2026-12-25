@@ -4,6 +4,7 @@ pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     gpu::fullscreen::emit_views(mut *out)?;
     gpu::coverage::emit_wgsl(mut *out)?;
     crate::rope::wgsl(mut *out)?;
+    crate::anchor::wgsl(mut *out)?;
     writeln!(out,"const SOLID: u32 = {}u;",page_ship::SOLID)?;
     out.write_str("const soundings = array<vec2f,11>(")?;
     for [x,y] in crate::voyage::SITES { write!(out,"vec2f({x},{y}),")?; }
@@ -33,6 +34,7 @@ struct Frame {
   stage: f32, flat_: f32, layer: f32, part: f32,
   off: array<vec4f,3>, spray: array<vec4f,24>,
   sails: array<vec4f,3>, trim: array<vec4f,11>,
+  scope: vec4f, cable: vec4f,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
 struct Quad {

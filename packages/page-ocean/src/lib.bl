@@ -141,6 +141,8 @@ mod shader;
 pub use shader::wgsl;
 mod storm;
 mod voyage;
+mod mooring;
+mod anchor;
 mod deck;
 mod watch;
 pub use storm::{render,frame,Surface};

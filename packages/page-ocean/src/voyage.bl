@@ -52,6 +52,7 @@ type Voyage(
     deck: crate::deck::Deck,
     watch: page_ship::Watch,
     rig: crate::rig::Rig,
+    mooring: crate::mooring::Mooring,
     wheel: f64, wheel_speed: f64, side_load: f64, leeway: f64,
     started: bool, last: f64, seconds: f64, pose: f64, wind: f64,
     lift: physics::Motion, pitch: physics::Motion, roll: physics::Motion, heading: f64, rate: f64,
@@ -212,13 +213,14 @@ impl Voyage {
 
         let (drive,load) = forces(self.speed,self.leeway,self.heading,self.wind,area);
         self.side_load = load;
-        self.speed = surge(self.speed,drive,rudder,dt);
+        let tow = self.mooring_force(dt);
+        self.speed = surge(self.speed,drive+tow.x,rudder,dt);
         // Rudder authority falls with headway. The keel resists sliding
         // sideways as wind and the rotation of the hull change the drift.
         let yaw = self.speed*sin(rudder)/16.0;
         self.rate += (yaw-self.rate)*physics::response(0.4+0.14*self.speed,dt);
         self.heading += self.rate*dt;
-        self.leeway += (0.65*load-self.speed*self.rate-1.8*self.leeway)*dt;
+        self.leeway += (0.65*load-self.speed*self.rate-1.8*self.leeway+tow.y)*dt;
         let (s,c) = math::sin_cos(self.heading+COURSE);
         self.east += (c*self.speed-s*self.leeway)*dt;
         self.north += (s*self.speed+c*self.leeway)*dt;
@@ -242,7 +244,8 @@ impl Voyage {
         self.tilt += (scroll.clamp(-1.3,1.3)*0.75-self.tilt)*fade(12.0);
         self.board += ((if aboard { 1.0 } else { 0.0 })-self.board)*fade(2.8);
         if self.board < 0.0015 && !aboard { self.board = 0.0; }
-        let area = page_ship::area(self.wind as f32) as f64;
+        self.watch.furl = self.mooring.down;
+        let area = page_ship::area(self.wind as f32) as f64 * (1.0-0.94*self.mooring.brake);
         if snap {
             self.heading = steer;
             self.rate = 0.0;

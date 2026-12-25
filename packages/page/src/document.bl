@@ -383,7 +383,7 @@ world<span class="q">.</span>add<span class="q">(</span>
         <span class="q">..</span><a class="p more" data-more="cad" href="https://github.com/indexable-inc/blaze/tree/main/packages/cad">cad</a><span class="q">::</span>frigate<span class="q">(),</span>
     <span class="q">),</span>
 <span class="q">)</span>
-world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy="pre">Copy</button><button data-do="ocean.aboard" style="margin-left: 1.8em;" data-control="21">Go aboard</button><p class="says" aria-live="polite"></p><div class="mind"></div></div>
+world<span class="q">.</span>run<span class="q">()</span></pre><button data-copy="pre">Copy</button><button data-do="ocean.aboard" style="margin-left: 1.8em;" data-control="21">Go aboard</button><button style="margin-left: 1.4em;" data-control="23">Drop anchor</button><p class="says" aria-live="polite"></p><div class="mind"></div></div>
 </section>
 
 <section class="pack wide" id="relations">

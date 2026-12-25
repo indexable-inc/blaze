@@ -117,12 +117,11 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let ox = ship.east;
     let oy = ship.north;
     let speed = ship.speed;
-    let heading = crate::voyage::COURSE + ship.heading;
-    let ca = cos(heading);
-    let sa = sin(heading);
-    let body = [ca*cp,sa*cp,sp,-sa*cr-sp*ca*sr,ca*cr-sp*sa*sr,cp*sr,
-        -sp*ca*cr+sa*sr,-sp*sa*cr-ca*sr,cp*cr];
-    let hull = [body[0],body[3],body[6],body[1],body[4],body[7],body[2],body[5],body[8]];
+    let axes = ship.axes();
+    let hull = axes.rows.as_flattened();
+    let columns = axes.transpose();
+    let [a,b,c] = columns.rows;
+    let body = [a[0],a[1],a[2],b[0],b[1],b[2],c[0],c[1],c[2]];
     let sun = unit(0.36,0.92,0.15);
     let a = unit(-sun[1],sun[0],0.0);
     let b = cross(sun,a);
@@ -189,6 +188,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;
     write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
     write!(out, r#""trim":{:?},"#,trim.as_flattened())?;
+    ship.cable(mut *out,still)?;
+    write!(out,r#""footprints":{},"#,if close>0.25 { 6 } else { 0 })?;
     ship.spray(mut out,gale,dt > 0.0)?;
     write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
 }

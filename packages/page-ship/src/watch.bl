@@ -21,13 +21,13 @@ type Sailor(
 
 type Watch(
     hands: [Sailor;40], n: usize, seed: u64, water: f64, wind: f64, gale: f64, turn: f64,
-    set: [f64;12], want: [f64;11],
+    set: [f64;12], want: [f64;11], furl: bool,
 )
 
 impl Default for Watch {
     fn default() -> Self {
         Self { hands: [Sailor::default();40], n: 0, seed: 0, water: 0.1, wind: 18.0,
-            turn: 0.0, gale: 0.0, set: [0.0;12], want: [0.0;11] }
+            turn: 0.0, gale: 0.0, set: [0.0;12], want: [0.0;11], furl:false }
     }
 }
 
@@ -168,7 +168,7 @@ impl Watch {
         self.water = (self.water+dt*(gale*gale*0.030-0.004-0.011*self.workers(PUMP))).clamp(0.0,1.0);
         for i in 0..11 {
             let limit = crate::CANVAS[i].0 as f64;
-            if wind > limit { self.want[i] = 0.0; }
+            if self.furl || wind > limit { self.want[i] = 0.0; }
             else if wind < limit-1.5 { self.want[i] = 1.0; }
             let hands = self.workers(i+2);
             if hands > 1.0 {
