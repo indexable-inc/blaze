@@ -39,6 +39,51 @@ fn place(q:Sailor) -> Option<Vec3> {
     Some(Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0))
 }
 
+test the_mast_platform_passes_above_the_pumps_and_around_the_lookout {
+    let mut crossing = Sailor::default();
+    crossing.slot = FREE;
+    crossing.path.n = 318;
+    crossing.path.at = deck::node(318);
+    crossing.path.push(deck::Leg(n:353,mode:2,spot:None)).unwrap();
+    crossing.path.push(deck::Leg(n:352,mode:0,spot:None)).unwrap();
+    let mut lookout = Sailor::default();
+    lookout.slot = 1;
+    lookout.path.n = 352;
+    lookout.path.at = deck::node(352);
+    let post = place(lookout).unwrap();
+    let mut beside = crossing;
+    beside.path.at = lookout.path.at;
+    beside.offset = [-0.6,0.0];
+    let p = place(beside).unwrap();
+    assert!(!crate::obstacles::clear(p.x,p.y));
+    let support = Footing::new(beside,Some(p.to_array()),0.1);
+    assert_eq!(support.offset,beside.offset);
+
+    for hz in [24,30,60] {
+        let dt = 1.0/hz as f64;
+        let mut crew = Watch::default();
+        for hand in &mut crew.hands { hand.away = true; }
+        crew.hands[0] = crossing;
+        crew.hands[1] = lookout;
+        for _ in 0..5*hz {
+            let mut q = crew.hands[0];
+            let before = place(q).unwrap();
+            let mut previous = [None;40];
+            previous[0] = Some(Step::new(q));
+            previous[1] = Some(Step::new(lookout));
+            crew.walk(mut q,0,dt,false);
+            crew.hands[0] = q;
+            crew.separate(previous,dt);
+            let hand = crew.hands[0];
+            let after = place(hand).unwrap();
+            assert!((after-before).length()<=deck::run_speed(0)*dt+1e-6);
+            assert!(gap(before-post,after-post)>=crate::watch::CORE-1e-5);
+            if hand.path.n==lookout.path.n { break; }
+        }
+        assert_eq!(crew.hands[0].path.n,lookout.path.n,"{hz} Hz");
+    }
+}
+
 #[test]
 fn a_recall_and_a_lightning_strike_keep_everyone_clear() {
     let mut crew = Watch::default();

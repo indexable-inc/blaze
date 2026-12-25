@@ -540,9 +540,15 @@ type Footing(at:deck::Point, offset:[f64;2], moving:bool, stair:bool, aloft:bool
 
 impl Footing {
     fn new(q:Sailor,old:Option<deck::Point>,limit:f64) -> Self {
-        let mode = q.path.next().map_or(0,|leg| leg.mode);
+        let next = q.path.next();
+        let mode = next.map_or(0,|leg| leg.mode);
         let landing = q.path.landing();
-        let aloft = mode>=2 && landing.is_none_or(|s| s.progress>=0.5);
+        // A level walk can cross the mast platform. Both walkers and
+        // the lookout standing there share the aloft passing lane, clear
+        // of the deck fittings below. The shroud changes support at its gate.
+        let aloft = if mode==0 {
+            !deck::deck(q.path.n) && next.is_none_or(|leg|!deck::deck(leg.n))
+        } else { mode>=2 && landing.is_none_or(|s| s.progress>=0.5) };
         // The lane already accounts for reach at first grip. Applying a
         // reach circle on the walk out to the line collapses it to zero.
         let reach = landing.map_or(0.72,|s| s.lane());
@@ -843,7 +849,7 @@ impl Watch {
             // A sidestep can carry a sailor past the end of the nominal
             // stride. Resume the deck leg from where the solver placed
             // the feet. Leave rung and stair coordinates on their rails.
-            if q.offset.iter().any(|v|v.abs()>crate::obstacles::RECOVERY)
+            if !p.aloft && q.offset.iter().any(|v|v.abs()>crate::obstacles::RECOVERY)
                 && q.path.next().is_some_and(|leg|leg.mode==0) {
                 q.path.at[0] += q.offset[0];
                 q.path.at[1] += q.offset[1];
