@@ -194,6 +194,10 @@ impl Path {
             while len > 0 && leg.mode == 0 && deck(leg.n) {
                 let after = *raw.get(len-1)?;
                 if after.mode != 0 || !deck(after.n) || !clear(at,after.n) { break; }
+                // The baked sight line starts at a node. A worker leaves a
+                // specific station, and the finished fittings can be wider.
+                let from = if path.left==0 { self.at } else { path.legs.get(path.left-1)?.point() };
+                if !crate::obstacles::unobstructed(from,after.point()) { break; }
                 leg = after;
                 len -= 1;
             }
