@@ -275,3 +275,109 @@ test "a Blaze constant parses package data again after an edit of equal length" 
         try t.expectEqual(expected, result.term.exited);
     }
 }
+
+test "a build and its tests are made again when a file changes that only a macro or the linker read" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const blaze = try Io.Dir.cwd().realPathFileAlloc(io, exe, a);
+    for ([_]S{ "app/src", "told/src", "first", "second" }) |dir| try tmp.dir.createDirPath(io, dir);
+    const script = try fmt.allocPrint(
+        a,
+        "fn main() {{ println!(\"cargo:rustc-link-search=native={0s}/first\\ncargo:rustc-link-search=native={0s}/second\\ncargo:rustc-link-lib=static=answer\"); }}",
+        .{root},
+    );
+    for ([_][2]S{
+        .{ "told/Cargo.toml", "[package]\nname='told'\nversion='1.0.0'\nedition='2021'\n[lib]\nproc-macro=true\n" },
+        .{
+            "told/src/lib.rs",
+            "#[proc_macro] pub fn notes(_: proc_macro::TokenStream) -> proc_macro::TokenStream { std::fs::read_to_string(std::env::var(\"CARGO_MANIFEST_DIR\").unwrap() + \"/notes\").unwrap().trim().parse().unwrap() }",
+        },
+        .{
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ntold={path='../told'}\n",
+        },
+        .{ "app/build.rs", script },
+        .{
+            "app/src/main.rs",
+            \\unsafe extern "C" { fn answer() -> i32; }
+            \\fn main() { println!("{} {}", told::notes!(), unsafe { answer() }); }
+            \\#[test] fn agree() { assert_eq!(told::notes!() * 10, unsafe { answer() }); }
+            \\#[test] fn other() {}
+        },
+        .{ "app/notes", "1" },
+    }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    for ([_]S{ "10", "20", "30" }) |n| {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "answer.c",
+            .data = try fmt.allocPrint(a, "int answer(void) {{ return {s}; }}\n", .{n}),
+        });
+        for ([_][]const S{
+            &.{ "zig", "cc", "-c", "answer.c", "-o", "answer.o" },
+            &.{ "zig", "ar", "rcs", n, "answer.o" },
+        }) |argv| {
+            const made = try process.run(a, io, .{ .argv = argv, .cwd = .{ .path = root } });
+            errdefer debug.print("{s}", .{made.stderr});
+            try t.expect(made.term.success());
+        }
+    }
+    try tmp.dir.copyFile("10", tmp.dir, "second/libanswer.a", io, .{});
+    var env = try t.environ.createMap(a);
+    try env.put("BLAZE_TIMES", "1");
+    const app = try std.fs.path.join(a, &.{ root, "app" });
+    const asked = [_][]const S{
+        &.{ blaze, "build", app },
+        &.{ blaze, "build", app, "-o", "program" },
+        &.{ blaze, "test", app, "--rerun", "--", "other" },
+    };
+    const Edit = union(enum) { none, write: [2]S, copy: [2]S, delete: S };
+    for ([_]struct { edit: Edit = .none, made: bool = true, notes: u8, answer: u8 }{
+        .{ .notes = 1, .answer = 10 },
+        .{ .made = false, .notes = 1, .answer = 10 },
+        .{ .edit = .{ .write = .{ "app/notes", "2" } }, .notes = 2, .answer = 10 },
+        .{ .edit = .{ .copy = .{ "20", "second/libanswer.a" } }, .notes = 2, .answer = 20 },
+        .{ .made = false, .notes = 2, .answer = 20 },
+        // The same bytes.
+        .{ .edit = .{ .copy = .{ "20", "second/libanswer.a" } }, .made = false, .notes = 2, .answer = 20 },
+        .{ .edit = .{ .write = .{ "app/notes", "2" } }, .made = false, .notes = 2, .answer = 20 },
+        // Where the linker looked before it found the other one.
+        .{ .edit = .{ .copy = .{ "30", "first/libanswer.a" } }, .notes = 2, .answer = 30 },
+        .{ .edit = .{ .delete = "first/libanswer.a" }, .notes = 2, .answer = 20 },
+        // A macro could have listed the directory.
+        .{ .edit = .{ .write = .{ "app/more", "" } }, .notes = 2, .answer = 20 },
+        .{ .edit = .{ .delete = "app/more" }, .notes = 2, .answer = 20 },
+        // The library that has the macro is made again for it.
+        .{ .edit = .{ .write = .{ "told/notes", "" } }, .notes = 2, .answer = 20 },
+        // `-o` names it from here, and the other build has a program of its own.
+        .{ .edit = .{ .delete = "program" }, .notes = 2, .answer = 20 },
+        .{ .edit = .{ .write = .{ "app/notes", "3" } }, .notes = 3, .answer = 20 },
+        .{ .made = false, .notes = 3, .answer = 20 },
+    }, 0..) |step, i| {
+        errdefer debug.print("step {d}\n", .{i});
+        switch (step.edit) {
+            .none => {},
+            .write => |f| try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] }),
+            .copy => |f| try tmp.dir.copyFile(f[0], tmp.dir, f[1], io, .{}),
+            .delete => |f| try tmp.dir.deleteFile(io, f),
+        }
+        const want = try fmt.allocPrint(a, "{d} {d}\n", .{ step.notes, step.answer });
+        for (asked, 0..) |argv, n| {
+            const result = try process.run(a, io, .{ .argv = argv, .cwd = .{ .path = root }, .environ_map = &env });
+            errdefer debug.print("{s}{s}", .{ result.stderr, result.stdout });
+            try t.expect(result.term.success());
+            const only_named = step.edit == .delete and mem.eql(u8, step.edit.delete, "program");
+            try t.expectEqual(
+                step.made and (!only_named or n == 1),
+                mem.find(u8, result.stderr, "us package parse and names") != null,
+            );
+            if (n == 2) continue;
+            const program = if (n == 1) "program" else try std.fs.path.join(a, &.{ "app", "target", "blaze", "app" });
+            const ran = try process.run(a, io, .{ .argv = &.{try std.fs.path.join(a, &.{ root, program })} });
+            try t.expectEqualStrings(want, ran.stdout);
+        }
+    }
+}

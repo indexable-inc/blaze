@@ -41,6 +41,7 @@ const graph = @import("../rust/package/mod.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
+const explains = os_fast.why;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -78,7 +79,7 @@ const Loaded = struct {
 const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
 
 /// What makes a check with no fault the last one until something changes.
-const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *const files.Witness };
+const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -681,11 +682,9 @@ fn openQueries(
     const reading = now();
     var opened_package = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer opened_package.release();
-    if (opened_package.plan.macros) |m| {
-        if (m.sawAll()) {
-            settling = null;
-        }
-    }
+    if (settling != null) try witness.macros(&opened_package.plan);
+    // A macro can be the first to read a package.
+    if (opened_package.plan.macros) |m| if (m.known()) |known| try known.keep();
     if (all) |loaded_library| {
         if (loaded_library.dependencies) |d| {
             if (d.refused) |err| {
@@ -1509,19 +1508,32 @@ pub const BuildOptions = struct {
     }
 
     // Only the executable depends on the goal. Retain the existing key for ordinary builds.
-    fn identity(o: BuildOptions, a: A, target: Target) !S {
+    /// `place` is where `output` is from any directory.
+    fn identity(o: BuildOptions, a: A, target: Target, place: ?S) !S {
         const prefix: S = switch (o.goal) {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{
+        return fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}{s}{s}", .{
             try o.withoutKey(a),                      if (o.sample_run) "sample-map " else "",
             prefix,                                   if (o.single_package) "package " else "",
             target,                                   o.tests,
             o.stored_macros,                          o.each,
             o.until orelse "",                        o.bin orelse "",
             if (o.module == null) "" else " module ", o.module orelse "",
+            if (place == null) "" else " output ",    place orelse "",
         });
+    }
+
+    /// `made` as a record names them.
+    fn named(o: BuildOptions, a: A, made: []const S, place: ?S) ![]const S {
+        const out = try a.dupe(S, made);
+        for (out) |*file| {
+            if (place != null and std.mem.eql(u8, file.*, o.output.?)) {
+                file.* = place.?;
+            }
+        }
+        return out;
     }
 };
 
@@ -2290,15 +2302,22 @@ pub fn make(
         }
         optimization.project_samples = optimization.counts != null;
     }
-    var built: Built = .{ .what = try optimization.identity(a, try build_options.identity(a, target)) };
+    // The next build can start in another directory.
+    const output: ?S = if (build_options.output) |file|
+        try fs.path.join(
+            a,
+            &.{ if (fs.path.isAbsolute(file)) "" else try Io.Dir.cwd().realPathFileAlloc(io, ".", a), file },
+        )
+    else
+        null;
+    var built: Built = .{ .what = try optimization.identity(a, try build_options.identity(a, target, output)) };
     if (build_options.script_inputs) |trace| trace.options = built.what;
-    // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
+    // The library of a caller has no record of what it used.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = build_options.result != null or
         build_options.limits.len != 0 or
         build_options.caps_default != null;
     const from: From = if (lib == null and
-        build_options.output == null and
         optimization.map == null and
         optimization.inventory == null and
         build_options.explain == null and
@@ -2315,14 +2334,16 @@ pub fn make(
         .until = build_options.until,
         .profile = if (build_options.goal == .build or build_options.tests) .dev else .optimized,
     }) catch |err| {
+        // `-o` names one file, and whoever gave it finds it by that name.
+        const asked: ?[]const S = if (build_options.output) |file| try a.dupe(S, &.{file}) else null;
         if (err == error.Unchanged) {
             return .{
                 .status = 0,
                 .dir = built.dir,
                 .alone = built.alone,
-                .programs = built.programs.made,
+                .programs = if (built.programs.made.len != 0) asked orelse built.programs.made else &.{},
                 .started = built.programs.started,
-                .modules = built.programs.modules,
+                .modules = if (built.programs.modules.len != 0) asked orelse built.programs.modules else &.{},
                 .plan = built.test_plan,
             };
         }
@@ -2494,7 +2515,7 @@ pub fn make(
     var times = loaded_package.times;
     var status = if (loaded_package.report.starts()) 0 else loaded_package.report.status();
     var stopped: ArrayList(report.Where) = .empty;
-    var linked = false;
+    const witness: ?*files.Witness = if (loaded_package.settling) |settlement| settlement.witness else null;
     var shelf: instances.Shelf = .{ .io = io, .home = home, .own = loaded_package.judged };
     for (bins.items, 0..) |unit_index, bin_index| {
         if (build_options.each and !clean[unit_index]) continue;
@@ -2556,11 +2577,11 @@ pub fn make(
             settings,
             null,
             if (build_options.tests and bin_index < asked and build_options.output == null) &dest else null,
+            witness,
         ) orelse {
             status = 2;
             continue;
         };
-        linked = linked or checked_program.linked;
         times.lower += checked_program.lower_ns;
         times.native += checked_program.native_ns;
         if (timing()) debug.print("us native {d}\n", .{checked_program.native_ns / 1000});
@@ -2638,6 +2659,7 @@ pub fn make(
             .{ .goal = build_options.goal, .inventory = build_options.inventory },
             d,
             null,
+            witness,
         ) orelse {
             status = 2;
             continue;
@@ -2663,14 +2685,17 @@ pub fn make(
         times.write += now() - start;
         try modules.append(a, out);
     }
-    // Nobody notes the archives and the system's libraries that a script asked for.
+    if (explains()) {
+        if (from != .built) debug.print("no record: the build was not asked to leave one\n", .{});
+        if (loaded_package.report.status() != 0) debug.print("no record: a condition is open\n", .{});
+    }
     // An open condition is told at each build, so this one is not remembered as done.
-    if (status == 0 and loaded_package.report.status() == 0 and !linked and build_options.result == null) {
+    if (status == 0 and loaded_package.report.status() == 0 and build_options.result == null) {
         if (loaded_package.settling) |settlement| {
             settlement.record.keep(a, loaded_package.library.?.uses, settlement.witness, &.{}, .{
-                .made = made.items,
+                .made = try build_options.named(a, made.items, output),
                 .started = started.items,
-                .modules = modules.items,
+                .modules = try build_options.named(a, modules.items, output),
             }) catch |err| try messages.print(
                 "the next build makes all of this again, because its record is not written: {t}\n",
                 .{err},
@@ -2811,7 +2836,6 @@ pub const Program = struct {
     product: mono.Product,
     lower_ns: u64,
     native_ns: u64,
-    linked: bool,
 };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
@@ -2844,6 +2868,7 @@ pub fn program(
         .{ .goal = .build },
         null,
         null,
+        null,
     );
 }
 
@@ -2855,6 +2880,7 @@ fn taken(a: A, root: *const names.Crate, select: ?passed.Filter) !?[]const bool 
     return out;
 }
 
+/// `witness` hears of the files that are looked for besides the sources.
 fn checkedProgram(
     a: A,
     io: Io,
@@ -2871,6 +2897,7 @@ fn checkedProgram(
     optimization: Optimization,
     entry: ?Def,
     dest: ?*TestOutput,
+    witness: ?*files.Witness,
 ) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
@@ -2883,7 +2910,7 @@ fn checkedProgram(
     }
     const start = now();
     var absent: ?archives.Missing = null;
-    const linked = try archives.find(a, io, root, target.convention(), &absent);
+    const linked = try archives.find(a, io, root, target.convention(), &absent, witness);
     var product: mono.Product = .{
         .target = target.convention(),
         .library = !target.programs(),
@@ -2918,18 +2945,18 @@ fn checkedProgram(
             );
         }
     }
-    const external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
+    const sought = linked.needed.items.len;
+    if (dest) |d| d.linked = linked.digest();
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
     const early = dest != null and
         place != null and
-        !external and
         policy == null and
         optimization.inventory == null and
         root.harness != Def.none;
     if (early) {
         if (place.?.kept.proof) |proof| {
             const prepared = now();
-            if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
+            if (try dest.?.earlier(a, io, home, target, proof, linked, witness)) |tests| {
                 try instances.Shelf.close(place.?, a, false);
                 if (timing()) {
                     debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{
@@ -2943,7 +2970,6 @@ fn checkedProgram(
                     .product = product,
                     .lower_ns = prepared - start,
                     .native_ns = now() - prepared,
-                    .linked = false,
                 };
             }
         }
@@ -2986,7 +3012,7 @@ fn checkedProgram(
         }
         if (!try limits.check(a, &product, diagnostics)) return null;
     }
-    if (try archives.unresolved(a, io, &product.module, linked, target.convention())) |import| {
+    if (try archives.unresolved(a, io, &product.module, linked, target.convention(), witness)) |import| {
         try diagnostics.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{
             root.options.name,
             import.name,
@@ -3023,13 +3049,15 @@ fn checkedProgram(
         try sampleProgram(a, &queries, &product, target);
     const symbols = measured.symbols;
     if (if (early) place.?.kept.proof else null) |proof| {
-        try dest.?.remember(a, io, home, target, proof, tests, &product.module);
+        try dest.?.remember(a, io, home, target, proof, tests, &product.module, linked.needed.items[sought..]);
     } else if (dest) |d| {
-        if (!external and
-            optimization.inventory == null and
-            try d.holds(a, io, home, &product.module, symbols, target, product.entry))
+        if (optimization.inventory == null and
+            try d.holds(a, io, home, &product.module, symbols, target, product.entry, linked))
         {
-            if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
+            if (builtin.os.tag != .macos or
+                target != .aarch64_macos or
+                try TestOutput.available(a, &product.module, linked.libraries.keys()))
+            {
                 if (timing()) {
                     debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
                 }
@@ -3039,7 +3067,6 @@ fn checkedProgram(
                     .product = product,
                     .lower_ns = lowered - start,
                     .native_ns = now() - lowered,
-                    .linked = false,
                 };
             }
         }
@@ -3195,7 +3222,6 @@ fn checkedProgram(
         .product = product,
         .lower_ns = lowered - start,
         .native_ns = now() - lowered,
-        .linked = external,
     };
 }
 
@@ -3348,7 +3374,7 @@ test "native optimization goals select distinct executable records across build,
     const a = arena.allocator();
     const default = BuildOptions.parse(&.{}).?;
     try t.expectEqual(native.Goal.build, default.goal);
-    const key = try default.identity(a, .aarch64_linux);
+    const key = try default.identity(a, .aarch64_linux, null);
     var keys: std.EnumArray(native.Goal, S) = undefined;
     for (std.enums.values(native.Goal)) |goal| {
         const args = &.{ "--opt", @tagName(goal) };
@@ -3356,7 +3382,7 @@ test "native optimization goals select distinct executable records across build,
         try t.expectEqual(goal, build_opts.goal);
         try t.expectEqual(goal, (try RunOptions.parse(a, args)).?.build.goal);
         try t.expectEqual(goal, (try TestOptions.parse(a, args)).?.build.goal);
-        const id = try build_opts.identity(a, .aarch64_linux);
+        const id = try build_opts.identity(a, .aarch64_linux, null);
         try t.expectEqual(goal == .build, std.mem.eql(u8, key, id));
         keys.set(goal, id);
     }

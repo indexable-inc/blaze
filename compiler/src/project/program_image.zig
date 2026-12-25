@@ -235,6 +235,8 @@ pub const Program = struct {
             }
         }
         for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
+        // What an edited crate asks its macros now comes on top.
+        for (compared.trees.keys(), compared.trees.values()) |dir, is| try p.witness.tree(dir, is);
         @memcpy(plan.built, built);
         try front.crates.appendSlice(front.a, own);
         front.global = root.global;

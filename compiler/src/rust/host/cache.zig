@@ -4,7 +4,7 @@
 const std = @import("std");
 const dense = @import("../../store/dense.zig");
 const host = @import("mod.zig");
-const Known = @import("known.zig").Known;
+pub const Known = @import("known.zig").Known;
 const corpus = @import("../package/corpus.zig");
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;

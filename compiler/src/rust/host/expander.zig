@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const host = @import("mod.zig");
 const images = @import("images.zig");
 const macros = @import("macros.zig");
+const os_fast = @import("../../fast/os_fast.zig");
 const cache = @import("cache.zig");
 const batch = @import("batch.zig");
 const expansion = @import("expansion.zig");
@@ -36,7 +37,7 @@ const A = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const ArrayList = std.ArrayList;
 const Io = std.Io;
-const atomic = std.atomic;
+const debug = std.debug;
 const fs = std.fs;
 const heap = std.heap;
 const mem = std.mem;
@@ -74,12 +75,21 @@ pub const Macros = struct {
     own: ?struct { macros: *const Macros, units: []const bool } = null,
     /// By unit: why a macro crate has no program. Empty where nobody tried.
     why: []const S = &.{},
-    /// Set when a macro was given every file of the package that calls it.
-    wide: *atomic.Value(bool),
+    /// By unit: what a macro that it calls could read besides Cargo.toml. Only the thread that builds the unit writes
+    /// it.
+    wide: []Wide,
     /// Collects the answers of the plan.
     given: ?*Given = null,
     /// Counts the runs, for a test.
     started: ?*usize = null,
+
+    /// The files of a package, for a macro that got all of them.
+    pub const Wide = struct {
+        /// As they were before the first macro ran with them. Null where none did.
+        package: ?Digest = null,
+        /// They were something else for a later one.
+        changed: bool = false,
+    };
 
     /// What macros gave to the crates of a plan, whoever gave it and in whatever order.
     pub const Given = struct {
@@ -122,8 +132,8 @@ pub const Macros = struct {
     };
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
-        const wide = try a.create(atomic.Value(bool));
-        wide.* = .init(false);
+        const wide = try a.alloc(Wide, keys.len);
+        @memset(wide, .{});
         return .{
             .wide = wide,
             .io = store.io,
@@ -152,9 +162,20 @@ pub const Macros = struct {
         return if (mem.eql(u8, text, try macros.source(a, list))) file else error.MacroProgramOutOfDate;
     }
 
-    /// Whether an answer can follow from any file of a package.
-    pub fn sawAll(m: *const Macros) bool {
-        return m.wide.load(.monotonic) or if (m.own) |own| own.macros.sawAll() else false;
+    /// Who answers for unit `index`.
+    fn of(m: *const Macros, index: usize) *const Macros {
+        const own = m.own orelse return m;
+        return if (index < own.units.len and own.units[index]) own.macros else m;
+    }
+
+    /// The files that answers for unit `index` can follow from, once it is built.
+    pub fn read(m: *const Macros, index: usize) Wide {
+        return m.of(index).wide[index];
+    }
+
+    /// What an earlier command read. See `images.Store`.
+    pub fn known(m: *const Macros) ?*cache.Known {
+        return if (m.store) |s| s.known else null;
     }
 
     /// For unit `index`, with `env` as its build script left it. What `index`
@@ -170,7 +191,7 @@ pub const Macros = struct {
     ) !proc.Expander {
         const caller = try a.create(Caller);
         caller.* = .{
-            .macros = if (m.own) |own| (if (index < own.units.len and own.units[index]) own.macros else m) else m,
+            .macros = m.of(index),
             .units = units,
             .built = built,
             .index = index,
@@ -377,10 +398,17 @@ const Run = struct {
         if (slot.*) |g| return g;
         const io = r.caller.macros.io;
         const package = r.caller.units[r.caller.index].package.dir;
-        if (wide) r.caller.macros.wide.store(true, .monotonic);
-        slot.* = if (wide)
-            .{ .source = package, .digest = try cache.snapshot(r.a, io, package, .package, null) }
-        else narrow: {
+        slot.* = if (wide) whole: {
+            const digest = try cache.ofGrant(r.a, io, package, r.caller.macros.known());
+            const seen = &r.caller.macros.wide[r.caller.index];
+            if (seen.package) |before| {
+                if (!mem.eql(u8, &before, &digest)) {
+                    seen.changed = true;
+                }
+            }
+            if (seen.package == null) seen.package = digest;
+            break :whole .{ .source = package, .digest = digest };
+        } else narrow: {
             const text = Dir.cwd().readFileAlloc(
                 io,
                 try join(r.a, &.{ package, cargo_toml }),
@@ -675,7 +703,7 @@ const Run = struct {
         m.io.random(&name);
         const out = try join(a, &.{ m.home, "running", &std.fmt.bytesToHex(name, .lower) });
         try Dir.cwd().createDirPath(m.io, out);
-        defer Dir.cwd().deleteTree(m.io, out) catch |err| std.debug.print("{s}: {t}\n", .{ out, err });
+        defer Dir.cwd().deleteTree(m.io, out) catch |err| debug.print("{s}: {t}\n", .{ out, err });
         const manifest: []const Env = &.{.{
             .name = "CARGO_MANIFEST_PATH",
             .value = try join(a, &.{ g.source, cargo_toml }),
@@ -731,9 +759,7 @@ const Run = struct {
         switch (answer) {
             .positions => return error.MacroAskedAgain,
             .refused, .panicked => |why| if (!w.wide) {
-                more.wide = true;
-                more.why = why;
-                try r.pending.append(r.a, more);
+                try r.widen(&more, why);
                 return false;
             },
             .expanded => {},
@@ -753,9 +779,7 @@ const Run = struct {
                         mem.find(u8, e.frame, "compile_error") != null or
                         mem.find(u8, e.frame, (try r.grant(false)).source) != null))
                 {
-                    more.wide = true;
-                    more.why = message orelse "";
-                    try r.pending.append(r.a, more);
+                    try r.widen(&more, message orelse "");
                     return false;
                 }
                 if (message) |text| {
@@ -769,6 +793,23 @@ const Run = struct {
             },
         }
         return true;
+    }
+
+    /// Asks again with all files of the package.
+    fn widen(r: *Run, w: *Work, why: S) !void {
+        w.wide = true;
+        w.why = why;
+        if (os_fast.why()) {
+            const macro = r.calls[w.call].macro;
+            const home = r.c.home(macro);
+            debug.print("`{s}` of `{s}` gets every file of {s}: {s}\n", .{
+                home.text(home.row(macro).name),
+                home.options.name,
+                r.caller.units[r.caller.index].package.dir,
+                if (why.len == 0) "its answer can depend on one" else why,
+            });
+        }
+        try r.pending.append(r.a, w.*);
     }
 
     fn tokens(r: *Run, w: *const Work, e: batch.Expansion) !Tokens {
@@ -1032,7 +1073,7 @@ const Fixture = struct {
             .deps = &.{.{ .name = "m", .crate = lib }},
             .expander = asks,
         });
-        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        errdefer for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
         try t.expectEqual(faults.len, c.faults().len);
         for (faults) |want| {
             for (c.faults()) |got| {
@@ -1041,7 +1082,7 @@ const Fixture = struct {
         }
         for (declares) |name| {
             if (c.lookup(c.table.root, .types, try syms.intern(name)) == null) {
-                std.debug.print("no {s}\n", .{name});
+                debug.print("no {s}\n", .{name});
                 return error.MissingItem;
             }
         }
@@ -1108,7 +1149,7 @@ test "rust.host a macro call without a program is a gap with its reason" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var wide: atomic.Value(bool) = .init(false);
+    var wide: [2]Macros.Wide = @splat(.{});
     var m: Macros = .{
         .wide = &wide,
         .io = t.io,
@@ -1162,7 +1203,7 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     defer records.close(t.io);
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = "[package]\n" });
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
-    var wide: atomic.Value(bool) = .init(false);
+    var wide: [2]Macros.Wide = @splat(.{});
     var m: Macros = .{
         .wide = &wide,
         .io = t.io,
