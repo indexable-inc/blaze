@@ -2,6 +2,7 @@
 //! wheel and binnacle in the hull without touching the adjacent skylight.
 use math::Vec3;
 mod capstan;
+mod drum;
 mod doors;
 pub use doors::{AFT_DOORS,FORE_DOORS};
 mod fittings;
@@ -16,8 +17,9 @@ const fn turn_count(sides: usize, profile: &[Section]) -> usize {
     math::revolution_vertices(sides,profile).unwrap()
 }
 const WHEEL: usize = turn_count(40,RIM)+turn_count(24,HUB)
-    +8*(turn_count(8,SPOKE)+turn_count(8,HANDLE)+turn_count(6,BOLT));
-const FITTINGS: usize = 18*36+4*turn_count(6,BOLT)+turn_count(16,BEARING)
+    +8*(turn_count(8,SPOKE)+turn_count(10,HANDLE)+turn_count(6,BOLT))
+    +3*turn_count(10,WHIPPING);
+const FITTINGS: usize = 20*36+3*FIELD.vertices()+drum::COUNT+4*turn_count(6,BOLT)+turn_count(16,BEARING)
     +turn_count(8,PIN)+turn_count(10,PIN)+2*turn_count(10,GIMBAL)+turn_count(48,BOWL);
 pub const VERTICES: usize = WHEEL+FITTINGS+rose::COUNT+capstan::COUNT+stairs::COUNT+fittings::COUNT+doors::COUNT;
 pub type Helm(vertices: [[f32;14];VERTICES])
@@ -120,6 +122,10 @@ const HANDLE: &[Section] = &[
     (0.669,0.022,WALNUT),(0.730,0.033,OAK),(0.758,0.033,OAK),
     (0.777,0.026,BRASS),(0.784,0.019,BRASS),(0.786,0.0,BRASS),
 ];
+// Three turns of white cord identify the king spoke by touch in the dark.
+const WHIPPING: &[Section] = &[
+    (-0.004,0.031,EBONY),(-0.003,0.036,ENAMEL),(0.002,0.037,ENAMEL),(0.004,0.031,EBONY),
+];
 const HUB: &[Section] = &[
     (-0.122,0.0,BRASS),(-0.122,0.041,BRONZE),(-0.109,0.055,EBONY),
     (-0.096,0.055,BRASS),(-0.096,0.108,BRONZE),(-0.086,0.123,OAK),
@@ -138,8 +144,11 @@ impl Mesh<'_> {
         for i in 0..8 {
             let ray = radial(Y,Z,i,8);
             self.turn(CENTER,ray,X,8,SPOKE);
-            self.turn(CENTER,ray,X,8,HANDLE);
+            self.turn(CENTER,ray,X,10,HANDLE);
             self.turn(CENTER-X*0.095+ray*0.081,X*(-1.0),ray,6,BOLT);
+        }
+        for i in 0..3 {
+            self.turn(CENTER+Z*(0.735+0.008*i as f64),Z,X,10,WHIPPING);
         }
     }
 }
@@ -162,20 +171,26 @@ const BOWL: &[Section] = &[
 const PIN: &[Section] = &[
     (0.0,0.015,IRON),(0.014,0.015,BRASS),(0.02,0.011,BRASS),(0.02,0.0,BRASS),
 ];
+const FIELD: blaze_cad_mesh::panel::Panel = blaze_cad_mesh::panel::Panel {
+    width:blaze_units::Length::nm(329_000_000), height:blaze_units::Length::nm(708_000_000),
+    thickness:blaze_units::Length::nm(22_000_000), rim:blaze_units::Length::nm(38_000_000),
+    slope:blaze_units::Length::nm(24_000_000), rise:blaze_units::Length::nm(12_000_000),
+};
 
 impl Mesh<'_> {
     fn pedestal(mut self) {
+        self.steering_drum();
         self.material = 7.0;
-        // The bearing sits forward of the wheel. Leave space between
-        // the deck bolts and the swept volume of the eight handles.
-        let p = Vec3::new(-12.77,0.0,4.36);
-        self.board(p+Z*0.044,Vec3::new(0.164,0.26,0.061),WALNUT);
+        // A single oak sole carries both the bearing post and the two
+        // bushings where the tiller rope passes below the quarterdeck.
+        let p = Vec3::new(-12.68,0.0,drum::SOLE-0.105);
+        self.board(p-X*0.054+Z*0.044,Vec3::new(0.213,0.26,0.061),WALNUT);
         self.board(p+Z*0.119,Vec3::new(0.146,0.199,0.017),BRONZE);
         self.board(p+Z*0.60,Vec3::new(0.103,0.141,0.47),OAK);
         self.board(p+Z*0.944,Vec3::new(0.113,0.15,0.023),BRASS);
         self.board(p+Z*1.079,Vec3::new(0.124,0.163,0.101),WALNUT);
         self.board(p+Z*1.192,Vec3::new(0.13,0.17,0.013),BRONZE);
-        self.turn(CENTER+X*0.176,X,Y,16,BEARING);
+        self.turn(CENTER+X*0.260,X,Y,16,BEARING);
         for side in [-1.0,1.0] {
             let end = p+Y*(0.144*side)+Z*0.53;
             self.board(end,Vec3::new(0.068,0.006,0.31),WALNUT);
@@ -191,11 +206,15 @@ impl Mesh<'_> {
         self.board(p+Z*0.51,Vec3::new(0.19,0.259,0.42),WALNUT);
         self.board(p+Z*0.91,Vec3::new(0.207,0.273,0.018),BRASS);
         self.board(p+Z*0.962,Vec3::new(0.244,0.309,0.04),OAK);
-        let panel = p-X*0.194+Z*0.50;
-        self.board(panel,Vec3::new(0.008,0.194,0.34),EBONY);
-        self.board(panel-X*0.012,Vec3::new(0.007,0.17,0.313),OAK);
-        self.turn(panel+Y*0.12-X*0.019,X*(-1.0),Y,8,PIN);
+        let panel = p-X*0.188+Z*0.50;
+        self.raised(FIELD,panel,-Y);
+        let door = panel-X*FIELD.thickness.as_m();
+        self.turn(door+Y*0.145,-X,Y,8,PIN);
         for side in [-1.0,1.0] {
+            self.raised(FIELD,p+Y*(side*0.257)+Z*0.50,X*(-side));
+            let hinge = door-Y*0.164+Z*(side*0.328);
+            self.board(hinge+Y*0.043-X*0.002,Vec3::new(0.003,0.043,0.012),BRONZE);
+            self.board(hinge-X*0.006,Vec3::new(0.007,0.007,0.027),BRASS);
             self.board(p+Y*(side*0.23)+Z*1.154,Vec3::new(0.052,0.021,0.167),BRONZE);
             self.board(p+Y*(side*0.23)+Z*1.042,Vec3::new(0.073,0.044,0.042),BRASS);
             self.turn(CARD,Y*side,X,10,GIMBAL);
