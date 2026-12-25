@@ -21,6 +21,9 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let first = page_ship::helm::FIRST;
     let end = page_ship::helm::END;
     let rest = solid as usize-end;
+    let lines = (all-solid)/2;
+    let offset = solid*56;
+    let curve = crate::rope::VERTICES;
     let limb = page_ship::capsule().len()/core::mem::size_of::<[f32;4]>();
     write!(out, r#"{{"buffers":{{
   "ship":[{all},[3,3,2,2,4]],
@@ -28,14 +31,17 @@ fn write(out: &mut impl core::fmt::Write) -> core::fmt::Result {
   "helm_mesh":[{wheel},[3,3,2,2,4]],
   "capsule":[{limb},[4],[4,4,4,4],"limbs","limb_count"]
 }},
+"views":{{"lines":["ship",{offset},{lines},{{"arrayStride":112,"stepMode":"instance","attributes":[
+  {{"shaderLocation":0,"offset":0,"format":"float32x3"}},
+  {{"shaderLocation":1,"offset":56,"format":"float32x3"}}]}}]}},
 "ranges":{{
   "solid":[["ship",0,{first}],["ship",{end},{rest}],["helm_mesh",0,{wheel}]],
   "room":["cabin",0,{inside}],
-  "rope":["ship",{solid},{},"line-list"],
+  "rope":["lines",0,{curve}],
   "crew":["capsule",0,{limb}],
   "grid":[null,0,"strip","triangle-strip"],
   "mist":[null,0,"points","triangle-list",6]
-}},"#,all-solid)?;
+}},"#)?;
     out.write_str(SETUP)?;
     let levels = EDGE.ilog2()+1;
     for name in ["past","slope","disp"] {
@@ -117,7 +123,7 @@ const SETUP: &str = r#"
   "paper":["flatScreen","paper",[0,6,15],null,{"blend":["one","one"],"depth":false}],
   "room":["lookShip","front",[0,16,17],"room"],
   "frontship":["lookShip","front",[0,16,17],"solid",{"blend":["one","one-minus-src-alpha"]}],
-  "rope":["lookShip","front",[0,16,17],"rope"],
+  "rope":["ropeVertex","ropeFragment",[0],"rope",{"blend":["one","one-minus-src-alpha"]}],
   "frontman":["lookMan","front",[0,16,17],"crew"],
   "spray":["drops","droplet",[0],"mist",{"blend":["one","one-minus-src-alpha"],"write":false}]
 },

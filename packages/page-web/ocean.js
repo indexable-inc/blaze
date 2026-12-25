@@ -69,6 +69,9 @@ async function renderer(gpu,canvas,wasm,graph,code) {
       gpu.queue.writeBuffer(mesh.instances,0,bytes(wasm[source](t),n));
     };
   }
+  for (const [name,[source,offset,count,layout]] of Object.entries(graph.views)) {
+    meshes[name] = {buffer:meshes[source].buffer,offset,count,layouts:[layout]};
+  }
   for (const [name,options] of Object.entries(graph.samplers)) {
     samplers[name] = gpu.createSampler({minFilter:'linear',magFilter:'linear',mipmapFilter:'linear',...options});
   }
@@ -249,7 +252,7 @@ async function renderer(gpu,canvas,wasm,graph,code) {
           for (const {mesh,start,n,factor} of pipe.draws) {
             const count = typeof n==='number'?n:frame[n];
             if (!count || mesh?.count===0) continue;
-            if (mesh) pass.setVertexBuffer(0,mesh.buffer);
+            if (mesh) pass.setVertexBuffer(0,mesh.buffer,mesh.offset ?? 0);
             if (mesh?.instances) pass.setVertexBuffer(1,mesh.instances);
             pass.draw(count*factor,mesh?.count ?? 1,start);
           }

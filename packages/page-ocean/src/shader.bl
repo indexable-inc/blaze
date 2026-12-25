@@ -2,6 +2,8 @@
 //! the same frame layout, including the two views of the crew and their shadows.
 pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     gpu::fullscreen::emit_views(mut *out)?;
+    gpu::coverage::emit_wgsl(mut *out)?;
+    crate::rope::wgsl(mut *out)?;
     writeln!(out,"const SOLID: u32 = {}u;",page_ship::SOLID)?;
     out.write_str("const soundings = array<vec2f,11>(")?;
     for [x,y] in crate::voyage::SITES { write!(out,"vec2f({x},{y}),")?; }

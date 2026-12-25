@@ -131,6 +131,7 @@ fn sample() {
 mod graph;
 mod sky;
 mod rig;
+mod rope;
 mod spray;
 mod material;
 mod portrait;
