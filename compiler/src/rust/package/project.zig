@@ -295,8 +295,8 @@ pub const Provider = struct {
                     .features = use.features,
                     .default_features = use.default_features,
                 };
-                if (mem.startsWith(u8, use.version, "github:")) {
-                    const dir = try p.vendor.github(use.name, use.version);
+                if (mem.startsWith(u8, use.version, "github:") or mem.startsWith(u8, use.version, "git+")) {
+                    const dir = try p.vendor.git(use.name, use.version);
                     try p.github_dirs.put(p.a, dir, use.version);
                     dep.path = dir;
                 } else if (mem.cutPrefix(u8, use.version, "path:")) |dir| {
@@ -463,6 +463,13 @@ pub const Provider = struct {
         return out.written();
     }
 
+    pub fn git(p: *Provider, pin: @import("lock.zig").Lock.GitPin, req: S) !S {
+        const dir = try p.c.resolveGit(pin.url, pin.commit, pin.name, pin.version, req);
+        const spec = try fmt.allocPrint(p.a, "{s}#{s}", .{ pin.source, pin.commit });
+        try p.github_dirs.put(p.a, dir, spec);
+        return dir;
+    }
+
     pub fn local(p: *Provider, dir: S) !m.Package {
         if (p.by_dir.get(dir)) |member| return p.package(member, false);
         return p.c.local(dir);
@@ -487,7 +494,12 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     }
     var provider: Provider = try .init(a, c, l.root);
     for (provider.project.file.uses) |use| {
-        if (mem.startsWith(u8, use.version, "github:") or mem.startsWith(u8, use.version, "path:")) continue;
+        if (mem.startsWith(u8, use.version, "github:") or
+            mem.startsWith(u8, use.version, "git+") or
+            mem.startsWith(u8, use.version, "path:"))
+        {
+            continue;
+        }
         _ = @import("semver.zig").Version.parse(use.version) catch {
             const newest = try provider.vendor.newest(use.name, use.version);
             c.clash = try fmt.allocPrint(a, "{s} needs an exact version, got {s}{s}{s}", .{
