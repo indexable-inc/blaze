@@ -1,7 +1,124 @@
-// WebGL 2 adapter. Blaze owns the mesh, projection, lighting and interaction.
-export function graphics(canvas, w, text) {
+// Browser graphics bindings. Blaze supplies the mesh, uniforms, passes and shaders.
+import {device} from './device.js';
+
+export function graphics(canvas, w, text, patch, invalidate) {
   const box = canvas.parentElement, still = matchMedia('(prefers-reduced-motion: reduce)');
   const dark = matchMedia('(prefers-color-scheme: dark)');
+  let render, error, last = 0;
+  function open() {
+    device().then(gpu => webgpu(canvas,w,text,gpu)).catch(reason => {
+      console.warn('Cloth is using WebGL 2.',reason);
+      return webgl(canvas,w,text);
+    }).then(view => {
+      render = view;
+      view.lost?.then(() => { render = undefined; open(); });
+    }, e => { error = e; }).finally(invalidate);
+  }
+  open();
+  return t => {
+    if (error) throw error;
+    if (!render) return;
+    const width = box.clientWidth, height = box.clientHeight;
+    if (!width || !height) return;
+    const h = w.mesh(t, +still.matches, w.coarse(innerWidth,screen.width));
+    if (!h) throw Error('The drawing could not allocate memory.');
+    const ptr = w.cloth_layout(h,t-last,width,height,devicePixelRatio);
+    if (!ptr) throw Error('Invalid cloth viewport.');
+    const [m,x,y,pixelX,pixelY,a,b,u,v] = new Float32Array(w.memory.buffer,ptr,9);
+    last = t;
+    const start = w.draw(h), n = w.vertex_count(h), plan = w.cloth_passes(h,+dark.matches);
+    const passes = new Float32Array(w.memory.buffer,plan,7*12);
+    if (!render.ready || canvas.width !== pixelX || canvas.height !== pixelY ||
+        canvas.clientWidth !== x || canvas.clientHeight !== y) {
+      canvas.style.cssText = `position:absolute;pointer-events:none;max-width:none;left:${-m}px;top:${-m}px;width:${x}px;height:${y}px`;
+      canvas.width = pixelX;
+      canvas.height = pixelY;
+      render.resize([[a,b],[u,v],[u,v],[u,v]],passes);
+      render.ready = true;
+    }
+    render.draw(new Float32Array(w.memory.buffer,start,n*12),passes);
+  };
+}
+
+async function webgpu(canvas,w,text,gpu) {
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  const module = gpu.createShaderModule({label:'Cloth',code:text(w.cloth_wgsl())});
+  const vertex = {module,entryPoint:'vertex',buffers:[{arrayStride:48,
+    attributes:[0,1,2].map(shaderLocation => ({shaderLocation,format:'float32x4',offset:16*shaderLocation}))}]};
+  const maximum = {operation:'max',srcFactor:'one',dstFactor:'one'};
+  const over = {srcFactor:'one',dstFactor:'one-minus-src-alpha'};
+  const pipeline = (label,screen,blend,depth) => gpu.createRenderPipelineAsync({
+    label,layout:'auto',vertex,
+    fragment:{module,entryPoint:'fragment',targets:[{
+      format:screen ? format : 'rgba16float', blend:blend && {color:blend,alpha:blend}
+    }]},
+    multisample:{count:screen ? 4 : 1},
+    depthStencil:depth ? {format:'depth24plus',depthWriteEnabled:true,depthCompare:'less-equal'} : undefined
+  });
+  // Do not bind the canvas until all pipelines are available. A canvas
+  // with a WebGPU context cannot subsequently acquire a WebGL context.
+  const pipelines = await Promise.all([
+    pipeline('Cloth cast',false,maximum),pipeline('Cloth blur',false),
+    pipeline('Cloth wall',true),pipeline('Cloth surface',true,over,true)
+  ]);
+  const ctx = canvas.getContext('webgpu');
+  if (!ctx) throw Error('Cannot open the WebGPU cloth surface.');
+  ctx.configure({device:gpu,format,alphaMode:'premultiplied'});
+  const sampler = gpu.createSampler({minFilter:'linear',magFilter:'linear'});
+  const steps = [];
+  let targets = [], vertices;
+  return {
+    lost:gpu.lost,
+    resize(sizes,plan) {
+      for (const t of targets) t.destroy();
+      const screen = format => gpu.createTexture({size:[canvas.width,canvas.height],format,
+        sampleCount:4,usage:GPUTextureUsage.RENDER_ATTACHMENT});
+      targets = sizes.map(size => gpu.createTexture({size,format:'rgba16float',
+        usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING}));
+      targets.push(screen(format),screen('depth24plus'));
+      const views = targets.map(t => t.createView());
+      for (let offset=0;offset<plan.length;offset+=12) {
+        const step = steps[offset/12] ??= {uniform:gpu.createBuffer({
+          size:32,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+        })};
+        step.pipeline = pipelines[plan[offset+7]];
+        step.group = gpu.createBindGroup({layout:step.pipeline.getBindGroupLayout(0),entries:[
+          {binding:0,resource:{buffer:step.uniform}},
+          {binding:1,resource:views[plan[offset+10]]},
+          {binding:2,resource:views[plan[offset+11]]},
+          {binding:3,resource:sampler}
+        ]});
+        step.view = views[plan[offset+9]];
+        step.depth = step.pipeline === pipelines[3] ? views[5] : undefined;
+      }
+    },
+    draw(data,plan) {
+      if (!vertices || vertices.size < data.byteLength) {
+        vertices?.destroy();
+        vertices = gpu.createBuffer({size:data.byteLength,usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});
+      }
+      gpu.queue.writeBuffer(vertices,0,data);
+      const encoder = gpu.createCommandEncoder();
+      for (const [i,step] of steps.entries()) {
+        gpu.queue.writeBuffer(step.uniform,0,plan,i*12,8);
+        const pass = encoder.beginRenderPass({
+          colorAttachments:[{view:step.view,loadOp:step.depth?'load':'clear',storeOp:'store',
+            resolveTarget:step.depth ? ctx.getCurrentTexture().createView() : undefined}],
+          depthStencilAttachment:step.depth && {view:step.depth,depthClearValue:1,
+            depthLoadOp:'clear',depthStoreOp:'discard'}
+        });
+        pass.setPipeline(step.pipeline);
+        pass.setBindGroup(0,step.group);
+        pass.setVertexBuffer(0,vertices);
+        pass.draw(plan[i*12+8]);
+        pass.end();
+      }
+      gpu.queue.submit([encoder.finish()]);
+    }
+  };
+}
+
+function webgl(canvas,w,text) {
   const gl = canvas.getContext('webgl2', {alpha:true, antialias:true, powerPreference:'high-performance'});
   if (!gl) throw Error('This view needs WebGL 2.');
   const format = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.RGBA8;
@@ -44,55 +161,32 @@ export function graphics(canvas, w, text) {
     return {texture, fb, width, height};
   }
 
-  function pass(id, dst, src, count, second = src) {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, dst?.fb ?? null);
-    gl.viewport(0, 0, dst?.width ?? canvas.width, dst?.height ?? canvas.height);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, second.texture);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, src.texture);
-    gl.uniform1i(phase,id);
-    if (id === 0 || id === 5) gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.drawArrays(gl.TRIANGLES,0,count);
-  }
-
-  let buffers = [], last = 0;
-  return t => {
-    const width = box.clientWidth, height = box.clientHeight;
-    if (!width || !height) return;
-    const h = w.mesh(t, +still.matches, w.coarse(innerWidth,screen.width));
-    if (!h) throw Error('The drawing could not allocate memory.');
-    const ptr = w.cloth_layout(h,t-last,width,height,devicePixelRatio);
-    if (!ptr) throw Error('Invalid cloth viewport.');
-    const [m,x,y,pixelX,pixelY,a,b,u,v,atX,atY,sharpX,sharpY,softX,softY] =
-      new Float32Array(w.memory.buffer,ptr,15);
-    last = t;
-    if (!buffers.length || canvas.width !== pixelX || canvas.height !== pixelY ||
-        canvas.clientWidth !== x || canvas.clientHeight !== y) {
-      canvas.style.cssText = `position:absolute;pointer-events:none;max-width:none;left:${-m}px;top:${-m}px;width:${x}px;height:${y}px`;
-      canvas.width = pixelX;
-      canvas.height = pixelY;
-      for (const {texture,fb} of buffers) { gl.deleteTexture(texture); gl.deleteFramebuffer(fb); }
-      buffers = [target(a,b),target(u,v),target(u,v),target(u,v)];
+  let targets = [];
+  return {
+    resize(sizes) {
+      for (const {texture,fb} of targets) { gl.deleteTexture(texture); gl.deleteFramebuffer(fb); }
+      targets = sizes.map(size => target(...size));
+    },
+    draw(data,plan) {
+      gl.bufferData(gl.ARRAY_BUFFER,data,gl.STREAM_DRAW);
+      gl.uniform1f(night,plan[1]);
+      gl.uniform2f(at,plan[2],plan[3]);
+      for (let i=0;i<plan.length;i+=12) {
+        const kind = plan[i+7], dst = targets[plan[i+9]];
+        gl.bindFramebuffer(gl.FRAMEBUFFER,dst?.fb ?? null);
+        gl.viewport(0,0,dst?.width ?? canvas.width,dst?.height ?? canvas.height);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D,targets[plan[i+11]].texture);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D,targets[plan[i+10]].texture);
+        gl.uniform1i(phase,plan[i]);
+        gl.uniform2f(by,plan[i+4],plan[i+5]);
+        if (kind === 3) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
+        if (kind === 0 || kind === 3) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
+        gl.blendEquation(kind === 0 ? gl.MAX : gl.FUNC_ADD);
+        if (kind === 0 || kind === 2) gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLES,0,plan[i+8]);
+      }
     }
-    const start = w.draw(h), n = w.vertex_count(h);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(w.memory.buffer,start,n*12), gl.STREAM_DRAW);
-    gl.uniform2f(at,atX,atY);
-    gl.uniform1f(night,+dark.matches);
-    const [up,tmp,sharp,soft] = buffers;
-    gl.disable(gl.DEPTH_TEST);
-    gl.enable(gl.BLEND);
-    gl.blendEquation(gl.MAX);
-    pass(0,up,tmp,w.triangle_count(h)*3);
-    gl.blendEquation(gl.FUNC_ADD);
-    gl.disable(gl.BLEND);
-    for (const [id,src,dst,dx,dy] of [[1,up,tmp,sharpX,0],[2,tmp,sharp,0,sharpY],[3,sharp,tmp,softX,0],[4,tmp,soft,0,softY]]) {
-      gl.uniform2f(by,dx,dy);
-      pass(id,dst,src,3);
-    }
-    pass(5,null,sharp,3,soft);
-    gl.enable(gl.DEPTH_TEST);
-    gl.enable(gl.BLEND);
-    pass(6,null,up,n);
   };
 }
