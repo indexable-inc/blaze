@@ -3069,6 +3069,29 @@ fn spaced(n: u64, alloc: &Counting) -> OwnMap<u64, u64, &Counting> {
     map
 }
 
+/// Walk exactly the middle left by both ends, including a lone separator between leaves.
+#[test]
+fn btree_walk_between_gaps() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    for n in [0, 1, 31, 32, 1024] {
+        let map = spaced(n, &alloc);
+        for start in 0..=n.min(32) {
+            for stop in (n.saturating_sub(32).max(start))..=n {
+                let mut iter = map.iter();
+                for _ in 0..start { let _ = iter.next(); }
+                for _ in stop..n { let _ = iter.next_back(); }
+                let mut at = start;
+                iter.for_each(|(key, value)| {
+                    assert_eq!((*key, *value), (at * 10, at));
+                    at += 1;
+                });
+                assert_eq!(at, stop);
+            }
+        }
+    }
+    alloc.check()
+}
+
 /// The tree is well formed, `height` high, in `blocks` nodes, and holds `keys`.
 fn shape(
     what: &str,
