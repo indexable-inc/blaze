@@ -86,6 +86,39 @@ pub fn openings() -> [Vec3;DECK/2] {
     })
 }
 
+// Intersect one corner with the inner and outer skins. The hull stream
+// before the first lower battery describes one side. Reflect the result
+// for its twin. Measure once per upload, never in the frame loop.
+fn jamb(p: Vec3) -> [Vec3;2] {
+    let mut inside = p.y.abs()+PORT.y;
+    let mut outside = p.y.abs()-PORT.y;
+    let mut i = 0;
+    while i<LOWER[0] {
+        let a = point(i);
+        let b = point(i+1);
+        let c = point(i+2);
+        i += 3;
+        if p.x<a.x.min(b.x).min(c.x) || p.x>a.x.max(b.x).max(c.x) { continue; }
+        let ab = b-a;
+        let ac = c-a;
+        let det = ab.cross(ac).y;
+        if det==0.0 { continue; }
+        let u = (p-a).cross(ac).y/det;
+        let v = ab.cross(p-a).y/det;
+        if u<0.0 || v<0.0 || u+v>1.0 { continue; }
+        let y = a.y+u*ab.y+v*ac.y;
+        if (y-p.y.abs()).abs()>PORT.y { continue; }
+        inside = inside.min(y);
+        outside = outside.max(y);
+    }
+    debug_assert!(inside<outside);
+    // The straight lining laps the curved skin by one centimetre.
+    let sign = p.y.signum();
+    let a = Vec3::new(p.x,sign*(inside-0.01),p.z);
+    let b = Vec3::new(p.x,sign*(outside+0.01),p.z);
+    if sign>0.0 { [a,b] } else { [b,a] }
+}
+
 fn carriage(mut mesh: Mesh<'_>, i: usize) {
     let (breech,direction) = axis(i);
     let out = Y*direction.y.signum();
@@ -104,10 +137,15 @@ fn carriage(mut mesh: Mesh<'_>, i: usize) {
     // Lining boards cover the whole depth of the curved side. The visible
     // surfaces face inward. Leave the inboard and outboard ends open.
     let at = port(breech,direction);
-    let [left,right,_,_,sill,lintel] = math::Aabb3::new(at-PORT,at+PORT).faces();
+    let w = X*PORT.x;
+    let h = Z*PORT.z;
+    let [a,c] = jamb(at-w-h);
+    let [b,d] = jamb(at+w-h);
+    let [e,g] = jamb(at-w+h);
+    let [f,j] = jamb(at+w+h);
     let timber = mesh.material;
     mesh.material = 7.25; // Only the inside of a lining board is exposed.
-    for (face,n) in [(left,X),(right,-X),(sill,Z),(lintel,-Z)] {
+    for (face,n) in [([a,e,g,c],X),([b,d,j,f],-X),([a,c,d,b],Z),([e,f,j,g],-Z)] {
         let [a,b,c,d] = face;
         for p in [a,d,c,a,c,b] { mesh.emit(p,n,[0.091,0.033,0.014]); }
     }
@@ -145,8 +183,10 @@ fn all_guns_have_lips_bores_and_closed_wheels() {
             let [a,b,c] = face else { unreachable!() };
             let normal = (position(b)-position(a)).cross(position(c)-position(a));
             let [x,y,z] = normal.to_array();
-            assert!(y.abs()<1e-6 && x.abs()+z.abs()>0.1);
+            assert!(y.abs()<1e-6 && x.abs()+z.abs()>0.04);
             assert!(normal.dot(breech-position(a))>0.0);
+            let width = (position(b).y-position(a).y).abs().max((position(c).y-position(a).y).abs());
+            assert!((0.10..0.34).contains(&width));
             for p in [a,b,c] {
                 assert_eq!(p[8],7.25);
                 let d = position(p)-breech;
