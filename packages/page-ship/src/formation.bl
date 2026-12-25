@@ -57,9 +57,12 @@ impl Formation {
         for i in 0..40 {
             self.stations[i] = None;
             let hand = crew.hands[i];
-            if crew.n == 0 || hand.away || hand.hidden { continue; }
+            if crew.n == 0 || hand.away || hand.hidden {
+                self.poses[i] = Pose::default();
+                continue;
+            }
             let first = self.count;
-            let mut rig = Rig::new(hand,self.motion.up*(1.0/9.81),scale);
+            let mut rig = self.poses[i].footing.follow(hand,self.motion,dt,scale);
             rig.close = detail & (1u64<<i) != 0;
             self.poses[i].advance(hand,i,helm,dt,rig);
             rig.draw(mut self.instances[first..],hand,self.poses[i].frame);
@@ -85,6 +88,32 @@ fn a_free_camera_spends_detail_only_on_those_nearest_its_position() {
     assert_eq!(mask.trailing_zeros(),31);
     frame.focus_at = None;
     assert_eq!(frame.nearest(crew),255);
+}
+
+#[test]
+fn rolling_changes_support_at_each_height_and_does_not_tear_hands_from_the_helm() {
+    let mut crew = Watch::default();
+    let mut frame = Formation::default();
+    crew.step(0.0,24,18.0,0.60,0.0,0.0);
+    frame.motion.up = math::Vec3::new(0.0,0.0,9.81);
+    frame.motion.angular = math::Vec3::new(0.28,0.0,0.0);
+    let mut caught = false;
+    for tick in 0..90 {
+        frame.animate(crew,1.0/60.0,math::sin(tick as f64*0.03),1.0);
+        let sailor = frame.station(1).unwrap();
+        let mut touch = false;
+        for n in [12,18] {
+            let p = frame.instances.get(sailor.first+n).unwrap();
+            touch |= (p[0]+13.13).abs()<0.00001;
+        }
+        assert!(touch);
+        caught |= frame.poses[1].footing.catch.offset!=math::Vec2::ZERO;
+    }
+    assert!(caught);
+    let deck = frame.poses[1].footing.balance.lean.y;
+    assert!(deck< -0.05);
+    assert!(frame.poses[4].footing.balance.lean.y<deck);
+    assert!(frame.poses[1].frame.hip<0.85);
 }
 #[test]
 fn close_view_keeps_its_subject_and_bounds_the_instance_buffer() {
