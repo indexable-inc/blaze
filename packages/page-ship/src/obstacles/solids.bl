@@ -64,7 +64,8 @@ fn collision_cells_enclose_each_generated_gun_and_carriage() {
     }
 }
 
-fn visit(x:f64,y:f64,dx:f64,dy:f64,mut take:impl FnMut(Block)) {
+fn visit(x:f64,y:f64,dx:f64,dy:f64,move take:impl FnMut(Block)) {
+    let mut take = take;
     let mut offer = |b:Block| {
         if (x-b.x).abs()<=b.half+dx && (y-b.y).abs()<=b.beam+dy { take(b); }
     };
