@@ -304,10 +304,20 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     let roughness = sqrt(mix(spread.y, spread.x, saturate(alongWind)));
     let fresnel = .02 + .98 * pow(1. - nv, 5. * exp(-2.69 * roughness)) / (1. + 22.7 * pow(roughness, 1.5));
     let ray = reflect(-V, N);
-    let low = 1. - smoothstep(-.12, .10, ray.z);
-    let R = normalize(vec3f(ray.xy, abs(ray.z) + .015));
-    let mip = clamp(log2(roughness * 90.), 0., 6.);
-    let reflected = domeColor(R,mip) * (1. - .67 * low);
+    // A patch reflecting across the skyline sees both sky and adjacent
+    // swells. Folding every downward ray onto the bright horizon makes a
+    // silver contour. Approximate the fraction above the horizon within
+    // two deviations of the reflected angle (sqrt(2) times roughness).
+    let visibleSky = smoothstep(-2.8 * roughness, 2.8 * roughness, ray.z);
+    // Near the horizon the mean absolute elevation of a Gaussian cone is
+    // 2 * roughness / sqrt(pi). Blend toward the central ray at the zenith.
+    let elevation = sqrt(mix(ray.z * ray.z, 1., 1.27324 * roughness * roughness));
+    // The dome stores sqrt(elevation), so the filter widens near its base.
+    let rows = f32(textureDimensions(domeTex).y);
+    let mip = clamp(log2(.5 * rows * roughness * inverseSqrt(elevation)), 0., 6.);
+    let skyLight = domeColor(vec3f(ray.xy, elevation), mip);
+    let ambient = textureSampleLevel(domeTex, horizonSampler, vec2f(.5, .8), 6.).rgb;
+    let reflected = mix(ambient * vec3f(.055, .15, .23), skyLight, visibleSky);
     // Intersect the reflected ray with a plane through the ship and
     // reproject from the mirrored camera. Far-side facets see only sky.
     // The half-resolution hull image cannot resolve capillary ripples.
@@ -335,18 +345,19 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
         light -= .78 * occluded * (1. - smoothstep(2., 4., p.z));
     }
 
-    // Long swells shadow the troughs. Short paths through a crest scatter
-    // turquoise light against the deep blue water.
+    // Long swells shadow the troughs. Over a short path through a steep
+    // crest, green light still reaches the viewer. Compression brings
+    // entrained air up to the surface even before the lip turns white.
     let exposure = .32 + .68 * crest;
     let back = pow(max(dot(u.S, -V), 0.), 3.);
-    let thin = crest * crest * back * clamp(.48 - .75 * dot(u.S, N), 0., 1.);
+    let thin = crest * crest * (.24 + .76 * crushing) * (1. - .72 * nl);
     let direct = sunAt(w);
     let sun = direct * light;
-    let ambient = textureSampleLevel(domeTex, horizonSampler, vec2f(.5, .8), 6.).rgb;
-    let body = vec3f(.001, .009, .023) * (1. + 1.4 * nv * nv)
-             + ambient * vec3f(.004, .047, .094) * exposure
-             + vec3f(.009, .147, .183) * thin * light * (1.45 - .75 * u.gale)
-             + sun * vec3f(.001, .009, .018) * nl * exposure
+    let through = ambient * .35 + sun * (.08 + .45 * back);
+    let body = vec3f(.001, .010, .022) * (1. + 1.4 * nv * nv)
+             + ambient * vec3f(.005, .055, .078) * exposure
+             + through * vec3f(.012, .18, .155) * thin
+             + sun * vec3f(.001, .010, .016) * nl * exposure
              + vec3f(.25, .5, .6) * u.flash * .05
              + vec3f(.018, .135, .20) * much * (.45 + bank.b);
 
