@@ -186,12 +186,31 @@ fn hairLight(i: Model, pixel: Footprint, n: vec3f, h: vec3f, sun: vec3f, diffuse
 // Three right-laid strands around the same axis as the gripped cylinder.
 // The strand centres sit .46 radii off axis, each strand has radius .54.
 // Use the outer intersection to tilt the normal without widening the grip.
-fn hemp(i: Model, pixel: Footprint, n:ptr<function,vec3f>) -> Finish {
+fn hemp(i: Model, pixel: Footprint, view: vec3f, n:ptr<function,vec3f>) -> Finish {
     let palm = min(abs(i.tint.x),abs(i.tint.y));
     let contact = 1.-smoothstep(.68,1.48,palm);
     let base = vec3f(.190,.116,.056)*select(1.,1.5,i.tint.z<0.);
     var f = surface(base*(1.-.54*contact),.025);
     let radial = vec2f(5.*(i.x.y+.5),i.furl);
+    // Project all three lobes onto the screen-facing diameter. Trim only
+    // exposed edges, fading to the full grip under the pads, down the
+    // length of the line and where the indentation falls below one pixel.
+    let axis = pixel.weft;
+    let pixels = abs(i.tint.z)*i.pos.w*u.view.y/(2.*u.T);
+    let loose = smoothstep(1.,1.65,palm)*smoothstep(4.,12.,pixels)
+              * (1.-smoothstep(.62,.92,abs(dot(axis,view))));
+    if loose>0. {
+        let lateral = unitFibre(cross(axis,view));
+        let x = dot(i.n,lateral);
+        if abs(x)>.85 {
+            let y = dot(cross(axis,i.n),lateral);
+            let rim = sign(x)*(radial*x+vec2f(-radial.y,radial.x)*y);
+            let azimuth = atan2(rim.y,rim.x)*.159154943;
+            let nearest = fract(3.*(azimuth-i.x.x)+.5)-.5;
+            let support = .54+.46*cos(nearest*2.0943951);
+            if abs(x)>mix(1.,support,.62*loose) { discard; }
+        }
+    }
     let span = length(pixel.local)/abs(i.tint.z);
     let width = 3.*(.159155*span+pixel.uv.x);
     let resolve = (1.-smoothstep(.15,.48,width))*smoothstep(.3,.84,length(radial));
@@ -210,10 +229,16 @@ fn hemp(i: Model, pixel: Footprint, n:ptr<function,vec3f>) -> Finish {
         // The finer yarn is spun against the lay. Integer angular counts
         // meet across the rear seam, then fade before the fibres alias.
         let grain = 1.-smoothstep(.12,.45,width*8.);
-        let yarn = 6.2831853*(24.*turn+13.*i.x.x);
-        let tilt = side*lip+.091*grain*sin(yarn);
+        var tilt = side*lip;
+        var fibre = 0.;
+        if grain>0. {
+            let slub = val(8.*radial+vec2f(11.,-7.)*i.x.x)-.5;
+            let yarn = 6.2831853*(24.*turn+13.*i.x.x)+2.*slub;
+            tilt += .117*grain*sin(yarn);
+            fibre = grain*(.128*cos(yarn)+.21*slub);
+        }
         *n = normalize(*n+across*(resolve*tilt/rise));
-        f.albedo *= 1.+resolve*(.39*(height-.91)-.46*groove+.092*grain*cos(yarn));
+        f.albedo *= 1.+resolve*(.44*(height-.91)-.46*groove+fibre);
     }
     return f;
 }
@@ -267,7 +292,7 @@ fn limbFinish(i: Model, pixel: Footprint, n: vec3f) -> Finish {
 
 fn dressed(i: Model, pixel: Footprint, view: vec3f, n:ptr<function,vec3f>) -> Finish {
     let kind = i.x.y;
-    if abs(kind+.5)<.24 { return hemp(i,pixel,n); }
+    if abs(kind+.5)<.24 { return hemp(i,pixel,view,n); }
     if kind < -1.02 && kind > -2.98 {
         if i.furl<0. { return complexion(i.tint,*n); }
         return portrait(i.x+vec2f(0.,2.),pixel.uv,i.tint,pixel.weft,i.furl,view,n);
