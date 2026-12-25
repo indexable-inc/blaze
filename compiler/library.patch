@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..276bc9c633e4f3651881f68c7364daa092913de1
+index 0000000000000000000000000000000000000000..73880858581c3463c7d3c98bd6ee73415434a7b4
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+780b49787a4b18426077f54f9e7b2a2af174f4f466c2cb063ec3b706aae9ccc9
++cc8a2d4e2143cdab1828be7c6b5f845112baa5c25d0ba085931b5217c4e23157
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -3153,7 +3153,7 @@ index f7ee46582934056598da2616cde2be49bcd9091d..87c9345fef773c57994b88456e676591
          // the next digit should be significant as we've tested that before breaking out
          // invariants, where `m = max_kappa + 1` (# of digits in the integral part):
 diff --git a/core/src/num/mod.rs b/core/src/num/mod.rs
-index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4eb5139063 100644
+index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d079a0341a646b953a8c6646927a024713976b49 100644
 --- a/core/src/num/mod.rs
 +++ b/core/src/num/mod.rs
 @@ -57,6 +57,10 @@ mod wrapping;
@@ -3171,10 +3171,9 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4e
      )
  }
  
-+/// Four or eight little-endian ASCII digits, with the '0' bits toggled.
-+/// Return each group of four as a number in its own 32-bit lane.
++/// Eight little-endian ASCII digits with the '0' bits toggled, padded on the left with zeroes.
 +#[inline(always)]
-+const fn decimal_quads(digits: u64) -> Option<u64> {
++const fn decimal_word(digits: u64) -> Option<u32> {
 +    // Each byte must have a zero high nibble both before and after adding
 +    // six. Any byte that could carry into its neighbour is already invalid.
 +    if (digits | digits.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0 != 0 {
@@ -3183,13 +3182,32 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4e
 +    // Adjacent digits a,b give 10*a + b in the high byte of each pair.
 +    // Each pair fits in a byte and each group of four fits in a halfword.
 +    let pairs = (digits.wrapping_mul((10 << 8) + 1) >> 8) & 0x00ff_00ff_00ff_00ff;
-+    Some((pairs.wrapping_mul((100 << 16) + 1) >> 16) & 0x0000_ffff_0000_ffff)
++    let quads = (pairs.wrapping_mul((100 << 16) + 1) >> 16) & 0x0000_ffff_0000_ffff;
++    Some((quads.wrapping_mul((10_000 << 32) + 1) >> 32) as u32)
 +}
 +
  macro_rules! from_str_int_impl {
      ($signedness:ident $($int_ty:ty)+) => {$(
          #[stable(feature = "rust1", since = "1.0.0")]
-@@ -1823,7 +1842,29 @@ macro_rules! from_str_int_impl {
+@@ -1804,13 +1823,14 @@ macro_rules! from_str_int_impl {
+                 let is_signed_ty = 0 > <$int_ty>::MIN;
+ 
+                 let (is_positive, mut digits) = match src {
+-                    [b'+' | b'-'] => {
+-                        return Err(PIE { kind: InvalidDigit });
+-                    }
++                    // Check for a bare sign after stripping it. Only a sign can leave no digits.
+                     [b'+', rest @ ..] => (true, rest),
+                     [b'-', rest @ ..] if is_signed_ty => (false, rest),
+                     _ => (true, src),
+                 };
++                if digits.is_empty() {
++                    return Err(PIE { kind: InvalidDigit });
++                }
+ 
+                 let mut result = 0;
+ 
+@@ -1823,7 +1843,41 @@ macro_rules! from_str_int_impl {
                      };
                  }
  
@@ -3200,20 +3218,32 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4e
 +                let decimal_fits = !is_signed_ty && radix == 10
 +                    && digits.len() <= const { <$int_ty>::MAX.ilog10() as usize };
 +                if decimal_fits {
-+                    while let Some((chunk, rest)) = digits.split_first_chunk::<8>() {
-+                        let bytes = u64::from_le_bytes(*chunk) ^ 0x3030_3030_3030_3030;
-+                        let quads = unwrap_or_PIE!(decimal_quads(bytes), InvalidDigit);
-+                        let n = (quads as u32) * 10_000 + (quads >> 32) as u32;
-+                        result = <$int_ty>::wrapping_mul(result, 100_000_000u32 as $int_ty)
-+                            .wrapping_add(n as $int_ty);
-+                        digits = rest;
++                    if let Some(first) = digits.first_chunk::<8>() {
++                        // Left-pad only the first group. The remaining digits fill whole words.
++                        let pad = digits.len().wrapping_neg() & 7;
++                        let bytes = u64::from_le_bytes(*first) ^ 0x3030_3030_3030_3030;
++                        digits = digits.split_at(8 - pad).1;
++                        let mut word = bytes << (8 * pad);
++                        loop {
++                            let n = unwrap_or_PIE!(decimal_word(word), InvalidDigit);
++                            result = <$int_ty>::wrapping_mul(result, 100_000_000u32 as $int_ty)
++                                .wrapping_add(n as $int_ty);
++                            let Some((chunk, rest)) = digits.split_first_chunk::<8>() else {
++                                return Ok(result);
++                            };
++                            word = u64::from_le_bytes(*chunk) ^ 0x3030_3030_3030_3030;
++                            digits = rest;
++                        }
 +                    }
-+                    if let Some((chunk, rest)) = digits.split_first_chunk::<4>() {
-+                        let bytes = u32::from_le_bytes(*chunk) ^ 0x3030_3030;
-+                        let n = unwrap_or_PIE!(decimal_quads(bytes as u64), InvalidDigit);
-+                        result = <$int_ty>::wrapping_mul(result, 10_000u32 as $int_ty)
-+                            .wrapping_add(n as $int_ty);
-+                        digits = rest;
++                    if let (Some(first), Some(last)) = (digits.first_chunk::<4>(), digits.last_chunk::<4>()) {
++                        // Shift the overlapping bytes out of the first half.
++                        let a = u32::from_le_bytes(*first) as u64;
++                        let b = u32::from_le_bytes(*last) as u64;
++                        let bytes = (a | (b << 32)) ^ 0x3030_3030_3030_3030;
++                        let pad = 8 - digits.len();
++                        let word = (bytes & !0xffff_ffff) | ((bytes << (8 * pad)) & 0xffff_ffff);
++                        let n = unwrap_or_PIE!(decimal_word(word), InvalidDigit);
++                        return Ok(n as $int_ty);
 +                    }
 +                }
 +                if decimal_fits || can_not_overflow::<$int_ty>(radix, is_signed_ty, digits) {
@@ -4387,13 +4417,28 @@ index 052b16db52147aca532fd54389bcda8f182789b3..0e894dccc156bd952dae4a73030a7fc1
  fn test_format_int_limits() {
      assert_eq!(format!("{}", i8::MIN), "-128");
 diff --git a/coretests/tests/num/mod.rs b/coretests/tests/num/mod.rs
-index 46e5ee0213b04cae7052d39d583ac1bff0e5fcc9..fd3d471a6d618fbcb76e9d5f1c4cd291badbbbf2 100644
+index 46e5ee0213b04cae7052d39d583ac1bff0e5fcc9..c5fea063c6d6b7d3bd70f94f06e6b4f02d458192 100644
 --- a/coretests/tests/num/mod.rs
 +++ b/coretests/tests/num/mod.rs
-@@ -126,6 +126,33 @@ fn from_ascii_bytes_radix_panic() {
+@@ -126,6 +126,48 @@ fn from_ascii_bytes_radix_panic() {
      let _parsed = u64::from_str_radix("12345ABCD", radix);
  }
  
++#[test]
++fn unsigned_decimal_windows() {
++    // Distinct digits expose a repeated or dropped byte in overlapping loads.
++    let digits = "90123456789012345678901234567890123456";
++    let mut n = 0u128;
++    for (i, byte) in digits.bytes().enumerate() {
++        n = 10 * n + (byte - b'0') as u128;
++        let text = &digits[..=i];
++        test_parse::<u128>(text, Ok(n));
++        if n <= u64::MAX as u128 {
++            test_parse::<u64>(text, Ok(n as u64));
++        }
++    }
++}
++
 +#[test]
 +fn unsigned_decimal_groups() {
 +    use IntErrorKind::{Empty, InvalidDigit, PosOverflow};
