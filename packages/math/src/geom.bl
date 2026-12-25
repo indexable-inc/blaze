@@ -645,6 +645,18 @@ impl Aabb3 {
         ]
     }
 
+    /// Six quads of a finite box, low then high on each of x, y and z.
+    /// Each quad winds counterclockwise from outside. A flat axis gives
+    /// zero area to its adjoining faces.
+    pub fn faces(&self) -> [[Vec3; 4]; 6] {
+        let [a, b, c, d, e, f, g, h] = self.corners();
+        [
+            [a, e, g, c], [b, d, h, f],
+            [a, b, f, e], [c, g, h, d],
+            [a, c, d, b], [e, f, h, g],
+        ]
+    }
+
     /// The eight octants, in corner order.
     pub fn octants(&self) -> [Aabb3; 8] {
         if self.is_empty() {

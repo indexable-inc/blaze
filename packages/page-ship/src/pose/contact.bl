@@ -1,0 +1,46 @@
+//! Contact points are measured in metres on the ship. Resolve them into
+//! the sailor's tilted frame only after accounting for height and lens scale.
+use crate::{body::Rig, pose::{Pose,cycle,ease}};
+use core::f64::consts::PI;
+use math::{sin,Vec3};
+
+impl Rig {
+    fn local_axis(self, v: Vec3) -> Vec3 {
+        Vec3::new(v.dot(self.front),v.dot(self.left),v.dot(self.up))
+    }
+
+    fn local_offset(self, v: Vec3) -> Vec3 {
+        self.local_axis(v)*(1.0/self.size)
+    }
+}
+
+fn sign(i: usize) -> f64 { if i==0 { 1.0 } else { -1.0 } }
+
+/// Zero position and speed at either end of a swing.
+fn lift(x: f64) -> f64 {
+    let k = 4.0*x*(1.0-x);
+    k*k
+}
+
+impl Pose {
+    fn steer(mut self, rig: Rig, helm: f64, speed: f64, t: f64) {
+        self.frame.hip = 0.85-(rig.size-1.0)*0.24;
+        self.frame.lean = 0.23+0.036*sin(helm*2.0);
+        self.frame.yaw = 0.15*sin(t*0.57)+0.10*sin(helm);
+        for i in 0..2 {
+            let side = sign(i);
+            self.frame.feet[i] = rig.local_offset(Vec3::new(0.125*side,0.205*side,0.0));
+            // Two spokes per reach. During contact the hand follows the
+            // wheel exactly. Stagger releases by one spoke, with a little
+            // overlap at either end. A reversal retraces the same arc.
+            let phase = cycle(helm/(PI*0.5)+0.5*i as f64);
+            let release = ((phase-0.26)/0.48).clamp(0.0,1.0);
+            let angle = (i as f64+0.5+phase-ease(release))*PI*0.5;
+            let (s,c) = math::sin_cos(angle);
+            let away = 0.105*speed*lift(release);
+            let grip = Vec3::new(-13.13-away,c*0.575,5.390+s*0.575);
+            self.frame.hands[i] = rig.local_offset(grip-rig.origin);
+            self.frame.tangent[i] = rig.local_axis(Vec3::new(0.0,-s,c));
+        }
+    }
+}

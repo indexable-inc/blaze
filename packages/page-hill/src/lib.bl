@@ -11,20 +11,18 @@ const WIDTH: usize = 1024;
 const CELLS: usize = 220;
 
 #[test]
-fn both_backends_share_the_motion_and_lighting_equations() {
+fn one_module_advances_and_draws_every_grain() {
     let mut gpu = std::string::String::new();
-    shaders::emit(mut gpu, 11).unwrap();
-    let mut gl = std::string::String::new();
-    for part in 0..=10 { shaders::emit(mut gl, part).unwrap(); }
+    shaders::emit(mut gpu).unwrap();
     for term in ["grad(g.xy)", "r(k+vec2(17.3))", "hill(p+vec2(e,0.))", "smoothstep(-.42,0.,z)"] {
-        assert!(gpu.contains(term) && gl.contains(term));
+        assert!(gpu.contains(term));
     }
     assert!(gpu.len() <= shaders::CAPACITY);
     assert_eq!(gpu.matches("@compute").count(), 1);
     assert_eq!(gpu.matches("@vertex").count(), 5);
     assert_eq!(gpu.matches("@fragment").count(), 4);
     assert_eq!(shaders::GROUPS * shaders::LANES, WIDTH * WIDTH);
-    assert!(shaders::emit(mut gl, 12).is_err());
+    assert!(gpu.contains(&std::format!("@workgroup_size({})", shaders::LANES)));
 }
 
 /// The projection measures both axes in units of half the CSS height.
@@ -35,14 +33,13 @@ fn coordinates(client_x: f64, client_y: f64, left: f64, top: f64,
     Some(((2.0 * (client_x - left) - width) / height, 1.0 - 2.0 * (client_y - top) / height))
 }
 
-/// The simulation covers a texture with one triangle. Each cell, wall segment
-/// and the shadow plane takes two triangles. Grains occupy whole texture rows.
-fn drawing(canvas: page_cad::Canvas, count: usize, first: bool) -> [f32; 9] {
+/// The shadow, each cell and each wall segment take two triangles.
+fn drawing(canvas: page_cad::Canvas, count: usize, first: bool) -> [f32; 7] {
     const QUAD: usize = 6;
     [
-        canvas.width as f32, canvas.height as f32, 3.0, QUAD as f32,
+        canvas.width as f32, canvas.height as f32, QUAD as f32,
         (CELLS * CELLS * QUAD) as f32, (CELLS * 4 * QUAD) as f32,
-        count as f32, (count / WIDTH) as f32, first as u32 as f32,
+        count as f32, first as u32 as f32,
     ]
 }
 
@@ -140,12 +137,12 @@ fn the_pointer_uses_css_height_on_both_axes() {
 }
 
 #[test]
-fn the_hill_draws_every_cell_and_uploads_only_live_rows() {
+fn the_hill_draws_every_cell_and_uploads_only_live_grains() {
     let canvas = page_cad::canvas(390, 355, 3.0);
     assert_eq!(drawing(canvas, WIDTH * WIDTH, true),
-        [780.0, 710.0, 3.0, 6.0, 290400.0, 5280.0, 1048576.0, 1024.0, 1.0]);
+        [780.0, 710.0, 6.0, 290400.0, 5280.0, 1048576.0, 1.0]);
     let live = drawing(canvas, 30 * WIDTH, false);
-    assert_eq!(&live[6..], &[30720.0, 30.0, 0.0]);
+    assert_eq!(&live[5..], &[30720.0, 0.0]);
 }
 
 #[test]
