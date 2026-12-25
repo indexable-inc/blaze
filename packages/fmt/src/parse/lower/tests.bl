@@ -121,6 +121,15 @@ fn the_forms_of_blaze_are_laid_out() {
     }
 }
 
+#[test]
+fn a_long_list_of_short_values_fills_its_lines() {
+    let word = "\"9affffffff00\"";
+    let long = formatted_as_blaze(&format!("const WORDS: [&str; 20] = [{}];\n", [word; 20].join(", ")));
+    let full = [word; 7].join(", ");
+    let rest = [word; 6].join(", ");
+    assert_eq!(long, format!("const WORDS: [&str; 20] = [\n    {full},\n    {full},\n    {rest},\n];\n"));
+}
+
 /// Each path expression of `src`'s first function as its qualified self's position and its
 /// segments' names.
 fn paths(src: &str) -> Vec<(Option<usize>, Vec<String>)> {
