@@ -59,7 +59,7 @@ fn lineLoad(head: vec3f, direction: vec3f, span: f32, radius: f32, rung: bool) -
     let span = max(length(chord),.0001);
     let standing = 2u*line < shrouds(29.)+shrouds(33.)+shrouds(25.);
     let rung = standing && abs(end.z-start.z) < .45*span;
-    let radius = select(mix(.019,.031,smoothstep(1.,4.,span)),select(.048,.018,rung),standing);
+    let radius = select(mix(.010,.016,smoothstep(1.,4.,span)),select(.028,.011,rung),standing);
     // The ladder and jib seams meet their supports at intermediate points.
     // Keep those supports taut. Both ends stay pinned for every trim setting.
     let jib = anchor.y==0. && anchor.x>0. && pin.x>anchor.x;
@@ -139,7 +139,9 @@ fn lineLoad(head: vec3f, direction: vec3f, span: f32, radius: f32, rung: bool) -
         distanceToEdge = mix(distanceToEdge,edgeDistance*outer-max(0.,abs(x)-outer),resolved);
         fibre = mix(1.,.69+.31*nearest.y,resolved);
     }
-    let alpha = saturate(min(2.*outer,distanceToEdge+.5));
+    // Expand the raster footprint for coverage, but keep the optical
+    // width of the actual line when the yarn is narrower than a pixel.
+    let alpha = saturate(min(2.*outer,distanceToEdge+.5))*(pixels/outer);
     if alpha<.01 { discard; }
     // Average a subpixel cylinder across the visible half circle. Sampling
     // just one side makes the lit edge flash as the rope crosses a pixel.
