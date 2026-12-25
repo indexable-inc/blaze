@@ -53,6 +53,29 @@ fn edge(i:usize,side:f64) -> Vec3 {
     Vec3::new(p.x,p.y*side,p.z)
 }
 
+// Sample every change of grade at the two flights. Across the long,
+// fair portions half as many sections suffice.
+fn spacing(i:usize) -> usize {
+    if (42..50).contains(&i) || (110..114).contains(&i) { 1 } else { 2 }
+}
+
+// Inner edge of the flat top and its forward chord in ship metres.
+fn crown(x:f64,side:f64) -> Option<(Vec3,Vec3)> {
+    let mut i = CAP_START;
+    let mut end = CAP_END;
+    while end-i>1 {
+        let mid = (end+i)/2;
+        if edge(mid,side).x<=x { i=mid; } else { end=mid; }
+    }
+    i -= i%spacing(i);
+    let a = edge(i,side);
+    let b = edge(i+spacing(i),side);
+    if x<a.x || x>b.x { return None; }
+    let d = b-a;
+    let (inward,z,_) = CAP[5];
+    Some((a+d*((x-a.x)/d.x)-Y*(side*inward)+Z*z,d))
+}
+
 fn sole(p:Vec3) -> f64 {
     planks::height(p.x,p.y-p.y.signum()*0.08).unwrap()
 }
@@ -62,12 +85,10 @@ impl Mesh<'_> {
         self.material = 7.0;
         for side in [-1.0,1.0] {
             let inward = Y*(-side);
-            // Sample every change of grade at the two flights. Across
-            // the long, fair portions half as many sections suffice.
             let mut i = CAP_START;
             while i<CAP_END {
                 let a = edge(i,side);
-                i += if (42..50).contains(&i) || (110..114).contains(&i) { 1 } else { 2 };
+                i += spacing(i);
                 let b = edge(i,side);
                 for ((x,z,color),(u,v,_)) in CAP.iter().copied().zip(CAP.iter().copied().skip(1)) {
                     let low = inward*x+Z*z;
@@ -146,6 +167,20 @@ fn the_rails_clear_the_walk_and_the_coats_seat_in_the_mast_holes() {
     let mut mesh = Mesh { vertices:vertices.as_mut_slice(),cursor:0,material:7.0 };
     mesh.rails();
     assert_eq!(mesh.cursor,COUNT);
+    // The inner edge of each top face carries the hands, including the
+    // short sections over the gangways. Read the actual emitted triangles.
+    let position = |v:[f32;14]| Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
+    for (index,side) in [-1.0,1.0].into_iter().enumerate() {
+        for i in 0..CROWNS {
+            let start = index*SIDE+6*(i*(CAP.len()-1)+5);
+            let a = position(mesh.vertices[start]);
+            let b = position(mesh.vertices[start+3]);
+            let p = (a+b)*0.5;
+            let (lip,along) = crown(p.x,side).unwrap();
+            assert!((lip-p).length()<1e-5);
+            assert!((b-a).cross(along).length()<1e-5);
+        }
+    }
     for p in &mesh.vertices[..2*SIDE] {
         let x = p[0] as f64;
         assert!((p[1] as f64).abs()>crate::deck::rail(x)+0.24);
