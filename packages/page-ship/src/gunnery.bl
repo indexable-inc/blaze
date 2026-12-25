@@ -318,7 +318,7 @@ fn axles_carry_the_bed_and_clamped_pivots_inside_the_gun_station() {
         for _ in 0..2 {
             let axle = part(AXLE);
             // All four corners of the omitted top must be inside the bed.
-            for corner in axle.faces()[5] { assert!(bed.contains(corner)); }
+            for corner in axle.faces()[5] { assert!(bed.contains(*corner)); }
             for _ in 0..2 {
                 let hub = part(turn_count(8,&wheel(1.0)));
                 assert!(hub.overlaps(&axle));
@@ -331,7 +331,7 @@ fn axles_carry_the_bed_and_clamped_pivots_inside_the_gun_station() {
             let cap = part(SEATED);
             let pivot = part(turn_count(6,TRUNNION));
             for (base,block) in [(bed,cheek),(cheek,seat),(seat,cap)] {
-                for corner in block.faces()[4] { assert!(base.contains(corner)); }
+                for corner in block.faces()[4] { assert!(base.contains(*corner)); }
             }
             assert!(pivot.overlaps(&seat) && pivot.overlaps(&cap));
             let p = pivot.center()-back;
