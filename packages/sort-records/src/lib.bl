@@ -42,12 +42,17 @@ impl Span {
     pub fn head(self, text: &[u8], depth: usize) -> u64 {
         let start = self.start as usize + depth;
         let left = (self.len as usize).saturating_sub(depth);
-        if let Some(near) = text.get(start..).and_then(|rest| rest.first_chunk::<8>()) {
-            let word = u64::from_be_bytes(*near);
+        if let Some(word) = word_at(text, start) {
             return if left < 8 { word & !(u64::MAX >> (8 * left)) } else { word };
         }
         head(self.of(text).get(depth..).unwrap_or_default())
     }
+}
+
+/// A whole word in the order of its bytes.
+#[inline(always)]
+fn word_at(text: &[u8], start: usize) -> Option<u64> {
+    text.get(start..).and_then(|rest| rest.first_chunk::<8>()).map(|word| u64::from_be_bytes(*word))
 }
 
 /// The first eight bytes as the number that orders as they do. Zeros stand behind the end.
@@ -308,24 +313,45 @@ fn insert<V: Copy>(records: &mut [Keyed<V>], far: usize) -> bool {
 pub fn sort_spans(text: &[u8], records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>]) -> Result<(), NoRoom> {
     let (need, have) = (records.len(), spare.len());
     let Some(spare) = spare.get_mut(..need) else { return Err(NoRoom { need, have }) };
-    deepen(text, mut records, mut spare, 0);
+    deepen(text, mut records, mut spare, 0, 0);
     Ok(())
 }
 
+/// Fills the keys and finds the bits on which they differ.
+fn gather(records: &mut [Keyed<Span>], move key: impl FnMut(Span) -> u64) -> (u64, u64) {
+    let mut key = key;
+    let (mut any, mut all) = (0, u64::MAX);
+    for record in records.iter_mut() {
+        record.key = key(record.value);
+        any |= record.key;
+        all &= record.key;
+    }
+    (any, all)
+}
+
 /// Sorts by the bytes from `depth` on. The largest group of pieces that are equal so far goes round the loop, so
-/// each call of itself has at most half as many.
-fn deepen(text: &[u8], records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], depth: usize) {
-    let (mut records, mut spare, mut depth) = (records, spare, depth);
+/// each call of itself has at most half as many. Every piece has at least `known` bytes.
+fn deepen(text: &[u8], records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], depth: usize, known: usize) {
+    let (mut records, mut spare, mut depth, mut known) = (records, spare, depth, known);
     loop {
+        let (any, all) = if known >= depth + 8 {
+            let bytes = text.get(depth..).unwrap_or_default();
+            gather(mut records, |span: Span| word_at(bytes, span.start as usize).unwrap_or_default())
+        } else {
+            known = usize::MAX;
+            gather(mut records, |span: Span| {
+                known = known.min(span.len as usize);
+                span.head(text, depth)
+            })
+        };
         if records.len() <= FEW_SPANS {
-            return compare(text, mut records, depth);
+            return place(text, mut records, depth);
         }
-        let (mut any, mut all) = (0, u64::MAX);
-        for record in records.iter_mut() {
-            let key = record.value.head(text, depth);
-            record.key = key;
-            any |= key;
-            all &= key;
+        depth += 8;
+        // Only an end can distinguish a short piece from one with extra zeros in the same word.
+        let continuing = known > depth;
+        if continuing && any == all {
+            continue;
         }
         if any != all {
             let squeeze = Squeeze::of(any, all);
@@ -335,7 +361,6 @@ fn deepen(text: &[u8], records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], d
             }
             refine(mut records, mut spare);
         }
-        depth += 8;
         let mut largest = 0..0;
         let mut start = 0;
         while let Some(&first) = records.get(start) {
@@ -344,14 +369,14 @@ fn deepen(text: &[u8], records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], d
             // Equal pieces that end here are in order as they are.
             let same = first.value.len as usize <= depth && records[start..end].iter().all(|record| record.value.len == first.value.len);
             if count > 1 && !same {
-                let ended = end_first(&mut records[start..end], &mut spare[..count], depth);
+                let ended = if continuing { 0 } else { end_first(&mut records[start..end], &mut spare[..count], depth) };
                 let mut group = start + ended..end;
                 if group.len() > largest.len() {
                     core::mem::swap(&mut group, &mut largest);
                 }
                 let count = group.len();
                 if count > 1 {
-                    deepen(text, &mut records[group], &mut spare[..count], depth);
+                    deepen(text, &mut records[group], &mut spare[..count], depth, known);
                 }
             }
             start = end;
@@ -377,14 +402,6 @@ fn end_first(records: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], depth: usiz
         refine(mut records, mut spare);
     }
     ended
-}
-
-/// Sorts a few pieces.
-fn compare(text: &[u8], records: &mut [Keyed<Span>], depth: usize) {
-    for record in records.iter_mut() {
-        record.key = record.value.head(text, depth);
-    }
-    place(text, mut records, depth);
 }
 
 /// Sorts by insertion pieces whose keys are the eight bytes from `depth` on.
