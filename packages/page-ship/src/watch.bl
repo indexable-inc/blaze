@@ -599,9 +599,6 @@ impl Watch {
             if q.hidden || q.away { continue; }
             let at = old.map(|s|s.point());
             let mut foot = Footing::new(*q,at,limit);
-            // An arrival is still a step. It only becomes a fixed work
-            // station after the sweep has accepted the last stride.
-            foot.moving |= old.is_some_and(|start|start.left>0);
             // Set the target on the next support and walk towards
             // it. Reprojecting the intermediate point back onto the old
             // deck every frame traps a hand at a discontinuity, such as
@@ -696,29 +693,14 @@ impl Watch {
                 let Some(old) = previous[i] else { continue; };
                 let Some(hand) = self.hands.get(i) else { continue; };
                 let mut foot = Footing::new(*hand,Some(old.point()),limit);
-                foot.moving |= old.left>0;
                 if !foot.moving { continue; }
                 // On a tread only cross-beam room is available. On a
                 // ratline pass along the rope, never out over the sea.
                 let (s,c) = if foot.aloft { (1.0,0.0) }
                     else if foot.stair { (0.0,1.0) }
                     else { math::sin_cos(hand.path.target) };
-                // Full sidesteps can both hit a fitting in a narrow lane.
-                // Once held, shorten the step and search the arc between
-                // those extremes, checking the same supports and sweeps.
-                let probes:usize = if hand.queued>0.5 { 11 } else { 3 };
-                for trial in 0..probes {
-                    if trial<3 {
-                        let side = match trial { 0 => 0.0, 1 => -limit, _ => limit };
-                        foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
-                    } else {
-                        let from = old.point();
-                        let along = if trial<7 { 0.5 } else { -0.5 };
-                        let side = if trial%2==0 { 0.5 } else { -0.5 };
-                        let r = if trial%4<2 { limit } else { limit*0.4 };
-                        foot.offset = [from[0]-foot.at[0]+r*(along*c-side*s),
-                            from[1]-foot.at[1]+r*(along*s+side*c)];
-                    }
+                for side in [0.0,-limit,limit] {
+                    foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
                     foot.bound();
                     if foot.distance()>limit+1e-6 || foot.blocked(lines) { continue; }
                     if visible.iter().enumerate().all(|(j,o)| j==i || o.is_none_or(|p|foot.sweep(p,CORE).is_none())) {

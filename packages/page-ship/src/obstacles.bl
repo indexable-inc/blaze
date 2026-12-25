@@ -54,11 +54,9 @@ fn block(x:f64,y:f64) -> Option<Block> {
 
 fn clear(x:f64,y:f64) -> bool { block(x,y).is_none() }
 
-// Low rope coils can be stepped over by a visitor. Keep a sailor taking
-// a sideways recovery step off them. Use opposite points on the first turn.
-const COILS: usize = CASKS+5*CASK;
-const COIL: usize = 3*14*4*6;
-
+// As in the walking camera, low coils can be stepped over. Treating
+// them as full-height posts narrows the passage alongside the pumps
+// to 42 cm, too little for two sailors to pass one another.
 fn contact(x:f64,y:f64,z:f64) -> Option<Block> {
     if x.abs()>6.5 && x.abs()<9.0 && z<3.0 {
         let ([low,lane,_],[high,_,_]) = walk::flight(x);
@@ -66,17 +64,7 @@ fn contact(x:f64,y:f64,z:f64) -> Option<Block> {
             return Some(Block(x:(low+high)*0.5,y:y.signum()*lane,half:(high-low).abs()*0.5,beam:0.64));
         }
     }
-    if let Some(b) = block(x,y) { return Some(b); }
-    if y.abs()>0.9 {
-        for i in 0..6 {
-            let start = COILS+i*COIL;
-            let p = (gunnery::point(start)+gunnery::point(start+7*6))*0.5;
-            if (x-p.x).abs()<0.43 && (y-p.y).abs()<0.43 {
-                return Some(Block(x:p.x,y:p.y,half:0.43,beam:0.43));
-            }
-        }
-    }
-    None
+    block(x,y)
 }
 
 // Hold the support level on each side of a bulkhead. Only a stair leg
@@ -168,6 +156,20 @@ fn recovery_steps_along_routes_clear_fittings() {
             }
             start=end;
         }
+    }
+}
+
+#[test]
+fn traffic_can_pass_both_pumps_on_the_same_planks_as_the_walking_camera() {
+    for side in [-1.0,1.0] {
+        let lane = [-2.05,1.70*side,2.18];
+        for across in [-0.30,0.35] {
+            let y = lane[1]+across*side;
+            assert!(walk::floor(lane[0],y).is_some());
+            let [dx,dy] = project(lane,[0.0,across*side]);
+            assert!(dx.abs()+(lane[1]+dy-y).abs()<1e-7);
+        }
+        assert!(contact(lane[0],0.95*side,lane[2]).is_some());
     }
 }
 
