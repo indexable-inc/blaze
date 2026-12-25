@@ -163,7 +163,7 @@ const BEARING: &[Section] = &[
     (0.0,0.0,IRON),(0.0,0.121,BRONZE),(0.016,0.137,BRASS),
     (0.053,0.137,BRONZE),(0.053,0.0,IRON),
 ];
-const GIMBAL: &[Section] = &[
+const GIMBAL: &[Section;6] = &[
     (0.18,0.028,BRONZE),(0.254,0.028,BRASS),(0.254,0.044,BRASS),
     (0.267,0.044,BRONZE),(0.273,0.031,BRONZE),(0.273,0.0,BRONZE),
 ];
