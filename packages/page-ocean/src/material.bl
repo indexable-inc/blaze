@@ -954,6 +954,51 @@ fn boardLight(p: vec3f, n: vec3f) -> f32 {
     return vec4f(pigment*(open+sunAt(i.w)*(sunlit*saturate(dot(n,u.S))*.52)),depth);
 }
 
+// The sun map covers 33 mm per texel. Trace its first texel against
+// the visible surfaces to catch a finger on a line or a sleeve on a
+// spoke. This buffer has no view behind the first surface, so reject
+// large depth jumps rather than treating a silhouette as a solid wall.
+fn contactSun(i: Model, n: vec3f, view: vec3f) -> f32 {
+    if u.close<=.25 || i.m>10.5 { return 1.; }
+    let depth = dot(i.w-u.eye,u.F);
+    let size = vec2f(textureDimensions(radiance));
+    let metres = 2.*depth*u.T/size.y;
+    let incidence = smoothstep(.015,.24,dot(n,u.S));
+    let facing = dot(n,view);
+    let uv = i.pos.xy/u.view;
+    let margin = min(uv,1.-uv)*size;
+    let strength = incidence*smoothstep(.09,.32,facing)*smoothstep(.25,.85,u.close)
+                 * (1.-smoothstep(.003,.009,metres))*(1.-smoothstep(5.,9.,depth))
+                 * smoothstep(.5,4.,min(margin.x,margin.y));
+    if strength<=0. { return 1.; }
+    // Divide only after moving along the ray. The camera depth changes
+    // too, especially when looking nearly into the sun.
+    let along = dot(u.S,u.F);
+    let stepUV = .5/u.T*vec2f(dot(u.S,u.Q)/u.A,-dot(u.S,u.U))-(uv-.5)*along;
+    let slope = abs(dot(n,u.Q))+abs(dot(n,u.U));
+    let bias = depthRounding*depth+max(.00045,.5*metres*slope/facing);
+    let steps = vec4f(.004,.009,.017,.029);
+    var transmission = 1.;
+    for(var j=0; j<4; j++) {
+        let travel = steps[j];
+        let z = depth+travel*along;
+        if z<=nearPlane() { break; }
+        let at = (uv+stepUV*(travel/z))*size;
+        let edge = min(at,size-at);
+        let border = min(edge.x,edge.y);
+        if border<.5 { break; }
+        let surfaceDepth = textureLoad(radiance,vec2i(at),0).w;
+        if surfaceDepth==0. { continue; }
+        let gap = z-surfaceDepth;
+        let hit = smoothstep(bias,bias+.003,gap)*(1.-smoothstep(.014,.032,gap));
+        // Fade short or incomplete traces at the image boundary. A
+        // nearer blocker carries more weight than the last distant tap.
+        let weight = smoothstep(.5,4.,border)*(.68-12.*travel);
+        transmission *= 1.-weight*hit;
+    }
+    return mix(1.,transmission,.88*strength);
+}
+
 // Project the falloff radius at the receiver depth, then test actual
 // 3D separation. Thin rigging must not shadow a sail far behind it.
 fn indirect(i: Model, n: vec3f) -> vec4f {
@@ -1196,7 +1241,7 @@ fn finishLight(f: Finish, ray: vec3f, below: vec3f, horizon: f32, sun: vec3f, ha
     return strength*(fresnel*environment+base*peak*sun);
 }
 
-fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {
+fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f, contact: f32) -> vec3f {
     if i.m>10.5 || lining(i,view) {
         let light = cabinLight(i, view);
         if i.tint.r>2. { return light; }
@@ -1205,7 +1250,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     var n = normalize(select(-i.n, i.n, facing));
     if dot(n, view) < 0. { n = -n; }
     let f = coating(i, pixel, p.z, view, &n);
-    let s = visibleSun(p,n)*mix(.32,1.,visibility);
+    let s = visibleSun(p,n)*mix(.32,1.,visibility)*contact;
     let k = dot(n, u.S);
     let sun = sunAt(p);
     let skyFacing = n.z * .5 + .5;
@@ -1278,7 +1323,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         let fill = boardLight(i.l,normal)*incoming.w*smoothstep(.25,.85,u.close);
         incoming += vec4f(vec3f(.50,.32,.18)*fill,0.);
     }
-    let c = shadeShip(i, facing, i.w, pixel, view, visibility, incoming);
+    let c = shadeShip(i, facing, i.w, pixel, view, visibility, incoming,contactSun(i,normal,view));
     return vec4f(tone(c), 1.);
 }
 
@@ -1291,6 +1336,6 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     if backing(i,view) { discard; }
     let pane = panes(i,pixel.uv,view);
     if pane.a>0. { return pane; }
-    return vec4f(shadeShip(i, facing, p, pixel, view, 1., vec4f(0,0,0,1)), 1.);
+    return vec4f(shadeShip(i, facing, p, pixel, view, 1., vec4f(0,0,0,1),1.), 1.);
 }
 "#;
