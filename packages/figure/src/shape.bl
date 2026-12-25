@@ -105,6 +105,8 @@ impl Body {
 #[derive(Clone,Copy,Default)]
 type Hand(palm:Vec3, arm:Vec3, span:Vec3, fingers:Vec3, normal:Vec3, guided:bool, radius:f64, opening:f64)
 
+const PAD:f64 = 0.010;
+
 impl Hand {
     // A closed grip anchors the centre of the shaft. Set each wrist
     // surface back along its normal. Measuring along the forearm loses
@@ -120,6 +122,18 @@ impl Hand {
         if self.radius>0.0 { self.palm+self.fingers*(self.radius+0.009)-self.normal*0.006 }
         else if self.guided { self.palm+self.fingers*0.031-self.span*(side*0.060) }
         else { self.palm+self.fingers*0.032 }
+    }
+
+    fn flex(self) -> (Vec3,Vec3) {
+        let (sn,cs) = math::sin_cos(self.opening*1.97);
+        (self.normal*cs+self.fingers*sn,self.normal*sn-self.fingers*cs)
+    }
+
+    fn guided_digit(self, side:f64, index:f64, direction:Vec3) -> (Vec3,Vec3) {
+        let length = 0.076-0.006*index.abs();
+        let base = self.knuckles(side)+self.span*(index*0.021);
+        let base = base+self.fingers*0.020-self.span*(side*0.010);
+        (base,base+direction*length-self.span*(side*0.011))
     }
 
     fn new(palm:Vec3, elbow:Vec3, tangent:Vec3, side:f64, radius:f64) -> Self {
@@ -167,6 +181,21 @@ impl crate::HairPose {
 }
 
 impl Pose {
+    /// From the palm anchor to the two central fingertip pads on a broad
+    /// support, in reference metres. Subtract from the contact point to
+    /// place the palm. Free hands and round handles have no fixed offset.
+    pub fn pad_offset(self, index:usize, normal:Vec3) -> Option<Vec3> {
+        if index>=2 || self.grip_radius[index]!=0.0 { return None; }
+        let side = if index==0 { 1.0 } else { -1.0 };
+        let mut hand = Hand::new(Vec3::ZERO,Vec3::ZERO,self.tangent[index],side,0.0);
+        if !hand.guided { return None; }
+        hand.opening = (self.opening[index] as f64).clamp(0.0,1.0);
+        let (direction,_) = hand.flex();
+        let (_,a) = hand.guided_digit(side,-0.5,direction);
+        let (_,b) = hand.guided_digit(side,0.5,direction);
+        Some((a+b)*0.5-normal.normalized()?*PAD)
+    }
+
     /// Test a solved palm in reference metres. A narrow handle needs
     /// actual contact to close the fingers. A broad grip specifies
     /// only the orientation of the hand.
@@ -270,8 +299,8 @@ impl<F:FnMut(Part)> Model<F> {
             }
             return;
         }
-        let bend = hand.knuckles(side);
         if !guided {
+            let bend = hand.knuckles(side);
             let root = palm+span*0.022-fingers*0.012+normal*0.007;
             let tip = palm+span*0.055+fingers*0.041+normal*0.021;
             self.limb(root,tip,0.019,0.0115,skin,span*(-1.0),1.0,Material::Thumb);
@@ -284,17 +313,13 @@ impl<F:FnMut(Part)> Model<F> {
         }
         // Unroll about the rail, keeping the bases fixed beside the spoke.
         // Travel beyond straight draws the fingertips behind the palm.
-        let (sn,cs) = math::sin_cos(opening*1.97);
+        let (direction,guide) = hand.flex();
         let thumb = palm-span*(side*0.030)-fingers*0.008;
         let tip = palm-fingers*0.043+normal*(0.029-0.055*opening)-span*(side*0.047);
         self.limb(thumb,tip,0.021,0.013,skin,normal,1.0,Material::Thumb);
         for digit in 0..4 {
-            let index = digit as f64-1.5;
-            let length = 0.076-0.006*index.abs();
-            let base = bend+span*(index*0.021);
-            let base = base+fingers*0.020-span*(side*0.010);
-            let tip = base+(normal*cs+fingers*sn)*length-span*(side*0.011);
-            self.limb(base,tip,0.012,0.010,skin,normal*sn-fingers*cs,1.0,Material::Finger);
+            let (base,tip) = hand.guided_digit(side,digit as f64-1.5,direction);
+            self.limb(base,tip,0.012,PAD,skin,guide,1.0,Material::Finger);
         }
     }
 
@@ -741,6 +766,10 @@ fn opening_a_rail_grip_unrolls_both_hands_without_moving_the_wrist() {
             assert!((arm.b-palm.a).length()+0.020<arm.s*arm.flat+palm.r*palm.flat);
             if tick>0 { assert_eq!(palm.a,previous.get(12+6*i).unwrap().a); }
             let thumb = count-15+10*i;
+            let pad = pose.pad_offset(i,UP).unwrap()+palm.a;
+            let a = *model.get(thumb+2).unwrap();
+            let b = *model.get(thumb+3).unwrap();
+            assert!((pad-((a.b+b.b)*0.5-UP*a.s)).length()<1e-9);
             for j in thumb..thumb+5 {
                 let digit = *model.get(j).unwrap();
                 if tick>0 {
