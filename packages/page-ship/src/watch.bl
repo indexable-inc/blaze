@@ -778,7 +778,7 @@ impl Watch {
             for i in 0..40 {
                 if waiting & (1<<i)==0 { continue; }
                 let Some(old) = previous[i] else { continue; };
-                let Some(hand) = self.hands.get_mut(i) else { continue; };
+                let Some(hand) = self.hands.get(i) else { continue; };
                 let Some(held) = visible[i] else { continue; };
                 let limit = held.limit;
                 let mut foot = Footing::new(*hand,Some(old.point()),limit);
@@ -788,19 +788,11 @@ impl Watch {
                 let (s,c) = if foot.aloft { (1.0,0.0) }
                     else if foot.stair { (0.0,1.0) }
                     else { math::sin_cos(hand.path.target) };
-                // At a crowded landing even a diagonal advances into
-                // the descending sailor. Spend a step just yielding
-                // sideways, without consuming any of the route.
-                let deck = hand.path.next().is_some_and(|l|l.mode==0) && old.left==hand.path.left;
-                for (side,yielding) in [(0.0,false),(-limit,false),(limit,false),(-limit,true),(limit,true)] {
-                    if yielding && !deck { break; }
-                    if yielding { foot.at = old.at; }
+                for side in [0.0,-limit,limit] {
                     foot.offset = [old.offset[0]-side*s,old.offset[1]+side*c];
                     foot.bound();
                     if foot.distance()>limit+1e-6 || foot.blocked(lines) { continue; }
-                    if yielding && foot.distance()<1e-6 { continue; }
                     if visible.iter().enumerate().all(|(j,o)| j==i || o.is_none_or(|p|foot.sweep(p,CORE).is_none())) {
-                        if yielding { old.wait(mut *hand); }
                         if let Some(slot) = visible.get_mut(i) { *slot = Some(foot); }
                         waiting &= !(1<<i);
                         break;
