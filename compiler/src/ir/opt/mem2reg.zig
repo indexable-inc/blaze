@@ -360,6 +360,7 @@ pub fn loadOp(width: u8) ssa.Op {
         2 => .load16,
         4 => .load32,
         8 => .load64,
+        16 => .load128,
         else => unreachable,
     };
 }
