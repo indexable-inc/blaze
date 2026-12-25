@@ -46,6 +46,7 @@ pub extern "C" fn hold_surface(id: u32, x: f64, y: f64, width: f64, height: f64,
 
 #[unsafe(no_mangle)]
 pub extern "C" fn leave_surface(id: u32) {
+    if id == 8 { browser(|s| s.rotor.leave()); return; }
     if id != 6 { return; }
     browser(|s| {
         if s.sheet == 0 { return; }
@@ -390,6 +391,16 @@ pub extern "C" fn city_stage(t: f64, dark: u32, still: u32, width: f64, height: 
 #[unsafe(no_mangle)]
 pub extern "C" fn cad_wheel(ms: f64, dx: f64, dy: f64, mode: u32, ctrl: u32, y: f64, height: f64) -> u32 {
     browser(|s| s.rotor.scroll(ms, dx, dy, mode, ctrl != 0, y, height) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cad_picture(t: f64, still: u32) -> usize {
+    browser(|s| {
+        let out = &mut s.frame;
+        out.len = 0;
+        let result = s.rotor.flat(mut *out, s.blades, s.twist, t, still != 0);
+        out.finish(result)
+    })
 }
 
 #[unsafe(no_mangle)]
