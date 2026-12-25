@@ -740,7 +740,6 @@ fn Analysis(comptime Q: type) type {
         /// outlives rigid `i`. The last row is `'static`.
         fn promises(s: *S) !void {
             const n = s.c.rigid.items.len;
-            if (n > 2048) return error.GapUniversalRegionCount;
             s.promised = try .init(s.a, n);
             var index: IdMap(Node, usize) = .empty;
             try index.put(s.a, constrain.static, n);
@@ -748,10 +747,15 @@ fn Analysis(comptime Q: type) type {
                 if (r.node != constrain.unknown) try index.put(s.a, r.node, i);
                 s.promise(i)[i / 64] |= @as(u64, 1) << @truncate(i);
             }
+            // A row with no incoming promise contains only itself. It can neither
+            // gain nor contribute a bit during closure, even with many binders.
+            var targets: std.array_hash_map.Auto(usize, void) = .empty;
             for (s.c.known.items) |e| {
                 const from = index.get(e.from) orelse continue;
                 const to = index.get(e.to) orelse continue;
-                if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
+                if (from == n or from == to) continue;
+                try targets.put(s.a, to, {});
+                s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
             var named_at: IdMap(Node, usize) = .empty;
             s.named = try s.a.alloc(std.ArrayList(Part), n);
@@ -761,15 +765,17 @@ fn Analysis(comptime Q: type) type {
             }
             if (named_at.count() != 0) for (s.c.hard.items) |e| if (named_at.get(e.to)) |i|
                 try s.named[i].append(s.a, if (index.get(e.from)) |k| .{ .rigid = k } else .{ .node = e.from });
-            // Whatever outlives 'static outlives everything.
-            for (0..2) |_| {
-                for (0..n) |k| for (0..n + 1) |i| if (s.promise(i)[k / 64] >> @truncate(k) & 1 != 0) {
-                    for (s.promise(i), s.promise(k)) |*to, word| to.* |= word;
-                };
-                for (0..n) |i| if (s.c.rigid.items[i].node != constrain.unknown) {
-                    for (s.promise(i), s.promise(n)) |*to, word| to.* |= word;
+            for (targets.keys()) |k| {
+                if (k == n) continue;
+                for (targets.keys()) |i| if (i != k and s.promised.known(k, i)) {
+                    _ = join(s.promise(i), s.promise(k));
                 };
             }
+            // The closed 'static row can be added last. Its members outlive
+            // every named lifetime, and it already contains all their predecessors.
+            if (targets.contains(n)) for (s.c.rigid.items, 0..) |r, i| {
+                if (r.node != constrain.unknown) _ = join(s.promise(i), s.promise(n));
+            };
         }
         /// Why `from` may not reach `to`: a fault of the body, or that the proof could not do without a guess.
         /// Null for `code`: some promise about them may be missing.
@@ -990,8 +996,9 @@ fn Analysis(comptime Q: type) type {
             var weak: ?Reason = null;
             for (0..rigid.len + 1) |i| {
                 const got = s.set(if (i == rigid.len) constrain.static else rigid[i].node);
-                for (0..rigid.len) |j| {
-                    if (got[j / 64] >> @truncate(j) & 1 == 0) continue;
+                var incoming: bounds.Iterator = .{ .words = got };
+                while (incoming.next()) |j| {
+                    if (j == rigid.len) break; // The last bit records loans.
                     if (try s.outlives(j, i)) continue;
                     if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
