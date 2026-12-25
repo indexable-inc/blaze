@@ -50,10 +50,9 @@ impl Pose {
                         to.gait.planted[i] = Some(goal);
                     }
                 } else if walking && change { to.gait.lift_off[i] = old; }
-                let delta = goal-old;
                 let speed = 6.0*dt.max(0.0);
-                at += delta*(speed/delta.length().max(1e-8)).min(1.0);
-                if plant && delta.length()>speed {
+                at = gait::limited_swing(from,old,goal,speed);
+                if plant && at!=goal {
                     // Still transferring weight. Keep the destination for
                     // the next heel strike without claiming contact early.
                     to.gait.planted[i] = None;

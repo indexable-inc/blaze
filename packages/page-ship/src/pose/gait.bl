@@ -59,6 +59,30 @@ fn fit(at:Vec3, rig:Rig, q:Sailor, side:f64, center:Vec3) -> Vec3 {
     Vec3::new(at.x+c*dx-s*dy,at.y+s*dx+c*dy,at.z)
 }
 
+// Turning can put the previous anchor outside this leg's reach. Both the
+// recovery and the remaining swing spend the same travel budget in ship
+// space. Intersect the segment between two legal poses with that sphere.
+fn limited_swing(from:Vec3, recovery:Vec3, goal:Vec3, limit:f64) -> Vec3 {
+    if (goal-from).length()<=limit { return goal; }
+    let start = recovery-from;
+    let d = goal-recovery;
+    let room = limit*limit-start.dot(start);
+    let length = d.dot(d);
+    if room<=0.0 || length<1e-14 { return recovery; }
+    let along = d.dot(start);
+    let u = (math::sqrt(along*along+room*length)-along)/length;
+    recovery+d*u.min(1.0)
+}
+
+test a_turn_and_a_swing_share_the_same_sole_speed_limit {
+    let last = Vec3::new(0.0,-0.12,0.0);
+    let start = Vec3::new(0.0,0.08,0.0);
+    let aim = Vec3::new(0.36,0.08,0.10);
+    let next = limited_swing(last,start,aim,0.24);
+    assert!(next.y>=start.y && next.x>start.x);
+    assert!(((next-last).length()-0.24).abs()<1e-7);
+}
+
 fn landing(at:Vec3, lane:Option<f64>) -> Vec3 {
     // Guide each new landing between the stringers. The support foot
     // on the deck must stay still when the body enters the stair lane.
@@ -207,7 +231,7 @@ impl Gait {
             let x = d.dot(forward);
             let reach = 0.45*rig.size*q.body.proportions.legs.min(1.0);
             let inner = if center!=rig.origin { 0.09 } else if x.abs()>0.22*rig.size { 0.03 } else { 0.065 };
-            y>=inner*rig.size && y<=0.27*rig.size && x*x+y*y<=reach*reach
+            y>=inner*rig.size && y<=0.245*rig.size && x*x+y*y<=reach*reach
         };
         // On a pivot the root may be stationary. Start a recovery swing
         // when the supporting ankle runs out of room, even at zero speed.
@@ -301,14 +325,23 @@ impl Gait {
             // reached. Otherwise a change of tread snaps the boot down.
             if self.walking && dt>0.0 && (!planted || self.planted[i].is_none()) {
                 let from = Vec3::from_array(pose.soles[i].map(|x|x as f64));
+                // Let the heel roll down only after a late swing has
+                // closed the horizontal gap. A missed landing should
+                // continue through air, never scrape along the deck.
                 let d = foot-from;
+                let runout = math::sqrt(d.x*d.x+d.y*d.y);
+                if self.planted[i].is_some() && runout>0.055*rig.size && from.z<=foot.z+0.04*rig.size {
+                    self.goal[i] = foot;
+                    self.planted[i] = None;
+                    foot.z += (0.5*runout).min(0.075*rig.size);
+                }
                 let speed = if stair { 5.0 } else { 6.8 };
                 let limit = speed*dt;
-                let span = d.length();
-                if span>limit {
+                if (foot-from).length()>limit {
+                    if self.planted[i].is_some() { self.goal[i] = foot; }
                     self.planted[i] = None;
-                    let to = from+d*(limit/span);
-                    foot = fit(to,rig,q,side,center);
+                    let recovery = fit(from,rig,q,side,base);
+                    foot = limited_swing(from,recovery,foot,limit);
                 }
             }
             pose.frame.feet[i] = rig.local_offset(foot-rig.origin);
