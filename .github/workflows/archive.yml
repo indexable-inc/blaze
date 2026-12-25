@@ -1,5 +1,5 @@
 # Builds the archives of a release and tests what is in them. It publishes nothing: release.yaml does.
-# It takes a quarter of an hour, so it runs on main after the merge, one run at a time as in ci.yml.
+# It runs on main after the merge, one run at a time as in ci.yml.
 # If it fails there, the quick job of every pull request says so.
 name: archive
 
@@ -261,9 +261,26 @@ jobs:
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
           compression-level: 0
+      # On main each Unix runner already has the installed archive, Zig,
+      # the pinned library and the program checker. Check the uploaded bytes
+      # before using that installation, without waiting for other platforms.
+      - name: Fetch the uploaded archive for the program checks
+        id: programs_archive
+        if: github.event_name == 'push' && !inputs.version && runner.os != 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blaze-${{ matrix.triple }}
+          path: ${{ runner.temp }}/downloaded
+      - name: Verify the archive and build every package program at full speed
+        if: steps.programs_archive.outcome == 'success'
+        run: |
+          file="blaze-v$VERSION-$TRIPLE.tar.gz"
+          cmp "$T/out/$file" "$T/downloaded/$file"
+          zig build release -- programs "$HOME/.blaze/bin/blaze"
 
-  # `quick` and the tests check the packages. Only this makes their programs at full speed.
+  # Releases and pull requests calling this workflow still test on fresh hosts.
   programs:
+    if: github.event_name != 'push' || inputs.version != ''
     needs: archive
     strategy:
       fail-fast: false
