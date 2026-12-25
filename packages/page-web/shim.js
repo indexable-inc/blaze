@@ -109,17 +109,21 @@ async function start() {
     card.style.left = w.hint_left(q.left,c.width,innerWidth)+'px';
     card.style.top = w.hint_top(q.top,q.bottom,c.height,innerHeight)+'px';
   }
-  for (const term of document.querySelectorAll('[data-more]')) {
-    const node = term.closest('[data-part]') || term;
-    const show = () => showCard(node,term.dataset.more);
-    node.addEventListener('pointerenter',e => { if (e.pointerType !== 'touch') show(); });
-    node.addEventListener('pointerleave',e => { if (e.pointerType !== 'touch') leaveCard(); });
-    node.addEventListener('focus',() => { if (!touch) show(); });
-    node.addEventListener('blur',leaveCard);
-    node.addEventListener('click',e => {
-      if (w.hint_on_click(+touch,+(owner === node))) { if (node.href) e.preventDefault(); show(); }
-    });
-  }
+  // Blaze may replace the whole code view, including its links, on each edit.
+  const hintNode = target => target.closest('[data-part]') || target.closest('[data-more]');
+  for (const event of ['pointerover','pointerout','focusin','focusout','click']) document.addEventListener(event,e => {
+    const node = hintNode(e.target);
+    if (!node) return;
+    if (event === 'click') {
+      if (!w.hint_on_click(+touch,+(owner === node))) return;
+      if (node.href) e.preventDefault();
+    } else {
+      if (e.pointerType === 'touch' || node.contains(e.relatedTarget)) return;
+      if (event === 'pointerout' || event === 'focusout') return leaveCard();
+      if (event === 'focusin' && touch) return;
+    }
+    showCard(node,node.dataset.part ?? node.dataset.more);
+  });
   for (const event of ['focusin','pointerenter']) card.addEventListener(event,() => clearTimeout(dismiss));
   for (const event of ['focusout','pointerleave']) card.addEventListener(event,leaveCard);
   document.addEventListener('pointerdown',e => {
