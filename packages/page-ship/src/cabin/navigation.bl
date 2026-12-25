@@ -9,8 +9,6 @@ const TABLE: &[(Point,Point,Finish)] = &[
     ([-18.98,-0.87,2.32],[-17.78,0.87,2.329],LINEN),
     ([-19.06,-1.06,2.32],[-18.79,-0.92,2.43],INK),
     ([-19.07,-1.075,2.425],[-18.78,-0.905,2.45],BRASS),
-    ([-18.61,0.92,2.32],[-18.10,1.18,2.385],RED),
-    ([-18.58,0.93,2.385],[-18.16,1.16,2.44],TEAL),
     ([-17.37,-0.99,1.47],[-15.16,0.99,1.484],RED),
     ([-17.26,-0.89,1.484],[-15.27,0.89,1.489],LINEN),
     ([-17.22,-0.85,1.489],[-15.31,0.85,1.494],TEAL),
@@ -47,7 +45,7 @@ const DASHES: usize = 5;
 const TABLE_FRAME: usize = 2*(2+2+2)+2;
 const RAYS: usize = 8;
 const TICKS: usize = 12;
-pub const COUNT: usize = (TABLE.len()+TABLE_FRAME)*36
+pub const COUNT: usize = (TABLE.len()+TABLE_FRAME)*36+2*joinery::FOLIO
     +math::revolution_vertices(24,CLOCK).unwrap()+math::revolution_vertices(8,GLASS).unwrap()
     +2*math::revolution_vertices(6,DIVIDER).unwrap()+math::revolution_vertices(8,PIN).unwrap()
     +2*RAYS*6+(TICKS+2)*6+(COAST.len()-1)*12+(LEGS.len()-1)*DASHES*6;
@@ -114,6 +112,8 @@ impl Mesh<'_> {
 
     fn navigation(mut self) {
         for &(lo,hi,finish) in TABLE { self.board(lo,hi,finish); }
+        self.folio([-18.61,0.92,2.32],[-18.10,1.18,2.385],RED);
+        self.folio([-18.58,0.93,2.385],[-18.16,1.16,2.44],TEAL);
         // Framed table with a retaining edge, foot rails and shoes.
         for y in [-1.06,1.06] {
             for x in [-18.965,-17.775] {

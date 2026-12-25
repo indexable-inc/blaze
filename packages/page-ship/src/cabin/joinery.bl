@@ -21,7 +21,6 @@ const FRAME: &[(Point,Point,Finish)] = &[
     ([-17.22,-3.08,2.03],[-15.13,-2.20,2.17],LINEN),
     ([-17.23,-3.09,2.16],[-15.84,-2.19,2.23],TEAL),
     ([-15.95,-3.10,2.225],[-15.84,-2.18,2.25],RED),
-    ([-15.62,-3.00,2.17],[-15.23,-2.28,2.29],LINEN),
     ([-15.21,-3.13,2.02],[-15.12,-2.16,2.41],OAK),
     ([-17.23,-3.13,2.02],[-17.15,-2.16,2.31],OAK),
     ([-17.25,-2.21,2.01],[-15.09,-2.15,2.095],OAK),
@@ -31,20 +30,61 @@ const FRAME: &[(Point,Point,Finish)] = &[
     ([-16.95,3.07,2.38],[-15.26,3.12,2.45],WALNUT),
     ([-16.74,2.20,2.38],[-15.96,2.86,2.40],TEAL),
     ([-16.61,2.25,2.40],[-16.22,2.80,2.409],LINEN),
-    ([-15.84,2.43,2.38],[-15.43,2.78,2.45],RED),
-    ([-15.82,2.41,2.45],[-15.49,2.74,2.52],INK),
 ];
 
 const BOOKS: &[(f64,Finish)] = &[
     (0.29,RED),(0.34,PAINT),(0.30,INK),(0.36,WALNUT),(0.31,TEAL),(0.33,RED),(0.28,BEAM),
 ];
+// Profile along the pillow seam. Compress the loft, transforming
+// normals by the inverse scale so the ticking catches the lamp light.
+const PILLOW: &[Section] = &[
+    (-0.358,0.0,LINEN),(-0.353,0.095,LINEN),(-0.308,0.181,LINEN),
+    (-0.17,0.201,LINEN),(0.17,0.201,LINEN),(0.308,0.181,LINEN),
+    (0.353,0.095,LINEN),(0.358,0.0,LINEN),
+];
+const PAGES: Finish = ([0.35,0.244,0.143],2.0);
+pub(super) const FOLIO: usize = 36+3*6;
 // Posts, beams, panelling, shelves, uprights and two strips per book.
 const SIDE: usize = 14+2*2+2*BOOKS.len();
-pub const COUNT: usize = 36*(FRAME.len()+2*SIDE+2*2+3*2*2+2*2);
+pub const COUNT: usize = 36*(FRAME.len()+2*SIDE+2*2+3*2*2+2*2)
+    +2*FOLIO+2*BOOKS.len()*6+math::revolution_vertices(10,PILLOW).unwrap();
 
 impl Mesh<'_> {
+    // Paper is visible on three sides. Leave the spine bound.
+    pub(super) fn folio(mut self, lo:Point, hi:Point, cover:Finish) {
+        self.board(lo,hi,cover);
+        let [x,y,z] = lo;
+        let [u,v,w] = hi;
+        let low = z+0.009;
+        let high = w-0.009;
+        for (a,b) in [
+            ([x-0.001,v-0.02,low],[x-0.001,y,low]),
+            ([x,y-0.001,low],[u,y-0.001,low]),
+            ([u+0.001,y,low],[u+0.001,v-0.02,low]),
+        ] {
+            let p = Vec3::from_array(a);
+            let q = Vec3::from_array(b);
+            let up = Z*(high-low);
+            self.face(p,q,q+up,p+up,PAGES);
+        }
+    }
+
+    fn pillow(mut self) {
+        let center = Vec3::new(-15.435,-2.64,2.235);
+        let loft = 0.42;
+        let valid = math::revolve(Vec3::ZERO,Y,X,10,PILLOW,|p,n,color| {
+            let point = center+Vec3::new(p.x,p.y,p.z*loft);
+            let normal = Vec3::new(n.x,n.y,n.z/loft).normalized().unwrap();
+            self.emit(point,normal,color);
+        });
+        debug_assert!(valid.is_some());
+    }
+
     fn joinery(mut self) {
         for &(lo,hi,finish) in FRAME { self.board(lo,hi,finish); }
+        self.pillow();
+        self.folio([-15.84,2.43,2.38],[-15.43,2.78,2.45],RED);
+        self.folio([-15.82,2.41,2.45],[-15.49,2.74,2.52],INK);
         for side in [-1.0,1.0] {
             let y = side*0.625;
             self.board([-14.98,y-0.065,1.47],[-14.79,y+0.065,3.60],BEAM);
@@ -75,7 +115,10 @@ impl Mesh<'_> {
             for (j,&(height,cover)) in BOOKS.iter().enumerate() {
                 let at = y-0.451+0.128*j as f64;
                 let top = 2.95+height;
-                self.board([-15.125,at,2.95],[-14.85,at+0.121,top],cover);
+                self.board([-15.125,at,2.95],[-14.85,at+0.121,top],(cover.0,2.0));
+                let p = Vec3::new(-15.106,at+0.011,top+0.001);
+                let q = p+X*0.257;
+                self.face(p,q,q+Y*0.099,p+Y*0.099,PAGES);
                 self.board([-15.133,at,top-0.086],[-15.12,at+0.121,top-0.061],BRASS);
             }
         }
