@@ -513,6 +513,25 @@ fn placeMan(limb: LimbVertex) -> Model {
     if kind <= -11. {
         drape(limb,d,s,e,side,len,&r);
     }
+    if kind == -4. {
+        // Keep two rings for each rounded end. Sweep the remaining six
+        // around the grip, tapering the finger against the same cylinder.
+        let ring = round(c.z*2.546479)+4.+c.w;
+        let t = saturate((ring-2.)/5.);
+        let angle = t*3.14159265;
+        let bend = (ring-2.-5.*t)*.78539816;
+        let outDir = s*sin(angle)-d*cos(angle);
+        let along = d*sin(angle)+s*cos(angle);
+        let grip = .5*(len-limb.a.w-limb.b.w);
+        let center = limb.a.xyz+d*(grip+limb.a.w);
+        let thick = mix(limb.a.w,limb.b.w,t);
+        let section = (outDir*c.x+e*c.y)*max(0.,cos(bend));
+        let slope = (limb.a.w-limb.b.w)*(1.+c.x)/(3.14159265*(grip+thick));
+        r.l = center+outDir*(grip+thick)+thick*(section+along*sin(bend));
+        r.w = u.body*r.l+vec3f(0,0,u.lift);
+        r.n = u.body*normalize(section+along*(sin(bend)+slope*cos(bend)));
+        r.x.y = -3.; // Ordinary skin in every lighting pass.
+    }
     let face = kind <= -2. && kind >= -2.5;
     if face || kind == -5. {
         // Local longitude turns with the head. The back seam lies under hair.

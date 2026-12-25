@@ -75,17 +75,20 @@ impl Default for Clothing {
 }
 
 /// Hip height and sole/palm targets in reference metres. Angles in radians.
-/// A nonzero hand tangent is the axis of a grip. Unreachable targets are
+/// A nonzero tangent gives the grip axis. Supply the radius of a narrow
+/// cylinder in reference metres to wrap the fingers around its far side.
+/// A zero radius leaves the broad rail grip unchanged. Unreachable targets are
 /// limited at the joint. Use the returned attachments to fit accessories.
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub type Pose(hip:f64, lean:f64, yaw:f64, feet:[math::Vec3;2], hands:[math::Vec3;2], tangent:[math::Vec3;2])
+pub type Pose(hip:f64, lean:f64, yaw:f64, feet:[math::Vec3;2], hands:[math::Vec3;2], tangent:[math::Vec3;2],
+    grip_radius:[f64;2])
 
 impl Default for Pose {
     fn default() -> Self {
         Self { hip:0.90, lean:0.0, yaw:0.0,
             feet:[math::Vec3::new(0.0,0.10,0.0),math::Vec3::new(0.0,-0.10,0.0)],
             hands:[math::Vec3::new(0.04,0.25,0.80),math::Vec3::new(0.04,-0.25,0.80)],
-            tangent:[math::Vec3::ZERO;2] }
+            tangent:[math::Vec3::ZERO;2], grip_radius:[0.0;2] }
     }
 }
 
@@ -95,7 +98,7 @@ pub type Attachments(head:math::Vec3, neck:math::Vec3, hands:[math::Vec3;2], fee
 
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub type Material {
-    Plain | Band | Face | Skin | Hair | Trousers | Shoe | Metal |
+    Plain | Band | Face | Skin | Curl | Hair | Trousers | Shoe | Metal |
     Tricorn | Fold | Shirt(f64) | Sleeve(f64)
 }
 
@@ -106,7 +109,7 @@ impl Material {
     fn code(self) -> f64 {
         match self {
             Self::Plain => 0.0, Self::Band => -1.0, Self::Face => -2.0,
-            Self::Skin => -3.0, Self::Hair => -5.0, Self::Trousers => -6.0,
+            Self::Skin => -3.0, Self::Curl => -4.0, Self::Hair => -5.0, Self::Trousers => -6.0,
             Self::Shoe => -7.0, Self::Metal => -8.0, Self::Tricorn => -9.0,
             Self::Fold => -10.0, Self::Shirt(n) => -11.0-n, Self::Sleeve(n) => n,
         }
@@ -115,6 +118,8 @@ impl Material {
 
 /// End centres a and b with respective radii r and s, in metres.
 /// The radius along the projected side direction is multiplied by flat.
+/// For a curl the endpoints lie on opposite sides of a cylinder and
+/// the tapered finger sweeps a half turn towards `side`.
 #[derive(Clone,Copy,Debug,Default,PartialEq)]
 pub type Part(a:math::Vec3, b:math::Vec3, r:f64, s:f64, color:Color,
     side:math::Vec3, flat:f64, kind:Material)
