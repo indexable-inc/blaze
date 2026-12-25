@@ -39,10 +39,9 @@ impl Chest {
     fn palm(self, target:Vec3) -> Vec3 {
         // A grip across the body must pass in front of the neck. Pure
         // radial projection can put a hand on the far side of the face.
-        let side = target.y.max(0.0);
-        let below = target.z.min(0.0);
-        let front = (self.head.x+0.21).max(0.21)-5.5*(side*side+below*below);
-        let target = target+FORWARD*(front-target.x).max(0.0);
+        let across = (-target.y/0.10).clamp(0.0,1.0);
+        let high = (1.0+target.z/0.20).clamp(0.0,1.0);
+        let target = target+FORWARD*((0.195-target.x).max(0.0)*across*high);
         let (normal,depth) = self.ribs(target,0.060);
         let p = target+normal*(depth.max(0.0)/normal.dot(normal));
         let d = p-self.head;
