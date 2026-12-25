@@ -1,5 +1,38 @@
 //! First-person movement in ship space. Metres forward, to port and up.
-use crate::{Watch,cabin,deck,gunnery};
+use crate::{Watch,cabin,deck,gunnery,planks};
+use math::Vec3;
+
+// The upper face of each original plank starts a 36-vertex solid.
+// The last step meets the wider sill at the head of the ladder.
+const STEPS:usize = 7;
+type Stairs(first:Vec3, pitch:Vec3, half:Vec3, sill:Vec3, landing:Vec3)
+
+fn stairs(x:f64) -> Stairs {
+    let (step,cap) = if x<0.0 { (43356,42744) } else { (44556,43944) };
+    let center = |i| (planks::corner(i)+planks::corner(i+4))*0.5;
+    let first = center(step);
+    let pitch = (center(step+36*(STEPS-1))-first)*(1.0/(STEPS-1) as f64);
+    let half = first-planks::corner(step);
+    let sill = center(cap);
+    let landing = planks::corner(if x<0.0 { cap } else { cap+4 });
+    Stairs(first:first,pitch:pitch,half:half,sill:sill,landing:landing)
+}
+
+/// Metres along a stringer between successive steps.
+pub fn step_pitch(x:f64) -> f64 { stairs(x).pitch.length() }
+
+/// Highest tread or landing under a foot in ship space. Overlapping
+/// noses always bear the foot on the upper of two planks.
+pub fn tread(x:f64, y:f64) -> Option<f64> {
+    let s = stairs(x);
+    if !y.is_finite() || (y.abs()-s.first.y).abs()>s.half.y { return None; }
+    if (x-s.sill.x).abs()<=(s.landing.x-s.sill.x).abs() { return Some(s.sill.z); }
+    let along = (x-s.first.x)/s.pitch.x;
+    let lip = s.half.x/s.pitch.x.abs();
+    let last = (STEPS-1) as f64;
+    if !along.is_finite() || along < -lip || along>last+lip { return None; }
+    Some(s.first.z+math::floor(along+lip).min(last)*s.pitch.z)
+}
 
 // The paired gangways follow the walkable grid in deck.bin. Mirror
 // the port flight and remove the clearance under the crew's feet.
@@ -55,7 +88,7 @@ pub fn floor(x:f64, y:f64) -> Option<f64> {
     if beam>1.8 {
         // Guns are mirrored. Use each actual breech as the inner end.
         for i in 0..gunnery::DECK/2 {
-            let gun = gunnery::point(gunnery::FIRST+2*i*gunnery::OLD_GUN+36);
+            let gun = gunnery::breech(2*i);
             let dx = (x-gun.x).abs();
             if dx<0.30 && beam>gun.y-0.28 || dx<0.55 && beam>gun.y+0.04 { return None; }
         }
@@ -219,6 +252,34 @@ fn moving_a_fitting_opens_the_passage_but_does_not_move_the_floor() {
 }
 
 #[test]
+fn soles_land_on_the_exposed_nose_of_every_tread() {
+    for (cap,first) in [(42744,43356),(43944,44556)] {
+        for side in 0..2 {
+            let mut previous = None;
+            for i in 0..STEPS {
+                let raw = first+(side*STEPS+i)*36;
+                let a = planks::corner(raw);
+                let b = planks::corner(raw+4);
+                let center = (a+b)*0.5;
+                let x = center.x-center.x.signum()*0.08;
+                let top = tread(x,center.y).unwrap();
+                assert!((top-a.z).abs()<1e-6);
+                if let Some(old) = previous {
+                    let delta:Vec3 = center-old;
+                    assert!((step_pitch(x)-delta.length()).abs()<1e-6);
+                }
+                previous = Some(center);
+            }
+            let sill = (planks::corner(cap)+planks::corner(cap+4))*0.5;
+            let y = previous.unwrap().y;
+            assert_eq!(tread(sill.x,y),Some(sill.z));
+            assert_eq!(tread(sill.x,y+0.50),None);
+        }
+    }
+    assert_eq!(tread(0.0,2.2),None);
+}
+
+#[test]
 fn all_four_stairs_connect_the_decks_without_a_drop() {
     for end in [-1.0,1.0] {
         for side in [-1.0,1.0] {
@@ -272,7 +333,7 @@ fn the_rail_holds_and_a_diagonal_input_slides_along_it() {
         assert_eq!(floor(x,y),None);
     }
     for i in 0..gunnery::DECK {
-        let gun = gunnery::point(gunnery::FIRST+i*gunnery::OLD_GUN+36);
+        let gun = gunnery::breech(i);
         assert_eq!(floor(gun.x,gun.y),None);
     }
 }
