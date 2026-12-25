@@ -57,14 +57,13 @@ fn forces(speed: f64, leeway: f64, heading: f64, wind: f64, area: f64) -> (f64, 
     (0.006*area*filling*filling, (load/165.0).clamp(-1.0,1.0))
 }
 
-fn surge(speed: f64, drive: f64, rudder: f64, dt: f64) -> f64 {
-    // Turning the rudder costs headway even before the hull starts to yaw.
-    let drag = (0.016+0.012*rudder*rudder)*speed*speed;
+fn surge(speed: f64, drive: f64, dt: f64) -> f64 {
+    let drag = 0.016*speed*speed;
     (speed+(drive-drag)*dt).max(0.0)
 }
 
 fn sail(speed: f64, wind: f64, area: f64, dt: f64) -> f64 {
-    surge(speed,forces(speed,0.0,0.0,wind,area).0,0.0,dt)
+    surge(speed,forces(speed,0.0,0.0,wind,area).0,dt)
 }
 
 // Both the GPU sampler and the buoyancy fit take their sites from here.
@@ -345,6 +344,23 @@ impl<'a> Voyage<'a> {
         [self.east-self.origin[0],self.north-self.origin[1]]
     }
 
+    fn rudder_load(self, angle:f64) -> physics::blade::Load {
+        // Model a 2.6 m chord down to the keel, 19 m aft. Approximate
+        // the hull as a reflecting plane at the blade root.
+        let span = 3.2;
+        let chord = 2.6;
+        let aft = -19.0;
+        let blade = physics::blade::Blade::rudder(span*chord,2.0*span/chord);
+        let wet = if self.sampled && !self.fixed_hull {
+            let (s,c) = math::sin_cos(self.sea.pitch);
+            let water = self.sea.lift+aft*s/c;
+            let root = self.lift.x+aft*sin(self.pitch.x);
+            1.0+self.freshness()*(water-root)/span
+        } else { 1.0 };
+        let flow = math::Vec2::new(-self.speed,-self.leeway);
+        blade.sample(wet,1025.0,flow,math::Vec2::new(aft,0.0),self.rate,-angle)
+    }
+
     fn navigate(mut self, steer: f64, area: f64, dt: f64) {
         if self.flood.sunk>=1.0 {
             self.speed = 0.0;
@@ -354,7 +370,8 @@ impl<'a> Voyage<'a> {
         }
         // The helmsman anticipates the current yaw. The wheel and rudder
         // share one shaft ratio, with a finite hand speed of 4 rad/s.
-        let desired = (2.2*self.course_error(steer)-1.9*self.rate).clamp(-RUDDER,RUDDER);
+        let drift = atan2(self.leeway,self.speed.max(1.0));
+        let desired = (2.8*self.course_error(steer)-1.9*self.rate-drift).clamp(-RUDDER,RUDDER);
         let torque = 49.0*(GEAR*desired-self.wheel)-14.0*self.wheel_speed;
         self.wheel_speed = (self.wheel_speed+torque*dt).clamp(-4.0,4.0);
         self.wheel = (self.wheel+self.wheel_speed*dt).clamp(-GEAR*RUDDER,GEAR*RUDDER);
@@ -368,13 +385,16 @@ impl<'a> Voyage<'a> {
         if paid>0.0 && self.mooring.length>0.0 && paid as u32 != self.mooring.length as u32 {
             self.chain = Some(0.07+0.1*self.mooring.pull/920000.0);
         }
-        self.speed = surge(self.speed,drive+tow.x,rudder,dt);
-        // Rudder authority falls with headway. The keel resists sliding
-        // sideways as wind and the rotation of the hull change the drift.
-        let yaw = self.speed*sin(rudder)/16.0;
-        self.rate += (yaw-self.rate)*physics::response(0.4+0.14*self.speed,dt);
+        // The wash also loads the stern. Estimate an additional 30%
+        // lateral force at the same arm. Use the mooring's yaw inertia.
+        let helm = self.rudder_load(rudder);
+        let mass = crate::mooring::MASS;
+        let lateral = 1.3/mass;
+        self.speed = surge(self.speed,drive+tow.x+helm.force.x/mass,dt);
+        self.rate += (lateral*helm.moment/105.0-0.1*self.rate)*dt;
         self.heading += self.rate*dt;
-        self.leeway += (0.65*load-self.speed*self.rate-1.8*self.leeway+tow.y)*dt;
+        let sway = 0.65*load+lateral*helm.force.y+tow.y;
+        self.leeway += (sway-self.speed*self.rate-1.8*self.leeway)*dt;
         let (s,c) = math::sin_cos(self.heading+COURSE);
         self.east += (c*self.speed-s*self.leeway)*dt;
         self.north += (s*self.speed+c*self.leeway)*dt;
@@ -614,6 +634,22 @@ fn moving_air_and_water_drive_independent_levels() {
     ship.soundings([0.0;11]);
     let [_,slam] = ship.levels();
     assert!(slam > underway && slam<=1.0);
+}
+
+#[test]
+fn the_rudder_loses_authority_as_the_stern_leaves_the_water() {
+    let mut ship = crate::test_voyage();
+    ship.speed = 7.0;
+    ship.soundings([0.0;11]);
+    let wet = ship.rudder_load(0.4);
+    assert!(wet.force.x<0.0 && wet.force.y<0.0 && wet.moment>0.0);
+    ship.lift.x = 1.6;
+    assert!((ship.rudder_load(0.4).moment/wet.moment-0.5).abs()<1e-9);
+    ship.lift.x = 3.3;
+    assert_eq!(ship.rudder_load(0.4).moment,0.0);
+    ship.lift.x = 0.0;
+    ship.rate = 0.1;
+    assert!(ship.rudder_load(0.0).moment<0.0);
 }
 
 #[test]
