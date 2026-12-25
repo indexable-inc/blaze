@@ -87,6 +87,25 @@ fn branches_and_units() {
 }
 
 #[test]
+fn project_motion_follows_definitions_across_renames_and_layouts() {
+    let mut s = Lessons::default();
+    for id in [105, 103, 102, 101, 114, 104, 103] {
+        let patch = step(mut s, id, 0);
+        if id == 104 {
+            assert!(!patch.contains("data-layout="));
+            continue;
+        }
+        assert!(patch.contains(r#"data-layout=".n[data-id]" data-move-ms="520" data-enter-ms="240" data-scale=".2" data-easing="cubic-bezier(.25,.9,.3,1)" data-threshold="1""#));
+        for (i, name) in ["price", "tax", "amount", "receipt", "pay", "refund"].iter().enumerate() {
+            let key = std::format!("data-id=\"{}\"", i + 1);
+            let (_, label) = patch.split_once(key.as_str()).unwrap();
+            assert_eq!(label.split_once('>').unwrap().1.split_once('<').unwrap().0, *name);
+        }
+        if id == 114 { assert!(patch.contains(r#"data-id="7""#)); }
+    }
+}
+
+#[test]
 fn changes_keep_the_original_calls_through_a_concurrent_edit_and_undo() {
     let mut s = Lessons::default();
     step(mut s, 105, 0);

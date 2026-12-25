@@ -284,7 +284,12 @@ impl Project {
         for (i, tab) in VIEWS.iter().enumerate() {
             write!(out, "<template data-target=\"#ask [data-view={tab}]\" data-attr=\"aria-pressed\">{}</template>", i == self.mode)?;
         }
-        write!(out, "<template data-target=\"#ask .view\" data-attr=\"data-mode\">{mode}</template><template data-target=\"#ask .view\">")?;
+        // A function keeps its definition number through a rename or a move
+        // between columns. History rows have no matching function labels.
+        let motion = if self.mode == 3 { "" } else {
+            r#" data-layout=".n[data-id]" data-move-ms="520" data-enter-ms="240" data-scale=".2" data-easing="cubic-bezier(.25,.9,.3,1)" data-threshold="1""#
+        };
+        write!(out, "<template data-target=\"#ask .view\"{motion}>")?;
         match self.mode {
             0 => self.text(mut *out)?,
             1 => self.table(mut *out)?,
@@ -304,7 +309,7 @@ impl Project {
                 out.write_str("<tr><td>0</td><td>initial import</td><td>6</td></tr></table>")?;
             }
         }
-        out.write_str("</template><template data-target=\"#ask .acts\">")?;
+        write!(out, "</template><template data-target=\"#ask .view\" data-attr=\"data-mode\">{mode}</template><template data-target=\"#ask .acts\">")?;
         let broken = self.draft.broken();
         if self.commands.pending() {
             let disabled = if broken.is_some() { " disabled" } else { "" };
