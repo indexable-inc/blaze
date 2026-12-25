@@ -1267,10 +1267,11 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
                 * mix(1.,.64,u.gale)*incoming.w+incoming.rgb;
     let direct = sun * (max(k, 0.) * .47 + vec3f(1., .75, .42) * max(-k, 0.) * f.transmission * .57);
     let grazing = 1.-saturate(dot(n,view));
-    let rim = grazing*grazing*grazing*grazing;
+    let skin = limbSkin(i);
+    let aperture = select(1.,finger_aperture(i.x.x,incoming.w),skin && i.furl>0.);
+    let rim = grazing*grazing*grazing*grazing*aperture;
     let diffuse = f.albedo*(1.-.87*f.metal);
     var c = diffuse * (ambient * visibility + direct * s);
-    let skin = limbSkin(i);
     let scatter = select(vec3f(1.),vec3f(1.,.72,.58),skin);
     c += diffuse * sun * (scatter * f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + vec3f(rim * .08 * s));
     let halfVector = normalize(u.S + view);
@@ -1296,7 +1297,7 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         let fill = mix(incoming.w,1.,.55*f.scatter);
         let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*fill
                    * mix(1.,.46+.56*f.scatter,u.close);
-        let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
+        let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)))*aperture;
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
         // A tucked thumb sees little sky at its edge. Preserve the soft
         // outline on open fingers without outlining the grip in shadow.

@@ -24,11 +24,25 @@ fn contact_coverage(gaps:Vec4, f:Vec2, slope:Vec2, bias:f32) -> f32 {
     top+(bottom-top)*f.y
 }
 
+// Recover the outward cosine packed by fingerShape. Grazing light
+// reaches the nail directly but only diffuse fill reaches the web.
+#[gpu::helper]
+fn finger_aperture(pad:f32, visibility:f32) -> f32 {
+    0.18+0.82*visibility*(1.0-2.0*pad).clamp(0.0,1.0)
+}
+
 pub fn emit(out: &mut dyn core::fmt::Write) -> core::fmt::Result {
     let module = gpu::emit::ShaderModule {
-        structs:&[], helpers:&[contact_blocker::IR,contact_coverage::IR], entries:&[],
+        structs:&[], helpers:&[contact_blocker::IR,contact_coverage::IR,finger_aperture::IR], entries:&[],
     };
     gpu::emit::emit_wgsl_pipeline(&module, out)
+}
+
+test only_exposed_knuckles_keep_the_full_grazing_highlight {
+    assert_eq!(finger_aperture(0.0,1.0),1.0);
+    assert_eq!(finger_aperture(0.5,1.0),finger_aperture(1.0,1.0));
+    assert_eq!(finger_aperture(0.0,0.0),finger_aperture(1.0,1.0));
+    assert!(finger_aperture(0.25,1.0)>finger_aperture(0.25,0.5));
 }
 
 test a_fingertip_covers_only_its_fraction_of_the_pixel {
