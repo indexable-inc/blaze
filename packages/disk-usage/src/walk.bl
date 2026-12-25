@@ -68,6 +68,8 @@ pub type Found<'a> {
 /// counts where the walk comes first, and nowhere else.
 pub type Walk(
     rules: Rules,
+    /// Report individual files inside directories. Turning this off changes neither totals nor diagnostics.
+    pub report_files: bool = true,
     /// What all trees come to together.
     pub total: Usage = Usage { .. },
     seen: HashSet<(u64, u64)>,
@@ -129,15 +131,20 @@ impl Walk {
                     continue;
                 }
                 let Some(level) = stack.levels.last_mut() else { return Ok(()) };
-                let name = stack.names.get(next.name.clone()).unwrap_or_default().to_vec();
-                stack.path.truncate(level.path);
-                join(mut stack.path, &name);
+                let name = stack.names.get(next.name.clone()).unwrap_or_default();
+                if next.facts.kind == .Directory || self.report_files {
+                    stack.path.truncate(level.path);
+                    join(mut stack.path, name);
+                }
                 if next.facts.kind == .Directory {
+                    let name = name.to_vec();
                     self.enter(mut stack, &name, next.facts, self.rules.follow == .All, mut tell)?;
                 } else {
                     let usage = self.usage(&next.facts);
                     level.own = level.own.plus(usage);
-                    tell(.Entry { path: &stack.path, depth: stack.levels.len(), kind: next.facts.kind, usage })?;
+                    if self.report_files {
+                        tell(.Entry { path: &stack.path, depth: stack.levels.len(), kind: next.facts.kind, usage })?;
+                    }
                 }
             } else {
                 self.leave(mut stack, mut tell)?;
@@ -164,16 +171,21 @@ impl Walk {
         let mut own = self.usage(&known);
         let mut stopped = None;
         let clock = self.rules.clock;
+        let filter = !self.rules.without.is_empty();
+        let report = self.report_files;
         let mut room = std::mem::take(&mut self.room);
         let read = folder.as_ref().map_or(Ok(()), |folder| folder.each(clock, mut room, mut |name: &[u8], found: Result<Facts>| {
-            stack.path.truncate(path);
-            join(mut stack.path, name);
             let found = match found {
                 Ok(link) if link.kind == .Link && self.rules.follow == .All => facts(Some(folder), name, true, clock),
                 Ok(_) | Err(_) => found,
             };
+            // A directory gets its path when entered. A file may only contribute to the sum.
+            if filter || report || found.is_err() {
+                stack.path.truncate(path);
+                join(mut stack.path, name);
+            }
             let told = match move found {
-                Ok(_) | Err(_) if self.left_out(&stack.path) => Ok(()),
+                Ok(_) | Err(_) if filter && self.left_out(&stack.path) => Ok(()),
                 Err(error) => tell(.Unknown(&stack.path, error)),
                 Ok(found) if self.rules.one_device && found.device != device => Ok(()),
                 Ok(found) if found.kind == .Directory || self.looked_for(&found) => {
@@ -185,7 +197,7 @@ impl Walk {
                 Ok(found) => {
                     let usage = self.usage(&found);
                     own = own.plus(usage);
-                    tell(.Entry { path: &stack.path, depth, kind: found.kind, usage })
+                    if report { tell(.Entry { path: &stack.path, depth, kind: found.kind, usage }) } else { Ok(()) }
                 },
             };
             told.map_err(|error| {

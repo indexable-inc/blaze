@@ -1,6 +1,6 @@
 //! The program `du`.
 
-use disk_usage::{Clock, Follow, Found, Kind, Measure, Moment, Pattern, Rules, Unit, Walk};
+use disk_usage::{Clock, Follow, Found, Measure, Moment, Pattern, Rules, Unit, Walk};
 use std::io::Result;
 
 const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 1 };
@@ -59,7 +59,6 @@ fn main() -> std::process::ExitCode {
 /// What to print of what is found.
 type Lines(
     unit: Unit,
-    all: bool,
     depth: usize,
     /// The least amount, or the greatest one.
     least: u64,
@@ -86,6 +85,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
     let mut out = pieces::Gather::new(std::io::stdout().lock());
     let mut status = 0;
     let mut walk = Walk::new(move rules);
+    walk.report_files = matches.flag("all");
     let mut line = |amount: u64, last: Moment, name: &[u8]| {
         out.put(lines.unit.write(amount).as_bytes())?;
         if let Some(style) = lines.time {
@@ -104,10 +104,9 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
         }
         walk.tree(name.as_bytes(), mut |found: Found<'_>| {
             let (what, path, error) = match move found {
-                .Entry { path, depth, kind, usage } => {
-                    let wanted = depth == 0 || depth <= lines.depth && (lines.all || kind == Kind::Directory);
+                .Entry { path, depth, usage, .. } => {
                     let amount = usage.amount;
-                    if wanted && (lines.least..=lines.most).contains(&amount) {
+                    if depth <= lines.depth && (lines.least..=lines.most).contains(&amount) {
                         line(amount, usage.last, path)?;
                     }
                     return Ok(());
@@ -212,7 +211,7 @@ fn prepare(matches: &tool::Matches<'_>) -> core::result::Result<(Rules, Lines, V
     let unit = unit(matches, inodes)?;
     let time = matches.opt_present("time").then_some(style);
     let last = if matches.flag("null") { 0 } else { b'\n' };
-    Ok((rules, Lines { unit, all: matches.flag("all"), depth, least, most, time, last }, names))
+    Ok((rules, Lines { unit, depth, least, most, time, last }, names))
 }
 
 fn every<'a>(matches: &tool::Matches<'a>, long: &str) -> core::result::Result<Vec<&'a str>, String> {
