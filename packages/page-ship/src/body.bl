@@ -1,7 +1,7 @@
 //! Wardrobe choices, ship-space placement and hand-held props.
 use math::Vec3;
 use crate::watch::{Watch,Sailor,EAT,PUMP};
-use figure::{Color,Body,Clothing,Hat,Part};
+use figure::{Color,Body,Clothing,Hat,Part,Hair,Beard};
 type Limb = [f32;16];
 const LIMIT: usize = figure::MAX_PARTS+2;
 const UP: Vec3 = Vec3::new(0.0,0.0,1.0);
@@ -12,7 +12,8 @@ impl Watch {
         values[index%N]
     }
 
-    fn outfit(mut self, captain: bool) -> (Body,Clothing) {
+    fn outfit(mut self, index:usize) -> (Body,Clothing) {
+        let captain = index==0;
         let height = (0.95+self.random()*0.13)*1.06;
         let skin = self.pick([[0.58,0.36,0.25],[0.42,0.24,0.15],[0.25,0.13,0.075],
             [0.66,0.44,0.32],[0.12,0.062,0.036],[0.50,0.30,0.19]]);
@@ -34,8 +35,25 @@ impl Watch {
             Hat::Bandana|Hat::None => cap,
         };
         let scarf = if captain { [0.86,0.79,0.62] } else { [0.40,0.043,0.017] };
-        let body = Body { height:height*figure::HEIGHT, skin, hair, ..Body::default() };
-        let clothing = Clothing { shirt, pattern, legs, hat, cap, scarf, coat:captain };
+        // Keep wardrobe choices independent of the random stream used by
+        // work and navigation. Each sailor keeps their look between jobs.
+        let style = match index%4 {
+            0 => Hair::Braid, 1 => Hair::Swept, 2 => Hair::Twists, _ => Hair::Quiff,
+        };
+        let beard = match index%5 {
+            0 => Beard::Moustache, 1 => Beard::Short, 3 => Beard::Pointed, _ => Beard::None,
+        };
+        let mut body = Body { height:height*figure::HEIGHT, skin, hair, style, beard, ..Body::default() };
+        let mut clothing = Clothing { shirt, pattern, legs, hat, cap, scarf, coat:captain, vest:None };
+        if index==1 {
+            body.hair = [0.052,0.022,0.014];
+            clothing.hat = Hat::None;
+            clothing.shirt = [0.94,0.86,0.73];
+            clothing.pattern = 0.0;
+            clothing.vest = Some([0.019,0.145,0.27]);
+            clothing.scarf = [0.67,0.051,0.022];
+            clothing.legs = [0.23,0.15,0.095];
+        }
         (body,clothing)
     }
 }

@@ -66,7 +66,7 @@ impl Watch {
         // The captain has a uniform. Each scrubbing spot gets a direction.
         for i in 0..40 {
             let mut q = Sailor::default();
-            (q.body,q.clothing) = self.outfit(i == 0);
+            (q.body,q.clothing) = self.outfit(i);
             q.path.stride = self.random()*5.0;
             q.delay = self.random()*1.2;
             q.tired = self.random()*0.6;

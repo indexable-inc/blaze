@@ -165,7 +165,7 @@ fn hands_follow_the_helm_and_the_lookout() {
                 if scale==1.0 {
                     // Four fingers curl past the inside bevel. The opposing
                     // thumb rests beyond the outside edge of the rim.
-                    let half = if n==12 {sailor.end-11} else {sailor.end};
+                    let half = if n==12 {sailor.end-10} else {sailor.end};
                     let thumb = half-5;
                     let radial = |v:Limb| {
                         let y = v[5] as f64;
@@ -207,9 +207,11 @@ fn head_and_hands_overlap_the_neck_and_wrists_on_both_cameras() {
             let Some(p) = station else { continue; };
             assert_eq!(p.first,end);
             end = p.end;
-            let size = figure::BASE+if scale<1.29 { figure::DETAIL } else { 0 };
+            let q = crew.hands.get(id).unwrap();
+            let mut size = 0;
+            figure::parts(q.body,q.clothing,frame.pose(id).unwrap(),scale<1.29,|_|size+=1);
             let extra = if id==0 {2} else {0};
-            assert!((size+extra..=size+extra+2).contains(&(p.end-p.first)));
+            assert!((size..=size+2).contains(&(p.end-p.first)));
             for (a,b) in [(2,3),(11+extra,12+extra),(17+extra,18+extra)] {
                 let first = frame.instances.get(p.first+a).unwrap();
                 let next = frame.instances.get(p.first+b).unwrap();
