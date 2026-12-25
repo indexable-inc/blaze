@@ -435,10 +435,10 @@ const Walk = struct {
         return w.itemIn(ctx, p, false);
     }
 
-    fn itemIn(w: *Walk, ctx: Context, p: Place, last: bool) anyerror!void {
-        const c = w.c;
-        if (ctx.depth >= 512) return c.fault(p, .recursion_limit, "module or expansion");
-        const node = c.ast(p.buffer).get(p.node);
+    fn itemIn(walk: *Walk, ctx: Context, item_place: Place, last: bool) anyerror!void {
+        const c = walk.c;
+        if (ctx.depth >= 512) return c.fault(item_place, .recursion_limit, "module or expansion");
+        const node = c.ast(item_place.buffer).get(item_place.node);
         var name: Symbol = .empty;
         var name_token: ?tree.Token = null;
         var vis_node: tree.Index = .none;
@@ -452,35 +452,35 @@ const Walk = struct {
                 if (@hasField(T, "generics")) generics = x.generics;
                 if (@hasField(T, "name")) {
                     name_token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
-                    if (name_token) |tok| name = c.symbol(p, tok);
+                    if (name_token) |tok| name = c.symbol(item_place, tok);
                 }
             },
         }
         var verdict: Verdict = .now;
         const runner = node == .item_fn and node.item_fn.flags.runner;
         const enabled = !runner or builtin_attrs.testing(c);
-        var m = (if (enabled)
-            try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last)
+        var item_attrs = (if (enabled)
+            try attrs.readIn(c, item_place, attrs_list, ctx.scope, &verdict, last)
         else
             null) orelse switch (verdict) {
             .now => {
-                if (c.options.again) try c.left.append(c.a, p);
-                return c.inactive.put(c.work, p, {});
+                if (c.options.again) try c.left.append(c.a, item_place);
+                return c.inactive.put(c.work, item_place, {});
             },
             .wait => |g| {
-                try w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
+                try walk.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = item_place, .gate = g });
                 c.current.end += 1;
                 return;
             },
             .call => |found| {
                 // Whoever walks the syntax passes the item by. Its replacement is in another buffer.
-                try c.inactive.put(c.work, p, {});
+                try c.inactive.put(c.work, item_place, {});
                 const x = found orelse return;
                 if (x.derives) |places| {
-                    try w.replaced.append(c.work, .{
+                    try walk.replaced.append(c.work, .{
                         .snapshot = c.current,
                         .scope = ctx.scope,
-                        .place = p,
+                        .place = item_place,
                         .places = places,
                         .by = x.call.at,
                     });
@@ -495,16 +495,16 @@ const Walk = struct {
                         input.last,
                         x.call.at,
                     ) catch |err| return rejected(c, x.call.macro, x.call.at, err);
-                    return w.output(ctx, x.call.at, tokens);
+                    return walk.output(ctx, x.call.at, tokens);
                 }
-                try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
+                try walk.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
                 c.current.end += 1;
                 return;
             },
         };
-        for (m.places) |at| {
+        for (item_attrs.places) |at| {
             if (c.proc(at)) |tokens| {
-                try w.output(ctx, at, tokens);
+                try walk.output(ctx, at, tokens);
                 if (c.provided.get(at).?.derive_helpers != null) continue;
                 const tr = c.ast(at.buffer);
                 if (tr.tag(at.node) == .attr) {
@@ -515,7 +515,7 @@ const Walk = struct {
             }
         }
         const parent = c.row(ctx.parent);
-        if (runner) try builtin_attrs.registerTest(c, p, .@"test");
+        if (runner) try builtin_attrs.registerTest(c, item_place, .@"test");
         const assoc = parent.kind == .impl or parent.kind == .trait;
         if (c.options.edition != .blaze2027 and vis_node != .none and switch (parent.kind) {
             .enum_, .trait, .variant => true,
@@ -524,14 +524,14 @@ const Walk = struct {
                 .item_foreign_mod, .item_impl => true,
                 else => false,
             },
-        }) try c.fault(.{ .buffer = p.buffer, .node = vis_node }, .needless_visibility, "");
+        }) try c.fault(.{ .buffer = item_place.buffer, .node = vis_node }, .needless_visibility, "");
         // The defining crate owns visibility, even for items supplied by a macro.
         const vis: Vis = if (c.options.edition == .blaze2027 and node != .item_use)
             .public
         else if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant)
             parent.vis
         else
-            try w.visibility(ctx, p, vis_node);
+            try walk.visibility(ctx, item_place, vis_node);
         const kind: defs.Kind = switch (node) {
             .item_mod => .module,
             .item_struct => .struct_,
@@ -555,41 +555,41 @@ const Walk = struct {
             .param_const => .param_const,
             .param_type => .param_type,
             inline .item_macro_call, .stmt_macro => |x| {
-                if (c.output(p)) |out| if (w.statement(ctx)) return w.expanded(ctx, out);
-                if (c.proc(p)) |tokens| return w.output(ctx, p, tokens);
+                if (c.output(item_place)) |out| if (walk.statement(ctx)) return walk.expanded(ctx, out);
+                if (c.proc(item_place)) |tokens| return walk.output(ctx, item_place, tokens);
                 // It failed before this walk, and that is reported.
-                if (w.statement(ctx) and c.path(.{ .buffer = p.buffer, .node = x.path }) != null) return;
-                const path = c.ast(p.buffer).as(.path, x.path);
-                if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
+                if (walk.statement(ctx) and c.path(.{ .buffer = item_place.buffer, .node = x.path }) != null) return;
+                const path = c.ast(item_place.buffer).as(.path, x.path);
+                if (path.segments.len == 0) return c.fault(item_place, .syntax, "empty macro path");
                 const seg = c.segments(
-                    .{ .buffer = p.buffer, .node = x.path },
+                    .{ .buffer = item_place.buffer, .node = x.path },
                     try c.work.alloc(Symbol, path.segments.len),
                 );
                 var call: Pending = .{
                     .snapshot = c.current,
                     .ctx = ctx,
-                    .place = p,
+                    .place = item_place,
                     .segments = seg,
-                    .start = c.start(.{ .buffer = p.buffer, .node = x.path }),
+                    .start = c.start(.{ .buffer = item_place.buffer, .node = x.path }),
                 };
-                if (seg.len == 1 and call.start == .scope and !isOpaque(c, p, x.path)) {
-                    call.target = w.lookup(seg[0]) orelse
-                        (if (w.around) |body| body.localMacro(p, x.path) else null) orelse
+                if (seg.len == 1 and call.start == .scope and !isOpaque(c, item_place, x.path)) {
+                    call.target = walk.lookup(seg[0]) orelse
+                        (if (walk.around) |body| body.localMacro(item_place, x.path) else null) orelse
                         // A late block starts after the module's textual scope closed.
-                        if (w.boundary != Def.none) c.textual(w.boundary, seg[0]) else null;
+                        if (walk.boundary != Def.none) c.textual(walk.boundary, seg[0]) else null;
                     if (ctx.depth >= deep) {
                         call.ctx.depth = 0;
-                    } else if (call.target) |d| {
-                        if (try w.expand(call, d)) return;
+                    } else if (call.target) |item_def| {
+                        if (try walk.expand(call, item_def)) return;
                     }
                 }
                 c.current.end += 1;
-                return w.pending.append(c.work, call);
+                return walk.pending.append(c.work, call);
             },
-            else => return c.fault(p, .gap, @tagName(node)),
+            else => return c.fault(item_place, .gap, @tagName(node)),
         };
         var sub = ctx;
-        var module_buf = p.buffer;
+        var module_buf = item_place.buffer;
         var module_items: tree.List = .{};
         var module_root: ?Place = null;
         if (node == .item_mod) {
@@ -597,136 +597,163 @@ const Walk = struct {
             if (x.inline_ == .inline_) {
                 // Other threads read what the modules in it lie in. An edited body names no file, and has no `files`.
                 const names = if (c.splice == null) c.files.texts.allocator() else c.work;
-                const child = ctx.dir.child(c.a, names, c.text(name), m.path, true, c.options.read) catch |err|
-                    return c.fault(p, .missing_file, @errorName(err));
+                const child = ctx.dir.child(c.a, names, c.text(name), item_attrs.path, true, c.options.read) catch |err|
+                    return c.fault(item_place, .missing_file, @errorName(err));
                 sub.dir = child.dir;
                 module_items = x.items;
             } else {
                 // The file is no part of what was edited.
                 if (c.splice != null) return error.NotSpliced;
-                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err|
+                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), item_attrs.path) catch |err|
                     return if (reach.why(err)) |why|
-                        c.fault(p, .refused_file, why)
+                        c.fault(item_place, .refused_file, why)
                     else
                         c.fault(
-                            p,
+                            item_place,
                             if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file,
                             @errorName(err),
                         );
                 sub.dir = loaded.child.dir;
                 const file = try c.source(loaded.parsed catch |err|
-                    return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
+                    return c.fault(item_place, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
                 const root = c.ast(file.buffer).as(.root, file.node);
-                const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.work, p, {});
-                m.macro_use = m.macro_use or inner.macro_use;
-                m.no_implicit_prelude = m.no_implicit_prelude or inner.no_implicit_prelude;
-                if (inner.stability != .inherited) m.stability = inner.stability;
-                if (inner.places.len != 0) m.places = try mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
+                const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.work, item_place, {});
+                item_attrs.macro_use = item_attrs.macro_use or inner.macro_use;
+                item_attrs.no_implicit_prelude = item_attrs.no_implicit_prelude or inner.no_implicit_prelude;
+                if (inner.stability != .inherited) item_attrs.stability = inner.stability;
+                if (inner.places.len != 0) {
+                    item_attrs.places = try mem.concat(c.a, defs.Place, &.{ item_attrs.places, inner.places });
+                }
                 module_root = file;
                 module_buf = file.buffer;
                 module_items = root.items;
             }
         }
 
-        const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
+        const item_def = try c.add(
+            .{ .kind = kind, .name = name, .parent = ctx.parent, .place = item_place, .vis = vis },
+            item_attrs,
+        );
         // Also the root of its file, as for the crate itself.
-        if (module_root) |file| try c.owners.put(c.work, file, c.ast(file.buffer).len(), d);
-        sub.parent = d;
+        if (module_root) |file| try c.owners.put(c.work, file, c.ast(file.buffer).len(), item_def);
+        sub.parent = item_def;
         sub.depth += 1;
         const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;
-        const bound = if (name_token) |tok| try c.hygienic(scope, p, tok) else name;
+        const bound = if (name_token) |tok| try c.hygienic(scope, item_place, tok) else name;
         switch (kind) {
             .module, .trait, .enum_ => {
-                try c.table.module(d, ctx.scope);
+                try c.table.module(item_def, ctx.scope);
                 if (kind != .module) {
-                    c.table.associated(d);
+                    c.table.associated(item_def);
                 } else {
-                    c.table.modules.getPtr(d).?.bare = m.no_implicit_prelude;
+                    c.table.modules.getPtr(item_def).?.bare = item_attrs.no_implicit_prelude;
                 }
-                try w.define(scope, .types, bound, d, vis, p);
+                try walk.define(scope, .types, bound, item_def, vis, item_place);
             },
-            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try w.define(
+            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try walk.define(
                 scope,
                 .types,
                 bound,
-                d,
+                item_def,
                 vis,
-                p,
+                item_place,
             ),
             .fn_, .static, .const_ => {
-                try w.define(scope, .values, bound, d, vis, p);
+                try walk.define(scope, .values, bound, item_def, vis, item_place);
                 // Other crates import and call it by this name. What a call becomes is not known here.
                 if (kind == .fn_) {
-                    if (m.procedural) |as| {
-                        if (try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false))
+                    if (item_attrs.procedural) |as| {
+                        if (try c.macroRefused(
+                            item_place,
+                            c.view(item_place.buffer),
+                            @backingInt(name_token.?),
+                            null,
+                            false,
+                        ))
                             c.macros.refused_proc = true;
-                        try c.table.sorts.put(c.table.a, d, if (as == .function) .call else .attribute);
-                        try w.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis, p);
+                        try c.table.sorts.put(c.table.a, item_def, if (as == .function) .call else .attribute);
+                        try walk.define(
+                            scope,
+                            .macros,
+                            if (as == .derive) as.derive.name else bound,
+                            item_def,
+                            vis,
+                            item_place,
+                        );
                     }
                 }
             },
             .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait)
-                try w.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis, p),
+                try walk.define(scope, if (kind == .assoc_type) .types else .values, bound, item_def, vis, item_place),
             .param_lifetime, .param_const, .param_type => {
-                if (kind == .param_lifetime and reserved(c.text(name))) try c.fault(p, .lifetime_name, c.text(name));
+                if (kind == .param_lifetime and reserved(c.text(name))) {
+                    try c.fault(item_place, .lifetime_name, c.text(name));
+                }
                 // The lifetimes of the item around are `late.Walk.unshadowed`'s.
                 if (kind != .param_lifetime) switch (parent.kind) {
                     .assoc_fn, .assoc_type, .assoc_const => if (c.params.get(.{
                         .owner = parent.parent,
                         .name = name,
                     })) |around| {
-                        if (oneName(c, around, p)) try c.fault(p, .duplicate, c.text(name));
+                        if (oneName(c, around, item_place)) try c.fault(item_place, .duplicate, c.text(name));
                     },
                     else => {},
                 };
                 const slot = try c.params.getOrPut(c.work, .{ .owner = ctx.parent, .name = name });
-                if (slot.found_existing and oneName(c, slot.value_ptr.*, p)) try c.fault(p, .duplicate, c.text(name));
-                slot.value_ptr.* = d;
+                if (slot.found_existing and oneName(c, slot.value_ptr.*, item_place)) {
+                    try c.fault(item_place, .duplicate, c.text(name));
+                }
+                slot.value_ptr.* = item_def;
             },
             .macro => {
                 // Keep the binding for recovery, including when it shadows a prelude macro.
-                _ = try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false);
-                if (m.builtin == null) {
+                _ = try c.macroRefused(item_place, c.view(item_place.buffer), @backingInt(name_token.?), null, false);
+                if (item_attrs.builtin == null) {
                     const attr = node == .item_macro_rules and
-                        lexical.hasAttribute(c.view(p.buffer), node.item_macro_rules.body);
-                    if (attr) try lexical.requireAttribute(c, p);
-                    try c.table.sorts.put(c.table.a, d, if (attr) .both else .call);
+                        lexical.hasAttribute(c.view(item_place.buffer), node.item_macro_rules.body);
+                    if (attr) try lexical.requireAttribute(c, item_place);
+                    try c.table.sorts.put(c.table.a, item_def, if (attr) .both else .call);
                 }
-                if (node == .item_macro) try w.define(scope, .macros, bound, d, vis, p) else {
-                    try w.changes.append(c.work, .{ .name = name, .previous = w.lookup(name) });
-                    try c.mark(w.boundary, name, d);
+                if (node == .item_macro) try walk.define(scope, .macros, bound, item_def, vis, item_place) else {
+                    try walk.changes.append(c.work, .{ .name = name, .previous = walk.lookup(name) });
+                    try c.mark(walk.boundary, name, item_def);
                     if (c.current.parent != null) {
-                        const mark = c.view(p.buffer).tokens.context(@backingInt(node.item_macro_rules.name));
-                        if (!opaqueMark(c, definition(c, mark))) try c.emitted.add(c, ctx.scope, name, d);
+                        const mark = c.view(item_place.buffer).tokens.context(@backingInt(node.item_macro_rules.name));
+                        if (!opaqueMark(c, definition(c, mark))) try c.emitted.add(c, ctx.scope, name, item_def);
                     }
-                    if (m.macro_export) try w.define(c.table.root, .macros, name, d, .public, p);
+                    if (item_attrs.macro_export) {
+                        try walk.define(c.table.root, .macros, name, item_def, .public, item_place);
+                    }
                 }
             },
             .impl, .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
             .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
         }
-        if (generics != .none) try w.list(sub, p.buffer, c.ast(p.buffer).as(.generics, generics).params);
+        if (generics != .none) {
+            try walk.list(sub, item_place.buffer, c.ast(item_place.buffer).as(.generics, generics).params);
+        }
         switch (node) {
             .item_use => |x| {
-                const at: Place = .{ .buffer = p.buffer, .node = x.tree };
-                if (m.prelude_import) w.prelude = at;
-                try w.useTree(ctx.scope, at, vis, c.table.root, &.{}, .scope, 0, d);
+                const at: Place = .{ .buffer = item_place.buffer, .node = x.tree };
+                if (item_attrs.prelude_import) walk.prelude = at;
+                try walk.useTree(ctx.scope, at, vis, c.table.root, &.{}, .scope, 0, item_def);
             },
             .item_extern_crate => |x| {
-                const target = try c.externalCrate(name) orelse return c.fault(p, .unresolved_import, c.text(name));
-                const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
-                try w.define(scope, .types, alias, target, vis, p);
+                const target = try c.externalCrate(name) orelse
+                    return c.fault(item_place, .unresolved_import, c.text(name));
+                const alias = if (x.rename.unwrap()) |tok| c.symbol(item_place, tok) else name;
+                try walk.define(scope, .types, alias, target, vis, item_place);
                 if (scope == c.table.root and alias != c.table.underscore) try c.table.external(alias, target);
-                if ((m.macro_use or m.macro_names.items.len != 0) and scope != c.table.root)
-                    return c.fault(p, .invalid_attribute, "macro_use");
-                for (m.macro_names.items) |sym| {
+                if ((item_attrs.macro_use or item_attrs.macro_names.items.len != 0) and scope != c.table.root)
+                    return c.fault(item_place, .invalid_attribute, "macro_use");
+                for (item_attrs.macro_names.items) |sym| {
                     const r = c.lookup(target, .macros, sym) orelse {
-                        try c.fault(p, .unresolved_import, c.text(sym));
+                        try c.fault(item_place, .unresolved_import, c.text(sym));
                         continue;
                     };
                     try c.table.macro_imports.put(c.work, sym, r.def);
                 }
-                if (m.macro_use) {
+                if (item_attrs.macro_use) {
                     for (c.table.names(target)) |key| {
                         if (key.ns == .macros) {
                             if (c.lookup(target, .macros, key.name)) |r| {
@@ -737,38 +764,41 @@ const Walk = struct {
                 }
             },
             .item_mod => {
-                sub.scope = d;
-                const mark = w.changes.items.len;
-                try w.list(sub, module_buf, module_items);
-                if (c.options.again) try c.ends.put(c.a, d, c.current);
-                if (!m.macro_use) {
-                    while (w.changes.items.len > mark) {
-                        const change = w.changes.pop().?;
-                        try c.mark(w.boundary, change.name, change.previous);
+                sub.scope = item_def;
+                const mark = walk.changes.items.len;
+                try walk.list(sub, module_buf, module_items);
+                if (c.options.again) try c.ends.put(c.a, item_def, c.current);
+                if (!item_attrs.macro_use) {
+                    while (walk.changes.items.len > mark) {
+                        const change = walk.changes.pop().?;
+                        try c.mark(walk.boundary, change.name, change.previous);
                     }
                 }
             },
             .item_impl => |x| {
-                try w.list(sub, p.buffer, x.items);
-                if (c.options.again) try c.ends.put(c.a, d, c.current);
+                try walk.list(sub, item_place.buffer, x.items);
+                if (c.options.again) try c.ends.put(c.a, item_def, c.current);
             },
-            inline .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
-            .item_enum => |x| try w.list(sub, p.buffer, x.variants),
+            inline .item_trait, .item_foreign_mod => |x| try walk.list(sub, item_place.buffer, x.items),
+            .item_enum => |x| try walk.list(sub, item_place.buffer, x.variants),
             inline .item_struct, .item_union, .variant => |x| {
-                const data = c.ast(p.buffer).get(x.data);
+                const data = c.ast(item_place.buffer).get(x.data);
                 const ctor: ?Def = if (data == .data_unit or data == .data_tuple)
-                    try c.add(.{ .kind = .constructor, .name = name, .parent = d, .place = p, .vis = vis }, .{})
+                    try c.add(
+                        .{ .kind = .constructor, .name = name, .parent = item_def, .place = item_place, .vis = vis },
+                        .{},
+                    )
                 else
                     null;
                 switch (data) {
-                    inline .data_record, .data_tuple => |f| try w.list(sub, p.buffer, f.fields),
+                    inline .data_record, .data_tuple => |f| try walk.list(sub, item_place.buffer, f.fields),
                     .data_unit => {},
-                    else => try c.fault(p, .syntax, "invalid fields"),
+                    else => try c.fault(item_place, .syntax, "invalid fields"),
                 }
                 if (ctor) |f| {
                     if (node == .item_struct and node.item_struct.sealed == .yes)
                         try c.table.sealed_ctors.put(c.table.a, f, {});
-                    try w.define(scope, .values, bound, f, w.constructorVisibility(f), p);
+                    try walk.define(scope, .values, bound, f, walk.constructorVisibility(f), item_place);
                 }
             },
             else => {},

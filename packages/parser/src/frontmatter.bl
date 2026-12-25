@@ -187,8 +187,8 @@ impl<'s> ScriptSource<'s> {
             if dashes >= 3 && dashes > shorter.len() {
                 shorter = start..start + dashes;
             }
-            if let Some(nl) = input.find_slice("\n") {
-                let _ = input.next_slice(nl.end);
+            if let Some(newline) = input.find_slice("\n") {
+                let _ = input.next_slice(newline.end);
                 continue;
             }
             if !shorter.is_empty() {
@@ -214,9 +214,9 @@ impl<'s> ScriptSource<'s> {
         let close_end = input.current_token_start();
         source.close = Some(close_start..close_end);
 
-        let nl = input.find_slice("\n");
+        let newline = input.find_slice("\n");
         let after_closing_fence =
-            input.next_slice(nl.map(|span| span.end).unwrap_or_else(|| input.eof_offset()));
+            input.next_slice(newline.map(|span| span.end).unwrap_or_else(|| input.eof_offset()));
         let content_start = input.current_token_start();
         let extra_dashes = after_closing_fence.chars().take_while(|b| *b == FENCE_CHAR).count();
         if 0 < extra_dashes {

@@ -125,7 +125,7 @@ fn at_param_first<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.at_ts(PARAM_FIRST.union(OUTER_ATTR_FIRST)) || patterns::at_record_pat(p)
 }
 
-fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor, scan: &mut TraitParamScan) {
+fn param<S: Sink>(p: &mut Parser<'_, S>, node: Marker, flavor: Flavor, scan: &mut TraitParamScan) {
     match flavor {
         // test param_list_vararg
         // extern "C" { fn printf(format: *const i8, ..., _: u8) -> i32; }
@@ -225,7 +225,7 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor, scan: &mut T
             }
         }
     }
-    m.complete(p, PARAM);
+    node.complete(p, PARAM);
 }
 
 /// rustc's `Parser::is_named_param`, asked of a parameter that may be a type alone: whether it

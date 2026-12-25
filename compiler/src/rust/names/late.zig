@@ -926,90 +926,92 @@ pub const Walk = struct {
         try w.walk(n, false);
     }
 
-    fn walk(w: *Walk, n: Index, in_condition: bool) anyerror!void {
-        if (n == .none) return;
-        const prev = w.at;
-        defer w.at = prev;
-        w.at.node = n;
-        if (!w.c.active(w.at)) return;
+    fn walk(walker: *Walk, node_index: Index, in_condition: bool) anyerror!void {
+        if (node_index == .none) return;
+        const prev = walker.at;
+        defer walker.at = prev;
+        walker.at.node = node_index;
+        if (!walker.c.active(walker.at)) return;
         // One parser level is up to four of these. A type 128 deep is written by build scripts (typenum).
-        if (w.recursion >= nesting.limit) return w.c.fault(w.at, .gap, "deep nesting");
-        w.recursion += 1;
-        defer w.recursion -= 1;
-        const t = w.ast();
-        const checkpoint = w.stack.items.len;
-        const depth = w.depth;
-        defer w.depth = depth;
-        const node = t.get(n);
-        if (w.code_barrier == w.barrier and
+        if (walker.recursion >= nesting.limit) return walker.c.fault(walker.at, .gap, "deep nesting");
+        walker.recursion += 1;
+        defer walker.recursion -= 1;
+        const t = walker.ast();
+        const checkpoint = walker.stack.items.len;
+        const depth = walker.depth;
+        defer walker.depth = depth;
+        const node = t.get(node_index);
+        if (walker.code_barrier == walker.barrier and
             (node == .expr_try or
                 (node == .expr_handle and node.expr_handle.rest == .yes) or
                 node == .expr_return or
                 node == .expr_fail or
                 node == .expr_break or
                 node == .expr_continue))
-            return w.c.fault(
-                w.at,
+            return walker.c.fault(
+                walker.at,
                 .syntax,
                 "move ?, return, break or continue before the call and pass the resulting value to the code parameter",
             );
-        const outer = w.enclosing;
-        defer w.enclosing = outer;
-        const barrier = w.barrier;
-        defer w.barrier = barrier;
-        const constants = w.constants;
-        defer w.constants = constants;
+        const outer = walker.enclosing;
+        defer walker.enclosing = outer;
+        const barrier = walker.barrier;
+        defer walker.barrier = barrier;
+        const constants = walker.constants;
+        defer walker.constants = constants;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
             .expr_method, .expr_path, .pat_path => {
-                const row = w.c.row(w.owner);
-                if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
-                    try w.c.owners.put(w.c.work, w.at, t.len(), w.owner);
+                const row = walker.c.row(walker.owner);
+                if (row.kind == .module and row.name == .empty and walker.c.owners.get(walker.at) == null)
+                    try walker.c.owners.put(walker.c.work, walker.at, t.len(), walker.owner);
             },
             .expr_closure => |x| {
-                const token = t.token(n);
+                const token = t.token(node_index);
                 const old = !@import("../edition.zig").enabled(
                     .const_closures,
-                    w.c.view(w.at.buffer).tokens.editionAt(@backingInt(token)),
+                    walker.c.view(walker.at.buffer).tokens.editionAt(@backingInt(token)),
                 );
                 const feature = known("const_closures");
                 if (x.flags.is_const and
                     old and
-                    !w.c.enables(feature) and
-                    !@import("stability.zig").allowed(w.c, w.at, token, feature))
-                    try w.c.fault(w.at, .feature_gate, "const_closures");
-                w.enclosing = try w.attributed(n, .closure, .{ .places = w.attrs });
-                w.attrs = &.{};
+                    !walker.c.enables(feature) and
+                    !@import("stability.zig").allowed(walker.c, walker.at, token, feature))
+                    try walker.c.fault(walker.at, .feature_gate, "const_closures");
+                walker.enclosing = try walker.attributed(node_index, .closure, .{ .places = walker.attrs });
+                walker.attrs = &.{};
                 if (x.flags.is_async) {
                     // `call_once` can need a future of its own. The place still finds the closure.
-                    _ = try w.nested(n, .closure);
-                    try w.c.owners.put(w.c.work, w.at, t.len(), w.enclosing.?);
+                    _ = try walker.nested(node_index, .closure);
+                    try walker.c.owners.put(walker.c.work, walker.at, t.len(), walker.enclosing.?);
                 }
             },
             .ty_impl => {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the
                 // other.
-                const parameter = w.phase == .input or w.impls == .parameter;
+                const parameter = walker.phase == .input or walker.impls == .parameter;
                 if (parameter) {
-                    while (w.enclosing) |e| {
-                        if (w.c.column(e, .kind) != .param_impl) break;
-                        w.enclosing = w.c.column(e, .parent);
+                    while (walker.enclosing) |e| {
+                        if (walker.c.column(e, .kind) != .param_impl) break;
+                        walker.enclosing = walker.c.column(e, .parent);
                     }
                 }
                 // Without a row, lowering the type refuses it.
-                if (w.impls != .refused) w.enclosing = try w.nested(n, if (parameter) .param_impl else .opaque_type);
+                if (walker.impls != .refused) {
+                    walker.enclosing = try walker.nested(node_index, if (parameter) .param_impl else .opaque_type);
+                }
             },
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},
-                .const_ => if (outer == null or !meta.eql(w.c.column(outer.?, .place), w.at)) {
-                    w.enclosing = try w.nested(n, .anon_const);
-                    w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
-                    w.constants += 1;
+                .const_ => if (outer == null or !meta.eql(walker.c.column(outer.?, .place), walker.at)) {
+                    walker.enclosing = try walker.nested(node_index, .anon_const);
+                    walker.c.rows.items(.const_context)[walker.enclosing.?.index] = .inline_body;
+                    walker.constants += 1;
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
-                    w.enclosing = try w.nested(n, .closure);
-                    w.barrier += 1;
+                    walker.enclosing = try walker.nested(node_index, .closure);
+                    walker.barrier += 1;
                 },
             },
             else => {},
@@ -1024,11 +1026,11 @@ pub const Walk = struct {
             .pat_field,
             .expr_struct_field,
             .block,
-            => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            => |x| if (!try walker.enabled(walker.at, x.attrs)) return,
             .expr_attrs => |x| {
-                const attrs = try @import("attrs.zig").read(w.c, w.at, x.attrs) orelse
-                    return w.c.inactive.put(w.c.work, w.at, {});
-                if (t.tag(x.value) == .expr_closure) w.attrs = attrs.places;
+                const attrs = try @import("attrs.zig").read(walker.c, walker.at, x.attrs) orelse
+                    return walker.c.inactive.put(walker.c.work, walker.at, {});
+                if (t.tag(x.value) == .expr_closure) walker.attrs = attrs.places;
             },
             else => {},
         }
@@ -1044,211 +1046,230 @@ pub const Walk = struct {
             .item_trait_alias,
             .item_impl,
             => {
-                if (w.recursion != 1) return w.c.fault(w.at, .gap, "block item");
+                if (walker.recursion != 1) return walker.c.fault(walker.at, .gap, "block item");
             },
             else => {},
         }
         switch (node) {
-            .item_fn => |f| try w.function(f),
+            .item_fn => |f| try walker.function(f),
             inline .item_trait, .item_trait_alias => |p| {
-                try w.visit(p.generics);
-                try w.many(p.bounds);
+                try walker.visit(p.generics);
+                try walker.many(p.bounds);
             },
             .item_impl => |p| {
-                try w.visit(p.generics);
-                try w.visit(p.trait);
-                try w.visit(p.self);
+                try walker.visit(p.generics);
+                try walker.visit(p.trait);
+                try walker.visit(p.self);
             },
-            inline .item_struct, .item_union, .item_enum => |p| try w.visit(p.generics),
+            inline .item_struct, .item_union, .item_enum => |p| try walker.visit(p.generics),
             .item_type => |p| {
-                try w.visit(p.generics);
-                try w.many(p.bounds);
-                try w.visit(p.ty);
+                try walker.visit(p.generics);
+                try walker.many(p.bounds);
+                try walker.visit(p.ty);
             },
             .item_const => |p| {
-                try w.visit(p.generics);
-                try w.visit(p.ty);
-                try w.visit(p.value);
+                try walker.visit(p.generics);
+                try walker.visit(p.ty);
+                try walker.visit(p.value);
             },
             .item_static => |p| {
-                try w.visit(p.ty);
-                try w.visit(p.value);
+                try walker.visit(p.ty);
+                try walker.visit(p.value);
             },
             .field => |p| {
-                try w.visit(p.ty);
-                try w.constant(p.default, .argument);
+                try walker.visit(p.ty);
+                try walker.constant(p.default, .argument);
             },
-            .variant => |p| try w.constant(p.discriminant, .argument),
+            .variant => |p| try walker.constant(p.discriminant, .argument),
             .generics => |p| {
-                const outer_impls = w.impls;
-                defer w.impls = outer_impls;
-                w.impls = .refused;
-                switch (w.c.column(w.owner, .kind)) {
-                    .assoc_fn, .assoc_type, .assoc_const => for (w.ast().list(p.params)) |param| {
-                        if (w.ast().tag(param) == .param_lifetime) {
-                            try w.unshadowed(w.ast().as(.param_lifetime, param).name, w.c.column(w.owner, .parent));
+                const outer_impls = walker.impls;
+                defer walker.impls = outer_impls;
+                walker.impls = .refused;
+                switch (walker.c.column(walker.owner, .kind)) {
+                    .assoc_fn, .assoc_type, .assoc_const => for (walker.ast().list(p.params)) |param| {
+                        if (walker.ast().tag(param) == .param_lifetime) {
+                            try walker.unshadowed(
+                                walker.ast().as(.param_lifetime, param).name,
+                                walker.c.column(walker.owner, .parent),
+                            );
                         }
                     },
                     else => {},
                 }
-                try w.many(p.params);
-                try w.many(p.where_);
+                try walker.many(p.params);
+                try walker.many(p.where_);
             },
-            .param_lifetime => |p| try w.many(p.bounds),
+            .param_lifetime => |p| try walker.many(p.bounds),
             .param_type => |p| {
                 {
                     // `fn f<I: Iterator<Item = impl A>>` and `impl<I: Iterator<Item = impl A>>` declare a parameter
                     // too.
-                    const outer_impls = w.impls;
-                    defer w.impls = outer_impls;
-                    switch (w.c.column(w.owner, .kind)) {
-                        .fn_, .assoc_fn, .impl => w.impls = .parameter,
+                    const outer_impls = walker.impls;
+                    defer walker.impls = outer_impls;
+                    switch (walker.c.column(walker.owner, .kind)) {
+                        .fn_, .assoc_fn, .impl => walker.impls = .parameter,
                         else => {},
                     }
-                    try w.many(p.bounds);
+                    try walker.many(p.bounds);
                 }
-                try w.default(n, p.default);
+                try walker.default(node_index, p.default);
             },
             .param_const => |p| {
                 {
-                    const free = w.fixed;
-                    defer w.fixed = free;
-                    w.fixed = !w.c.enables(try w.c.symbols.intern("generic_const_parameter_types"));
-                    try w.visit(p.ty);
+                    const free = walker.fixed;
+                    defer walker.fixed = free;
+                    walker.fixed = !walker.c.enables(try walker.c.symbols.intern("generic_const_parameter_types"));
+                    try walker.visit(p.ty);
                 }
-                try w.default(n, p.default);
+                try walker.default(node_index, p.default);
             },
             .where_bound => |p| {
-                defer w.restore(checkpoint);
+                defer walker.restore(checkpoint);
                 if (t.fieldBinder(p)) |field| {
-                    if (!w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n))).isBlaze())
-                        return w.c.fault(w.at, .gap, "field binders require a Blaze edition");
+                    if (!walker.c.view(walker.at.buffer).tokens.editionAt(@backingInt(t.token(node_index))).isBlaze())
+                        return walker.c.fault(walker.at, .gap, "field binders require a Blaze edition");
                     if (field.written) |written| {
-                        if (w.c.symbol(w.at, written.parameter) != w.c.symbol(w.at, written.subject))
-                            return w.c.fault(w.at, .gap, "expected the bound type's projection");
-                        try w.visit(written.path);
-                    } else try w.visit(field.container);
+                        if (walker.c.symbol(
+                            walker.at,
+                            written.parameter,
+                        ) != walker.c.symbol(walker.at, written.subject))
+                            return walker.c.fault(walker.at, .gap, "expected the bound type's projection");
+                        try walker.visit(written.path);
+                    } else try walker.visit(field.container);
                 } else {
-                    try w.binder(p.binder);
-                    try w.visit(p.ty);
+                    try walker.binder(p.binder);
+                    try walker.visit(p.ty);
                 }
-                try w.many(p.bounds);
+                try walker.many(p.bounds);
             },
-            .where_const => |p| try w.constant(p.value, .condition),
+            .where_const => |p| try walker.constant(p.value, .condition),
             .where_outlives => |p| {
-                try w.lifetime(p.lifetime);
-                try w.many(p.bounds);
+                try walker.lifetime(p.lifetime);
+                try walker.many(p.bounds);
             },
             .bound_trait => |p| {
-                defer w.restore(checkpoint);
-                try w.binder(p.binder);
+                defer walker.restore(checkpoint);
+                try walker.binder(p.binder);
                 // A callback names a language trait even if a local type shadows Fn.
-                if (p.flags.callback) try w.many(t.as(.path, p.path).segments) else try w.visit(p.path);
+                if (p.flags.callback) try walker.many(t.as(.path, p.path).segments) else try walker.visit(p.path);
             },
-            .bound_outlives => |p| try w.lifetime(p.lifetime),
-            .lifetime => try w.lifetime(t.token(n)),
+            .bound_outlives => |p| try walker.lifetime(p.lifetime),
+            .lifetime => try walker.lifetime(t.token(node_index)),
             .param => |p| {
-                try w.visit(p.ty);
-                try w.constant(p.default, .record_default);
+                try walker.visit(p.ty);
+                try walker.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
-                if (w.pattern != null) try w.visit(p.pat);
+                if (walker.pattern != null) try walker.visit(p.pat);
             },
             .param_self => |p| {
-                if (p.by_ref == .yes) try w.lifetime(p.lifetime.unwrap());
-                try w.visit(p.ty);
+                if (p.by_ref == .yes) try walker.lifetime(p.lifetime.unwrap());
+                try walker.visit(p.ty);
                 // A macro may take the word `self` from its caller and write the `&` itself.
-                try w.push(w.key(p.name, .local), .{ .local = w.at });
+                try walker.push(walker.key(p.name, .local), .{ .local = walker.at });
             },
-            .path => try w.path(n, .types),
-            .segment => |p| try w.visit(p.args),
+            .path => try walker.path(node_index, .types),
+            .segment => |p| try walker.visit(p.args),
             .angle_args => |p| {
                 if (p.length.unwrap()) |length| {
-                    const here: Place = .{ .buffer = w.at.buffer, .node = length };
-                    const r = w.c.path(here);
+                    const here: Place = .{ .buffer = walker.at.buffer, .node = length };
+                    const r = walker.c.path(here);
                     if (r == null or r.?.res != .local)
-                        try w.c.fault(here, .syntax, "a result length must name the length of an input slice");
+                        try walker.c.fault(here, .syntax, "a result length must name the length of an input slice");
                 }
-                for (t.list(p.args)) |arg| try w.argument(arg);
+                for (t.list(p.args)) |arg| try walker.argument(arg);
             },
             .bound_use => |p| for (t.list(p.args)) |arg| {
                 if (t.tag(arg) != .path) {
-                    try w.visit(arg);
+                    try walker.visit(arg);
                     continue;
                 }
-                const name = w.c.symbol(w.at, t.token(t.list(t.as(.path, arg).segments)[0]));
-                try w.path(arg, if (w.c.candidate(w.owner, name, .types) != null) .types else .values);
+                const name = walker.c.symbol(walker.at, t.token(t.list(t.as(.path, arg).segments)[0]));
+                try walker.path(arg, if (walker.c.candidate(walker.owner, name, .types) != null) .types else .values);
             },
             .paren_args => |p| {
-                const outer_impls = w.impls;
-                defer w.impls = outer_impls;
-                if (w.impls == .parameter) w.impls = .refused;
-                try w.many(p.inputs);
-                try w.visit(p.output);
+                const outer_impls = walker.impls;
+                defer walker.impls = outer_impls;
+                if (walker.impls == .parameter) walker.impls = .refused;
+                try walker.many(p.inputs);
+                try walker.visit(p.output);
             },
             .assoc_eq => |p| {
-                try w.visit(p.args);
-                try w.argument(p.value);
+                try walker.visit(p.args);
+                try walker.argument(p.value);
             },
             .assoc_bound => |p| {
-                try w.visit(p.args);
-                try w.many(p.bounds);
+                try walker.visit(p.args);
+                try walker.many(p.bounds);
             },
-            .ty_path => |p| try w.visit(p.path),
+            .ty_path => |p| try walker.visit(p.path),
             .ty_ref => |p| {
-                try w.lifetime(p.lifetime.unwrap());
-                try w.visit(p.ty);
+                try walker.lifetime(p.lifetime.unwrap());
+                try walker.visit(p.ty);
             },
-            inline .ty_ptr, .ty_paren, .ty_maybe => |p| try w.visit(p.ty),
-            .ty_slice => |p| try w.visit(p.elem),
-            .ty_const => |p| try w.constant(p.value, .argument),
+            inline .ty_ptr, .ty_paren, .ty_maybe => |p| try walker.visit(p.ty),
+            .ty_slice => |p| try walker.visit(p.elem),
+            .ty_const => |p| try walker.constant(p.value, .argument),
             .ty_array => |p| {
-                try w.visit(p.elem);
-                if (t.lengthPath(n)) |path_| {
-                    if (w.c.path(.{ .buffer = w.at.buffer, .node = path_ })) |r| {
+                try walker.visit(p.elem);
+                if (t.lengthPath(node_index)) |path_| {
+                    if (walker.c.path(.{ .buffer = walker.at.buffer, .node = path_ })) |r| {
                         if (r.res == .local) return;
                     }
                 }
                 // `[T; _]` has no expression that could be a body.
-                if (t.tag(p.len) != .expr_infer) try w.constant(p.len, .array_length);
+                if (t.tag(p.len) != .expr_infer) try walker.constant(p.len, .array_length);
             },
             .ty_record => |p| for (0..p.elems.len) |i| {
-                const field = w.ast().as(.field, w.ast().list(p.elems)[i]);
-                try w.visit(field.ty);
-                try w.constant(field.default, .record_default);
+                const field = walker.ast().as(.field, walker.ast().list(p.elems)[i]);
+                try walker.visit(field.ty);
+                try walker.constant(field.default, .record_default);
             },
-            inline .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
+            inline .ty_tuple,
+            .ty_union,
+            .expr_tuple,
+            .expr_array,
+            .pat_tuple,
+            .pat_slice,
+            => |p| try walker.many(p.elems),
             .ty_fails => |p| {
-                try w.visit(p.ok);
-                try w.visit(p.err);
+                try walker.visit(p.ok);
+                try walker.visit(p.err);
             },
-            inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
+            inline .ty_impl, .ty_dyn => |p| try walker.many(p.bounds),
             inline .ty_fn, .expr_closure => |p, tag| {
-                defer w.restore(checkpoint);
-                w.barrier += 1;
-                defer w.barrier -= 1;
-                try w.binder(p.binder);
-                try w.patterns(p.params, tag == .expr_closure);
+                defer walker.restore(checkpoint);
+                walker.barrier += 1;
+                defer walker.barrier -= 1;
+                try walker.binder(p.binder);
+                try walker.patterns(p.params, tag == .expr_closure);
                 if (tag == .expr_closure and p.flags.result) {
-                    try w.push(w.answer(n), .{ .local = .{ .buffer = w.at.buffer, .node = n } });
+                    try walker.push(walker.answer(node_index), .{ .local = .{
+                        .buffer = walker.at.buffer,
+                        .node = node_index,
+                    } });
                 }
-                try w.visit(p.ret);
-                if (tag == .expr_closure) try w.visit(p.body) else try w.unnamed(p.params);
+                try walker.visit(p.ret);
+                if (tag == .expr_closure) try walker.visit(p.body) else try walker.unnamed(p.params);
             },
             .ty_unsafe_binder => |p| {
-                defer w.restore(checkpoint);
-                try w.binder(p.binder);
-                try w.visit(p.ty);
+                defer walker.restore(checkpoint);
+                try walker.binder(p.binder);
+                try walker.visit(p.ty);
             },
             .ty_pattern => |p| {
-                defer w.restore(checkpoint);
-                try w.visit(p.ty);
-                try w.visit(p.pat);
-                if (w.c.countPrefix(w.at)) |first| {
-                    if (w.c.view(w.at.buffer).tokens.editionAt(first) == .blaze2027)
-                        try w.c.fault(w.at, .syntax, "write the count range directly, as in 0..64, without `usize is`");
+                defer walker.restore(checkpoint);
+                try walker.visit(p.ty);
+                try walker.visit(p.pat);
+                if (walker.c.countPrefix(walker.at)) |first| {
+                    if (walker.c.view(walker.at.buffer).tokens.editionAt(first) == .blaze2027)
+                        try walker.c.fault(
+                            walker.at,
+                            .syntax,
+                            "write the count range directly, as in 0..64, without `usize is`",
+                        );
                 }
             },
-            inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(
+            inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try walker.expansion(
                 p.path,
                 p.args,
                 in_condition,
@@ -1260,45 +1281,45 @@ pub const Walk = struct {
                     else => unreachable,
                 },
             ),
-            .pat_bind => |p| try w.bind(p),
-            inline .pat_path, .expr_path => |p| try w.path(p.path, .values),
+            .pat_bind => |p| try walker.bind(p),
+            inline .pat_path, .expr_path => |p| try walker.path(p.path, .values),
             inline .pat_range, .expr_range => |p| {
-                const edition = w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n)));
+                const edition = walker.c.view(walker.at.buffer).tokens.editionAt(@backingInt(t.token(node_index)));
                 if (p.kind == .dotted and edition != .rust2015 and edition != .rust2018) {
-                    try w.c.fault(w.at, .dotted_range, "");
+                    try walker.c.fault(walker.at, .dotted_range, "");
                 }
-                try w.visit(p.start);
-                try w.visit(p.end);
+                try walker.visit(p.start);
+                try walker.visit(p.end);
             },
-            inline .pat_ref, .pat_deref, .pat_box, .pat_paren, .pat_field => |p| try w.visit(p.pat),
+            inline .pat_ref, .pat_deref, .pat_box, .pat_paren, .pat_field => |p| try walker.visit(p.pat),
             .pat_tuple_struct => |p| {
-                try w.path(p.path, .values);
-                try w.many(p.elems);
+                try walker.path(p.path, .values);
+                try walker.many(p.elems);
             },
             .pat_struct => |p| {
-                try w.visit(p.path);
-                try w.many(p.fields);
+                try walker.visit(p.path);
+                try walker.many(p.fields);
             },
-            .pat_or => |p| try w.alternatives(p.alts),
+            .pat_or => |p| try walker.alternatives(p.alts),
             .pat_guard => |p| {
-                try w.visit(p.pat);
-                try w.condition(p.cond);
+                try walker.visit(p.pat);
+                try walker.condition(p.cond);
             },
             .stmt_let => |p| {
-                try w.visit(p.ty);
-                try w.visit(p.init);
-                try w.visit(p.else_);
-                try w.whole(p.pat);
+                try walker.visit(p.ty);
+                try walker.visit(p.init);
+                try walker.visit(p.else_);
+                try walker.whole(p.pat);
             },
             .block => |p| {
-                defer w.restore(checkpoint);
-                try w.label(p.label, true);
-                const owner = w.owner;
-                defer w.owner = owner;
-                if (w.enclosing == null) w.enclosing = owner;
-                try w.statements(p.stmts);
+                defer walker.restore(checkpoint);
+                try walker.label(p.label, true);
+                const owner = walker.owner;
+                defer walker.owner = owner;
+                if (walker.enclosing == null) walker.enclosing = owner;
+                try walker.statements(p.stmts);
             },
-            .arg_const => |p| try w.constant(p.value, .argument),
+            .arg_const => |p| try walker.constant(p.value, .argument),
             inline .ty_typeof,
             .pat_lit,
             .stmt_expr,
@@ -1314,30 +1335,30 @@ pub const Walk = struct {
             .expr_yeet,
             .expr_fail,
             .expr_struct_field,
-            => |p| try w.visit(p.value),
-            inline .expr_paren, .expr_attrs => |p| try w.walk(p.value, in_condition),
-            .expr_binary => try w.binary(n, in_condition),
+            => |p| try walker.visit(p.value),
+            inline .expr_paren, .expr_attrs => |p| try walker.walk(p.value, in_condition),
+            .expr_binary => try walker.binary(node_index, in_condition),
             inline .expr_assign, .expr_assign_op => |p| {
-                try w.visit(p.lhs);
-                try w.visit(p.rhs);
+                try walker.visit(p.lhs);
+                try walker.visit(p.rhs);
             },
             // The type of the parameter resolved the ends, and the binding needs no name.
             .expr_within => {},
             .expr_before => |p| {
                 // A closure in it belongs to the function and not to a closure of the condition.
-                w.enclosing = null;
-                w.barrier += 1;
-                w.later = .{ .start = w.promised, .end = w.stack.items.len };
-                defer w.later = null;
-                try w.visit(p.value);
+                walker.enclosing = null;
+                walker.barrier += 1;
+                walker.later = .{ .start = walker.promised, .end = walker.stack.items.len };
+                defer walker.later = null;
+                try walker.visit(p.value);
             },
             .expr_default => |p| {
-                try w.visit(p.value);
-                try w.visit(p.other);
+                try walker.visit(p.value);
+                try walker.visit(p.other);
             },
             .expr_cast => |p| {
-                try w.visit(p.value);
-                try w.visit(p.ty);
+                try walker.visit(p.value);
+                try walker.visit(p.ty);
             },
             .expr_call => |p| {
                 // Braced structs only have a type binding. Prefer a value
@@ -1345,100 +1366,104 @@ pub const Walk = struct {
                 if (p.args.len != 0 and
                     t.tag(t.list(p.args)[0]) == .expr_struct_field and
                     t.tag(p.callee) == .expr_path and
-                    try w.constructorPath(t.as(.expr_path, p.callee).path))
-                    try w.path(t.as(.expr_path, p.callee).path, .types)
+                    try walker.constructorPath(t.as(.expr_path, p.callee).path))
+                    try walker.path(t.as(.expr_path, p.callee).path, .types)
                 else
-                    try w.visit(p.callee);
-                if (codeTarget(w.c, .{ .buffer = w.at.buffer, .node = p.callee })) |target| {
+                    try walker.visit(p.callee);
+                if (codeTarget(walker.c, .{ .buffer = walker.at.buffer, .node = p.callee })) |target| {
                     var pos: usize = 0;
                     for (0..p.args.len) |i| {
-                        const arg = w.ast().list(p.args)[i];
-                        if (quotes(w.c, target, pos)) try w.codeArgument(arg) else try w.visit(arg);
-                        if (w.c.active(.{ .buffer = w.at.buffer, .node = arg })) pos += 1;
+                        const arg = walker.ast().list(p.args)[i];
+                        if (quotes(walker.c, target, pos)) try walker.codeArgument(arg) else try walker.visit(arg);
+                        if (walker.c.active(.{ .buffer = walker.at.buffer, .node = arg })) pos += 1;
                     }
                     return;
                 }
                 var buf: [16]u8 = undefined;
                 const legacy = try @import("legacy.zig").of(
-                    w.c,
-                    .{ .buffer = w.at.buffer, .node = p.callee },
+                    walker.c,
+                    .{ .buffer = walker.at.buffer, .node = p.callee },
                     &buf,
-                ) orelse return w.many(p.args);
+                ) orelse return walker.many(p.args);
                 for (0..p.args.len) |i| {
-                    const arg = w.ast().list(p.args)[i];
+                    const arg = walker.ast().list(p.args)[i];
                     if (!legacy.has(i)) {
-                        try w.visit(arg);
+                        try walker.visit(arg);
                     } else {
-                        try w.constant(arg, if (legacy.param(w.c, i)) |x| .{ .parameter = x } else .argument);
+                        try walker.constant(arg, if (legacy.param(walker.c, i)) |x| .{ .parameter = x } else .argument);
                     }
                 }
             },
             .expr_method => |p| {
-                try w.visit(p.receiver);
-                try w.visit(p.generics);
-                try w.many(p.args);
+                try walker.visit(p.receiver);
+                try walker.visit(p.generics);
+                try walker.many(p.args);
             },
             .expr_index => |p| {
-                try w.visit(p.value);
-                try w.visit(p.index);
+                try walker.visit(p.value);
+                try walker.visit(p.index);
             },
             .expr_member => |p| {
-                try w.visit(p.value);
-                try w.visit(p.member);
+                try walker.visit(p.value);
+                try walker.visit(p.member);
             },
             .expr_if => |p| {
-                try w.condition(p.cond);
-                try w.visit(p.then);
-                w.restore(checkpoint);
-                try w.visit(p.else_);
+                try walker.condition(p.cond);
+                try walker.visit(p.then);
+                walker.restore(checkpoint);
+                try walker.visit(p.else_);
             },
             .expr_with => |p| {
-                defer w.restore(checkpoint);
-                try w.many(p.entries);
-                try w.visit(p.body);
+                defer walker.restore(checkpoint);
+                try walker.many(p.entries);
+                try walker.visit(p.body);
             },
             inline .expr_let, .expr_is => |p, tag| {
-                defer if (tag == .expr_is and !in_condition) w.restore(checkpoint);
-                try w.visit(p.value);
-                try w.whole(p.pat);
+                defer if (tag == .expr_is and !in_condition) walker.restore(checkpoint);
+                try walker.visit(p.value);
+                try walker.whole(p.pat);
             },
             inline .expr_match, .expr_handle => |p| {
-                try w.visit(p.value);
-                try w.many(p.arms);
+                try walker.visit(p.value);
+                try walker.many(p.arms);
             },
             .arm => |p| {
-                defer w.restore(checkpoint);
-                try w.whole(p.pat);
-                try w.condition(p.guard);
-                try w.visit(p.body);
+                defer walker.restore(checkpoint);
+                try walker.whole(p.pat);
+                try walker.condition(p.guard);
+                try walker.visit(p.body);
             },
             inline .expr_while, .expr_for, .expr_loop => |p, tag| {
-                defer w.restore(checkpoint);
+                defer walker.restore(checkpoint);
                 if (tag == .expr_for) {
                     const domain = if (p.kind == .@"inline")
-                        d.Reflection.domain(&w.c.sources()[@backingInt(w.at.buffer)], w.c.symbols, p.iter)
+                        d.Reflection.domain(
+                            &walker.c.sources()[@backingInt(walker.at.buffer)],
+                            walker.c.symbols,
+                            p.iter,
+                        )
                     else
                         null;
-                    try w.visit(if (domain) |r| r.args else p.iter);
+                    try walker.visit(if (domain) |r| r.args else p.iter);
                 }
-                try w.label(p.label, true);
-                if (tag == .expr_while) try w.condition(p.cond);
-                if (tag == .expr_for) try w.whole(p.pat);
-                try w.visit(p.body);
+                try walker.label(p.label, true);
+                if (tag == .expr_while) try walker.condition(p.cond);
+                if (tag == .expr_for) try walker.whole(p.pat);
+                try walker.visit(p.body);
             },
             .expr_break => |p| {
-                try w.label(p.label, false);
-                try w.visit(p.value);
+                try walker.label(p.label, false);
+                try walker.visit(p.value);
             },
-            .expr_continue => |p| try w.label(p.label, false),
+            .expr_continue => |p| try walker.label(p.label, false),
             .expr_repeat => |p| {
-                try w.visit(p.value);
-                try w.constant(p.len, .repeat_count);
+                try walker.visit(p.value);
+                try walker.constant(p.len, .repeat_count);
             },
             .expr_struct => |p| {
-                try w.visit(p.path);
-                try w.many(p.fields);
-                try w.visit(p.base);
+                try walker.visit(p.path);
+                try walker.many(p.fields);
+                try walker.visit(p.base);
             },
             .rtn_args,
             .ty_never,
@@ -1455,13 +1480,13 @@ pub const Walk = struct {
             .invalid,
             => {},
             .expr_text => {
-                try @import("interpolation.zig").expand(w.c, w.owner, w.at);
-                w.at = w.c.output(w.at) orelse return;
-                try w.visit(w.at.node);
+                try @import("interpolation.zig").expand(walker.c, walker.owner, walker.at);
+                walker.at = walker.c.output(walker.at) orelse return;
+                try walker.visit(walker.at.node);
             },
-            .expr_builtin => |x| if (try @import("builtin.zig").expression(w.c, w.at, x)) |operand| {
-                w.at = operand;
-                try w.visit(operand.node);
+            .expr_builtin => |x| if (try @import("builtin.zig").expression(walker.c, walker.at, x)) |operand| {
+                walker.at = operand;
+                try walker.visit(operand.node);
             },
             .root,
             .attr,
@@ -1482,7 +1507,7 @@ pub const Walk = struct {
             .data_tuple,
             .data_record,
             .lazy_body,
-            => try w.c.fault(w.at, .gap, @tagName(node)),
+            => try walker.c.fault(walker.at, .gap, @tagName(node)),
         }
     }
 };
