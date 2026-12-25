@@ -2256,14 +2256,14 @@ impl<'a, F: BrokenLinkCallback<'a>> Iterator for OffsetIter<'a, F> {
     type Item = (Event<'a>, Range<usize>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next_with_offset()
+        self.inner.next_event(|event, span| (event, span))
     }
 }
 
 impl<'a, F: BrokenLinkCallback<'a>> Parser<'a, F> {
-    /// Both iterators walk the same tree. Read a node in place before
-    /// advancing, keeping only its source range alongside the event.
-    fn next_with_offset(&mut self) -> Option<(Event<'a>, Range<usize>)> {
+    /// Keep one traversal. Only the offset iterator carries the range
+    /// out of the parser alongside the event.
+    fn next_event<T>(&mut self, emit: impl FnOnce(Event<'a>, Range<usize>) -> T) -> Option<T> {
         loop {
             let Some(ix) = self.tree.cur() else {
                 let ix = self.tree.pop()?;
@@ -2273,7 +2273,7 @@ impl<'a, F: BrokenLinkCallback<'a>> Parser<'a, F> {
                     continue;
                 }
                 debug_assert!(item.start <= item.end);
-                return Some((Event::End(body_to_tag_end(&item.body)), item.start..item.end));
+                return Some(emit(Event::End(body_to_tag_end(&item.body)), item.start..item.end));
             };
             if matches!(self.tree[ix].item.body, ItemBody::TightParagraph) {
                 self.tree.push();
@@ -2285,13 +2285,29 @@ impl<'a, F: BrokenLinkCallback<'a>> Parser<'a, F> {
             let item = &self.tree[ix].item;
             debug_assert!(item.start <= item.end);
             let span = item.start..item.end;
-            let event = item_to_event(item, self.text, &mut self.allocs);
-            if let Event::Start(..) = event {
-                self.tree.push();
-            } else {
-                self.tree.next_sibling(ix);
-            }
-            return Some((event, span));
+            let event = match item.body {
+                ItemBody::Text { .. } => Event::Text(self.text[span.clone()].into()),
+                ItemBody::Code(ix) => Event::Code(self.allocs.take_cow(ix)),
+                ItemBody::SynthesizeText(ix) => Event::Text(self.allocs.take_cow(ix)),
+                ItemBody::SynthesizeChar(c) => Event::Text(c.into()),
+                ItemBody::Html => Event::Html(self.text[span.clone()].into()),
+                ItemBody::InlineHtml => Event::InlineHtml(self.text[span.clone()].into()),
+                ItemBody::OwnedInlineHtml(ix) => Event::InlineHtml(self.allocs.take_cow(ix)),
+                ItemBody::SoftBreak => Event::SoftBreak,
+                ItemBody::HardBreak(_) => Event::HardBreak,
+                ItemBody::FootnoteReference(ix) => Event::FootnoteReference(self.allocs.take_cow(ix)),
+                ItemBody::TaskListMarker(checked) => Event::TaskListMarker(checked),
+                ItemBody::Rule => Event::Rule,
+                ItemBody::Math(ix, true) => Event::DisplayMath(self.allocs.take_cow(ix)),
+                ItemBody::Math(ix, false) => Event::InlineMath(self.allocs.take_cow(ix)),
+                ref body => {
+                    let tag = body_to_tag(body, &mut self.allocs);
+                    self.tree.push();
+                    return Some(emit(Event::Start(tag), span));
+                }
+            };
+            self.tree.next_sibling(ix);
+            return Some(emit(event, span));
         }
     }
 }
@@ -2328,23 +2344,9 @@ fn body_to_tag_end(body: &ItemBody) -> TagEnd {
     }
 }
 
-fn item_to_event<'a>(item: &Item, text: &'a str, allocs: &mut Allocations<'a>) -> Event<'a> {
-    let tag = match item.body {
-        ItemBody::Text { .. } => return Event::Text(text[item.start..item.end].into()),
-        ItemBody::Code(cow_ix) => return Event::Code(allocs.take_cow(cow_ix)),
-        ItemBody::SynthesizeText(cow_ix) => return Event::Text(allocs.take_cow(cow_ix)),
-        ItemBody::SynthesizeChar(c) => return Event::Text(c.into()),
+fn body_to_tag<'a>(body: &ItemBody, allocs: &mut Allocations<'a>) -> Tag<'a> {
+    match *body {
         ItemBody::HtmlBlock => Tag::HtmlBlock,
-        ItemBody::Html => return Event::Html(text[item.start..item.end].into()),
-        ItemBody::InlineHtml => return Event::InlineHtml(text[item.start..item.end].into()),
-        ItemBody::OwnedInlineHtml(cow_ix) => return Event::InlineHtml(allocs.take_cow(cow_ix)),
-        ItemBody::SoftBreak => return Event::SoftBreak,
-        ItemBody::HardBreak(_) => return Event::HardBreak,
-        ItemBody::FootnoteReference(cow_ix) => {
-            return Event::FootnoteReference(allocs.take_cow(cow_ix))
-        }
-        ItemBody::TaskListMarker(checked) => return Event::TaskListMarker(checked),
-        ItemBody::Rule => return Event::Rule,
         ItemBody::Paragraph => Tag::Paragraph,
         ItemBody::Emphasis => Tag::Emphasis,
         ItemBody::Superscript => Tag::Superscript,
@@ -2403,27 +2405,18 @@ fn item_to_event<'a>(item: &Item, text: &'a str, allocs: &mut Allocations<'a>) -
         ItemBody::Table(alignment_ix) => Tag::Table(allocs.take_alignment(alignment_ix)),
         ItemBody::FootnoteDefinition(cow_ix) => Tag::FootnoteDefinition(allocs.take_cow(cow_ix)),
         ItemBody::MetadataBlock(kind) => Tag::MetadataBlock(kind),
-        ItemBody::Math(cow_ix, is_display) => {
-            return if is_display {
-                Event::DisplayMath(allocs.take_cow(cow_ix))
-            } else {
-                Event::InlineMath(allocs.take_cow(cow_ix))
-            }
-        }
         ItemBody::DefinitionList(_) => Tag::DefinitionList,
         ItemBody::DefinitionListTitle => Tag::DefinitionListTitle,
         ItemBody::DefinitionListDefinition(_) => Tag::DefinitionListDefinition,
-        _ => panic!("unexpected item body {:?}", item.body),
-    };
-
-    Event::Start(tag)
+        _ => panic!("unexpected item body {:?}", body),
+    }
 }
 
 impl<'a, F: BrokenLinkCallback<'a>> Iterator for Parser<'a, F> {
     type Item = Event<'a>;
 
     fn next(&mut self) -> Option<Event<'a>> {
-        self.next_with_offset().map(|(event, _)| event)
+        self.next_event(|event, _| event)
     }
 }
 
@@ -2585,6 +2578,19 @@ mod test {
     #[test]
     fn another_emphasis_panic() {
         parser_with_extensions("*__#_#__*").count();
+    }
+
+    #[test]
+    fn offsets_preserve_the_event_stream() {
+        let doc = "# Héllo *you*\n\n- **a**\n- [b](url)\n\n\\* &amp; `x`  \n<em>q</em>\n";
+        let expected: Vec<_> = Parser::new(doc).collect();
+        let mut with_offsets = Parser::new(doc).into_offset_iter();
+        for event in expected {
+            let (actual, span) = with_offsets.next().unwrap();
+            assert_eq!(actual, event);
+            assert!(doc.get(span).is_some());
+        }
+        assert!(with_offsets.next().is_none());
     }
 
     #[test]
