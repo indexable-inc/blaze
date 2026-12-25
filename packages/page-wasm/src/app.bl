@@ -122,7 +122,15 @@ fn start() -> *mut Browser {
     let Ok(room) = (with alloc = alloc { page_ship::cabin::Interior::new() }) else { core::arch::wasm32::unreachable(); };
     let field = unsafe(ptr) { &raw mut (*p).voyage };
     unsafe(contract) { field.write(page_ocean::Voyage::furnished(move room)); }
-    let s = unsafe(ptr) { &mut *p };
+    configure(unsafe(ptr) { &mut *p });
+    STATE.store(p, RELAXED);
+    p
+}
+
+// Keep the large defaults for the other exhibits off the stack while
+// constructing the ship. Publish the page only when all are ready.
+#[inline(never)]
+fn configure(s:&mut Browser) {
     s.wind = 18;
     s.crew = 24;
     s.flash = -5.0;
@@ -134,8 +142,6 @@ fn start() -> *mut Browser {
     s.mobile = page_relations::Mobile::new();
     s.diagrams = page_diagrams::new();
     s.lessons = page_lessons::Lessons::default();
-    STATE.store(p, RELAXED);
-    p
 }
 
 fn browser<R>(move run: impl FnOnce(&mut Browser) -> R) -> R {
