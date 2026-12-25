@@ -5,9 +5,24 @@ fn cabin_faces_have_unit_normals_and_sit_below_the_quarterdeck() {
     let mut cabin = Cabin { vertices:[[0.0;14];VERTICES] };
     cabin.furnish();
     let mut lamps = [0;3];
-    for v in cabin.vertices.iter() {
+    let mut p = Vec3::ZERO;
+    let mut q = Vec3::ZERO;
+    for (index,v) in cabin.vertices.iter().enumerate() {
         assert!(v.iter().all(|c|c.is_finite()));
         assert!((v[3]*v[3]+v[4]*v[4]+v[5]*v[5]-1.0).abs()<0.00001);
+        let r = Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
+        match index%3 {
+            0 => p = r,
+            1 => q = r,
+            _ => {
+                let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
+                assert!((q-p).cross(r-p).dot(n)>0.0);
+            }
+        }
+        // The overhead beams must leave an opening for the skylight.
+        if (-16.74..=-15.06).contains(&v[0]) && v[1].abs()<0.74 {
+            assert!(v[2]<4.20);
+        }
         assert_eq!(v[8],11.0);
         assert!(v[2]>1.0 && v[2]<4.49);
         assert!((0.0..=2.0).contains(&v[9]));

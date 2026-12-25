@@ -24,13 +24,33 @@ const GLASS: &[Section] = &[
     (0.0,0.0,INK),(0.0,0.047,BRASS),(0.074,0.047,BRONZE),(0.074,0.039,INK),
     (0.38,0.039,BRASS),(0.38,0.055,BRASS),(0.46,0.055,INK),(0.46,0.0,INK),
 ];
-const BOOKENDS: usize = 2*(2+2+2);
-const NOTES: usize = 5;
+const DIVIDER: &[Section] = &[
+    (0.0,0.0,BRONZE),(0.0,0.016,BRASS),(0.12,0.016,BRASS),
+    (0.35,0.010,BRONZE),(0.35,0.007,INK),(0.435,0.0,INK),
+];
+const PIN: &[Section] = &[
+    (0.0,0.0,BRONZE),(0.0,0.031,BRASS),(0.037,0.031,BRASS),
+    (0.037,0.013,BRONZE),(0.044,0.013,BRONZE),(0.044,0.0,BRONZE),
+];
+const LAND: Finish = ([0.14,0.166,0.093],2.0);
+const COAST: &[(f64,f64)] = &[
+    (-18.94,-0.41),(-18.82,-0.37),(-18.78,-0.29),(-18.74,-0.31),
+    (-18.68,-0.49),(-18.61,-0.56),(-18.54,-0.59),(-18.51,-0.53),
+    (-18.43,-0.52),(-18.36,-0.27),(-18.30,-0.18),(-18.26,-0.20),
+    (-18.24,-0.29),(-18.16,-0.34),(-18.09,-0.41),(-17.99,-0.36),
+    (-17.91,-0.42),(-17.82,-0.38),
+];
+const LEGS: &[(f64,f64)] = &[
+    (-18.87,-0.31),(-18.76,0.10),(-18.36,-0.039),(-18.11,-0.062),(-17.93,-0.27),
+];
+const DASHES: usize = 5;
+const TABLE_FRAME: usize = 2*(2+2+2)+2;
 const RAYS: usize = 8;
 const TICKS: usize = 12;
-pub const COUNT: usize = (TABLE.len()+BOOKENDS+2+NOTES)*36
+pub const COUNT: usize = (TABLE.len()+TABLE_FRAME)*36
     +math::revolution_vertices(24,CLOCK).unwrap()+math::revolution_vertices(8,GLASS).unwrap()
-    +2*RAYS*6+(TICKS+2+2)*6;
+    +2*math::revolution_vertices(6,DIVIDER).unwrap()+math::revolution_vertices(8,PIN).unwrap()
+    +2*RAYS*6+(TICKS+2)*6+(COAST.len()-1)*12+(LEGS.len()-1)*DASHES*6;
 
 impl Mesh<'_> {
     fn rose(mut self, center:Vec3, radius:f64, light:Finish, dark:Finish) {
@@ -67,6 +87,31 @@ impl Mesh<'_> {
         self.mark(end,end-Y*0.168+Z*0.106,(Y+Z)*0.009,INK);
     }
 
+    fn chart(mut self) {
+        self.rose(Vec3::new(-18.41,0.406,2.332),0.285,RED,INK);
+        for (&(x,y),&(u,v)) in COAST.iter().zip(COAST.iter().skip(1)) {
+            let a = Vec3::new(x,y,2.331);
+            let b = Vec3::new(u,v,2.331);
+            self.face(Vec3::new(x,-0.83,2.331),Vec3::new(u,-0.83,2.331),b,a,LAND);
+            self.mark(a+Z*0.001,b+Z*0.001,Y*0.007,INK);
+        }
+        for (&(x,y),&(u,v)) in LEGS.iter().zip(LEGS.iter().skip(1)) {
+            let start = Vec3::new(x,y,2.332);
+            let step = Vec3::new(u-x,v-y,0.0)*(1.0/DASHES as f64);
+            let width = Z.cross(step).normalized().unwrap()*0.008;
+            for i in 0..DASHES {
+                let p = start+step*i as f64;
+                self.mark(p,p+step*0.66,width,RED);
+            }
+        }
+        // The hinge and both tips rest on the chart.
+        let hinge = Vec3::new(-17.93,0.55,2.329);
+        self.turn(hinge,Z,X,8,PIN);
+        for axis in [X*(-0.36)-Y*0.245,X*(-0.13)-Y*0.415] {
+            self.turn(hinge+Z*0.018,axis-Z*0.018,Z,6,DIVIDER);
+        }
+    }
+
     fn navigation(mut self) {
         for &(lo,hi,finish) in TABLE { self.board(lo,hi,finish); }
         // Framed table with a retaining edge, foot rails and shoes.
@@ -82,16 +127,7 @@ impl Mesh<'_> {
             self.board([x-0.038,-1.025,2.06],[x+0.038,1.025,2.20],WALNUT);
         }
         self.rose(Vec3::new(-16.10,0.0,1.497),0.67,LINEN,RED);
-        self.rose(Vec3::new(-18.41,0.406,2.332),0.285,RED,INK);
-        for j in 0..NOTES {
-            let y = -0.732+0.105*j as f64;
-            self.board([-18.84,y,2.329],[-18.54+0.042*(j%3) as f64,y+0.013,2.331],INK);
-        }
-        let hinge = Vec3::new(-18.02,-0.57,2.334);
-        let a = X*(-0.40)+Y*0.40;
-        let b = X*(-0.55)+Y*0.14;
-        self.mark(hinge,hinge+a,Z.cross(a)*0.022,BRASS);
-        self.mark(hinge+Z*0.001,hinge+b+Z*0.001,Z.cross(b)*0.022,BRASS);
+        self.chart();
         self.timepiece();
         self.turn(Vec3::new(-15.88,2.935,2.435),X,Z,8,GLASS);
     }

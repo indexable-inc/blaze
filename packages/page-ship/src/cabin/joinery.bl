@@ -59,7 +59,7 @@ impl Mesh<'_> {
             self.board([-14.91,y-1.35,1.47],[-14.80,y+1.35,1.60],BEAM);
             self.board([-14.87,y-1.35,2.41],[-14.80,y+1.35,2.50],OAK);
             self.board([-14.88,y-1.35,2.49],[-14.81,y+1.35,2.52],BRASS);
-            // Two recessed panels in each leaf of the door.
+            // Two recessed panels on each side of the door's centre stile.
             let y = side*0.234;
             for [z,h] in [[1.66,2.23],[2.52,3.43]] {
                 self.board([-14.94,y-0.202,z],[-14.916,y+0.202,h],BEAM);
