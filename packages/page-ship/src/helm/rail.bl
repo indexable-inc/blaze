@@ -7,7 +7,7 @@ use math::Vec3;
 // Inboard projection from the inner edge, height from the old crown.
 // The lower arris houses the top strake. A narrow line of boxwood runs
 // between the walnut lip and the rounded handhold.
-const CAP: &[(f64,f64,Color)] = &[
+const CAP: [(f64,f64,Color);8] = [
     (-0.012,-0.125,EBONY),(0.033,-0.104,WALNUT),(0.033,-0.075,[0.51,0.31,0.103]),
     (0.033,-0.062,WALNUT),(0.033,-0.002,OAK),(0.011,0.017,[0.325,0.138,0.047]),
     (-0.281,0.017,WALNUT),(-0.298,-0.002,WALNUT),
@@ -173,8 +173,10 @@ fn the_rails_clear_the_walk_and_the_coats_seat_in_the_mast_holes() {
     for (index,side) in [-1.0,1.0].into_iter().enumerate() {
         for i in 0..CROWNS {
             let start = index*SIDE+6*(i*(CAP.len()-1)+5);
-            let a = position(mesh.vertices[start]);
-            let b = position(mesh.vertices[start+3]);
+            let face = mesh.vertices.get(start..start+6).unwrap();
+            let [a,_,_,b,_,_] = face else { unreachable!() };
+            let a = position(*a);
+            let b = position(*b);
             let p = (a+b)*0.5;
             let (lip,along) = crown(p.x,side).unwrap();
             assert!((lip-p).length()<1e-5);
