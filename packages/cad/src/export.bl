@@ -406,11 +406,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
     let mut meshes: VecGuard<'_, Meshed<'_>> = VecGuard::new(s);
     meshes.try_reserve(parts.len()).map_err(crate::allocation("the export's meshes"))?;
     for part in parts {
-        part.budget.validate()?;
-        let (part_tol, min_feature) = match part.budget {
-            PartBudget::Detailed { tolerance, min_feature, .. } => (tolerance.unwrap_or(o.tolerance), min_feature),
-            PartBudget::Auto | PartBudget::MaxTriangles(_) => (o.tolerance, None),
-        };
+        let (part_tol, min_feature) = part.budget.sampling(o.tolerance)?;
         let m = mesh_part(
             g,
             part,
@@ -569,7 +565,8 @@ impl<'a> DropWith<Alloc<'a>> for ExportedStl {
 }
 
 /// A part as a standard binary STL (verified closed manifold mesh, meshed in its own frame with
-/// pieces read from `cache` when given).
+/// pieces read from `cache` when given). The part's own [`PartBudget`] sets its tolerance and its
+/// smallest feature, as it does in [`export_glb`].
 pub fn export_stl<'a, K: Ex, P: Planted<CadPlant>>(
     g: &Graph<'_, P>,
     part: &Part<K>,
@@ -577,7 +574,8 @@ pub fn export_stl<'a, K: Ex, P: Planted<CadPlant>>(
     cache: Option<&mut PieceCache<'_>>,
 ) -> Result<ExportedStl, ModelError> {
     let s = o.scratch;
-    let m = mesh_part(g, part, MeshPartOpts { alloc: s, scratch: s, tolerance: o.tolerance, .. }, cache)?;
+    let (tolerance, min_feature) = part.budget.sampling(o.tolerance)?;
+    let m = mesh_part(g, part, MeshPartOpts { alloc: s, scratch: s, tolerance, min_feature, .. }, cache)?;
     let title = if o.title.is_empty() { part.name.as_str() } else { o.title };
     let (bytes, count) = if o.decimate {
         if !(-1.0..=1.0).contains(&o.cos_crease) {
