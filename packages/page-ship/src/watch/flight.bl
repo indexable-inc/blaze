@@ -135,6 +135,30 @@ test opposing_walkers_take_turns_and_both_clear_the_flight {
     }
 }
 
+test a_following_sailor_waits_for_the_leader_to_clear_the_doorway {
+    let mut crew = Watch::default();
+    let mut leader = Sailor::default();
+    leader.path.n = 102;
+    leader.path.at = deck::node(102);
+    leader.path.push(deck::Leg(n:246,mode:1,spot:None)).unwrap();
+    leader.path.push(deck::Leg(n:245,mode:0,spot:None)).unwrap();
+    let mut next = leader;
+    next.path.at[0] += CORE;
+    let mut by = [0.0;2];
+    let dt = 1.0/30.0;
+    crew.admit(mut leader,0,dt,1.0,mut by);
+    crew.hands[0] = leader;
+    assert!(leader.passage.unwrap().granted);
+    crew.admit(mut next,1,dt,1.0,mut by);
+    assert!(!next.passage.unwrap().granted);
+    leader.path.n = 245;
+    leader.path.left = 1;
+    leader.path.at = deck::node(245);
+    crew.hands[0] = leader;
+    crew.admit(mut next,1,dt,1.0,mut by);
+    assert!(next.passage.unwrap().granted);
+}
+
 test changes_of_watch_and_fire_calls_preserve_stair_direction {
     let mut crew = Watch::default();
     let mut fire = crate::fire::Fire::default();
@@ -185,6 +209,12 @@ impl Watch {
             p.granted = !self.hands.iter().enumerate().any(|(i,o)| {
                 if index==i || o.away || o.hidden { return false; }
                 let Some(other) = o.passage else { return false; };
+                if other.from==p.from && other.to==p.to {
+                    // Only one body can align with the first tread.
+                    // Let a follower approach once its leader is on
+                    // the flight, never while both target the doorway.
+                    return other.granted && o.path.n!=p.to && !o.path.next().is_some_and(|l|l.mode==1);
+                }
                 if other.from!=p.to || other.to!=p.from { return false; }
                 other.granted || other.wait>p.wait || (other.wait==p.wait && i<index)
             });
