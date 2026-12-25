@@ -1,0 +1,117 @@
+//! A short stroke lets the four hands at their forecastle stations
+//! work the bars together. Both the pose and the mesh use ship metres.
+use super::{Mesh,Section,turn_count,radial,X,Y,Z,BRASS,BRONZE,IRON,OAK,WALNUT,EBONY,BOLT};
+use math::Vec3;
+
+pub const CAPSTAN_FIRST: usize = 57600;
+pub const CAPSTAN_END: usize = 57840;
+const AXLE: Vec3 = Vec3::new(12.7,0.0,4.965);
+const BARS: usize = 4;
+const WRAPS: usize = 4;
+
+pub fn bar_angle(t: f64) -> f64 {
+    0.23*math::sin(1.65*t)
+}
+
+fn spoke(i: usize, angle: f64) -> Vec3 {
+    let (s,c) = math::sin_cos(angle+(i as f64+0.5)*core::f64::consts::FRAC_PI_2);
+    Vec3::new(c,s,0.0)
+}
+
+/// The two palms on the nearest lever, left first. The forward and after
+/// teams face one another, so the outer hand changes with the quadrant.
+pub fn grips(origin: Vec3, t: f64) -> [Vec3;2] {
+    let a = bar_angle(t);
+    let d = origin-AXLE;
+    let mut ray = spoke(0,a);
+    for i in 1..BARS {
+        let candidate = spoke(i,a);
+        if candidate.dot(d)>ray.dot(d) { ray = candidate; }
+    }
+    let center = (d.dot(ray)-0.42).clamp(0.72,0.94);
+    let left = if ray.x*ray.y>0.0 { -0.122 } else { 0.122 };
+    [AXLE+ray*(center+left), AXLE+ray*(center-left)]
+}
+
+// The bronze foot is bedded below the camber of the planks. A ring of
+// deck bolts stays fixed while the wooden barrel runs on its iron race.
+const FOOT: &[Section] = &[
+    (-1.14,0.39,IRON),(-1.012,0.39,BRONZE),(-0.996,0.375,BRONZE),
+    (-0.996,0.293,IRON),(-0.943,0.293,IRON),(-0.943,0.0,IRON),
+];
+const BARREL: &[Section] = &[
+    (-0.945,0.0,IRON),(-0.945,0.317,IRON),(-0.903,0.317,BRONZE),
+    (-0.878,0.293,OAK),(-0.808,0.239,WALNUT),(-0.724,0.214,OAK),
+    (-0.331,0.217,OAK),(-0.210,0.254,WALNUT),(-0.15,0.308,IRON),
+    (-0.138,0.324,IRON),(-0.095,0.324,BRONZE),(-0.083,0.315,OAK),
+    (0.081,0.315,BRONZE),(0.093,0.326,IRON),(0.131,0.326,BRASS),
+    (0.15,0.301,WALNUT),(0.15,0.138,BRONZE),(0.167,0.125,BRASS),
+    (0.167,0.058,IRON),(0.197,0.058,IRON),(0.197,0.0,IRON),
+];
+const BAR: &[Section] = &[
+    (0.29,0.079,IRON),(0.368,0.079,BRONZE),(0.38,0.065,BRASS),
+    (0.399,0.065,OAK),(0.565,0.036,OAK),(1.074,0.036,WALNUT),
+    (1.093,0.044,BRONZE),(1.128,0.044,BRASS),(1.138,0.029,OAK),(1.138,0.0,OAK),
+];
+const HEMP: &[Section] = &[
+    (-0.043,0.218,EBONY),(-0.03,0.249,[0.32,0.17,0.075]),
+    (0.0,0.262,[0.45,0.25,0.114]),(0.03,0.249,[0.24,0.10,0.044]),(0.043,0.218,EBONY),
+];
+const ROTATING: usize = turn_count(16,BARREL)+BARS*turn_count(8,BAR)
+    +WRAPS*turn_count(16,HEMP)+8*turn_count(6,BOLT);
+const COUNT: usize = turn_count(16,FOOT)+8*turn_count(6,BOLT)+ROTATING;
+
+impl Mesh<'_> {
+    fn capstan(mut self) {
+        self.material = 7.0;
+        self.turn(AXLE,Z,X,16,FOOT);
+        for i in 0..8 {
+            self.turn(AXLE+radial(X,Y,i,8)*0.335-Z*0.996,Z,X,6,BOLT);
+        }
+        self.material = 13.0;
+        self.turn(AXLE,Z,X,16,BARREL);
+        for i in 0..BARS {
+            self.turn(AXLE,spoke(i,0.0),Z,8,BAR);
+        }
+        for i in 0..WRAPS {
+            self.turn(AXLE-Z*(0.686-0.086*i as f64),Z,X,16,HEMP);
+        }
+        for i in 0..8 {
+            self.turn(AXLE+radial(X,Y,i,8)*0.252+Z*0.15,Z,X,6,BOLT);
+        }
+    }
+}
+
+#[test]
+fn the_drum_replaces_the_old_post_between_the_skylight_and_rail() {
+    let mut removed = 0;
+    for (i,raw) in crate::hull().chunks_exact(56).enumerate() {
+        let x = f32::from_le_bytes(raw[..4].try_into().unwrap());
+        let y = f32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let z = f32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let on_post = (x-12.7)*(x-12.7)+y*y<0.29*0.29 && (3.82..5.08).contains(&z);
+        if (CAPSTAN_FIRST..CAPSTAN_END).contains(&i) {
+            assert!(on_post);
+            removed += 1;
+        }
+        if i==CAPSTAN_FIRST-1 || i==CAPSTAN_END { assert!(!on_post); }
+    }
+    assert_eq!(removed,240);
+}
+
+#[test]
+fn all_four_stations_reach_the_turned_wood_between_the_ferrules() {
+    for t in [0.0,0.95,2.86] {
+        for spot in crate::deck::spots(20) {
+            let [x,y,z] = crate::deck::station(spot);
+            let foot = Vec3::new(x,y,z);
+            let [a,b] = grips(foot,t);
+            assert!(((a-b).length()-0.244).abs()<1e-6);
+            for p in [a,b] {
+                let r = (p-AXLE).length();
+                assert!((0.565..1.074).contains(&r));
+                assert!((0..BARS).any(|i| (AXLE+spoke(i,bar_angle(t))*r-p).length()<1e-6));
+            }
+        }
+    }
+}
