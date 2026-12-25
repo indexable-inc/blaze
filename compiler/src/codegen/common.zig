@@ -179,6 +179,8 @@ pub const Settled = struct {
 pub const Move = struct {
     dst: Loc,
     src: Loc,
+    /// When true, narrow 32-bit float transfers leaving XMM zero-extend the upper 32 bits.
+    narrow32: bool = false,
 };
 
 pub inline fn alignUp(val: u32, alignment: u32) u32 {
@@ -204,7 +206,11 @@ pub fn collectPhiMoves(
             if (inc.block == pred_blk) {
                 const src = locs[inc.value];
                 if (dst.tag != src.tag or dst.val != src.val) {
-                    try out.append(allocator, .{ .dst = dst, .src = src });
+                    try out.append(allocator, .{
+                        .dst = dst,
+                        .src = src,
+                        .narrow32 = func.insts.items(.ty)[i] == .f32,
+                    });
                 }
                 break;
             }
@@ -217,6 +223,11 @@ pub fn collectPhiMoves(
 /// Its normal moves must preserve cycle_reg, which is outside the move set.
 pub fn emitParallelMoves(allocator: Allocator, moves_in: []const Move, cycle_reg: u5, emitter: anytype) !void {
     if (moves_in.len == 0) return;
+    const Emitter = switch (@typeInfo(@TypeOf(emitter))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(emitter),
+    };
+    const has_kind = comptime @hasDecl(Emitter, "emitMoveKind");
 
     var pending: std.ArrayListUnmanaged(Move) = .empty;
     defer pending.deinit(allocator);
@@ -243,13 +254,21 @@ pub fn emitParallelMoves(allocator: Allocator, moves_in: []const Move, cycle_reg
 
         if (ready_idx) |idx| {
             const m = pending.swapRemove(idx);
-            try emitter.emitMove(m.dst, m.src);
+            if (has_kind) {
+                try emitter.emitMoveKind(m.dst, m.src, m.narrow32);
+            } else {
+                try emitter.emitMove(m.dst, m.src);
+            }
         } else {
             // Save one source and redirect all reads of it.
-            const saved_src = pending.items[0].src;
-            try emitter.emitMove(.{ .tag = .reg, .val = cycle_reg }, saved_src);
+            const saved = pending.items[0];
+            if (has_kind) {
+                try emitter.emitMoveKind(.{ .tag = .reg, .val = cycle_reg }, saved.src, saved.narrow32);
+            } else {
+                try emitter.emitMove(.{ .tag = .reg, .val = cycle_reg }, saved.src);
+            }
             for (pending.items) |*m| {
-                if (m.src.tag == saved_src.tag and m.src.val == saved_src.val) {
+                if (m.src.tag == saved.src.tag and m.src.val == saved.src.val) {
                     m.src = .{ .tag = .reg, .val = cycle_reg };
                 }
             }

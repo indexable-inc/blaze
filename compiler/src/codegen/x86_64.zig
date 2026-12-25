@@ -97,7 +97,14 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
             try enc.addReg64(b, a, base, .r11);
         } else disp = @intCast(off);
     }
-    if (store) try c.read(x.rhs, .rax);
+    if (store) {
+        if (!c.strict and (x.op == .store32 or (x.op == .store64 and c.f.insts.items(.ty)[x.rhs] != .f32))) {
+            if (floats.xmmHome(c.loc[x.rhs])) |src| {
+                return floats.storeXmmMem(b, a, src, base, disp, x.op == .store32);
+            }
+        }
+        try c.read(x.rhs, .rax);
+    }
     switch (x.op) {
         .load8 => {
             try enc.xorReg32(b, a, .rax, .rax);
@@ -114,6 +121,20 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
     }
 }
 
+fn loadFloatMem(c: *Lower, x: ssa.Inst, dst: u4, single: bool) CodegenError!void {
+    const b = c.b;
+    const a = c.a;
+    const off = x.rhs;
+    const base: Reg = .r10;
+    var disp: i32 = 0;
+    try c.read(x.lhs, base);
+    if (off > math.maxInt(i32)) {
+        try enc.movImm32(b, a, .r11, off);
+        try enc.addReg64(b, a, base, .r11);
+    } else disp = @intCast(off);
+    try floats.loadXmmMem(b, a, dst, base, disp, single);
+}
+
 const scalar = @import("x86_64/scalar.zig");
 const mir = @import("mfunc.zig");
 const selection = @import("selection.zig");
@@ -125,13 +146,54 @@ fn arithmetic(f: *const ssa.Function, i: u32) ?mir.Inst {
     return selection.float(f, i);
 }
 
-fn selectScalar(a: Allocator, f: *const ssa.Function) !mir.MFunc {
+fn selectScalar(
+    a: Allocator,
+    f: *const ssa.Function,
+    locs: []const Loc,
+    use_count: []const u32,
+    single_user: []const u32,
+    last_use: []const u32,
+) !mir.MFunc {
     var m = try mir.MFunc.init(a, f.blocks.items);
     m.begin(0, @intCast(f.insts.len));
     for (f.blocks.items) |block| {
         var i = block.inst_start + 1;
         while (i < block.inst_end) : (i += 1) {
             if (arithmetic(f, i)) |row| m.set(i, row);
+        }
+        // Chain adjacent same-bank FP ops through xmm0 when the producer has no other uses.
+        // Cap chain length and require distinct allocated homes in a chain so regalloc_check
+        // never confuses the final result with an earlier intermediate sharing its home.
+        const fps = m.rows.items(.fp);
+        const lhss = m.rows.items(.lhs);
+        const rhss = m.rows.items(.rhs);
+        var chain_homes: [6]Loc = undefined;
+        var chain_len: u8 = 0;
+        i = block.inst_start + 1;
+        while (i + 1 < block.inst_end) : (i += 1) {
+            if (m.op(i) != .fp or m.op(i + 1) != .fp) {
+                chain_len = 0;
+                continue;
+            }
+            const next = i + 1;
+            const prod = mir.VReg.of(i);
+            const sole = (use_count[i] == 1 and single_user[i] == next) or
+                (use_count[i] == 2 and last_use[i] == next and lhss[next] == prod and rhss[next] == prod);
+            if (chain_len == 0) chain_homes[0] = locs[i];
+            const next_loc = locs[next];
+            const collides = for (chain_homes[0 .. chain_len + 1]) |prev| {
+                if (prev.tag != .none and prev.tag == next_loc.tag and prev.val == next_loc.val) break true;
+            } else false;
+            // Do not forward into .neg: regalloc_check only grants own_consts when the group starts with .fneg.
+            if (chain_len < 5 and sole and !collides and fps[i].bank == fps[next].bank and fps[next].op != .neg and
+                (lhss[next] == prod or rhss[next] == prod))
+            {
+                fps[i].forward = true;
+                chain_len += 1;
+                chain_homes[chain_len] = next_loc;
+            } else {
+                chain_len = 0;
+            }
         }
     }
     return m;
@@ -445,7 +507,7 @@ fn ArchConfig(comptime win: bool) type {
         pub const CodegenMode = @import("x86_64.zig").CodegenMode;
         pub const CodegenError = @import("x86_64.zig").CodegenError;
         pub const MAX_PARAMS = math.maxInt(u8);
-        const row = ssa.convention.of(if (win) .win64 else .sysv);
+        pub const row = ssa.convention.of(if (win) .win64 else .sysv);
         pub const LINK_REGISTER = false;
         pub const THREAD_LOST: ?u16 = null;
 
@@ -479,10 +541,37 @@ fn ArchConfig(comptime win: bool) type {
         // Indexed sandbox accesses use r15 even in native mode.
         pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
         pub const CALLEE_REGS_SFI: []const u5 = &.{};
+        // xmm0 and xmm1 are scalar scratch; xmm8 is scratch for SysV quad_lo/quad_hi shuffles.
+        pub const FP_CALLER_REGS: []const u5 = if (win)
+            &.{ 2, 3, 4, 5 }
+        else
+            &.{ 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15 };
+        pub const FP_CALLEE_REGS_NATIVE: []const u5 = if (win) &.{ 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } else &.{};
+
+        pub fn fpClobbers(f: *const ssa.Function, i: usize) u16 {
+            const sysv_fp: u16 = @intCast(ssa.convention.of(.sysv).clobbers.fp);
+            const win_fp: u16 = @intCast(ssa.convention.of(.win64).clobbers.fp);
+            return switch (f.insts.items(.op)[i]) {
+                .call, .call_indirect => switch (f.callConvention(i)) {
+                    .sysv => sysv_fp,
+                    .win64 => win_fp,
+                    .system => if (win and f.convention == .system) win_fp else sysv_fp,
+                },
+                .syscall => sysv_fp,
+                .vector => 0x000f,
+                .memchr => 0x0003,
+                else => 0,
+            };
+        }
+
         comptime {
             const saved = ssa.convention.set(CALLEE_REGS_NATIVE);
             if (saved & row.clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~row.clobbers.gp != 0) {
                 @compileError("allocator register sets disagree with the calling convention");
+            }
+            const fp_saved = ssa.convention.set(FP_CALLEE_REGS_NATIVE);
+            if (fp_saved & row.clobbers.fp != 0 or ssa.convention.set(FP_CALLER_REGS) & ~row.clobbers.fp != 0) {
+                @compileError("allocator FP register sets disagree with the calling convention");
             }
         }
     };
@@ -509,6 +598,8 @@ const Lower = struct {
     strict: bool,
     mode: CodegenMode,
     use_count: []const u32 = &.{},
+    single_user: []const u32 = &.{},
+    last_use: []const u32 = &.{},
     counts: []Scan = &.{},
     /// Of the first saved register from RBP, which realigning SP leaves where the unwinder finds it.
     save_base: i32 = 0,
@@ -605,6 +696,7 @@ const Lower = struct {
             }
         }
         lost.gp &= ~c.row().clobbers.gp;
+        lost.fp |= allocation.saved_fp;
         lost.fp &= ~c.row().clobbers.fp;
         var extra = home;
         while (lost.gp != 0) : (lost.gp &= lost.gp - 1) {
@@ -651,6 +743,8 @@ const Lower = struct {
         ) - @as(i32, @intCast(frame));
         c.vector_base = home + allocation.outgoing_bytes + saves;
         c.use_count = allocation.use_count;
+        c.single_user = allocation.single_user;
+        c.last_use = allocation.alive.last;
         c.loc = allocation.locs;
         c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
         c.frame = @intCast(frame);
@@ -693,26 +787,95 @@ const Lower = struct {
         return f;
     }
 
+    fn spillAddr(c: *const Lower, offset: u32) struct { base: Reg, disp: i32 } {
+        // Realigning SP leaves the caller's frame at a fixed distance from RBP only.
+        const caller = c.alignment > 16 and offset >= @as(u32, @intCast(c.frame));
+        return .{
+            .base = if (caller) .rbp else .rsp,
+            .disp = @as(i32, @intCast(offset)) - if (caller) c.frame else 0,
+        };
+    }
+
+    pub fn loadXmm(c: *Lower, v: u32, scratch: u4, single: bool) CodegenError!u4 {
+        const src = c.loc[v];
+        if (floats.xmmHome(src)) |r| return r;
+        try c.readXmm(v, scratch, single);
+        return scratch;
+    }
+
+    pub fn readXmm(c: *Lower, v: u32, dst: u4, single: bool) CodegenError!void {
+        const src = c.loc[v];
+        switch (src.tag) {
+            .reg => {
+                if (floats.xmmHome(src)) |r| return floats.movaps(c.b, c.a, dst, r);
+                return floats.movGprToXmm(c.b, c.a, dst, reg(src), single);
+            },
+            .spill => {
+                const addr = c.spillAddr(src.val);
+                // Spill slots are always eight bytes wide, so reload all eight bytes even for f32.
+                return floats.loadXmmMem(c.b, c.a, dst, addr.base, addr.disp, false);
+            },
+            .stack_obj => {
+                try c.read(v, .rax);
+                return floats.movGprToXmm(c.b, c.a, dst, .rax, single);
+            },
+            .remat, .none => return error.UnsupportedOp,
+        }
+    }
+
     pub fn read(c: *Lower, v: u32, r: Reg) !void {
+        if (floats.xmmHome(c.loc[v])) |s| {
+            return floats.movXmmToGpr(c.b, c.a, r, s, c.f.insts.items(.ty)[v] == .f32);
+        }
         try c.emitMove(register(r), c.loc[v]);
     }
 
     pub fn emitMove(c: *Lower, dst: Loc, src: Loc) CodegenError!void {
-        if (dst.tag == src.tag and dst.val == src.val) return;
+        return c.emitMoveKind(dst, src, false);
+    }
+
+    pub fn emitMoveKind(c: *Lower, dst: Loc, src: Loc, narrow32: bool) CodegenError!void {
+        if (dst.tag == .none or (dst.tag == src.tag and dst.val == src.val)) return;
+        if (floats.xmmHome(dst)) |d| {
+            switch (src.tag) {
+                .reg => {
+                    if (floats.xmmHome(src)) |s| return floats.movaps(c.b, c.a, d, s);
+                    return floats.movGprToXmm(c.b, c.a, d, reg(src), narrow32);
+                },
+                .spill => {
+                    const addr = c.spillAddr(src.val);
+                    return floats.loadXmmMem(c.b, c.a, d, addr.base, addr.disp, false);
+                },
+                .stack_obj => {
+                    try c.emitMove(register(.r10), src);
+                    return floats.movGprToXmm(c.b, c.a, d, .r10, narrow32);
+                },
+                .remat, .none => return error.UnsupportedOp,
+            }
+        }
+        if (floats.xmmHome(src)) |s| {
+            switch (dst.tag) {
+                .reg => return floats.movXmmToGpr(c.b, c.a, reg(dst), s, narrow32),
+                .spill => {
+                    if (narrow32) {
+                        try floats.movXmmToGpr(c.b, c.a, .r10, s, true);
+                        return enc.storeRsp64(c.b, c.a, .r10, @intCast(dst.val));
+                    }
+                    return floats.storeXmmMem(c.b, c.a, s, .rsp, @intCast(dst.val), false);
+                },
+                else => return error.UnsupportedOp,
+            }
+        }
         const r: Reg = if (dst.tag == .reg) reg(dst) else if (src.tag == .reg) reg(src) else .r10;
         switch (src.tag) {
             .reg => if (reg(src) != r) try enc.movReg64(c.b, c.a, r, reg(src)),
             .spill, .stack_obj => {
-                // Realigning SP leaves the caller's frame at a fixed distance
-                // from RBP only.
-                const caller = c.alignment > 16 and src.val >= @as(u32, @intCast(c.frame));
-                const base: Reg = if (caller) .rbp else .rsp;
-                const disp = @as(i32, @intCast(src.val)) - if (caller) c.frame else 0;
+                const addr = c.spillAddr(src.val);
                 if (src.tag == .spill) {
-                    try enc.loadBase64(c.b, c.a, r, base, disp);
+                    try enc.loadBase64(c.b, c.a, r, addr.base, addr.disp);
                 } else {
                     if (c.strict) return error.UnconfinedMemForbiddenInSfi;
-                    try enc.leaBase64(c.b, c.a, r, base, disp);
+                    try enc.leaBase64(c.b, c.a, r, addr.base, addr.disp);
                 }
             },
             .remat, .none => return error.UnsupportedOp,
@@ -777,7 +940,17 @@ const Lower = struct {
         const whole = lowering.f;
         try lowering.plan();
         if (trace) |t| if (t.enabled and lowering.f != whole) try t.lower(lowering.f);
-        const machine: mir.MFunc = if (lowering.strict) .{} else try selectScalar(lowering.tmp, lowering.f);
+        const machine: mir.MFunc = if (lowering.strict)
+            .{}
+        else
+            try selectScalar(
+                lowering.tmp,
+                lowering.f,
+                lowering.loc,
+                lowering.use_count,
+                lowering.single_user,
+                lowering.last_use,
+            );
         try BitCount.prune(lowering.tmp, lowering.f, lowering.counts, lowering.use_count);
         const machine_code = lowering.b;
         const a = lowering.a;
@@ -834,11 +1007,18 @@ const Lower = struct {
         for (lowering.f.blocks.items, 0..) |blk, block_id| {
             starts[block_id] = machine_code.items.len;
             var fused: ?Cond = null;
+            var held: mir.VReg = .zero;
+            var skip_next = false;
             for (blk.inst_start..blk.inst_end) |inst_index| {
+                if (skip_next) {
+                    skip_next = false;
+                    continue;
+                }
                 const ssa_inst = lowering.f.insts.get(inst_index);
                 // The `ret` of a tail call is the jump of its call, and the check reads both as one.
                 if (check.on and
                     fused == null and
+                    held == .zero and
                     ssa_inst.op != .block and
                     !(ssa_inst.op == .ret and ssa_inst.rhs == ssa.TAIL))
                 {
@@ -883,10 +1063,44 @@ const Lower = struct {
                     fused = try floats.compare(lowering, ssa_inst);
                     if (fused != null) continue;
                 }
+                // Fuse a single-use load followed immediately by reinterpret into a float XMM home.
+                if (!lowering.strict and
+                    (ssa_inst.op == .load64 or ssa_inst.op == .load32) and
+                    lowering.use_count[inst_index] == 1 and
+                    inst_index + 1 < blk.inst_end and
+                    (lowering.counts.len == 0 or
+                        (lowering.counts[inst_index] == .ordinary and lowering.counts[inst_index + 1] == .ordinary)))
+                {
+                    const next_inst = lowering.f.insts.get(inst_index + 1);
+                    const want_ty: ssa.IrType = if (ssa_inst.op == .load32) .f32 else .f64;
+                    if (next_inst.op == .reinterpret and next_inst.lhs == inst_index and next_inst.ty == want_ty) {
+                        if (floats.xmmHome(lowering.loc[inst_index + 1])) |dst_xmm| {
+                            try loadFloatMem(lowering, ssa_inst, dst_xmm, want_ty == .f32);
+                            skip_next = true;
+                            continue;
+                        }
+                    }
+                }
+                if (ssa_inst.op == .const_u64) {
+                    if (floats.xmmHome(lowering.loc[inst_index])) |dst_xmm| {
+                        const val = lowering.f.constValueAt(inst_index);
+                        if (val == 0) {
+                            try floats.pxorZero(machine_code, a, dst_xmm);
+                        } else {
+                            try enc.movImmAuto(machine_code, a, .rax, val);
+                            try floats.movGprToXmm(machine_code, a, dst_xmm, .rax, ssa_inst.ty == .f32);
+                        }
+                        continue;
+                    }
+                }
                 // From a slot into its register, and not by way of rax. A copy of 16 bits may have to cut.
                 if (ssa_inst.op == .copy and ssa_inst.ty != .u16) {
                     if (lowering.loc[inst_index].tag != .none) {
-                        try lowering.emitMove(lowering.loc[inst_index], lowering.loc[ssa_inst.lhs]);
+                        try lowering.emitMoveKind(
+                            lowering.loc[inst_index],
+                            lowering.loc[ssa_inst.lhs],
+                            ssa_inst.ty == .f32,
+                        );
                     }
                     continue;
                 }
@@ -896,7 +1110,9 @@ const Lower = struct {
                     machine.get(@intCast(inst_index));
                 if (selected.op == .fp) {
                     if (lowering.strict) return error.UnsupportedOp;
-                    try floats.arithmetic(lowering, selected);
+                    try floats.arithmetic(lowering, inst_index, selected, held);
+                    held = if (selected.fp.forward) mir.VReg.of(@intCast(inst_index)) else .zero;
+                    continue;
                 } else if (selected.op != .expand) {
                     try emitAlu(lowering, selected);
                 } else switch (ssa_inst.op) {
@@ -963,8 +1179,13 @@ const Lower = struct {
                                     try machine_code.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
                                 }
                             }
-                        } else if (ssa_inst.lhs != ssa.NONE) try lowering.read(ssa_inst.lhs, .rax);
-                        if (lowering.f.ret_type.isFloat()) try scalar.toXmm(lowering, 0, lowering.f.ret_type);
+                        } else if (ssa_inst.lhs != ssa.NONE) {
+                            if (lowering.f.ret_type.isFloat()) {
+                                try lowering.readXmm(ssa_inst.lhs, 0, lowering.f.ret_type == .f32);
+                            } else {
+                                try lowering.read(ssa_inst.lhs, .rax);
+                            }
+                        }
                         try lowering.finish();
                     },
                     .load8,
@@ -990,7 +1211,11 @@ const Lower = struct {
                     .i64_to_f64,
                     .f64_to_u64,
                     .f64_to_i64,
-                    => if (lowering.strict) return error.UnsupportedOp else try floats.emit(lowering, ssa_inst),
+                    => {
+                        if (lowering.strict) return error.UnsupportedOp;
+                        try floats.emit(lowering, inst_index, ssa_inst);
+                        continue;
+                    },
                     .adds_c, .subs_b, .atomic_fence => if (lowering.strict)
                         return error.UnsupportedOp
                     else
@@ -1157,7 +1382,15 @@ const Lower = struct {
                             try enc.storeRsp64(machine_code, a, .rdx, @intCast(slot.val + 8));
                             continue;
                         }
-                        if (ssa_inst.ty.isFloat()) try scalar.fromXmm(lowering, 0, ssa_inst.ty);
+                        if (ssa_inst.ty.isFloat()) {
+                            const dst = lowering.loc[inst_index];
+                            if (dst.tag == .none) continue;
+                            if (floats.xmmHome(dst) != null or (dst.tag == .spill and ssa_inst.ty == .f64)) {
+                                try lowering.emitMove(dst, .{ .tag = .reg, .val = regalloc_check.FP });
+                                continue;
+                            }
+                            try scalar.fromXmm(lowering, 0, ssa_inst.ty);
+                        }
                     },
                     else => try instruction(lowering, inst_index, ssa_inst),
                 }
@@ -1166,6 +1399,8 @@ const Lower = struct {
                     try lowering.emitMove(lowering.loc[inst_index], register(.rax));
                 }
             }
+            std.debug.assert(held == .zero);
+            std.debug.assert(!skip_next);
         }
         const exit = machine_code.items.len;
         if (lowering.fuel) try lowering.finish();
@@ -1268,7 +1503,9 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
         try t.expect(mem.find(u8, bytes, "\x48\x83\xc0\x7f") != null);
         try t.expect(mem.find(u8, bytes, "\x48\x81\xe8\x80\x00\x00\x00") != null);
         try t.expect(mem.find(u8, bytes, "\x48\x81\xf0\x00\x00\x00\x80") == null);
-        try t.expect(mem.find(u8, code.functionBytes(double), "\xf2\x0f\x51\xc0") != null);
+        const fp_bytes = code.functionBytes(double);
+        try t.expect(mem.find(u8, fp_bytes, "\xf2\x0f\x51") != null);
+        try t.expect(mem.find(u8, fp_bytes, "\x66\x48\x0f\x7e") == null);
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var arena = try @import("jit.zig").JitArena.load(a, &code);
             defer arena.deinit();
@@ -1436,5 +1673,375 @@ test "x86 counts zeros with one scan and gives the width for zero" {
                 try t.expectEqual(expected, run(v));
             }
         }
+    }
+}
+
+fn countCrossBankMoves(bytes: []const u8) !usize {
+    const dec = check.Decoder{ .code = bytes };
+    var pos: u32 = 0;
+    var count: usize = 0;
+    while (pos < bytes.len) {
+        const s = dec.decode(pos) orelse return error.Undecodable;
+        if (s.kind == .move and s.rd < 64 and s.a < 64 and
+            (s.rd >= regalloc_check.FP) != (s.a >= regalloc_check.FP))
+        {
+            count += 1;
+        }
+        pos = s.next;
+    }
+    return count;
+}
+
+test "x86 keeps scalar f64 and f32 loops and chains in XMM registers on both ABIs" {
+    const t = testing;
+    const a = t.allocator;
+    inline for (.{ f64, f32 }) |F| {
+        const ty: ssa.IrType = if (F == f64) .f64 else .f32;
+        var m = ssa.Module{};
+        defer m.deinit(a);
+
+        // Dot product loop: sum += a[i] * b[i]
+        var dot_b = try ssa.SsaBuilder.init(a, "dot", &.{ .ptr, .ptr, .u64 }, ty);
+        defer dot_b.deinit();
+        const entry = try dot_b.createBlock();
+        const head = try dot_b.createBlock();
+        const body = try dot_b.createBlock();
+        const exit = try dot_b.createBlock();
+        dot_b.switchToBlock(entry);
+        const pa = try dot_b.param(0);
+        const pb = try dot_b.param(1);
+        const n = try dot_b.param(2);
+        try dot_b.declareVar(0, .u64);
+        try dot_b.declareVar(1, ty);
+        try dot_b.writeVar(0, entry, try dot_b.constU64(0));
+        try dot_b.writeVar(1, entry, try dot_b.constTyped(ty, 0));
+        try dot_b.jump(head);
+        dot_b.switchToBlock(head);
+        const i = try dot_b.readVar(0, head);
+        const sum = try dot_b.readVar(1, head);
+        try dot_b.branch(try dot_b.cmp(.cmp_ult, i, n), body, exit);
+        dot_b.switchToBlock(body);
+        const off = try dot_b.shl(i, try dot_b.constU64(if (F == f64) 3 else 2));
+        const raw_a = if (F == f64)
+            try dot_b.load64(try dot_b.add(pa, off), 0)
+        else
+            try dot_b.load32(try dot_b.add(pa, off), 0);
+        const fa = try dot_b.reinterpret(raw_a, ty);
+        const raw_b = if (F == f64)
+            try dot_b.load64(try dot_b.add(pb, off), 0)
+        else
+            try dot_b.load32(try dot_b.add(pb, off), 0);
+        const fb = try dot_b.reinterpret(raw_b, ty);
+        const next_sum = try dot_b.fadd(sum, try dot_b.fmul(fa, fb));
+        try dot_b.writeVar(0, body, try dot_b.add(i, try dot_b.constU64(1)));
+        try dot_b.writeVar(1, body, next_sum);
+        try dot_b.jump(head);
+        try dot_b.sealBlock(head);
+        dot_b.switchToBlock(exit);
+        try dot_b.sealBlock(exit);
+        try dot_b.ret(sum);
+        const dot_id = try m.addFunction(a, try dot_b.finish());
+
+        // Horner polynomial chain: (((x * c3 + c2) * x + c1) * x + c0)
+        var poly_b = try ssa.SsaBuilder.init(a, "poly", &.{ ty, ty, ty, ty, ty }, ty);
+        defer poly_b.deinit();
+        poly_b.switchToBlock(try poly_b.createBlock());
+        const x = try poly_b.param(0);
+        const c3 = try poly_b.param(1);
+        const c2 = try poly_b.param(2);
+        const c1 = try poly_b.param(3);
+        const c0 = try poly_b.param(4);
+        const r1 = try poly_b.fmul(x, c3);
+        const r2 = try poly_b.fadd(r1, c2);
+        const r3 = try poly_b.fmul(r2, x);
+        const r4 = try poly_b.fadd(r3, c1);
+        const r5 = try poly_b.fmul(r4, x);
+        try poly_b.ret(try poly_b.fadd(r5, c0));
+        const poly_id = try m.addFunction(a, try poly_b.finish());
+
+        inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try compileModule(a, &m, mode);
+            defer code.deinit(a);
+            for ([_]u32{ dot_id, poly_id }) |fn_id| {
+                // Zero GPR<->XMM movq/movd transfers across all 16 GPRs and 16 XMMs.
+                try t.expectEqual(@as(usize, 0), try countCrossBankMoves(code.functionBytes(fn_id)));
+            }
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                var arena = try @import("jit.zig").JitArena.load(a, &code);
+                defer arena.deinit();
+                const abi: std.lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run_dot = try arena.getFn(*const fn ([*]const F, [*]const F, u64) callconv(abi) F, dot_id);
+                const run_poly = try arena.getFn(*const fn (F, F, F, F, F) callconv(abi) F, poly_id);
+                const xs = [_]F{ 1.5, -2.0, 3.25, 4.0 };
+                const ys = [_]F{ 2.0, 0.5, -4.0, 1.25 };
+                try t.expectEqual(@as(F, -6.0), run_dot(&xs, &ys, xs.len));
+                try t.expectEqual(@as(F, 2.0 * 8.0 + 3.0 * 4.0 + 4.0 * 2.0 + 5.0), run_poly(2.0, 2.0, 3.0, 4.0, 5.0));
+            }
+        }
+    }
+}
+
+test "x86 handles FP pressure, Win64 callee-saved XMMs, f32/u16 reinterpret masking, sqrt chains and spilled quads" {
+    const t = testing;
+    const a = t.allocator;
+    inline for (.{ f64, f32 }) |F| {
+        const ty: ssa.IrType = if (F == f64) .f64 else .f32;
+        var m = ssa.Module{};
+        defer m.deinit(a);
+
+        var id_b = try ssa.SsaBuilder.init(a, "id", &.{ty}, ty);
+        defer id_b.deinit();
+        id_b.switchToBlock(try id_b.createBlock());
+        const one_bits: u64 = if (F == f64) @bitCast(@as(f64, 1.0)) else @as(u32, @bitCast(@as(f32, 1.0)));
+        try id_b.ret(try id_b.fadd(try id_b.param(0), try id_b.constTyped(ty, one_bits)));
+        const callee = try m.addFunction(a, try id_b.finish());
+
+        // 16 simultaneously live values force spilling on both SysV (13 XMM) and Win64 (14 XMM),
+        // exercising both f64 and f32 8-byte spill reloads and Win64 callee-saved xmm6..xmm15.
+        var b = try ssa.SsaBuilder.init(a, "pressure", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        var vals: [16]u32 = undefined;
+        vals[0] = try b.fadd(x, y);
+        for (1..vals.len) |k| vals[k] = try b.fadd(vals[k - 1], y);
+        const mid = try b.call(callee, ty, &.{x});
+        var acc = mid;
+        for (vals) |v| acc = try b.fadd(acc, v);
+        try b.ret(acc);
+        const caller = try m.addFunction(a, try b.finish());
+
+        // 3 consecutive unary fsqrts where the third reuses the first's home, verifying chain home distinctness.
+        var sq_b = try ssa.SsaBuilder.init(a, "roots", &.{ty}, ty);
+        defer sq_b.deinit();
+        sq_b.switchToBlock(try sq_b.createBlock());
+        const s1 = try sq_b.fsqrt(try sq_b.param(0));
+        const s2 = try sq_b.fsqrt(s1);
+        const s3 = try sq_b.fsqrt(s2);
+        try sq_b.ret(s3);
+        const sq_id = try m.addFunction(a, try sq_b.finish());
+
+        inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try compileModule(a, &m, mode);
+            defer code.deinit(a);
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                var arena = try @import("jit.zig").JitArena.load(a, &code);
+                defer arena.deinit();
+                const abi: std.lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try arena.getFn(*const fn (F, F) callconv(abi) F, caller);
+                try t.expectEqual(@as(F, 3.0 + 1.0 + 16.0 * 3.0 + 136.0 * 0.5), run(3.0, 0.5));
+                const run_sq = try arena.getFn(*const fn (F) callconv(abi) F, sq_id);
+                try t.expectEqual(@as(F, 2.0), run_sq(256.0));
+            }
+        }
+    }
+
+    // f64 -> f32 -> f64 reinterpret must zero bits 32..63, and reinterpret -> u16 must zero bits 16..63.
+    var edge_m = ssa.Module{};
+    defer edge_m.deinit(a);
+    var mask_b = try ssa.SsaBuilder.init(a, "mask", &.{.f64}, .u64);
+    defer mask_b.deinit();
+    mask_b.switchToBlock(try mask_b.createBlock());
+    const f32_v = try mask_b.reinterpret(try mask_b.param(0), .f32);
+    const f64_v = try mask_b.reinterpret(f32_v, .f64);
+    try mask_b.ret(try mask_b.reinterpret(f64_v, .u64));
+    const mask_id = try edge_m.addFunction(a, try mask_b.finish());
+
+    var u16_b = try ssa.SsaBuilder.init(a, "narrow16", &.{.u64}, .u64);
+    defer u16_b.deinit();
+    u16_b.switchToBlock(try u16_b.createBlock());
+    const w16 = try u16_b.reinterpret(try u16_b.param(0), .u16);
+    try u16_b.ret(try u16_b.reinterpret(w16, .u64));
+    const u16_id = try edge_m.addFunction(a, try u16_b.finish());
+
+    // Spilled SysV quad_lo parameter must extract word 0 cleanly under full register withholding.
+    var quad_b = try ssa.SsaBuilder.init(a, "quad", &.{ .quad_lo, .quad_hi }, .u64);
+    defer quad_b.deinit();
+    quad_b.switchToBlock(try quad_b.createBlock());
+    try quad_b.ret(try quad_b.add(try quad_b.param(0), try quad_b.param(1)));
+    const quad_id = try edge_m.addFunction(a, try quad_b.finish());
+
+    const regalloc = @import("regalloc.zig");
+    const saved_withheld = regalloc.withheld;
+    defer regalloc.withheld = saved_withheld;
+    var code = try compileModule(a, &edge_m, .native);
+    defer code.deinit(a);
+    regalloc.withheld = math.maxInt(u32);
+    var spilled_code = try compileModule(a, &edge_m, .native);
+    defer spilled_code.deinit(a);
+    regalloc.withheld = saved_withheld;
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        for ([_]*const CompiledModule{ &code, &spilled_code }) |cm| {
+            var arena = try @import("jit.zig").JitArena.load(a, cm);
+            defer arena.deinit();
+            const run_mask = try arena.getFn(*const fn (f64) callconv(.{ .x86_64_sysv = .{} }) u64, mask_id);
+            const sample: u64 = 0xdeadbeef_12345678;
+            try t.expectEqual(@as(u64, 0x12345678), run_mask(@bitCast(sample)));
+            const run_u16 = try arena.getFn(*const fn (u64) callconv(.{ .x86_64_sysv = .{} }) u64, u16_id);
+            try t.expectEqual(@as(u64, 0x5678), run_u16(sample));
+            const run_quad = try arena.getFn(*const fn (f128) callconv(.{ .x86_64_sysv = .{} }) u64, quad_id);
+            const q: f128 = @bitCast([2]u64{ 10, 27 });
+            try t.expectEqual(@as(u64, 37), run_quad(q));
+        }
+    }
+
+    // Negative verifier test: replacing a Win64 16-byte MOVUPS restore of xmm6 with an 8-byte MOVSD
+    // across a block boundary (even via scratch xmm0 + MOVAPS) must be rejected by regalloc_check.
+    if (check.on) {
+        var win_m = ssa.Module{};
+        defer win_m.deinit(a);
+        var wb = try ssa.SsaBuilder.init(a, "win_restore", &.{ .f64, .f64, .f64, .f64, .f64 }, .f64);
+        defer wb.deinit();
+        const b0 = try wb.createBlock();
+        const b1 = try wb.createBlock();
+        wb.switchToBlock(b0);
+        var sum = try wb.param(0);
+        const p1 = try wb.param(1);
+        const p2 = try wb.param(2);
+        const p3 = try wb.param(3);
+        const p4 = try wb.param(4);
+        try wb.jump(b1);
+        wb.switchToBlock(b1);
+        sum = try wb.fadd(try wb.fadd(try wb.fadd(try wb.fadd(sum, p1), p2), p3), p4);
+        try wb.ret(sum);
+        _ = try win_m.addFunction(a, try wb.finish());
+
+        // Second Win64 3-block function that never uses xmm6: inserting `movq rax, xmm6; movq xmm6, rax`
+        // in middle block r1 destroys bits 64..127 (producing `.low(xmm6)`) and must be caught in r2.
+        var rt_b = try ssa.SsaBuilder.init(a, "win_roundtrip", &.{.f64}, .f64);
+        defer rt_b.deinit();
+        const r0 = try rt_b.createBlock();
+        const r1 = try rt_b.createBlock();
+        const r2 = try rt_b.createBlock();
+        rt_b.switchToBlock(r0);
+        const rp0 = try rt_b.param(0);
+        try rt_b.jump(r1);
+        rt_b.switchToBlock(r1);
+        try rt_b.jump(r2);
+        rt_b.switchToBlock(r2);
+        try rt_b.ret(rp0);
+        _ = try win_m.addFunction(a, try rt_b.finish());
+
+        const CorruptRestore = struct {
+            witness: check.Witness = .{ .see = see },
+            checked_restore: u32 = 0,
+            refused_restore: u32 = 0,
+            checked_half: u32 = 0,
+            refused_half: u32 = 0,
+            checked_rt: u32 = 0,
+            refused_rt: u32 = 0,
+
+            fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
+                const self: *@This() = @fieldParentPtr("witness", w);
+                var arena = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena.deinit();
+                const aa = arena.allocator();
+                var fault: regalloc_check.Fault = .{};
+                if (mem.find(u8, isa.code, "\x0f\x10\xb4\x24\x00\x00\x00\x00")) |at| {
+                    // Rewrite `movups xmm6, [rsp + 0]` to `movsd xmm1, [rsp]; movaps xmm6, xmm1`.
+                    const patched = aa.dupe(u8, isa.code) catch unreachable;
+                    @memcpy(patched[at..][0..8], "\xf2\x0f\x10\x0c\x24\x0f\x28\xf1");
+                    self.checked_restore += 1;
+                    if (regalloc_check.For(check.Decoder).run(
+                        aa,
+                        in,
+                        .{ .code = patched },
+                        &fault,
+                    )) |_| {} else |_| if (fault.kind == .callee_register_lost) {
+                        self.refused_restore += 1;
+                    }
+                    // Also corrupt the saved upper half `[rsp + 8]` after prologue `movups [rsp + 0], xmm6`: (a)
+                    // overwrite with `movsd [rsp + 8], xmm6` (duplicates low half), and (b) truncate via `movsd xmm5,
+                    // [rsp + 8]; movd eax, xmm5; mov [rsp + 8], rax` (clears bits 96..127).
+                    if (mem.find(u8, isa.code, "\x0f\x11\xb4\x24\x00\x00\x00\x00")) |save_at| {
+                        const split = save_at + 8;
+                        for ([_][]const u8{
+                            "\xf2\x0f\x11\x74\x24\x08",
+                            "\xf2\x0f\x10\x6c\x24\x08\x66\x0f\x7e\xe8\x48\x89\x44\x24\x08",
+                        }) |clobber| {
+                            const patched_half = aa.alloc(u8, isa.code.len + clobber.len) catch unreachable;
+                            @memcpy(patched_half[0..split], isa.code[0..split]);
+                            @memcpy(patched_half[split..][0..clobber.len], clobber);
+                            @memcpy(patched_half[split + clobber.len ..], isa.code[split..]);
+                            const starts = aa.dupe(u32, in.starts) catch unreachable;
+                            for (starts) |*s| s.* += @intCast(clobber.len);
+                            const jumps = aa.dupe(regalloc_check.Jump, in.jumps) catch unreachable;
+                            for (jumps) |*j| j.pos += @intCast(clobber.len);
+                            const marks = aa.dupe(regalloc_check.Mark, in.marks) catch unreachable;
+                            for (marks) |*mk| mk.pos += @intCast(clobber.len);
+                            var pin = in;
+                            pin.starts = starts;
+                            pin.jumps = jumps;
+                            pin.marks = marks;
+                            pin.body_end += @intCast(clobber.len);
+                            pin.end += @intCast(clobber.len);
+                            var f2: regalloc_check.Fault = .{};
+                            self.checked_half += 1;
+                            if (regalloc_check.For(check.Decoder).run(
+                                aa,
+                                pin,
+                                .{ .code = patched_half },
+                                &f2,
+                            )) |_| {} else |_| if (f2.kind == .value_lost_on_path or f2.kind == .callee_register_lost) {
+                                self.refused_half += 1;
+                            }
+                        }
+                    }
+                } else if (in.starts.len == 3 and in.jumps.len == 2) {
+                    // Insert `movq rax, xmm6; movq xmm6, rax` at start of middle block r1 before its jump to r2.
+                    const ins = "\x66\x48\x0f\x7e\xf0\x66\x48\x0f\x6e\xf0";
+                    const split = in.jumps[1].pos;
+                    const patched = aa.alloc(u8, isa.code.len + ins.len) catch unreachable;
+                    @memcpy(patched[0..split], isa.code[0..split]);
+                    @memcpy(patched[split..][0..ins.len], ins);
+                    @memcpy(patched[split + ins.len ..], isa.code[split..]);
+                    const starts = aa.dupe(u32, in.starts) catch unreachable;
+                    starts[2] += ins.len;
+                    const jumps = aa.dupe(regalloc_check.Jump, in.jumps) catch unreachable;
+                    jumps[1].pos += ins.len;
+                    const marks = aa.dupe(regalloc_check.Mark, in.marks) catch unreachable;
+                    for (marks) |*mk| {
+                        if (mk.pos > split) {
+                            mk.pos += ins.len;
+                        }
+                    }
+                    var pin = in;
+                    pin.starts = starts;
+                    pin.jumps = jumps;
+                    pin.marks = marks;
+                    pin.body_end += ins.len;
+                    pin.end += ins.len;
+                    self.checked_rt += 1;
+                    if (regalloc_check.For(check.Decoder).run(
+                        aa,
+                        pin,
+                        .{ .code = patched },
+                        &fault,
+                    )) |_| {} else |_| if (fault.kind == .value_lost_on_path and fault.loc == regalloc_check.FP + 6) {
+                        self.refused_rt += 1;
+                    }
+                }
+            }
+        };
+        var corrupt = CorruptRestore{};
+        var win_code = blk: {
+            check.witness = &corrupt.witness;
+            defer check.witness = null;
+            break :blk try compileModule(a, &win_m, .native_windows);
+        };
+        defer win_code.deinit(a);
+        try t.expectEqual(@as(u32, 1), corrupt.checked_restore);
+        try t.expectEqual(@as(u32, 1), corrupt.refused_restore);
+        try t.expectEqual(@as(u32, 2), corrupt.checked_half);
+        try t.expectEqual(@as(u32, 2), corrupt.refused_half);
+        try t.expectEqual(@as(u32, 1), corrupt.checked_rt);
+        try t.expectEqual(@as(u32, 1), corrupt.refused_rt);
     }
 }
