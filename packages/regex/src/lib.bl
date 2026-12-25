@@ -734,6 +734,7 @@ impl<'r, A: Allocator, S: Allocator + Copy> Scanner<'r, A, S> {
     #[inline]
     pub fn begin(&mut self, text: &str) {
         self.spent = false;
+        self.vm.forget_before(None);
         if let Some(tables) = &mut self.tables {
             tables.renew(text.len());
         }
@@ -742,6 +743,7 @@ impl<'r, A: Allocator, S: Allocator + Copy> Scanner<'r, A, S> {
     /// The leftmost-first match of the present text at or after byte `start`, which must be a character boundary.
     /// Anchors see what is before it.
     pub fn find_from(&mut self, text: &str, start: usize) -> Result<Option<Match>, RegexError> {
+        self.vm.forget_before(Some(start));
         let tables = if self.spent { None } else { self.tables.as_mut() };
         let had = tables.is_some();
         let mut search = Search::new(&self.regex.nfa, &mut self.vm, tables, self.slots, usize::MAX);
