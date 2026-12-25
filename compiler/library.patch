@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..8c2329e73d8ac82ed82d0e77d9c2bf9fcdb9e173
+index 0000000000000000000000000000000000000000..27746eff4aa97ff43477bab893d54e12e16b230e
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+40244cdb83bcdea296153b6c4760cb25eab074e5484de5422be80e0db4e3fcd9
++6c02a9d47651b37cc26655b1a9dadc08a04af35014104dfba580b275df302126
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -3049,6 +3049,82 @@ index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a6
 +    u112 u128 14; i112 i128 14;
 +    u120 u128 15; i120 i128 15;
 +}
+diff --git a/core/src/num/imp/flt2dec/strategy/grisu.rs b/core/src/num/imp/flt2dec/strategy/grisu.rs
+index f7ee46582934056598da2616cde2be49bcd9091d..9ea171f8db0b714d4be8d9bcc20ea63cba844da9 100644
+--- a/core/src/num/imp/flt2dec/strategy/grisu.rs
++++ b/core/src/num/imp/flt2dec/strategy/grisu.rs
+@@ -235,12 +235,18 @@ pub fn format_shortest_opt<'a>(
+     let plus1int = (plus1 >> e) as u32;
+     let plus1frac = plus1 & ((1 << e) - 1);
+ 
+-    // calculate the largest `10^max_kappa` no more than `plus1` (thus `plus1 < 10^(max_kappa+1)`).
+-    // this is an upper bound of `kappa` below.
+-    let (max_kappa, max_ten_kappa) = max_pow10_no_more_than(plus1int);
+-
+-    let mut i = 0;
+-    let exp = max_kappa as i16 - minusk + 1;
++    // At divisor 1 the integral remainder reaches its minimum, plus1frac.
++    // If even that fails the strict stopping test, every integral digit is needed.
++    let delta1 = plus1 - minus1;
++    let (mut i, exp, mut ten_kappa) = if plus1frac >= delta1 {
++        let mut tmp = crate::fmt::NumBuffer::<u32>::new();
++        let digits = plus1int.format_into(&mut tmp).as_bytes();
++        buf[..digits.len()].write_copy_of_slice(digits);
++        (digits.len(), digits.len() as i16 - minusk, 0)
++    } else {
++        let (max_kappa, divisor) = max_pow10_no_more_than(plus1int);
++        (0, max_kappa as i16 - minusk + 1, divisor)
++    };
+ 
+     // Theorem 6.2: if `k` is the greatest integer s.t. `0 <= y mod 10^k <= y - x`,
+     //              then `V = floor(y / 10^k) * 10^k` is in `[x, y]` and one of the shortest
+@@ -250,17 +256,11 @@ pub fn format_shortest_opt<'a>(
+     // Theorem 6.2 can be adopted to exclude `x` by requiring `y mod 10^k < y - x` instead.
+     // (e.g., `x` = 32000, `y` = 32777; `kappa` = 2 since `y mod 10^3 = 777 < y - x = 777`.)
+     // the algorithm relies on the later verification phase to exclude `y`.
+-    let delta1 = plus1 - minus1;
+-    //  let delta1int = (delta1 >> e) as usize; // only for explanation
+-    let delta1frac = delta1 & ((1 << e) - 1);
+-
+-    // render integral parts, while checking for the accuracy at each step.
+-    let mut ten_kappa = max_ten_kappa; // 10^kappa
+-    let mut remainder = plus1int; // digits yet to be rendered
+-    loop {
++    let mut remainder = plus1int;
++    while ten_kappa != 0 {
+         // we always have at least one digit to render, as `plus1 >= 10^kappa`
+         // invariants:
+-        // - `delta1int <= remainder < 10^(kappa+1)`
++        // - `(delta1 >> e) <= remainder < 10^(kappa+1)`
+         // - `plus1int = d[0..n-1] * 10^(kappa+1) + remainder`
+         //   (it follows that `remainder = plus1int % 10^(kappa+1)`)
+ 
+@@ -287,14 +287,8 @@ pub fn format_shortest_opt<'a>(
+             );
+         }
+ 
+-        // break the loop when we have rendered all integral digits.
+-        // the exact number of digits is `max_kappa + 1` as `plus1 < 10^(max_kappa+1)`.
+-        if i > max_kappa as usize {
+-            debug_assert_eq!(ten_kappa, 1);
+-            break;
+-        }
+-
+-        // restore invariants
++        // This path must stop by divisor 1, where plus1rem < delta1.
++        debug_assert!(ten_kappa > 1);
+         ten_kappa /= 10;
+         remainder = r;
+     }
+@@ -302,7 +296,7 @@ pub fn format_shortest_opt<'a>(
+     // render fractional parts, while checking for the accuracy at each step.
+     // this time we rely on repeated multiplications, as division will lose the precision.
+     let mut remainder = plus1frac;
+-    let mut threshold = delta1frac;
++    let mut threshold = delta1; // delta1 <= plus1frac < 2^e
+     let mut ulp = 1;
+     loop {
+         // the next digit should be significant as we've tested that before breaking out
 diff --git a/core/src/num/mod.rs b/core/src/num/mod.rs
 index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4eb5139063 100644
 --- a/core/src/num/mod.rs

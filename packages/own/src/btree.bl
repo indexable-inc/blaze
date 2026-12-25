@@ -1145,11 +1145,12 @@ impl<'a, K, V> SpanRef<'a, K, V> {
     }
 
     /// The entry after the front's leaf, which lies above it.
-    #[inline(never)]
+    #[inline]
     fn climb(&mut self) -> Option<(&'a K, &'a V)> {
-        let at = self.leaf_ref(self.front.leaf).next_kv(self.front.idx)?;
+        let (parent, idx) = self.leaf_ref(self.front.leaf).parent()?;
+        let at = parent.next_kv(idx)?;
         let at_ref = self.at_ref(at);
-        self.front = at_ref.gap_after(at.idx);
+        self.front = at_ref.child(at.idx + 1).first_gap();
         Some(at_ref.leaf().key_val(at.idx))
     }
 
@@ -2449,28 +2450,31 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
 }
 
-/// A leaf at a time.
-impl<'a, K, V> Walk for Iter<'a, K, V> {
-    gen fn run(self) -> (&'a K, &'a V) {
-        let Some(mut span) = self.span else { return };
-        let mut left = self.left;
-        while left > 0 {
-            let Gap { leaf, idx } = span.front;
-            let leaf = span.leaf_ref(leaf).leaf();
-            let end = leaf.len().min(idx + left);
-            for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
-                yield here;
-            }
-            left -= end - idx;
-            span.front.idx = end;
-            if left > 0 {
-                let Some(above) = span.climb() else { return };
-                yield above;
-                left -= 1;
+// Both iterators hold the gaps bounding the remaining entries. Walk straight to
+// the back gap a leaf at a time, even after taking entries from either end.
+macro_rules! walk_entries {
+    ($iter:ident) => {
+        impl<'a, K, V> Walk for $iter<'a, K, V> {
+            gen fn run(self) -> (&'a K, &'a V) {
+                let Some(mut span) = self.span else { return };
+                loop {
+                    let Gap { leaf, idx } = span.front;
+                    let last = leaf == span.back.leaf;
+                    let leaf = span.leaf_ref(leaf).leaf();
+                    let end = if last { span.back.idx } else { leaf.len() };
+                    for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
+                        yield here;
+                    }
+                    if last { return; }
+                    let Some(above) = span.climb() else { return };
+                    yield above;
+                }
             }
         }
-    }
+    };
 }
+
+walk_entries!(Iter);
 
 impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
     #[inline]
@@ -2665,27 +2669,7 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next() }
 }
 
-/// A leaf at a time.
-impl<'a, K, V> Walk for Range<'a, K, V> {
-    gen fn run(self) -> (&'a K, &'a V) {
-        let Some(mut span) = self.span else { return };
-        loop {
-            let Gap { leaf, idx } = span.front;
-            let last = leaf == span.back.leaf;
-            let leaf = span.leaf_ref(leaf).leaf();
-            let end = if last { span.back.idx } else { leaf.len() };
-            for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
-                yield here;
-            }
-            if last {
-                return;
-            }
-            span.front.idx = end;
-            let Some(above) = span.climb() else { return };
-            yield above;
-        }
-    }
-}
+walk_entries!(Range);
 
 impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next_back() }
