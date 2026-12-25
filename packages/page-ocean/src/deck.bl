@@ -6,7 +6,10 @@ fn exploring_the_ship_does_not_change_the_helm_or_steal_keys_on_exit() {
     assert!(!d.key("w",true));
     d.explore();
     d.key("w",true);
-    d.follow(0.1,page_ship::Watch::default());
+    let pool = own::Inline::<81920>::new();
+    let store = own::Erased::new(&pool);
+    let mut room = with alloc = store.handle() { page_ship::cabin::Interior::new().unwrap() };
+    d.follow(0.1,page_ship::Watch::default(),mut room).unwrap();
     d.change_level();
     assert_eq!(d.keys,0);
     assert!(d.walk.as_ref().unwrap().inside);
@@ -94,13 +97,14 @@ impl Deck {
         true
     }
 
-    fn follow(mut self, dt:f64, crew:page_ship::Watch) {
+    fn follow(mut self, dt:f64, crew:page_ship::Watch, room:&mut page_ship::cabin::Interior<'_>) -> Result<(),ecs::EcsError> {
         if let Some(walker) = self.walk.as_mut() {
             let bits = self.keys;
             let axis = |bit:u32| (bits&bit!=0) as u32 as f64-(bits&(bit<<1)!=0) as u32 as f64;
-            walker.advance(dt,(axis(1)+axis(256)).clamp(-1.0,1.0),axis(4),axis(16),crew);
+            walker.advance(dt,(axis(1)+axis(256)).clamp(-1.0,1.0),axis(4),axis(16),crew,mut *room)?;
             self.pitch = (self.pitch+axis(64)*1.3*dt).clamp(-1.35,1.35);
         }
+        Ok(())
     }
 
     fn check(mut self) {
@@ -182,7 +186,7 @@ impl Deck {
 
 #[test]
 fn click_each_sailor_in_the_current_view() {
-    let mut ship = crate::Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
     crate::render(mut out,mut ship,0.0,18,40,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
     for index in 0..40 {
@@ -204,7 +208,7 @@ fn click_each_sailor_in_the_current_view() {
 
 #[test]
 fn departing_sailors_can_be_followed_until_they_go_below() {
-    let mut ship = crate::Voyage::default();
+    let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
     for (t,n) in [(0.0,24),(0.03,4)] {
         crate::render(mut out,mut ship,t,18,n,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();

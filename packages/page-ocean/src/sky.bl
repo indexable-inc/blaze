@@ -38,50 +38,127 @@ fn slash(p: vec2f) -> f32 {
 }
 
 fn sunColor() -> vec3f {
-    return vec3f(3.8, 2.34, 1.25) * mix(1., .52, u.gale);
+    return vec3f(3.55, 3.42, 3.18) * mix(1., .33, u.gale * u.gale);
 }
 
+// Shared by the sea haze, metallic reflections and the skyline.
 fn edge(d: vec2f) -> vec3f {
     let facing = saturate(dot(d, normalize(u.S.xy)) * inverseSqrt(max(dot(d, d), 1e-6)));
-    let beam = pow(facing, 22.);
-    return mix(vec3f(.24, .34, .45), vec3f(1.30, .58, .198), beam) * mix(1., .44, u.gale);
+    let haze = mix(vec3f(.68, .92, 1.21), vec3f(1.35, 1.52, 1.67), pow(facing, 6.));
+    return haze * mix(1., .29, u.gale * u.gale);
 }
 
-fn sky(d: vec3f, fine: f32) -> vec3f {
+// One periodic weather field for the reflected sky and the view. The
+// channels encode a column's main mass, two scales of edge erosion and
+// correlated high-frequency billows. Bake noise only on device creation.
+@group(0) @binding(20) var weatherMap: texture_2d<f32>;
+
+@fragment fn weather(q: Quad) -> @location(0) vec4f {
+    let uv = q.v;
+    let drift = vec2f(foamSoft(uv,9.),foamSoft(uv+.32,9.))-.5;
+    let p = uv+drift*.026;
+    let ridge = foamSoft(p,6.)*.39+foamSoft(p,13.)*.35+foamSoft(p,25.)*.26;
+    let tuft = foamSoft(p,42.)*.55+foamSoft(p,83.)*.29+foamSoft(p,158.)*.16;
+    let fray = foamSoft(uv,142.)*.53+foamSoft(uv,267.)*.31+foamSoft(uv,479.)*.16;
+    let swell = 1.-abs(2.*foamSoft(p,22.)-1.);
+    return vec4f(ridge,tuft,fray,swell);
+}
+
+// Cloud base is one height unit above the observer. Sample the erosion
+// field along a second axis to break up the sides of rising columns.
+fn densityAt(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
+    let q = textureSampleLevel(weatherMap,tileSampler,p,lod);
+    let mass = q.r+.087*(q.a-.5)+.11*(q.g-.5)+storm*.13;
+    let column = smoothstep(.455,.685,mass);
+    let curl = textureSampleLevel(weatherMap,tileSampler,p*1.93+h*vec2f(.014,-.023),lod);
+    let detail = (q.g-.5)*.71+(q.b-.5)*.38+(curl.g-.5)*.38+(curl.a-.5)*.21;
+    let top = column+detail*.78-h*h*.88;
+    let base = h-.06+detail*.29;
+    return smoothstep(.0,.30,min(top,base*2.2))*(1.-smoothstep(.78,1.,h))*smoothstep(.42,.55,mass);
+}
+
+// All rays share the same slanted cloud columns. The sea plane is the
+// reference for the low-resolution map of transmitted direct sunlight.
+const bankHeight = 920.;
+const bankScale = .046;
+const shear = vec2f(.005,.003);
+const shadowSpan = 4608.;
+fn weatherOrigin() -> vec2f {
+    return vec2f(.12,.15)+.00125*u.time*vec2f(.61,-.82)+u.run*(bankScale/bankHeight);
+}
+fn cloudPath(d: vec3f) -> vec2f {
+    return bankScale*d.xy*inverseSqrt(d.z*d.z+.008);
+}
+fn cloudStep(slope: vec2f) -> vec2f {
+    return .24*slope+shear;
+}
+@fragment fn sunlight(q: Quad) -> @location(0) vec4f {
+    let slope = cloudPath(u.S);
+    let origin = weatherOrigin()+slope+(q.v-.5)*(shadowSpan*bankScale/bankHeight);
+    let storm = smoothstep(.54,1.,u.gale);
+    var mass = 0.;
+    for (var j=0; j<8; j++) {
+        let h = (f32(j)+.5)*.125;
+        mass += densityAt(origin+h*cloudStep(slope),h,storm,1.2);
+    }
+    let beam = transmittance(mass*(.4275/(u.S.z+.19)));
+    return vec4f(beam,0.,0.,1.);
+}
+@group(0) @binding(21) var sunMap: texture_2d<f32>;
+fn sunAt(p: vec3f) -> vec3f {
+    let uv = .5+(p.xy-p.z*u.S.xy/max(.25,u.S.z))/shadowSpan;
+    let beam = textureSampleLevel(sunMap,smoothSampler,saturate(uv),0.).r;
+    return sunColor()*mix(.28,1.,beam);
+}
+
+fn sky(d: vec3f, fine: f32, pixel: vec2f) -> vec3f {
     let e = max(d.z, 0.);
     let s = saturate(dot(d, u.S));
-    let light = normalize(u.S.xy);
-    let side = dot(d.xy, vec2f(light.y, -light.x));
-    let vicinity = pow(s, 32.);
-    let glare = pow(s, 210.);
-    var horizon = mix(edge(d.xy), vec3f(.045, .10, .195), min(sqrt(e) * 1.35, 1.));
-    horizon += vec3f(1.3, .65, .25) * (vicinity * .32 + glare * .44);
+    let storm = smoothstep(.54, 1., u.gale);
+    let haze = exp(-e * 11.);
+    let blue = mix(vec3f(.027, .195, .59), vec3f(.045, .095, .19), storm);
+    var air = mix(blue, edge(d.xy), haze);
+    air += vec3f(.78, .85, .92)*pow(s,22.)*(1.-.83*storm);
 
-    // Compare the cloud surface with three layers closer to the sun.
-    // The difference picks out gaps and illuminates their windward rims.
-    let p = d.xy * (2.6 / (e + .19)) + u.time * vec2f(.012, -.020);
-    let twist = mat2x2f(1.9, 1.4, -1.4, 1.9);
-    let f = layers(p, twist, .45, .54);
-    let l = p + light * .23;
-    let m = twist * l + 3.7;
-    let front = .45 * val(l) + .24 * val(m) + .13 * val(twist * m + 3.7) + .075;
-    let cover = smoothstep(.36 - .10 * u.gale, .58 - .10 * u.gale, f + .11 * smoothstep(.04, .27, e) - .13 * glare);
-    let lit = saturate(.28 + (f - front) * 3.1);
-    let rim = cover * (1. - cover);
-    var shade = mix(vec3f(.014, .025, .047), vec3f(.19, .26, .34), lit * lit);
-    shade += vec3f(1.35, .65, .23) * (.075 + .925 * vicinity) * (.68 * lit * lit + 3.1 * rim);
-    let veil = cover * smoothstep(.012, .086, e);
-    var k = mix(horizon, shade, veil);
-
-    // Water adds the direct specular reflection itself. Only the visible
-    // sky includes the solar disc, so the reflection is counted once.
-    let ray = side / max(u.S.z - e, .03);
-    let streak = val(vec2f(ray * 2.4, u.time * .04)) * .73 + val(vec2f(ray * 8., u.time * .05)) * .27;
-    k += vec3f(1., .67, .30) * streak * vicinity * (1. - smoothstep(.015, .14, e)) * .44;
-    k += vec3f(1.35, .84, .38) * (glare * glare * .64 + 1.3 * pow(s, 2200.)) * (1. - .92 * veil);
-    let disc = smoothstep(.99984, .99997, s);
-    k += vec3f(2., 1.55, .97) * disc * 4.5 * fine * (1. - .97 * veil);
-    return k + vec3f(.55, .68, .95) * u.flash * (.20 + veil * .9) * (.35 + .65 * f);
+    let drift = .00125*u.time*vec2f(.61,-.82);
+    let veil = textureSampleLevel(weatherMap,tileSampler,d.xy*vec2f(.08,.25)/(e+.19)+drift*.45,1.).rg;
+    air += vec3f(.21,.24,.27)*smoothstep(.44,.65,dot(veil,vec2f(.7,.3)))*smoothstep(.02,.42,e)*(1.-storm);
+    var trans = 1.;
+    var scatter = vec3f(0.);
+    if e>.012 {
+        let slope = cloudPath(d);
+        let origin = slope+weatherOrigin();
+        let stepXY = cloudStep(slope);
+        let lightXY = cloudStep(cloudPath(u.S));
+        let phase = henyey_greenstein(dot(d,u.S),.57);
+        let light = mix(vec3f(2.2,2.07,1.88),vec3f(.32,.37,.43),storm);
+        let steps = select(8,14,fine>.5);
+        let stride = 1./f32(steps);
+        let tau = stride*min(13.,3.42/(e+.19));
+        let lod = max(1.-fine,log2(max(1.,119.*length(stepXY)*stride)));
+        let jitter = fract(52.982*fract(dot(pixel,vec2f(.06711056,.00583715))));
+        for(var j=0; j<steps; j++) {
+            let h = (f32(j)+.25+.5*jitter)*stride;
+            let point = origin+h*stepXY;
+            let density = densityAt(point,h,storm,lod);
+            if density<.003 { continue; }
+            let shadow = densityAt(point+.135*lightXY,h+.135,storm,lod+1.)*.92
+                       + densityAt(point+.37*lightXY,h+.37,storm,lod+1.8)*1.45;
+            let direct = transmittance(shadow);
+            let fill = mix(vec3f(.048,.112,.205),vec3f(.68,.83,.97),h*h)*(1.-storm*.78);
+            let lit = fill+light*direct*(.79+.42*phase)+u.flash*vec3f(.65,.75,1.);
+            let through = transmittance(density*tau);
+            scatter += trans*(1.-through)*lit;
+            trans *= through;
+            if trans<.012 { break; }
+        }
+    }
+    let depth = smoothstep(.012,.095,e);
+    var k = mix(air,scatter+trans*air,depth);
+    let glare = mix(1.,trans,depth);
+    k += vec3f(1.43,1.37,1.24)*pow(s,315.)*glare;
+    k += sunColor()*smoothstep(.99996,.99999,s)*4.5*fine*glare;
+    return k+vec3f(.13,.16,.19)*u.flash;
 }
 
 fn tone(k: vec3f) -> vec3f {
@@ -101,14 +178,14 @@ fn tone(k: vec3f) -> vec3f {
     let a = (pixel.v.x - .5) * 6.2831853;
     let z = pixel.v.y * pixel.v.y;
     let d = vec3f(vec2f(cos(a), sin(a)) * sqrt(1. - z * z), z);
-    return vec4f(sky(d, 0.), 1.);
+    return vec4f(sky(d, 0., pixel.pos.xy), 1.);
 }
 
 @fragment fn heaven(pixel: Quad) -> @location(0) vec4f {
     let p = (pixel.v * 2. - 1.) * vec2f(u.A, 1.);
     if slash(p) > .05 { discard; }
     let d = normalize(u.F + (p.x * u.Q + p.y * u.U) * u.T);
-    var k = sky(d, 1.);
+    var k = sky(d, 1., pixel.pos.xy);
     let bolt = u.bolt;
     if bolt.w > 0. && d.z > 0. {
         let x = bolt.x + (fbm(vec2f(p.y * 3.1 + bolt.z, bolt.z)) - .48) * .55

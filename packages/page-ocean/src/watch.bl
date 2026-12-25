@@ -1,4 +1,4 @@
-impl crate::Voyage {
+impl crate::Voyage<'_> {
     fn dress(mut self, control:u32) {
         use figure::{Hat,Hair,Beard};
         let Some(i) = self.deck.selected.checked_sub(1) else { return; };
@@ -66,7 +66,7 @@ impl crate::Voyage {
 
 #[test]
 fn only_the_selected_sailor_changes() {
-    let mut ship = crate::Voyage::default();
+    let mut ship = crate::test_voyage();
     ship.watch.step(0.0,24,18.0,0.6,0.0,0.0);
     ship.deck.choose(2);
     let captain = ship.watch.appearance(0).unwrap();
@@ -89,7 +89,7 @@ fn only_the_selected_sailor_changes() {
 
 #[test]
 fn helmsman_considers_three_jobs() {
-    let mut ship = crate::Voyage::default();
+    let mut ship = crate::test_voyage();
     ship.watch.step(0.0,24,18.0,0.606414,0.0,0.0);
     ship.deck.choose(2);
     let mut out = crate::std::string::String::new();

@@ -10,8 +10,8 @@ const PORTS: usize = 13;
 pub const FIRST: usize = crate::helm::FIRST-DECK*OLD_GUN;
 
 const IRON: Color = [0.020,0.024,0.027];
-const BAND: Color = [0.054,0.051,0.046];
-const STEEL: Color = [0.095,0.096,0.092];
+const BAND: Color = [0.040,0.046,0.053];
+const STEEL: Color = [0.085,0.094,0.102];
 const BORE: Color = [0.002,0.001,0.001];
 const PAINT: Color = [0.23,0.035,0.022];
 const CHEEK: Color = [0.32,0.062,0.031];
@@ -119,11 +119,20 @@ fn jamb(p: Vec3) -> [Vec3;2] {
     if sign>0.0 { [a,b] } else { [b,a] }
 }
 
+// The muzzle brightens where the coating has rubbed off. Even its
+// brightest face is metal, so don't let the timber finish take over.
+fn barrel(mut mesh: Mesh<'_>, origin: Vec3, axis: Vec3, profile: [Section]) {
+    let previous = mesh.material;
+    mesh.material = 7.5;
+    mesh.turn(origin,axis,X,12,profile);
+    mesh.material = previous;
+}
+
 fn carriage(mut mesh: Mesh<'_>, i: usize) {
     let (breech,direction) = axis(i);
     let out = Y*direction.y.signum();
     let center = breech+out*0.72;
-    mesh.turn(breech,direction,X,12,BARREL);
+    barrel(mut mesh,breech,direction,BARREL);
     mesh.board(center-Z*0.408,Vec3::new(0.289,0.566,0.084),PAINT);
     for s in [-1.0,1.0] {
         let side = X*s;
@@ -156,7 +165,7 @@ fn insert(mut mesh: Mesh<'_>, base: usize) {
     // Opposite vertices on each of the two octagonal rims.
     let root = (point(base)+point(base+24))*0.5;
     let mouth = (point(base+2)+point(base+26))*0.5;
-    mesh.turn(mouth,mouth-root,X,12,LIP);
+    barrel(mut mesh,mouth,mouth-root,LIP);
 }
 
 #[test]
@@ -222,6 +231,7 @@ fn bore(vertices: [[f32;14]], breech: Vec3, mouth: Vec3) {
         let [a,b,c] = face else { unreachable!() };
         let normal = (position(b)-position(a)).cross(position(c)-position(a));
         for v in face {
+            assert_eq!(v[8],7.5); // Blackened iron, even on the polished lip.
             let n = Vec3::new(v[3] as f64,v[4] as f64,v[5] as f64);
             assert!(normal.dot(n)>0.0 && (n.length()-1.0).abs()<1e-5);
             let tip = position(v)-mouth;

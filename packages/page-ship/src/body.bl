@@ -60,7 +60,27 @@ impl Watch {
 
 fn unit(v: Vec3) -> Vec3 { v.normalized().unwrap_or(Vec3::ZERO) }
 
-type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool)
+#[test]
+fn eyes_follow_the_sailors_clock_across_skin_tones_and_detail_levels() {
+    let face = |time:f64, scale:f64, skin:Color| {
+        let mut q = Sailor::default();
+        q.time = time;
+        q.body.skin = skin;
+        let mut rig = Rig::new(q,UP,scale);
+        let mut parts = [[0.0;16];LIMIT];
+        rig.draw(mut parts,q,figure::Pose::default());
+        let mut faces = parts.iter().filter(|part| (-2.5..=-2.0).contains(&part[15]));
+        let face = faces.next().unwrap()[15];
+        assert!(faces.next().is_none());
+        face
+    };
+    let skin = Body::default().skin;
+    assert_eq!(face(1.0,1.0,skin),face(1.0,1.4,[0.3,0.1,0.05]));
+    assert_ne!(face(1.0,1.0,skin),face(3.0,1.0,skin));
+    assert_eq!(face(1.0,1.0,skin),face(9.0,1.0,skin));
+}
+
+type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool, time:f64)
 
 impl Rig {
     fn new(q: Sailor, up: Vec3, scale: f64) -> Self {
@@ -76,7 +96,7 @@ impl Rig {
         let front = unit(dir-up*dir.dot(up));
         let left = up.cross(front);
         let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
-        Rig { origin, front, left, up, size:q.body.scale()*scale, count:0, close:scale<1.29 }
+        Rig { origin, front, left, up, size:q.body.scale()*scale, count:0, close:scale<1.29, time:q.time }
     }
 
     fn direction(self, v: Vec3) -> Vec3 { self.front*v.x+self.left*v.y+self.up*v.z }
@@ -98,6 +118,12 @@ impl Rig {
                 world.side = UP;
             }
             *item = world.instance();
+            // The face owns the interval [-2.5,-2] in the material lane.
+            // Keep its eight-second clock with the sailor even when the
+            // visible watch or level of detail changes the instance order.
+            if part.kind==figure::Material::Face {
+                item[15] -= ((self.time%8.0)/16.0) as f32;
+            }
             self.count += 1;
         }
     }

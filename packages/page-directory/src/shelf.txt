@@ -74,6 +74,7 @@ cad-mesh	Graphics & maths	Turn solids into triangle meshes
 figure	Graphics & maths	Pose and dress people with articulated hands and feet
 figure-cad	Graphics & maths	Fit solid parts to a moving character in an ECS world
 physics	Graphics & maths	Move springs, wind-loaded panels and weighted lines
+scene-physics	Graphics & maths	Attach colliders and swinging objects to a moving platform
 strand	Graphics & maths	Trace tapered cables between two attachments
 ocean	Graphics & maths	Estimate the water surface beneath a moving hull
 npc	Graphics & maths	Rank available tasks for each character
