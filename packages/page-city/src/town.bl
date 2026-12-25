@@ -1,4 +1,4 @@
-//! Instanced geometry and search animation for the WebGL view. The drawing
+//! Instanced geometry and search animation for the WebGPU view. The drawing
 //! and accessible SVG consume the same lots, street IDs and junctions.
 use super::{Closures, Scene};
 use super::district::{CAP as N, Pos, sample, slope, water};
@@ -239,11 +239,14 @@ impl Town {
         let d=density.min(2.0).min(1920.0/width.max(1.0));
         let x=math::round(width*d).max(32.0);
         let y=math::round(height*d).max(32.0);
-        let scale=(2.0/d).min(2.0).min(texture_limit/x.max(y));
+        // A freshly acquired device has no pavement or light history, even
+        // at the same size. Keep the search, pins and traffic where they are.
+        let fresh=texture_limit<0.0;
+        let scale=(2.0/d).min(2.0).min(texture_limit.abs()/x.max(y));
         let a=self.data[3] as f64;
         let h=0.44444444;
         let pavement=[x,y,math::round(x*scale),math::round(y*scale)];
-        let resize=self.data[19..23]!=pavement.map(|v|v as f32) || self.data[65]!=self.data[17];
+        let resize=fresh || self.data[19..23]!=pavement.map(|v|v as f32) || self.data[65]!=self.data[17];
         self.data[65]=self.data[17];
         self.data[34]=resize as u32 as f32;
         if resize {
@@ -340,6 +343,24 @@ fn illumination_finishes_and_restarts_on_a_pixel_resize_without_a_new_search() {
     assert_eq!(town.data[8],0.0);
     assert_eq!(town.data[11],1.0);
     assert_eq!(&town.data[34..40],&[1.0,1.0,1.0,1.0,0.0,0.0]);
+}
+
+#[test]
+fn a_replacement_device_starts_a_new_image_of_the_same_route() {
+    let scene=Scene::new();
+    let mut town=empty();
+    for i in 0..4 {
+        assert_ne!(town.stage(&scene,i as f64,false,true),0);
+        town.viewport(800.0,440.0,1.0,4096.0);
+    }
+    assert_eq!(town.data[8],3.0);
+    let size=[town.data[21],town.data[22]];
+    assert_ne!(town.stage(&scene,4.0,false,true),0);
+    town.viewport(800.0,440.0,1.0,-4096.0);
+    assert_eq!(&town.data[21..23],&size);
+    assert_eq!(&town.data[34..40],&[1.0,1.0,1.0,1.0,0.0,0.0]);
+    assert_eq!(town.data[64],1.0);
+    assert!(!town.search(&scene));
 }
 
 #[test]
