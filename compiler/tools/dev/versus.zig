@@ -26,7 +26,7 @@ pub const usage =
     \\  --blaze EXE   default compiler/zig-out/bin/blaze
     \\  --runs N      timed runs for each side, alternating. Default 5. With fewer nothing counts as won.
     \\  --tsv FILE    every number behind the table, including the measured scale
-    \\  --artifacts DIR   save binaries, listings, ARM64 mnemonic counts, backward branches and row reports
+    \\  --artifacts DIR   save binaries, inputs, listings, ARM64 mnemonic counts and row reports
     \\                    in a new directory
     \\  Exit 0: every workload was measured and Blaze won each. Otherwise 1.
     \\
@@ -207,7 +207,10 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         try d.note("{s} {s}\n", .{ row.suite, row.name });
         const result = try bench.compare(row);
         try results.append(d.a, result);
-        if (bench.artifacts) |dir| try saveResult(&bench, dir, ordinal, result, &code);
+        if (bench.artifacts) |dir| {
+            try saveResult(&bench, dir, ordinal, result, &code);
+            try bench.keepInputs(dir, result.row);
+        }
     }
     mem.sort(Result, results.items, {}, Result.worse);
     const score = standings(results.items);
@@ -263,7 +266,7 @@ fn digest(_: *Dev, parts: []const S) ![64]u8 {
 }
 
 /// Reads anything and writes only what it is told to. A rival's code is somebody else's, and ours is under test.
-const profile =
+pub const profile =
     "(version 1)(deny default)(allow file-read* process* sysctl-read mach-lookup)(allow file-write* (subpath (param \"MAY\")) (literal \"/dev/null\"))";
 
 const Bench = struct {
@@ -452,6 +455,20 @@ const Bench = struct {
             }
         }
         return dir;
+    }
+
+    /// `DIR/x7/NAME`, so that a saved row can run again.
+    fn keepInputs(b: *Bench, dir: S, row: table.Row) !void {
+        const d = b.d;
+        const scaled = try d.fmt("x{d}", .{row.scale});
+        const kept = try d.makeDir(try d.path(&.{ dir, scaled }));
+        for (row.inputs) |name| {
+            const to = try d.path(&.{ kept, name });
+            const from = try d.path(&.{ b.work, scaled, name });
+            // A row that stopped early has none, and rows share theirs.
+            if (try d.exists(to) or !try d.exists(from)) continue;
+            try d.copy(from, to);
+        }
     }
 
     fn compare(b: *Bench, requested: table.Row) !Result {
@@ -860,7 +877,7 @@ pub fn counter(log: S, label: S) !u64 {
 }
 
 /// `        1.25 real         1.20 user         0.05 sys`: 125.
-fn hundredths(log: S) !u64 {
+pub fn hundredths(log: S) !u64 {
     const at = mem.find(u8, log, " real") orelse return error.MissingCounter;
     const line = log[if (mem.findScalarLast(u8, log[0..at], '\n')) |start| start + 1 else 0..at];
     var it = mem.splitScalar(u8, mem.trim(u8, line, " \t"), '.');

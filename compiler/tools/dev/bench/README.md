@@ -47,35 +47,20 @@ Every workload that shares a binary sees the same static counts, including code 
 the hot loop. Do not sum them across workloads. Use the ordinary row TSV for retired
 instructions and cycles. Missing, failed, unequal-work and WebAssembly rows have no ARM64 table.
 
-## Find a sampled loop in each listing
+## Find what a row loses
 
-Each native binary in a comparable pair gets one `NAME.backedges.tsv`, even if it has no
-symbols. A row covers a direct branch to its own address or an earlier address. Both ends
-are inclusive. The address columns use the unslid hex addresses in `NAME.s`, and the line
-numbers start at one. The index skips indirect and symbolic destinations and ranges with
-missing addresses.
-
-Start with an instruction address from a frequently sampled function in the **same executable
-and workload**. For example, after `dev versus packages/bitmap --artifacts bitmap-run`, check
-the image UUID in the sample against `dwarfdump --uuid bitmap-run/job-bitmap`. Replace the two
-addresses below with the sampled PC and the image's load address from the report.
+`--artifacts DIR` keeps both programs, their input and a `row-NNN.json` for each row. Give that file to
+`dev asm-diff`. It runs the two programs again in turns, samples where their time goes, pairs their loops and functions,
+and lists where Blaze's machine code is worse, the most costly first:
 
 ```sh
-exe=bitmap-run/job-bitmap
-sample_pc=0x1029c2e08
-load=0x1029bc000
-base=$(otool -l "$exe" | awk '$1=="segname" && $2=="__TEXT" {text=1} text && $1=="vmaddr" {print $2; exit}')
-pc=$(printf '%016x' "$((sample_pc - load + base))")
-awk -v pc="$pc" 'NR>1 && ("x"$1)<=("x"pc) && ("x"pc)<=("x"$2)' "$exe.backedges.tsv" | sort -k5,5n
+dev versus packages/bitmap --artifacts bitmap-run
+dev asm-diff bitmap-run/row-037.json --runs 7
 ```
 
-For a result with line numbers 6033 and 6043, read `sed -n '6033,6043p' "$exe.s"`.
-Repeat for the other executable with its own sample and load address. Compare how much input
-each pass handles. `words` counts four-byte slots, `branches` counts direct branch instructions
-including forward branches, `calls` counts `bl` and `blr`, and `sp_refs` counts instructions
-addressing memory through `[sp`. A stack reference can be a local variable or an argument.
-Ranges can overlap, include cold paths, or describe jumps between functions. Only the
-profile tells you where the workload spent time.
+Each finding gives its share of the gap with an error, what a turn of the loop does on both sides, a likely cause and
+the instructions that show it. Time that no finding explains is listed too. Read the instructions before you act:
+the cause is what the code shows, not a proof. `dev asm-diff` without arguments shows the other ways to use it.
 
 ## Runs and scores
 
