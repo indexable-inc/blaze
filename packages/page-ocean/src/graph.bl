@@ -7,9 +7,11 @@ const BANDS: u32 = 3;
 const EDGE: u32 = 256;
 
 // Half-open vertex spans of the original CAD mesh after replacing the
-// deck guns, wheel, capstan and bower. Picking consumes the same spans.
-const HULL_SPANS:[(usize,usize);5] = [
-    (0,page_ship::gunnery::FIRST),
+// doors, deck guns, wheel, capstan and bower. Picking consumes the same spans.
+const HULL_SPANS:[(usize,usize);7] = [
+    (0,page_ship::helm::AFT_DOORS),
+    (page_ship::helm::AFT_DOORS+72,page_ship::helm::FORE_DOORS),
+    (page_ship::helm::FORE_DOORS+72,page_ship::gunnery::FIRST),
     (page_ship::helm::END,page_ship::helm::CAPSTAN_FIRST),
     (page_ship::helm::CAPSTAN_END,66666),
     (66858,66906), // Keep the cathead between the old bower and its strop.
