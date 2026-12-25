@@ -33,7 +33,15 @@ fn the_elbow_can_neither_fold_flat_nor_lock_at_full_reach() {
 
 #[test]
 fn sleeves_clear_the_ribs_and_face_through_a_reach() {
-    for lean in [-0.30,0.0,0.42] {
+    // Raise a hand past the cheek, swing it at the side, reach for a
+    // rung and bend down for an unreachable object beside the feet.
+    for (lean,start,change) in [
+        (-0.30,[0.15,0.06,0.04],[0.20,0.03,0.72]),
+        (0.42,[0.15,0.06,0.04],[0.20,0.03,0.72]),
+        (0.0,[-0.22,0.27,-0.05],[0.50,0.0,0.0]),
+        (0.0,[0.12,0.18,0.09],[0.0,0.0,0.84]),
+        (0.0,[0.05,0.20,-0.50],[0.0,0.0,0.50]),
+    ] {
         let (s,c) = math::sin_cos(lean);
         let front = math::Vec3::new(c,0.0,-s);
         let up = math::Vec3::new(s,0.0,c);
@@ -44,9 +52,9 @@ fn sleeves_clear_the_ribs_and_face_through_a_reach() {
             let mut last = math::Vec3::ZERO;
             for k in 0..241 {
                 let t = k as f64/240.0;
-                // Move a hand from the waist up past the cheek, then out
-                // to a grip. Some requests are inside the moving torso.
-                pose.hands[i] = waist+front*(0.15+0.20*t*t)+side*(0.06+0.03*t)+up*(0.04+0.72*t);
+                let [x,y,z] = start;
+                let [dx,dy,dz] = change;
+                pose.hands[i] = waist+front*(x+dx*t*t)+side*(y+dy*t)+up*(z+dz*t);
                 let (upper,lower,anchors) = arm(pose,Body::default(),i);
                 if k>0 { assert!((upper.b-last).length()<0.025); }
                 last = upper.b;
