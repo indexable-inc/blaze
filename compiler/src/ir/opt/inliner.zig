@@ -32,6 +32,22 @@ const native_passes = 3;
 const native_scalar_growth_limit = 128;
 const native_growth_limit = 512;
 const native_caller_limit = 8192;
+const native_tiny_raw_limit = 4096;
+/// Caller instruction ceiling for general inlining, and the bounded ceiling for tiny loop-free helpers.
+const normal_caller_limit: usize = 8192;
+const tiny_caller_limit: usize = 65536;
+/// Shape and per-round fallback budget for tiny helpers exempt from normal caller size and growth caps.
+const tiny_helper_insts: usize = 24;
+const tiny_helper_blocks: usize = 4;
+const tiny_caller_budget: usize = 4096;
+
+comptime {
+    assert(native_size <= tiny_helper_insts);
+    assert(tiny_helper_blocks <= @bitSizeOf(u8));
+    assert(normal_caller_limit == native_caller_limit);
+    assert(normal_caller_limit < tiny_caller_limit);
+    assert(tiny_caller_limit <= math.maxInt(u32));
+}
 
 /// Whether `f` ends in a tail call somewhere. Inlined, its frame would become the caller's, and the jump would grow
 /// that frame each time instead of reusing it, so such a body is never inlined, nor is a tail call inlined into one.
@@ -338,6 +354,12 @@ fn compactVectorLeaf(a: Allocator, scratch: Allocator, view: *Module, id: usize)
     return kind.vector.has_encoded;
 }
 
+const NativeGrowth = struct {
+    vector: usize = 0,
+    scalar_net: usize = 0,
+    scalar_raw: usize = 0,
+};
+
 fn selectNativeSites(
     tmp: Allocator,
     caller: *const ssa.Function,
@@ -345,14 +367,15 @@ fn selectNativeSites(
     funcs: []const ssa.Function,
     leaves: Bitset,
     scalar_leaves: Bitset,
+    forwarders: Bitset,
     graphs: []const Graph,
-    used_growth: *usize,
-) !struct { sites: []const u16, added: usize } {
-    var selected: ArrayList(u16) = .empty;
+    growth: *NativeGrowth,
+) !struct { sites: []const u32, added: usize } {
+    var selected: ArrayList(u32) = .empty;
     var added: usize = 0;
     var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
     sites: while (edges.next(false)) |site| {
-        if (site > math.maxInt(u16) or caller.unwinds(site)) continue;
+        if (caller.unwinds(site)) continue;
         if (refusal(id, funcs, site, leaves, graphs) != null) continue;
         const target = caller.insts.items(.aux)[site];
         const f = &funcs[target];
@@ -370,13 +393,32 @@ fn selectNativeSites(
             continue :sites;
         }
         if (coerced and !ptrIntSafe(f)) continue;
-        const cost = if (leaves.get(target)) f.insts.len -| 3 else f.insts.len;
-        const limit: usize = if (scalar_leaves.get(target)) native_scalar_growth_limit else native_growth_limit;
-        if (used_growth.* + added + cost > limit or caller.insts.len + added + cost > native_caller_limit) continue;
-        added += cost;
+        const is_scalar = scalar_leaves.get(target);
+        const is_forwarder = forwarders.get(target);
+        const raw_cost = if (leaves.get(target)) f.insts.len -| 3 else f.insts.len;
+        if (is_scalar or is_forwarder) {
+            const body_ops = f.insts.len -| (@as(usize, f.param_count) + 2 * f.blocks.items.len);
+            const net_growth = if (is_forwarder) 0 else body_ops -| (args.len + 2);
+            if (growth.scalar_net + net_growth > native_scalar_growth_limit or
+                growth.scalar_raw + raw_cost > native_tiny_raw_limit or
+                caller.insts.len + added + raw_cost > tiny_caller_limit)
+            {
+                continue;
+            }
+            growth.scalar_net += net_growth;
+            growth.scalar_raw += raw_cost;
+        } else {
+            if (growth.vector + raw_cost > native_growth_limit or
+                caller.insts.len + added + raw_cost > native_caller_limit)
+            {
+                continue;
+            }
+            growth.vector += raw_cost;
+        }
+        added += raw_cost;
+        assert(caller.insts.len + added <= tiny_caller_limit);
         try selected.append(tmp, @intCast(site));
     }
-    used_growth.* += added;
     return .{ .sites = selected.items, .added = added };
 }
 
@@ -386,20 +428,24 @@ fn collectNativeCandidates(
     view: *Module,
     leaves: Bitset,
     scalar_leaves: Bitset,
+    forwarders: Bitset,
     failed_compact: Bitset,
     graphs: []Graph,
-) !bool {
+) !struct { any: bool, any_tiny: bool } {
     const funcs = view.functions.items;
     leaves.clearAll();
     scalar_leaves.clearAll();
+    forwarders.clearAll();
     @memset(graphs, .{ .refused = .size });
     var any = false;
+    var any_tiny = false;
     for (funcs, 0..) |*f, id| switch (nativeCandidate(f, id, funcs)) {
         .none => {},
         .scalar_leaf => {
             leaves.set(id);
             scalar_leaves.set(id);
             any = true;
+            any_tiny = true;
         },
         .vector => |v| {
             var has_encoded = v.has_encoded;
@@ -428,11 +474,13 @@ fn collectNativeCandidates(
             const g = classify(f, id, funcs);
             if (g.refused == null) {
                 graphs[id] = g;
+                forwarders.set(id);
                 any = true;
+                any_tiny = true;
             }
         },
     };
-    return any;
+    return .{ .any = any, .any_tiny = any_tiny };
 }
 
 /// Tiny marked expressions and straight-line vector leaves can contain literals,
@@ -444,26 +492,39 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
     defer leaves.deinit(a);
     var scalar_leaves = try Bitset.init(a, funcs.len);
     defer scalar_leaves.deinit(a);
+    var forwarders = try Bitset.init(a, funcs.len);
+    defer forwarders.deinit(a);
     var failed_compact = try Bitset.init(a, funcs.len);
     defer failed_compact.deinit(a);
     const graphs = try a.alloc(Graph, funcs.len);
     defer a.free(graphs);
-    const caller_growth = try a.alloc(usize, funcs.len);
+    const caller_growth = try a.alloc(NativeGrowth, funcs.len);
     defer a.free(caller_growth);
-    @memset(caller_growth, 0);
+    @memset(caller_growth, .{});
     var scratch = heap.ArenaAllocator.init(a);
     defer scratch.deinit();
 
     var pass: usize = 0;
     while (pass < native_passes) : (pass += 1) {
-        if (!try collectNativeCandidates(a, &scratch, view, leaves, scalar_leaves, failed_compact, graphs)) return;
+        const found = try collectNativeCandidates(
+            a,
+            &scratch,
+            view,
+            leaves,
+            scalar_leaves,
+            forwarders,
+            failed_compact,
+            graphs,
+        );
+        if (!found.any) return;
         _ = scratch.reset(.retain_capacity);
         try call_graph.stopCycles(scratch.allocator(), graphs);
+        const caller_cap = if (found.any_tiny) tiny_caller_limit else native_caller_limit;
 
         var changed = false;
         for (funcs, 0..) |*caller, id| {
             // Never rewrite an eligible callee in the same pass that reads it, keeping output order-independent.
-            if (caller.insts.len > native_caller_limit or
+            if (caller.insts.len > caller_cap or
                 caller.attrs.cold or
                 leaves.get(id) or
                 graphs[id].refused == null)
@@ -479,6 +540,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
                 funcs,
                 leaves,
                 scalar_leaves,
+                forwarders,
                 graphs,
                 &caller_growth[id],
             );
@@ -636,7 +698,7 @@ pub fn inlineActive(
     if (work != null) try call_graph.stopCycles(scratch, graphs);
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
     const growth = try scratch.alloc(usize, jobs.len);
-    const selections = try scratch.alloc([]const u16, jobs.len);
+    const selections = try scratch.alloc([]const u32, jobs.len);
     const Sites = struct { caller: u32 = ssa.NONE, count: u16 = 0 };
     const sites = try scratch.alloc(Sites, n_fns);
     @memset(sites, .{});
@@ -647,13 +709,19 @@ pub fn inlineActive(
         if (work) |w| if (!w.active[id]) continue;
         if (eligible.get(id)) continue;
         const insts = module.functions.items[id].insts;
-        if (insts.len > 8192) continue;
+        if (insts.len > tiny_caller_limit) continue;
         var stable = true;
         var added: usize = 0;
         var available: usize = choices.limits.caller;
-        if (work) |w| available = @min(available, w.remaining[id]);
+        var tiny_available: usize = @min(tiny_caller_budget, choices.limits.caller);
+        const total_remaining: usize = if (work) |w| w.remaining[id] else available + tiny_available;
+        if (work) |w| {
+            available = @min(available, w.remaining[id]);
+            tiny_available = @min(tiny_available, w.remaining[id]);
+        }
         const initial = available;
-        var selected: ArrayList(u16) = .empty;
+        const initial_tiny = tiny_available;
+        var selected: ArrayList(u32) = .empty;
         var edges = ssa.remap.Edges{ .ops = insts.items(.op) };
         var count = edges;
         while (count.next(false)) |i| {
@@ -661,7 +729,7 @@ pub fn inlineActive(
             if (target >= n_fns) continue;
             const entry = &sites[target];
             if (entry.caller != id) entry.* = .{ .caller = @intCast(id) };
-            entry.count += 1;
+            entry.count +|= 1;
         }
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
@@ -688,16 +756,33 @@ pub fn inlineActive(
                         const f = &module.functions.items[target];
                         var plain: Graph = .{};
                         const other = scan(f, target, module.functions.items, &plain, .auto);
+                        const normal_room = normal_caller_limit -| (insts.len + added);
+                        const tiny_room = tiny_caller_limit -| (insts.len + added);
+                        const spent = (initial - available) + (initial_tiny - tiny_available);
+                        assert(spent <= total_remaining);
+                        const cap = total_remaining - spent;
+                        const would_be_tiny = other == null and isTinyBody(
+                            f,
+                            f.insts.len <= tiny_helper_insts and straight(f, tiny_helper_insts),
+                            plain,
+                            module.functions.items,
+                        );
                         const c: Call = .{
                             .caller = &module.functions.items[id],
                             .callee = f,
                             .site = i,
                             .uses = order.uses[target],
                             .limit = choices.limits.graph,
-                            .available = available,
+                            .available = effectiveAvailable(
+                                would_be_tiny,
+                                f.insts.len <= normal_room,
+                                @min(available, cap),
+                                @min(tiny_available, cap),
+                            ),
                             .program = budget,
                             .raw = f.insts.len,
-                            .room = 8192 - insts.len -| added,
+                            .room = if (would_be_tiny) tiny_room else normal_room,
+                            .tiny = would_be_tiny,
                         };
                         countOrder(t, c, other, false);
                     }
@@ -711,28 +796,37 @@ pub fn inlineActive(
                 continue;
             }
             // A returned pair is copied by words at each return.
+            const callee = &module.functions.items[target];
             var copies: usize = 0;
             if (!eligible.get(target)) {
                 const g = graphs[target];
-                if (g.call_count != 0) stable = false;
                 copies = @as(usize, g.returns) * @as(usize, g.pair_words) * 2;
             }
-            if (module.functions.items[id].unwinds(i)) copies += landing.growth(&module.functions.items[target]);
-            const raw = copies + module.functions.items[target].insts.len - @as(
+            if (module.functions.items[id].unwinds(i)) copies += landing.growth(callee);
+            const raw = copies + callee.insts.len - @as(
                 usize,
                 if (eligible.get(target)) 2 else 0,
             );
+            const normal_room = normal_caller_limit -| (insts.len + added);
+            const tiny_room = tiny_caller_limit -| (insts.len + added);
+            const spent = (initial - available) + (initial_tiny - tiny_available);
+            assert(spent <= total_remaining);
+            const cap = total_remaining - spent;
+            const normal_cap = @min(available, cap);
+            const tiny_cap = @min(tiny_available, cap);
+            const tiny = isTinyHelper(callee, eligible.get(target), graphs[target], module.functions.items);
             const call: Call = .{
                 .caller = &module.functions.items[id],
-                .callee = &module.functions.items[target],
+                .callee = callee,
                 .site = i,
                 .uses = order.uses[target],
                 .sites = sites[target].count,
                 .limit = if (eligible.get(target)) max_insts else choices.limits.graph,
-                .available = available,
+                .available = effectiveAvailable(tiny, raw <= normal_room, normal_cap, tiny_cap),
                 .program = budget,
                 .raw = raw,
-                .room = 8192 - insts.len - added,
+                .room = if (tiny) tiny_room else normal_room,
+                .tiny = tiny,
             };
             var decision = why_inlined(call);
             if (choices.call(id, target)) |yes| {
@@ -754,16 +848,33 @@ pub fn inlineActive(
                 if (Trace.get(module, id)) |t| try t.refuse(target, @tagName(why), decision.cost, decision.limit);
                 continue;
             }
-            available -= @max(1, decision.cost);
+            // Trap-block and noreturn calls are omitted from `call_count`, so scan selected graphs for any direct call.
+            if (!eligible.get(target) and
+                (graphs[target].call_count != 0 or mem.findScalar(ssa.Op, callee.insts.items(.op), .call) != null))
+            {
+                stable = false;
+            }
+            const charge = @max(1, decision.cost);
+            assert(charge <= cap);
+            if (raw <= normal_room and charge <= normal_cap) {
+                available -= charge;
+            } else {
+                assert(tiny);
+                assert(charge <= tiny_cap);
+                tiny_available -= charge;
+            }
             budget -= decision.growth;
             added += raw;
+            assert(insts.len + added <= tiny_caller_limit);
             try selected.append(scratch, @intCast(i));
         }
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];
         if (selected.items.len == 0) continue;
         if (work) |w| {
-            w.remaining[id] -= @intCast(initial - available);
+            const spent = (initial - available) + (initial_tiny - tiny_available);
+            assert(spent <= w.remaining[id]);
+            w.remaining[id] -= @intCast(spent);
             w.program_remaining = budget;
         }
         // Only defer callers that cannot themselves be read by a later
@@ -810,7 +921,7 @@ const Batch = struct {
     output: ssa.jobs.Output,
     module: *Module,
     growth: []const usize,
-    selections: []const []const u16,
+    selections: []const []const u32,
     eligible: Bitset,
     graphs: []const Graph,
     errors: []?anyerror,
@@ -1021,15 +1132,17 @@ pub fn splice(
     var both = [_]ssa.Function{ f.*, body };
     var pair: Module = .{};
     pair.functions.items = &both;
-    for (sites) |i| {
+    const wide = try scratch.alloc(u32, sites.len);
+    for (sites, wide) |i, *dst| {
         assert(!f.unwinds(i));
         f.insts.items(.op)[i] = .call;
         f.insts.items(.aux)[i] = 1;
+        dst.* = i;
     }
     const none = try Bitset.init(scratch, both.len);
     const graphs = try scratch.alloc(Graph, both.len);
     @memset(graphs, .{});
-    try rewrite(allocator, scratch, &pair, 0, body.insts.len * sites.len, none, graphs, sites, .owned);
+    try rewrite(allocator, scratch, &pair, 0, body.insts.len * sites.len, none, graphs, wide, .owned);
     f.* = both[0];
 }
 
@@ -1041,7 +1154,7 @@ fn rewrite(
     added: usize,
     eligible: Bitset,
     graphs: []const Graph,
-    selected: ?[]const u16,
+    selected: ?[]const u32,
     ownership: enum { owned, borrowed },
 ) !void {
     const caller = &module.functions.items[id];
@@ -1207,6 +1320,8 @@ pub const Call = struct {
     program: usize,
     room: usize,
     raw: usize,
+    /// Whether the callee qualifies as a tiny loop-free helper.
+    tiny: bool = false,
 
     /// What the program grows by when `cost` instructions take the place of this call. The arguments, the branch and
     /// the return go away, and the only call to a body takes the body with it.
@@ -1336,6 +1451,14 @@ fn decide(c: Call, asked: Inlining) Decision {
         .caller_samples = c.caller.profile_count,
         .callee_samples = f.profile_count,
     };
+    if (asked == .never) {
+        d.refused = .never;
+        return d;
+    }
+    if (c.raw > c.room or c.available == 0) {
+        d.refused = .budget;
+        return d;
+    }
     estimate(c, &d);
     d.growth = c.growth(d.cost);
     if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
@@ -1354,12 +1477,11 @@ fn decide(c: Call, asked: Inlining) Decision {
     if (asked == .hint) d.limit *|= 2;
     // Expanding the same graph at every site multiplies its branches and loops. Share the
     // allowance unless this site simplifies the graph or samples say the callee is hot.
+    const repeated_floor = @min(d.limit, if (c.tiny) tiny_helper_insts else native_size);
     if (c.sites > 1 and f.blocks.items.len > 1 and !specializes and d.callee_samples == 0)
-        d.limit = @max(native_size, d.limit / c.sites);
+        d.limit = @max(repeated_floor, d.limit / c.sites);
     if (asked == .always) d.limit = math.maxInt(usize);
-    if (asked == .never) {
-        d.refused = .never;
-    } else if (c.raw > c.room or @max(1, d.cost) > c.available or d.growth > c.program) {
+    if (@max(1, d.cost) > c.available or d.growth > c.program) {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
@@ -1533,6 +1655,71 @@ fn returnsStackSlot(f: *const ssa.Function) bool {
         if (base < ops.len and ops[base] == .stack_alloc) return true;
     }
     return false;
+}
+
+/// Whether a small CFG (`<= tiny_helper_blocks`) contains any cycle, independent of block numbering order.
+fn hasCycleSmall(f: *const ssa.Function) bool {
+    const blocks = f.blocks.items;
+    const n = blocks.len;
+    assert(n <= tiny_helper_blocks);
+    var reach: [tiny_helper_blocks]u8 = @splat(0);
+    for (blocks, 0..) |blk, bi| {
+        if (blk.inst_end <= blk.inst_start) continue;
+        var term = f.insts.get(blk.inst_end - 1);
+        for (term.targets()) |target| {
+            if (target) |t| {
+                if (t.* < n) reach[bi] |= @as(u8, 1) << @intCast(t.*);
+            }
+        }
+    }
+    for (0..n) |k| {
+        const bit = @as(u8, 1) << @intCast(k);
+        for (0..n) |i| {
+            if ((reach[i] & bit) != 0) reach[i] |= reach[k];
+        }
+    }
+    for (0..n) |i| {
+        if ((reach[i] & (@as(u8, 1) << @intCast(i))) != 0) return true;
+    }
+    return false;
+}
+
+/// Shape check for tiny loop-free helpers, ignoring `f.attrs.inlining` so `countOrder` can query `.never` bodies.
+fn isTinyBody(f: *const ssa.Function, is_leaf: bool, graph: Graph, funcs: []const ssa.Function) bool {
+    if (f.attrs.cold or f.attrs.noreturn_) return false;
+    if (f.insts.len > tiny_helper_insts) return false;
+    if (is_leaf) return true;
+    if (graph.refused != null) return false;
+    if (f.blocks.items.len == 0 or f.blocks.items.len > tiny_helper_blocks) return false;
+    var normal_calls: usize = 0;
+    for (f.blocks.items) |blk| {
+        if (blk.inst_end <= blk.inst_start) continue;
+        if (f.insts.items(.op)[blk.inst_end - 1] == .trap) continue;
+        for (f.insts.items(.op)[blk.inst_start..blk.inst_end], blk.inst_start..) |op, i| switch (op) {
+            .call => {
+                const target = f.insts.items(.aux)[i];
+                if (target < funcs.len and funcs[target].attrs.noreturn_) continue;
+                normal_calls += 1;
+                if (normal_calls > 1) return false;
+            },
+            .call_indirect => {
+                normal_calls += 1;
+                if (normal_calls > 1) return false;
+            },
+            else => {},
+        };
+    }
+    return !hasCycleSmall(f);
+}
+
+fn isTinyHelper(f: *const ssa.Function, is_leaf: bool, graph: Graph, funcs: []const ssa.Function) bool {
+    if (f.attrs.inlining == .never) return false;
+    return isTinyBody(f, is_leaf, graph, funcs);
+}
+
+fn effectiveAvailable(tiny: bool, fits_normal_room: bool, available: usize, tiny_available: usize) usize {
+    if (!tiny) return available;
+    return if (fits_normal_room) @max(available, tiny_available) else tiny_available;
 }
 
 /// The longest body that a call may bring in, whatever the call saves.
@@ -2752,4 +2939,352 @@ test "inliner optimizeModule eliminates aligned vector temporaries hidden behind
     try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .stack_alloc));
     try t.expectEqual(0, mem.countScalar(ssa.Op, ops, .bit_and));
     try t.expectEqual(4, mem.countScalar(ssa.Op, ops, .v128));
+}
+
+test "inliner inlines tiny leaves and small loop-free helpers into callers over 8192 instructions" {
+    const t = testing;
+    var serial_arena = heap.ArenaAllocator.init(t.allocator);
+    defer serial_arena.deinit();
+    var serial_ir: [2]?ssa.Function = .{ null, null };
+
+    for ([_]bool{ false, true }) |parallel| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: Module = .{};
+
+        // 0: tiny straight-line leaf (5 insts)
+        var leaf_b = try ssa.SsaBuilder.init(a, "inc", &.{.u64}, .u64);
+        defer leaf_b.deinit();
+        leaf_b.switchToBlock(try leaf_b.createBlock());
+        try leaf_b.ret(try leaf_b.add(try leaf_b.param(0), try leaf_b.constU64(1)));
+        const leaf_id = try m.addFunction(a, try leaf_b.finish());
+
+        // 1: tiny 3-block loop-free Range::next-like pair64 helper (17 insts)
+        var iter_b = try ssa.SsaBuilder.init(a, "range_next", &.{.u64}, .pair64);
+        defer iter_b.deinit();
+        const i_entry = try iter_b.createBlock();
+        const i_none = try iter_b.createBlock();
+        const i_some = try iter_b.createBlock();
+        iter_b.switchToBlock(i_entry);
+        const ix = try iter_b.param(0);
+        const i_out = try iter_b.stackAlloc(16, 16);
+        const i_zero = try iter_b.constU64(0);
+        try iter_b.branch(try iter_b.cmp(.cmp_eq, ix, i_zero), i_none, i_some);
+        iter_b.switchToBlock(i_none);
+        try iter_b.store64(i_out, i_zero, 0);
+        try iter_b.store64(i_out, i_zero, 8);
+        try iter_b.ret(i_out);
+        iter_b.switchToBlock(i_some);
+        try iter_b.store64(i_out, try iter_b.constU64(1), 0);
+        try iter_b.store64(i_out, try iter_b.add(ix, try iter_b.constU64(1)), 8);
+        try iter_b.ret(i_out);
+        const iter_id = try m.addFunction(a, try iter_b.finish());
+
+        // 2: tiny 4-block callee with a 2-block cycle (must stay out of >8192 callers)
+        var loop_b = try ssa.SsaBuilder.init(a, "tiny_cycle", &.{.u64}, .u64);
+        defer loop_b.deinit();
+        const l_entry = try loop_b.createBlock();
+        const l_a = try loop_b.createBlock();
+        const l_b = try loop_b.createBlock();
+        const l_exit = try loop_b.createBlock();
+        loop_b.switchToBlock(l_entry);
+        const lx = try loop_b.param(0);
+        try loop_b.writeVar(0, l_entry, lx);
+        try loop_b.jump(l_a);
+        loop_b.switchToBlock(l_a);
+        const cur = try loop_b.readVar(0, l_a);
+        try loop_b.branch(try loop_b.cmp(.cmp_ne, cur, try loop_b.constU64(0)), l_b, l_exit);
+        loop_b.switchToBlock(l_b);
+        try loop_b.writeVar(0, l_b, try loop_b.sub(cur, try loop_b.constU64(1)));
+        try loop_b.jump(l_a);
+        loop_b.switchToBlock(l_exit);
+        try loop_b.ret(cur);
+        const loop_id = try m.addFunction(a, try loop_b.finish());
+
+        // 3: larger straight-line leaf (> tiny_helper_insts, must stay out of >8192 callers)
+        var med_b = try ssa.SsaBuilder.init(a, "medium_leaf", &.{.u64}, .u64);
+        defer med_b.deinit();
+        med_b.switchToBlock(try med_b.createBlock());
+        var mv = try med_b.param(0);
+        for (0..32) |_| mv = try med_b.add(mv, mv);
+        try med_b.ret(mv);
+        const med_id = try m.addFunction(a, try med_b.finish());
+
+        // 4: #[inline(never)] opaque sink + 5: tiny body calling sink twice (distinct call_count == 1, sites == 2)
+        var sink_b = try ssa.SsaBuilder.init(a, "opaque", &.{.u64}, .u64);
+        defer sink_b.deinit();
+        sink_b.switchToBlock(try sink_b.createBlock());
+        try sink_b.ret(try sink_b.param(0));
+        var sink_f = try sink_b.finish();
+        sink_f.attrs.inlining = .never;
+        const sink_id = try m.addFunction(a, sink_f);
+
+        var twice_b = try ssa.SsaBuilder.init(a, "call_twice", &.{.u64}, .u64);
+        defer twice_b.deinit();
+        twice_b.switchToBlock(try twice_b.createBlock());
+        const t1 = try twice_b.call(sink_id, .u64, &.{try twice_b.param(0)});
+        try twice_b.ret(try twice_b.call(sink_id, .u64, &.{t1}));
+        const twice_id = try m.addFunction(a, try twice_b.finish());
+
+        // 6 & 7: two large callers (> 9000 instructions) rewritten concurrently when parallel
+        var big_ids: [2]u32 = undefined;
+        for (&big_ids, 0..) |*big_id, k| {
+            var big_b = try ssa.SsaBuilder.init(a, if (k == 0) "big_a" else "big_b", &.{.u64}, .u64);
+            defer big_b.deinit();
+            big_b.switchToBlock(try big_b.createBlock());
+            var acc = try big_b.param(0);
+            const slot = try big_b.stackAlloc(16, 16);
+            const one = try big_b.constU64(1);
+            for (0..9000) |_| acc = try big_b.add(acc, one);
+            acc = try big_b.call(leaf_id, .u64, &.{acc});
+            _ = try big_b.call(iter_id, .pair64, &.{ slot, acc });
+            acc = try big_b.add(acc, try big_b.load64(slot, 8));
+            acc = try big_b.call(loop_id, .u64, &.{acc});
+            acc = try big_b.call(med_id, .u64, &.{acc});
+            acc = try big_b.call(twice_id, .u64, &.{acc});
+            try big_b.ret(acc);
+            big_id.* = try m.addFunction(a, try big_b.finish());
+            try t.expect(m.functions.items[big_id.*].insts.len > normal_caller_limit);
+        }
+
+        // 8: boundary caller at 65535 insts — tiny leaf (raw 3) exceeds tiny_caller_limit (65536) and must stay out
+        var cap_b = try ssa.SsaBuilder.init(a, "at_ceiling", &.{.u64}, .u64);
+        defer cap_b.deinit();
+        cap_b.switchToBlock(try cap_b.createBlock());
+        var cacc = try cap_b.param(0);
+        const cone = try cap_b.constU64(1);
+        for (0..tiny_caller_limit - 6) |_| cacc = try cap_b.add(cacc, cone);
+        cacc = try cap_b.call(leaf_id, .u64, &.{cacc});
+        try cap_b.ret(cacc);
+        const cap_id = try m.addFunction(a, try cap_b.finish());
+        try t.expectEqual(tiny_caller_limit - 1, m.functions.items[cap_id].insts.len);
+
+        var work = try call_graph.Work.init(a, m.functions.items.len);
+        const team = if (parallel) try pool.WorkPool.init(t.allocator, t.io, 2) else null;
+        defer if (team) |tp| tp.deinit();
+
+        const count = try inlineActive(a, &m, choices.limits.leaf, null, false, team, &work);
+        try t.expectEqual(@as(u32, 4), count);
+        try ssa.validateModule(a, &m);
+
+        // Boundary caller stayed intact.
+        try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, m.functions.items[cap_id].insts.items(.op), .call));
+
+        for (big_ids, 0..) |big_id, k| {
+            const got = &m.functions.items[big_id];
+            var kept: [3]u32 = undefined;
+            var kept_n: usize = 0;
+            for (got.insts.items(.op), got.insts.items(.aux)) |op, target| {
+                if (op == .call) {
+                    kept[kept_n] = target;
+                    kept_n += 1;
+                }
+            }
+            try t.expectEqual(@as(usize, 3), kept_n);
+            try t.expectEqualSlices(u32, &.{ loop_id, med_id, twice_id }, &kept);
+
+            if (serial_ir[k]) |*prev| {
+                try t.expectEqualSlices(ssa.Op, prev.insts.items(.op), got.insts.items(.op));
+                try t.expectEqualSlices(ssa.IrType, prev.insts.items(.ty), got.insts.items(.ty));
+                try t.expectEqualSlices(u32, prev.insts.items(.lhs), got.insts.items(.lhs));
+                try t.expectEqualSlices(u32, prev.insts.items(.rhs), got.insts.items(.rhs));
+                try t.expectEqualSlices(u32, prev.insts.items(.aux), got.insts.items(.aux));
+            } else {
+                serial_ir[k] = try got.clone(serial_arena.allocator());
+            }
+        }
+    }
+}
+
+test "inliner allows tiny helpers after normal caller budget is spent while honoring aggregate fuel" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: medium leaf (cost 64, > tiny_helper_insts; 64 calls spend choices.limits.caller = 4096 exactly)
+    var med_b = try ssa.SsaBuilder.init(a, "medium", &.{.u64}, .u64);
+    defer med_b.deinit();
+    med_b.switchToBlock(try med_b.createBlock());
+    var mv = try med_b.param(0);
+    for (0..64) |_| mv = try med_b.add(mv, mv);
+    try med_b.ret(mv);
+    const med_id = try m.addFunction(a, try med_b.finish());
+
+    // 1: tiny leaf (cost 2, 5 insts)
+    var leaf_b = try ssa.SsaBuilder.init(a, "tiny_leaf", &.{.u64}, .u64);
+    defer leaf_b.deinit();
+    leaf_b.switchToBlock(try leaf_b.createBlock());
+    try leaf_b.ret(try leaf_b.add(try leaf_b.param(0), try leaf_b.constU64(7)));
+    const leaf_id = try m.addFunction(a, try leaf_b.finish());
+
+    // 2: tiny 3-block loop-free helper (cost 4, 10 insts)
+    var cfg_b = try ssa.SsaBuilder.init(a, "tiny_cfg", &.{.u64}, .u64);
+    defer cfg_b.deinit();
+    const c_entry = try cfg_b.createBlock();
+    const c_zero = try cfg_b.createBlock();
+    const c_nz = try cfg_b.createBlock();
+    cfg_b.switchToBlock(c_entry);
+    const cx = try cfg_b.param(0);
+    try cfg_b.branch(try cfg_b.cmp(.cmp_eq, cx, try cfg_b.constU64(0)), c_zero, c_nz);
+    cfg_b.switchToBlock(c_zero);
+    try cfg_b.ret(try cfg_b.constU64(1));
+    cfg_b.switchToBlock(c_nz);
+    try cfg_b.ret(cx);
+    const cfg_id = try m.addFunction(a, try cfg_b.finish());
+
+    // 3: caller with work.remaining == 1 must refuse tiny_leaf (cost 2) — never overspends aggregate fuel.
+    var one_b = try ssa.SsaBuilder.init(a, "one_fuel", &.{.u64}, .u64);
+    defer one_b.deinit();
+    one_b.switchToBlock(try one_b.createBlock());
+    try one_b.ret(try one_b.call(leaf_id, .u64, &.{try one_b.param(0)}));
+    const one_id = try m.addFunction(a, try one_b.finish());
+
+    // 4: caller exhausting normal available (64 * 64 = 4096 -> available == 0) with aggregate remaining = 4096 + 6:
+    // the 65th medium is refused; tiny_leaf (2) + 1st tiny_cfg (4) inline via fallback; 2nd tiny_cfg hits aggregate 0.
+    var c1 = try ssa.SsaBuilder.init(a, "exhaust_normal", &.{.u64}, .u64);
+    defer c1.deinit();
+    c1.switchToBlock(try c1.createBlock());
+    var v1 = try c1.param(0);
+    for (0..65) |_| v1 = try c1.call(med_id, .u64, &.{v1});
+    v1 = try c1.call(leaf_id, .u64, &.{v1});
+    v1 = try c1.call(cfg_id, .u64, &.{v1});
+    v1 = try c1.call(cfg_id, .u64, &.{v1});
+    try c1.ret(v1);
+    const c1_id = try m.addFunction(a, try c1.finish());
+
+    var work = try call_graph.Work.init(a, m.functions.items.len);
+    work.remaining[one_id] = 1;
+    work.remaining[c1_id] = choices.limits.caller + 6;
+    try t.expectEqual(@as(u32, 66), try inlineActive(a, &m, choices.limits.leaf, null, false, null, &work));
+    try ssa.validateModule(a, &m);
+    // one_id kept its call and its 1 remaining fuel unit.
+    try t.expectEqual(@as(usize, 1), mem.countScalar(ssa.Op, m.functions.items[one_id].insts.items(.op), .call));
+    try t.expectEqual(@as(u16, 1), work.remaining[one_id]);
+    // c1_id kept the 65th medium and the 2nd tiny_cfg after exhausting aggregate fuel to 0.
+    const f1 = &m.functions.items[c1_id];
+    var kept: [2]u32 = undefined;
+    var kept_n: usize = 0;
+    for (f1.insts.items(.op), f1.insts.items(.aux)) |op, target| {
+        if (op == .call) {
+            kept[kept_n] = target;
+            kept_n += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 2), kept_n);
+    try t.expectEqualSlices(u32, &.{ med_id, cfg_id }, &kept);
+    try t.expectEqual(@as(u16, 0), work.remaining[c1_id]);
+    try t.expectEqual(@as(u32, 0), try inlineActive(a, &m, choices.limits.leaf, null, false, null, &work));
+}
+
+test "inliner inlineSingle inlines tiny scalar leaves and forwarders into large callers past 128 growth" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+
+    // 0: #[inline] net-shrinking scalar leaf (6 insts, 1 param -> 3 body ops, net growth 0)
+    var scalar_b = try ssa.SsaBuilder.init(a, "load_inc", &.{.ptr}, .u64);
+    defer scalar_b.deinit();
+    scalar_b.switchToBlock(try scalar_b.createBlock());
+    const p = try scalar_b.param(0);
+    try scalar_b.ret(try scalar_b.add(try scalar_b.load64(p, 0), try scalar_b.constU64(1)));
+    var scalar_f = try scalar_b.finish();
+    scalar_f.attrs.inlining = .hint;
+    const scalar_id = try m.addFunction(a, scalar_f);
+
+    // 1: #[inline] growing scalar leaf (11 insts, 1 param -> 8 body ops, net growth 5)
+    var grow_b = try ssa.SsaBuilder.init(a, "grow_scalar", &.{.u64}, .u64);
+    defer grow_b.deinit();
+    grow_b.switchToBlock(try grow_b.createBlock());
+    var gx = try grow_b.param(0);
+    for (0..8) |_| gx = try grow_b.add(gx, gx);
+    try grow_b.ret(gx);
+    var grow_f = try grow_b.finish();
+    grow_f.attrs.inlining = .hint;
+    const grow_id = try m.addFunction(a, grow_f);
+
+    // 2: #[inline(never)] target for forwarder
+    var sink_b = try ssa.SsaBuilder.init(a, "sink", &.{.u64}, .u64);
+    defer sink_b.deinit();
+    sink_b.switchToBlock(try sink_b.createBlock());
+    try sink_b.ret(try sink_b.param(0));
+    var sink_f = try sink_b.finish();
+    sink_f.attrs.inlining = .never;
+    const sink_id = try m.addFunction(a, sink_f);
+
+    // 3: #[inline(always)] forwarder to sink
+    var wrap_b = try ssa.SsaBuilder.init(a, "wrap", &.{.u64}, .u64);
+    defer wrap_b.deinit();
+    wrap_b.switchToBlock(try wrap_b.createBlock());
+    try wrap_b.ret(try wrap_b.call(sink_id, .u64, &.{try wrap_b.param(0)}));
+    var wrap_f = try wrap_b.finish();
+    wrap_f.attrs.inlining = .always;
+    const wrap_id = try m.addFunction(a, wrap_f);
+
+    // 4: #[inline] vector leaf (must stay capped at native_caller_limit = 8192)
+    var vec_b = try ssa.SsaBuilder.init(a, "vec_copy", &.{ .ptr, .ptr }, .void);
+    defer vec_b.deinit();
+    vec_b.switchToBlock(try vec_b.createBlock());
+    try vec_b.store128(try vec_b.param(0), try vec_b.load128(.u8x16, try vec_b.param(1), 0), 0);
+    try vec_b.ret(null);
+    var vec_f = try vec_b.finish();
+    vec_f.attrs.inlining = .hint;
+    const vec_id = try m.addFunction(a, vec_f);
+
+    // 5: large caller (> 9000 insts) calling net-shrinking scalar leaf 60x (> 128 raw), forwarder 1x, vector leaf 1x
+    var big_b = try ssa.SsaBuilder.init(a, "large_native_caller", &.{ .ptr, .ptr }, .u64);
+    defer big_b.deinit();
+    big_b.switchToBlock(try big_b.createBlock());
+    const dst = try big_b.param(0);
+    const src = try big_b.param(1);
+    var acc = try big_b.constU64(0);
+    const one = try big_b.constU64(1);
+    for (0..9000) |_| acc = try big_b.add(acc, one);
+    for (0..60) |_| acc = try big_b.add(acc, try big_b.call(scalar_id, .u64, &.{src}));
+    acc = try big_b.call(wrap_id, .u64, &.{acc});
+    _ = try big_b.call(vec_id, .void, &.{ dst, src });
+    try big_b.ret(acc);
+    const big_id = try m.addFunction(a, try big_b.finish());
+    try t.expect(m.functions.items[big_id].insts.len > native_caller_limit);
+
+    // 6: normal caller mixing vector leaves (> 128 raw) with growing scalar leaves (capped at 128 net -> 25 of 30)
+    var mix_b = try ssa.SsaBuilder.init(a, "mixed_native_caller", &.{ .ptr, .ptr, .u64 }, .u64);
+    defer mix_b.deinit();
+    mix_b.switchToBlock(try mix_b.createBlock());
+    const mdst = try mix_b.param(0);
+    const msrc = try mix_b.param(1);
+    var macc = try mix_b.param(2);
+    for (0..45) |_| _ = try mix_b.call(vec_id, .void, &.{ mdst, msrc });
+    for (0..30) |_| macc = try mix_b.call(grow_id, .u64, &.{macc});
+    try mix_b.ret(macc);
+    const mix_id = try m.addFunction(a, try mix_b.finish());
+
+    const view = try inlineSingle(a, &m);
+    try ssa.validateModule(a, &view);
+    const got = &view.functions.items[big_id];
+    const ops = got.insts.items(.op);
+    try t.expectEqual(@as(usize, 60), mem.countScalar(ssa.Op, ops, .load64));
+    var kept_sink: usize = 0;
+    var kept_vec: usize = 0;
+    var total_calls: usize = 0;
+    for (ops, got.insts.items(.aux)) |op, target| {
+        if (op == .call) {
+            total_calls += 1;
+            if (target == sink_id) kept_sink += 1;
+            if (target == vec_id) kept_vec += 1;
+        }
+    }
+    // Only the unwrapped direct call to sink and the capped vector leaf remain.
+    try t.expectEqual(@as(usize, 2), total_calls);
+    try t.expectEqual(@as(usize, 1), kept_sink);
+    try t.expectEqual(@as(usize, 1), kept_vec);
+
+    // Mixed caller: all 45 vector leaves (135 raw <= 512) and 25 growing scalar leaves (25 * 5 = 125 <= 128) inlined.
+    const mixed = &view.functions.items[mix_id];
+    try t.expectEqual(@as(usize, 45), mem.countScalar(ssa.Op, mixed.insts.items(.op), .store128));
+    try t.expectEqual(@as(usize, 5), mem.countScalar(ssa.Op, mixed.insts.items(.op), .call));
 }
