@@ -81,7 +81,9 @@ impl Leg {
     fn point(self) -> Point {
         if let Some(spot) = self.spot { return station(spot as usize); }
         let p = node(self.n);
-        if self.mode == 2 { shroud(self.n,p) } else { p }
+        if self.mode == 2 { shroud(self.n,p) }
+        else if self.mode==0 && deck(self.n) { crate::obstacles::waypoint(p) }
+        else { p }
     }
 }
 #[derive(Clone,Copy,Default)]

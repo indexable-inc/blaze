@@ -95,6 +95,15 @@ fn project(at:deck::Point, delta:[f64;2]) -> [f64;2] {
     slide(at,delta,at)
 }
 
+// Keep the graph's distances for route planning, but use the walkable
+// side of each fitting as the actual goal of a deck leg. Some fittings
+// are wider than the original grid allowed for.
+fn waypoint(p:deck::Point) -> deck::Point {
+    if clear(p[0],p[1]) { return p; }
+    let [a,b] = slide(p,[0.0;2],p);
+    [p[0]+a,p[1]+b,p[2]]
+}
+
 // Stay on the face approached last frame. The route can cut across
 // a corner while the sailor is still sliding along the previous side.
 fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
@@ -111,13 +120,50 @@ fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
         let dy = old[1]-b.y;
         let a = [b.x+dx.signum()*(b.half+1e-6),v];
         let c = [u,b.y+dy.signum()*(b.beam+1e-6)];
-        let (first,second) = if dy.abs()-b.beam>dx.abs()-b.half { (c,a) } else { (a,c) };
+        // At a corner both faces are reachable. Prefer the one that
+        // preserves more of the requested movement. Otherwise retain
+        // the side already in contact to avoid cutting through a post.
+        let corner = dx.abs()>=b.half && dy.abs()>=b.beam;
+        let across = if corner { (c[1]-v).abs()<(a[0]-u).abs() }
+            else { dy.abs()-b.beam>dx.abs()-b.half };
+        let (first,second) = if across { (c,a) } else { (a,c) };
         p = support(from,first);
+        // A head-on move can be entirely consumed by the normal. Use
+        // the remaining step to reach a nearby corner along this face.
+        let turn = [a[0],c[1]];
+        let advancing = if across { (turn[0]-old[0])*(p[0]-old[0])>=0.0 }
+            else { (turn[1]-old[1])*(p[1]-old[1])>=0.0 };
+        if !corner && advancing {
+            let step = (u-old[0])*(u-old[0])+(v-old[1])*(v-old[1]);
+            let x = turn[0]-old[0];
+            let y = turn[1]-old[1];
+            if x*x+y*y<=step { p = support(from,turn); }
+        }
         if contact(p[0],p[1],z).is_none() { break; }
         let q = support(from,second);
         if contact(q[0],q[1],z).is_none() { p=q;break; }
     }
     [p[0]-x,p[1]-y]
+}
+
+#[test]
+fn every_deck_leg_ends_clear_of_the_installed_fittings() {
+    for n in 0..deck::N {
+        if !deck::deck(n) { continue; }
+        let leg = deck::Leg(n:n,mode:0,spot:None);
+        let [x,y,_] = leg.point();
+        assert!(clear(x,y),"node {n} obstructed at {x}, {y}");
+    }
+}
+
+#[test]
+fn a_head_on_step_can_round_a_corner_without_crossing_the_post() {
+    let p = [11.9,-0.820001,3.865];
+    let [a,b] = slide(p,[0.0,0.1],p);
+    let corner = [p[0]+a,p[1]+b,p[2]];
+    assert!(a.abs()<=0.10 && b.abs()<1e-7 && clear(corner[0],corner[1]));
+    let [dx,dy] = slide(corner,[-a,0.1],corner);
+    assert!(dy>0.09 && clear(corner[0]+dx,corner[1]+dy));
 }
 
 #[test]
