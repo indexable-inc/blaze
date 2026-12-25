@@ -1,0 +1,86 @@
+//! METRIC SCREWS: the sizes of the standards, so that a part names its screw and not the numbers.
+//!
+//! | value | standard |
+//! |---|---|
+//! | pitch | ISO 261, coarse |
+//! | clearance hole | ISO 273, medium |
+//! | tapping hole | nominal diameter less the pitch, to the drill size in ISO 2306 |
+//! | room for a cylinder head | ISO 4762 heads in the counterbore of DIN 974-1, row 1 |
+//! | thread radii | ISO 68-1: the internal minor diameter is 1.0825 pitches under the nominal |
+
+#![blaze::limit(io)]
+
+use blaze_cad_field::ThreadOpts;
+use blaze_units::Length;
+
+use crate::HoleHead;
+
+/// A coarse metric thread size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Screw {
+    M3,
+    M4,
+    M5,
+    M6,
+    M8,
+    M10,
+    M12,
+    M16,
+    M20,
+}
+
+impl Screw {
+    /// Nominal diameter, pitch, clearance hole, tapping hole and counterbore, in micrometres.
+    const fn row(self) -> [i64; 5] {
+        match self {
+            Screw::M3 => [3_000, 500, 3_400, 2_500, 6_500],
+            Screw::M4 => [4_000, 700, 4_500, 3_300, 8_000],
+            Screw::M5 => [5_000, 800, 5_500, 4_200, 10_000],
+            Screw::M6 => [6_000, 1_000, 6_600, 5_000, 11_000],
+            Screw::M8 => [8_000, 1_250, 9_000, 6_800, 15_000],
+            Screw::M10 => [10_000, 1_500, 11_000, 8_500, 18_000],
+            Screw::M12 => [12_000, 1_750, 13_500, 10_200, 20_000],
+            Screw::M16 => [16_000, 2_000, 17_500, 14_000, 26_000],
+            Screw::M20 => [20_000, 2_500, 22_000, 17_500, 33_000],
+        }
+    }
+
+    /// The nominal (major) diameter: 5 mm for M5.
+    pub const fn diameter(self) -> Length {
+        let [d, _, _, _, _] = self.row();
+        Length::nm(d * 1_000)
+    }
+
+    /// From one turn to the next.
+    pub const fn pitch(self) -> Length {
+        let [_, p, _, _, _] = self.row();
+        Length::nm(p * 1_000)
+    }
+
+    /// The hole that the screw passes through.
+    pub const fn clearance_hole(self) -> Length {
+        let [_, _, c, _, _] = self.row();
+        Length::nm(c * 1_000)
+    }
+
+    /// The hole to cut this thread in, or for the screw to cut it.
+    pub const fn tapping_hole(self) -> Length {
+        let [_, _, _, t, _] = self.row();
+        Length::nm(t * 1_000)
+    }
+
+    /// Room for the head of a socket cap screw, level with the face: as deep as the head is high.
+    pub const fn counterbore(self) -> HoleHead {
+        let [d, _, _, _, b] = self.row();
+        HoleHead::Counterbore { diameter: Length::nm(b * 1_000), depth: Length::nm(d * 1_000) }
+    }
+
+    /// The thread as a solid of `turns` turns, for `Graph::helical_thread`. `clearance` moves the
+    /// flanks: below zero for a thread on a shaft, above zero for one cut into a hole.
+    pub fn thread(self, turns: f64, clearance: Length) -> ThreadOpts<'static> {
+        let major = self.diameter() / 2.0;
+        // 5/8 of the height of the sharp 60 degree triangle.
+        let depth = self.pitch() * 0.541_265_877;
+        ThreadOpts { minor_r: major - depth + clearance, major_r: major + clearance, pitch: self.pitch(), turns, .. }
+    }
+}

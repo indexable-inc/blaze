@@ -1,0 +1,118 @@
+//! MEASURE: how a part came out, in one call. Its box, volume, surface, and the counts that say
+//! whether it is one piece with the holes it should have.
+
+#![blaze::limit(io)]
+
+use blaze_cad_field::{CadPlant, Ex, Graph};
+use blaze_cad_mesh::PieceCache;
+use blaze_math::{Aabb3, Vec3};
+use blaze_own::Alloc;
+use blaze_own::planted::Planted;
+use blaze_text::{Put, Show, Writes};
+use blaze_units::{Area, Density, Length, Volume};
+
+use crate::region::checked_m;
+use crate::{MeshPartOpts, ModelError, Part, checked_mass_properties, mesh_part, topology};
+
+/// What [`measure`] takes.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct MeasureOpts<'s> {
+    /// Where the tape and the mesh live.
+    pub scratch: Alloc<'s>,
+    /// The most distance a vertex of the measured mesh may be from the part's surface.
+    pub tolerance: Length,
+}
+
+/// A part's size, measured on its closed mesh where it sits in the assembly.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Measured {
+    pub lo: [Length; 3],
+    pub hi: [Length; 3],
+    pub volume: Volume,
+    pub area: Area,
+    /// Closed surfaces. One for a sound part: a loose piece or a sealed void makes another.
+    pub surfaces: u32,
+    /// Ways through the part, as a pipe has one and a plate has one for each through hole.
+    pub through_holes: u32,
+}
+
+impl Measured {
+    /// Along each axis, end to end.
+    pub fn size(&self) -> [Length; 3] {
+        let ([x0, y0, z0], [x1, y1, z1]) = (self.lo, self.hi);
+        [x1 - x0, y1 - y0, z1 - z0]
+    }
+}
+
+/// "80 x 50 x 40 mm, 39.11 cm3, 211.5 cm2, 1 surface, 6 through holes"
+impl Show for Measured {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let [x, y, z] = self.size();
+        for (i, side) in [x, y, z].into_iter().enumerate() {
+            if i > 0 {
+                out.put_str(" x ");
+            }
+            crate::check::put_mm(out, side.as_nm(), 3);
+        }
+        out.put_str(" mm, ");
+        // In hundredths of a cubic centimetre, then tenths of a square one: both are ten of the
+        // millimetre's.
+        let tens = |mm: f64| u128::from(crate::trunc_u64(blaze_math::round(mm * 0.1)));
+        crate::check::put_fixed(out, false, tens(self.volume.as_mm3()), 100, 2);
+        out.put_str(" cm3, ");
+        crate::check::put_fixed(out, false, tens(self.area.as_mm2()), 10, 1);
+        out.put_str(" cm2, ");
+        out.int(self.surfaces);
+        out.put_str(if self.surfaces == 1 { " surface, " } else { " surfaces, " });
+        out.int(self.through_holes);
+        out.put_str(if self.through_holes == 1 { " through hole" } else { " through holes" });
+    }
+}
+
+/// Mesh `part` and measure it, as an export would: its own [`crate::PartBudget`] says how fine.
+/// With the `cache` of an export at the same tolerance, one meshing serves both.
+pub fn measure<K: Ex, P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    part: &Part<K>,
+    o: MeasureOpts<'_>,
+    cache: Option<&mut PieceCache<'_>>,
+) -> Result<Measured, ModelError> {
+    let (tolerance, min_feature) = part.budget.sampling(o.tolerance)?;
+    let options = MeshPartOpts { alloc: o.scratch, scratch: o.scratch, tolerance, min_feature, .. };
+    let meshed = mesh_part(g, part, options, cache)?;
+    let mesh = crate::export::verified_meshed(&meshed)?;
+    let view = mesh.view();
+    let at = |v: u32| {
+        let index = usize::try_from(v).unwrap_or(usize::MAX);
+        view.positions().get(index).map(|&[x, y, z]| part.placement.apply(Vec3::new(f64::from(x), f64::from(y), f64::from(z))))
+    };
+    let (mut bounds, mut twice_area) = (Aabb3::EMPTY, 0.0);
+    for &[a, b, c] in view.triangles() {
+        let (Some(a), Some(b), Some(c)) = (at(a), at(b), at(c)) else {
+            return Err(ModelError::Argument { function: "measure", arg: "mesh", accepted: "triangles of the mesh's own vertices" });
+        };
+        for p in [a, b, c] {
+            bounds = bounds.union(&Aabb3::new(p, p));
+        }
+        twice_area += (b - a).cross(c - a).length();
+    }
+    if bounds.is_empty() {
+        return Err(ModelError::EmptySolid { function: "measure", arg: "part" });
+    }
+    let shape = topology(&view, o.scratch)?;
+    // The mesh is closed, so its genus is a number.
+    let through_holes = shape.genus.ok_or(ModelError::Argument { function: "measure", arg: "mesh", accepted: "a closed mesh" })?;
+    let side = |v: Vec3| {
+        let [x, y, z] = v.to_array();
+        Ok::<_, ModelError>([checked_m(x)?, checked_m(y)?, checked_m(z)?])
+    };
+    Ok(Measured {
+        lo: side(bounds.lo)?,
+        hi: side(bounds.hi)?,
+        volume: checked_mass_properties(&mesh, Density::kg_per_m3(1.0))?.volume,
+        area: Area::m2(twice_area * 0.5),
+        surfaces: shape.components,
+        through_holes,
+    })
+}
