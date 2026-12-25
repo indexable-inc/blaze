@@ -33,19 +33,26 @@ impl Station {
             let step = pose.frame.hands[j]-from;
             let distance = step.length();
             if distance>travel {
-                // The turn onto a shroud carries the ribs sideways.
-                // Recover the open hand's lateral clearance before
-                // spending the rest of this step on its forward swing.
+                // Turn an open hand around the ribs only where its
+                // direct swing would enter the torso. A hand trailing
+                // behind the back needs its full swing to catch up.
                 let side = crate::pose::contact::sign(j);
                 let goal = pose.frame.hands[j];
-                let away = side*step.y;
-                pose.frame.hands[j] = if away>0.0 && pose.frame.tangent[j]==math::Vec3::ZERO &&
-                    q.path.transfer().is_some() {
-                    let recovery = from+math::Vec3::new(0.0,side*away.min(travel),0.0);
-                    crate::pose::gait::limited_swing(from,recovery,goal,travel)
-                } else {
-                    from+step*(travel/distance)
-                };
+                let direct = from+step*(travel/distance);
+                pose.frame.hands[j] = direct;
+                let depth = q.body.proportions.shoulder();
+                if direct.x.abs()<depth && side*step.y>0.0 && side*goal.y>0.0 &&
+                    pose.frame.tangent[j]==math::Vec3::ZERO && q.path.transfer().is_some() {
+                    // Use the shoulder radius fore and aft, tapering
+                    // clearance from the free swing at the midline.
+                    let x = direct.x/depth;
+                    let edge = goal.y*math::sqrt(1.0-x*x);
+                    if side*(edge-direct.y)>0.0 {
+                        let mut recovery = from;
+                        recovery.y = edge.clamp(from.y-travel,from.y+travel);
+                        pose.frame.hands[j] = crate::pose::gait::limited_swing(from,recovery,goal,travel);
+                    }
+                }
                 pose.frame.tangent[j] = math::Vec3::ZERO;
                 pose.frame.grip_radius[j] = 0.0;
                 pose.frame.opening[j] = 0.0;
@@ -333,6 +340,19 @@ test a_boarding_turn_keeps_the_open_hand_beside_the_ribs {
             let step = rig.origin+rig.direction(pose.frame.hands[i])*rig.size-old.anchors()[i];
             assert!(step.length()<=5.0*dt+1e-7);
             assert!(solved.hands[i].y*side>=0.26*rig.size);
+        }
+        // A hand already trailing behind the back has room to follow
+        // the turn. Leaving it behind would pull the arm straight and
+        // lift the hand to shoulder height before the climb starts.
+        for i in 0..2 {
+            let side = crate::pose::contact::sign(i);
+            let last = Vec3::new(-0.65,side*0.02,1.21);
+            old.palms[i] = (rig.origin+rig.direction(last)*rig.size).to_array().map(|v|v as f32);
+            pose.frame.hands[i] = Vec3::new(0.07,side*0.27,0.82);
+        }
+        old.reach(mut pose,rig,q,dt);
+        for hand in pose.frame.hands {
+            assert!(hand.x> -0.50 && hand.z<1.2);
         }
     }
 }
