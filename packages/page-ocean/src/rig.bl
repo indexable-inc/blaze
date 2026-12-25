@@ -66,7 +66,35 @@ fn fan(mast:usize, port:bool) -> Option<[math::Vec3;7]> {
     Some(points)
 }
 
+// The original interleaved hull is uploaded directly from the asset.
+// Its three planked liners share material 7 with the wooden fittings.
+const LINERS: [(usize,usize);3] = [(14400,15300),(30324,31224),(37656,37776)];
+
+#[test]
+fn each_liner_is_a_single_course_of_planking() {
+    let bytes = page_ship::hull();
+    let read = |i:usize,k:usize| {
+        let start = 56*i+4*k;
+        f32::from_le_bytes(bytes[start..start+4].try_into().unwrap())
+    };
+    for (a,b) in LINERS {
+        assert_eq!(read(a,6),0.0);
+        assert_eq!(read(b-1,6),1.0);
+        for i in (a..b).step_by(6) {
+            assert_eq!(read(i,8),7.0);
+            assert_eq!(read(i,7),0.0);
+            assert_eq!(read(i+2,7),1.0);
+            assert!((1.49..1.61).contains(&(read(i,2)-read(i+2,2))));
+        }
+    }
+}
+
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("fn railLiner(i:u32) -> bool { return ")?;
+    for (a,b) in LINERS {
+        write!(out,"(i>={a}u && i<{b}u) || ")?;
+    }
+    out.write_str("false; }\n")?;
     out.write_str("const shroudPins = array(")?;
     for i in 0..MASTS.len() {
         for port in [true,false] {
@@ -409,6 +437,9 @@ fn placeShip(vertex: ShipVertex) -> Model {
     r.x = uv;
     if m==11. { r.x.x = vertex.material.y; }
     r.m = select(m,7.,m>=12.);
+    // Replacement meshes start their own index at zero. Their fittings
+    // use height in metres as v, while a liner spans exactly v=0 to v=1.
+    if m==7. && (uv.y==0. || uv.y==1.) && uv.y!=p.z && railLiner(vertex.index) { r.m=7.125; }
     return r;
 }
 

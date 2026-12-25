@@ -94,7 +94,7 @@ fn portEdge(i: Model) -> vec2f {
         }
         return vec2f(1.);
     }
-    if i.m==0. || (i.m==7. && abs(i.tint.r-.30)<.003) {
+    if i.m==0. || i.m==7.125 {
         for (var j=0u; j<broadsideCount; j++) {
             let d = abs(p-broadside[j])-opening;
             if d.y<=0. && d.x<.15 { return d.xz; }
@@ -130,11 +130,9 @@ fn backing(i: Model, view: vec3f) -> bool {
     if abs(p.x+8.30)<.16 && p.z<4.26 && abs(p.y)>3.93 {
         if i.m==1. || (i.m==7. && abs(i.tint.r-.41)<.011) { return true; }
     }
-    if i.m==7. {
-        // Only the inboard side of the liner should be visible. The
-        // mirrored sides of the model use opposite winding.
-        if abs(i.tint.r-.30)<.003 && dot(view,i.n)*(u.hull*i.n).y*p.y>0. { return true; }
-    }
+    // Only the inboard side of the liner should be visible. The
+    // mirrored sides of the model use opposite winding.
+    if i.m==7.125 && dot(view,i.n)*(u.hull*i.n).y*p.y>0. { return true; }
     let edge = portEdge(i);
     if max(edge.x,edge.y)<0. { return true; }
     if p.x > -14.8 || i.m > 8.5 { return false; }
