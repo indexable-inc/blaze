@@ -2,33 +2,68 @@
 //! waist and yoke. Opposing panels turn signed pressure into a bounded
 //! displacement in the plane normal to the spine.
 use math::{Vec2,Vec3};
-use physics::{Airflow,Panel};
+use physics::{Airflow,Motion,Panel};
 
-#[derive(Clone,Copy,Default)]
-pub type Drape(panels:[Panel;4], ready:bool)
+#[derive(Clone,Copy,Default,Debug,PartialEq)]
+pub type Drape(forward:Motion, left:Motion, ready:bool)
 
 impl Drape {
     /// Wind relative to the wearer, in metres per second along forward,
-    /// left and up. The first sample is already loaded. Distant figures
-    /// can use that equilibrium without keeping a simulation between frames.
+    /// left and up. Start under load. A second draw at the same instant
+    /// reads the current shape without integrating or losing momentum.
     pub fn advance(mut self, pose:crate::Pose, clothes:crate::Clothing, wind:Vec3, dt:f64) -> Vec2 {
+        if self.ready && dt<=0.0 { return self.shape(); }
         let (s,c) = math::sin_cos(pose.lean);
         let flow = [wind.x*c-wind.z*s,wind.y];
         let tension = if clothes.coat { 195.0 } else if clothes.vest.is_some() { 104.0 } else { 48.0 };
         let normals = [[1.0,0.0],[-1.0,0.0],[0.0,1.0],[0.0,-1.0]];
-        for (panel,axis) in self.panels.iter_mut().zip(normals) {
+        let [front,back,left,right] = normals.map(|axis| {
             let air = Airflow::relative(flow,[0.0,0.0],axis);
-            if !self.ready { *panel = Panel::settled(air,tension); }
-            else { panel.step(air,tension,dt); }
-        }
-        self.ready = true;
-        let [front,back,left,right] = self.panels.map(|p|p.shape());
-        // Tangential flow pulls on the adjacent panel. Project to the
-        // available slack so a diagonal gust cannot stretch the garment.
+            Panel::settled(air,tension).shape()
+        });
+        // A joined garment has two signed modes. Sum the pressure and
+        // tangential pull before integrating so a gust acts on both seams.
         let pull = Vec2::new(front[0]-back[0]+0.18*(right[1]-left[1]),
             left[0]-right[0]+0.18*(front[1]-back[1]));
+        let target = pull*(1.0/pull.length().max(1.0));
+        if !self.ready {
+            self.forward.x = target.x;
+            self.left.x = target.y;
+            self.ready = true;
+        } else {
+            let rate = 4.2+2.4*target.length();
+            let decay = math::exp(-rate*dt);
+            let (s,c) = math::sin_cos(rate*dt);
+            self.forward.relax(target.x,rate,decay,s,c);
+            self.left.relax(target.y,rate,decay,s,c);
+        }
+        self.shape()
+    }
+
+    /// Signed displacement in fractions of the cloth's available slack.
+    pub fn shape(self) -> Vec2 {
+        // The damped response can overshoot. Limit it to the slack of
+        // the cut even after a diagonal wind reversal.
+        let pull = Vec2::new(self.forward.x,self.left.x);
         pull*(1.0/pull.length().max(1.0))
     }
+}
+
+#[test]
+fn a_steady_gust_depends_on_elapsed_time_and_ignores_extra_draws() {
+    let pose = crate::Pose::default();
+    let clothes = crate::Clothing::default();
+    let mut full = Drape::default();
+    full.advance(pose,clothes,Vec3::ZERO,0.0);
+    let mut half = full;
+    let gust = Vec3::new(6.0,9.0,0.0);
+    let a = full.advance(pose,clothes,gust,0.1);
+    half.advance(pose,clothes,gust,0.05);
+    let mid = half;
+    half.advance(pose,clothes,-gust,0.0);
+    assert_eq!(half,mid);
+    let b = half.advance(pose,clothes,gust,0.05);
+    assert!((a-b).length()<1e-8);
 }
 
 #[test]

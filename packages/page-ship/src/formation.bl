@@ -10,9 +10,9 @@ const NEAR:usize = 8;
 const SHORT:usize = figure::BASE+2+2;
 const MAX:usize = NEAR*crate::body::LIMIT + (40-NEAR)*SHORT;
 #[derive(Clone,Copy,Default)]
-type Wear(id:usize, guide:figure::Groom, shirt:figure::Drape, at:math::Vec3, speed:math::Vec3)
+type Locks(id:usize, guide:figure::Groom, at:math::Vec3, speed:math::Vec3)
 
-impl Wear {
+impl Locks {
     fn move_with(mut self, pose:figure::Pose, rig:Rig, motion:physics::platform::Frame, air:math::Vec3, dt:f64) -> figure::HairPose {
         let root = rig.origin+rig.direction(pose.hair_root())*rig.size;
         let mut accel = math::Vec3::ZERO;
@@ -32,14 +32,32 @@ impl Wear {
     }
 }
 
+#[derive(Clone,Copy,Default,Debug,PartialEq)]
+type Shirt(drape:figure::Drape, waist:Option<math::Vec3>)
+
+impl Shirt {
+    // Air is relative to the ship's origin. The waist also moves with
+    // the hull's rotation, walking, balance corrections and deck work.
+    fn relative(mut self, point:math::Vec3, spin:math::Vec3, air:math::Vec3, dt:f64) -> math::Vec3 {
+        let mut wind = air-spin.cross(point);
+        if dt>0.0 {
+            if let Some(previous) = self.waist {
+                wind = wind-(point-previous)*(1.0/dt);
+            }
+        }
+        if dt>0.0 || self.waist.is_none() { self.waist = Some(point); }
+        wind
+    }
+}
+
 type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize,
-    wear:[Wear;NEAR], air:math::Vec3,
+    shirts:[Shirt;40], locks:[Locks;NEAR], air:math::Vec3,
     focus:usize, focus_at:Option<[f64;3]>, motion:physics::platform::Frame)
 
 impl Default for Formation {
     fn default() -> Self {
         Self { stations:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX],
-            wear:[Wear::default();NEAR], air:math::Vec3::ZERO,
+            shirts:[Shirt::default();40], locks:[Locks::default();NEAR], air:math::Vec3::ZERO,
             count:0, focus:1, focus_at:None, motion:physics::platform::Frame::default() }
     }
 }
@@ -84,6 +102,7 @@ impl Formation {
             let mut hand = crew.hands[i];
             if crew.n == 0 || hand.away || hand.hidden {
                 self.poses[i] = Pose::default();
+                self.shirts[i] = Shirt::default();
                 continue;
             }
             let first = self.count;
@@ -97,22 +116,21 @@ impl Formation {
             }
             self.poses[i].advance(hand,i,helm,dt,rig);
             let pose = self.poses[i].frame;
+            let waist = rig.origin+rig.up*(pose.hip*hand.body.scale());
+            let wind = self.shirts[i].relative(waist,self.motion.spin,self.air,dt);
+            rig.draft = self.shirts[i].drape.advance(pose,hand.clothing,rig.local_axis(wind),dt);
             let mut hair = figure::HairPose::default();
             if rig.close {
                 // Index by sailor, never distance rank. A second view may
                 // reorder the same set or draw only the distant bodies.
-                let slot = self.wear.iter().position(|l| l.id==i+1)
-                    .or_else(||self.wear.iter().position(|l|l.id==0 || detail & (1u64<<(l.id-1))==0));
-                if let Some(wear) = slot.and_then(|j|self.wear.get_mut(j)) {
-                    if wear.id!=i+1 {
-                        *wear = Wear { id:i+1,at:rig.origin+rig.direction(pose.hair_root())*rig.size,..Wear::default() };
+                let slot = self.locks.iter().position(|l| l.id==i+1)
+                    .or_else(||self.locks.iter().position(|l|l.id==0 || detail & (1u64<<(l.id-1))==0));
+                if let Some(lock) = slot.and_then(|j|self.locks.get_mut(j)) {
+                    if lock.id!=i+1 {
+                        *lock = Locks { id:i+1,at:rig.origin+rig.direction(pose.hair_root())*rig.size,..Locks::default() };
                     }
-                    hair = wear.move_with(pose,rig,self.motion,self.air,dt);
-                    rig.draft = wear.shirt.advance(pose,hand.clothing,rig.local_axis(self.air-wear.speed),dt);
+                    hair = lock.move_with(pose,rig,self.motion,self.air,dt);
                 }
-            } else {
-                let mut shirt = figure::Drape::default();
-                rig.draft = shirt.advance(pose,hand.clothing,rig.local_axis(self.air),0.0);
             }
             rig.draw(mut self.instances[first..],hand,pose,hair);
             self.count += rig.count;
@@ -120,6 +138,49 @@ impl Formation {
             self.stations[i] = Some(Station { at, first, end:self.count });
         }
     }
+}
+
+#[test]
+fn every_shirt_keeps_momentum_when_cameras_change() {
+    let mut crew = Watch::default();
+    crew.step(0.0,40,18.0,0.6,0.0,0.0);
+    let mut frame = Formation::default();
+    let up = [0.0,0.0,1.0];
+    frame.air = math::Vec3::new(9.0,-10.0,0.0);
+    frame.update(crew,0.0,0.0,up,1.32);
+    let before = frame.shirts;
+    frame.air = -frame.air;
+    frame.update(crew,1.0/60.0,0.0,up,1.32);
+    let after = frame.shirts;
+    let mut seen = 0;
+    for (i,shirt) in after.iter().enumerate() {
+        if frame.station(i).is_none() { continue; }
+        seen += 1;
+        assert_ne!(shirt.drape,before[i].drape);
+        // The breeze reversed just one tick ago. The fabric is moving
+        // but still lies on the previous side of the torso.
+        let a = before[i].drape.shape();
+        let b = shirt.drape.shape();
+        assert!(a.dot(b)>0.0);
+    }
+    assert!(seen>NEAR);
+    for focus in [1,19,35] {
+        frame.focus = focus;
+        frame.update(crew,0.0,0.0,up,1.0);
+        assert_eq!(frame.shirts,after);
+    }
+}
+
+#[test]
+fn wind_following_the_ship_and_wearer_leaves_no_relative_load() {
+    let mut shirt = Shirt::default();
+    let spin = math::Vec3::new(0.0,0.0,0.5);
+    let origin = math::Vec3::new(4.0,0.0,1.0);
+    let air = math::Vec3::new(0.0,2.0,0.0);
+    assert_eq!(shirt.relative(origin,spin,air,0.0),math::Vec3::ZERO);
+    let walking = math::Vec3::new(0.0,1.0,0.0);
+    let at = origin+walking*0.125;
+    assert_eq!(shirt.relative(at,spin,math::Vec3::new(-0.0625,3.0,0.0),0.125),math::Vec3::ZERO);
 }
 
 #[test]
