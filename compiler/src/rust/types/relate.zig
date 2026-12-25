@@ -120,7 +120,8 @@ fn replaceAliases(
 }
 
 const Generalizer = struct {
-    /// A term that names an outer binder means something else at another depth.
+    /// Only `hold` asks how deep a term stands: a held lifetime names its binder by depth, also a binder inside of the
+    /// term, as in `for<'a> fn(<T as P<'a>>::X)`.
     const Key = packed struct(u64) { term: Term, binders: u32 };
     table: *Table,
     out: *ArrayList(Deferred),
@@ -136,7 +137,7 @@ const Generalizer = struct {
         const ts = self.table.ts;
         const flags = ts.flags(t);
         if (!flags.has_alias) return t;
-        const key: Key = .{ .term = t, .binders = if (flags.outer != 0) self.binders else 0 };
+        const key: Key = .{ .term = t, .binders = if (self.escaping == .hold) self.binders else 0 };
         for (self.small[0..self.used]) |pair| if (pair[0] == key) return pair[1];
         if (self.seen.get(@bitCast(key))) |v| return v;
         if (self.depth >= ty.nesting_limit) return error.RelationOverflow;
