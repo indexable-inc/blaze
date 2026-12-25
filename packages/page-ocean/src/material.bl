@@ -14,30 +14,49 @@ fn surface(base: vec3f, sheen: f32) -> Finish {
     return Finish(base, vec3f(0), sheen, 0., 0., 0.);
 }
 
-// Integrate a narrow joint or thread over the pixel instead of sampling it
-// once. Widths come from continuous coordinates before wrapping or branching.
-fn stripe(d: f32, radius: f32, pixel: f32) -> f32 {
-    let halfPixel = max(.5 * pixel, .0001);
-    let overlap = min(halfPixel, d + radius) - max(-halfPixel, d - radius);
-    return clamp(overlap / (2. * halfPixel), 0., 1.);
-}
-
 fn repeatDist(u: f32) -> f32 {
     return abs(fract(u + .5) - .5);
 }
 
+// One board spans a unit square. Stagger the butts between courses and
+// bend the grain around each pin knot in the plane of its own board.
 fn timber(uv: vec2f, px: vec2f) -> f32 {
     let course = floor(uv.y);
     let run = uv.x + rnd(vec2f(course, 8.));
-    let board = rnd(vec2f(floor(run), course));
-    let wave = val(uv * vec2f(2.1, 1.7));
-    let grain = val(vec2f(uv.x * 3.7, uv.y * 12. + 3. * wave));
-    let caulk = stripe(repeatDist(uv.y), .038, px.y);
-    let joint = stripe(repeatDist(run), .004, px.x);
-    let lip = stripe(repeatDist(uv.y - .072), .024, px.y);
-    let fibres = .34 * (grain - .5) * (1. - smoothstep(.055, .34, px.y));
-    return (.72 + .34 * board + .20 * wave + fibres)
-         * (1. - .64 * max(caulk, joint * .85) + .36 * lip);
+    let index = vec2f(floor(run), course);
+    let cut = rnd(index);
+    let face = vec2f(fract(run), fract(uv.y));
+    let scale = max(15. * px.x, px.y);
+    let board = mix(.5, cut, 1. - smoothstep(.32, 1., px.y));
+    let caulk = repeating_stripe(uv.y, .016, px.y);
+    let joint = repeating_stripe(run, .00165, px.x);
+    let bevel = repeating_stripe(uv.y - .031, .013, px.y);
+    let edge = repeating_stripe(uv.y, .059, px.y) - caulk;
+    var tone = (.82 + .36 * board) * (1. - .78 * max(caulk, joint) - .15 * edge + .32 * bevel);
+    if scale > .68 { return tone; }
+
+    let seed = vec2f(rnd(index + 17.), rnd(index + 30.));
+    let delta = (face - .18 - .64 * seed) * vec2f(25., 6.);
+    let ring = dot(delta, delta);
+    let pit = exp(-ring * 1.8) * smoothstep(.45, .88, cut);
+    let bend = val(uv * vec2f(2.1, 1.4)) * .25 + val(uv * vec2f(8., 2.)) * .042
+             - delta.y * exp(-ring * .46) * .18;
+    let fibre = uv.y + bend + 3. * cut;
+    let broad = val(vec2f(run * 3.3, fibre * 8.));
+    let fine = val(vec2f(run * 11., fibre * 34. + broad));
+    let pore = val(vec2f(run * 51., fibre * 111.));
+    let tree = .32 * (broad - .5) * (1. - smoothstep(.065, .23, px.y))
+             + .51 * (fine - .5) * (1. - smoothstep(.012, .07, px.y))
+             + .46 * (pore - .5) * (1. - smoothstep(.003, .024, px.y));
+    tone *= 1. + tree - .52 * pit * (1. - smoothstep(.09, .5, scale));
+
+    // Two plugged fasteners at each end. Their socket, head and bright
+    // upper rim merge to a single mark before they shrink out of view.
+    let seat = vec2f(15. * (repeatDist(run) - .021), abs(face.y - .5) - .25);
+    let socket = disc_coverage(length(seat), .068, scale);
+    let head = disc_coverage(length(seat), .044, scale);
+    let glint = disc_coverage(length(seat + vec2f(.016, .014)), .021, scale);
+    return tone * (1. - .77 * socket + .27 * head) + .56 * glint;
 }
 
 // Apertures are measured in the hull's own coordinates. Cut through the
@@ -105,9 +124,11 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
 fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, gale: f32) -> Finish {
     // The raised rail is a separate mesh with its own full range of v coordinates.
     let r = uv.y;
-    let grain = timber(vec2f(uv.x * 8.6, select(r * 23., z * 4.1, rail)),
+    var grain = timber(vec2f(uv.x * 8.6, select(r * 23., z * 4.1, rail)),
                        vec2f(px.x * 8.6, select(px.y * 23., dz * 4.1, rail)));
     var f = surface(vec3f(.058, .038, .029), .15 + .19 * gale);
+    let wear = val(vec2f(uv.x * 108., z * 1.9))
+             * (1. - smoothstep(.002, .011, px.x));
     var moulding = r - .8;
     if rail {
         f.metal = stripe(moulding, .034, px.y);
@@ -125,19 +146,26 @@ fn topsides(uv: vec2f, px: vec2f, rail: bool, z: f32, dz: f32, height: f32, gale
         let port = vec2f(fract(bay) - .5, (r - .668) * 4.5);
         let d = max(abs(port.x), abs(port.y));
         let p = max(max(px.x * 17., px.y * 4.5), .0001);
-        if bay >= 2. && bay < 15. && d < .29 {
+        if bay >= 2. && bay < 15. {
+            let soot = exp(-32. * max(0., d - .205)) * smoothstep(-.17, .17, port.y);
+            f.albedo *= 1. - soot * (.24 + .48 * wear);
             let opening = 1. - smoothstep(.165 - .5 * p, .165 + .5 * p, d);
             let recess = max(opening, stripe(d - .17, .06, p));
-            f.albedo = mix(f.albedo, vec3f(.024, .014, .009), recess);
-            f.metal = stripe(d - .204, .017, p);
+            grain = mix(grain, 1., recess);
+            let pin = length(abs(port) - .203);
+            let stud = disc_coverage(pin, .012, p);
+            f.albedo = mix(f.albedo, vec3f(.019, .011, .008), recess);
+            f.metal = mix(f.metal, stripe(d - .204, .017, p) * (1. - .88 * stud), recess);
             let lantern = .62 + .54 * rnd(vec2f(floor(bay), 2.));
             let bounce = clamp(.18 - port.y * 3.6, .03, .79);
             f.emission = vec3f(.45, .103, .019) * opening * lantern * bounce;
         }
     }
     let bead = stripe(moulding - select(.005, .016, rail), select(.003, .011, rail), px.y);
-    let brass = vec3f(.71, .32, .071) * (.76 + .19 * grain + .78 * bead);
-    let wet = 1. - smoothstep(0., 2.45, height);
+    let brass = vec3f(.71, .32, .071) * (.63 + .24 * grain + .78 * bead + .19 * wear);
+    let wet = 1. - smoothstep(0., 2.45, height - .46 * wear);
+    f.sheen += .22 * wet;
+    f.albedo *= .94 + .10 * wear;
     f.albedo = mix(f.albedo * grain, brass, f.metal) * (1. - .24 * wet);
     return f;
 }
@@ -183,41 +211,77 @@ fn footprint(i: Model, p: vec3f) -> Footprint {
     return Footprint(abs(dx) + abs(dy), fwidth(i.l), weft, unitFibre(cross(a, b)));
 }
 
+// The over-under pattern is anchored in the panel, not screen space.
+// Remove the mean of each filtered thread family so a distant sail does
+// not change colour when the weave becomes smaller than a pixel.
+fn woven(uv: vec2f, px: vec2f) -> f32 {
+    if min(px.x, px.y) >= .011 { return 0.; }
+    let fleck = val(uv * vec2f(53., 81.)) - .5;
+    let warp = repeating_stripe(uv.x * 188. + fleck * .24, .23, px.x * 188.) - .46;
+    let weft = repeating_stripe(uv.y * 156., .27, px.y * 156.) - .54;
+    return (.095 * warp - .08 * weft + .18 * warp * weft + .13 * fleck) * (1. - smoothstep(.006, .011, min(px.x, px.y)));
+}
+
 fn sailcloth(i: Model, pixel: Footprint, n: ptr<function, vec3f>) -> Finish {
-    // Rig supplies the dimensions in metres and the current wind pressure.
     let size = i.tint.xy;
-    let pressure = clamp(i.tint.z, 0., 1.);
+    let pressure = saturate(i.tint.z);
     let uv = i.x * size;
     let px = pixel.uv * size;
     let hem = min(uv, size - uv);
+    let panels = max(floor(size.x / .89 + .5), 1.);
+    let panel = i.x.x * panels;
+    let dp = pixel.uv.x * panels;
+    let bolt = rnd(vec2f(floor(panel), panels));
+    let linen = val(uv * vec2f(.84, .46) + size);
+    let slub = val(uv * vec2f(3.4, 1.7) + linen);
+
+    // Draft is already in the mesh. Finer folds radiate from the clews,
+    // lose tension toward the middle and flatten as pressure increases.
     let tension = min(i.x, 1. - i.x);
-    let pulls = exp(-tension.x * 5.5) + exp(-tension.y * 8.);
-    let field = val(uv * vec2f(.73, .46));
-    let crease = uv.x * 4.1 + field * 4. + (i.x.x - .5) * i.x.y * 8.;
-    let gathers = hem.x * 8. - hem.y * 3.6 + 3. * field;
-    let resolved = 1. - smoothstep(.13, .42, px.x);
-    let roll = (cos(crease) + .52 * sin(crease * 1.8)) * .11
-             + sin(gathers) * pulls * (.30 - .11 * pressure) * resolved;
+    let pull = exp(-tension.x * 8.) + exp(-tension.y * 11.);
+    let crease = val(vec2f(uv.x * 1.38, uv.y * .32) + linen);
+    let gather = hem.x * 7.4 - hem.y * 3.9 + 3. * linen + 1.3 * slub;
+    let resolved = 1. - smoothstep(.10, .32, max(px.x, px.y));
+    let roll = (.45 * (crease - .5) + sin(gather) * pull * (.35 - .18 * pressure)) * resolved;
     let folded = select(-pixel.normal, pixel.normal, dot(pixel.normal, *n) >= 0.);
     let open = normalize(*n + pixel.weft * roll);
     *n = normalize(mix(open, folded, smoothstep(.02, .5, i.furl) * .72));
 
-    let panels = max(floor(size.x / .92 + .5), 1.);
-    let panel = i.x.x * panels;
-    let seam = stripe(repeatDist(panel), .034, pixel.uv.x * panels);
-    let reef = stripe(min(abs(i.x.y - .26), abs(i.x.y - .42)) * size.y, .031, px.y);
-    let border = max(stripe(hem.x, .073, px.x), stripe(hem.y, .085, px.y));
-    let doubled = max(border, max(seam, reef));
-    let threads = sin(uv.x * 116.) * (1. - smoothstep(.012, .048, px.x))
-                + sin(uv.y * 94.) * (1. - smoothstep(.018, .06, px.y));
-    let creases = pow(.5 + .5 * cos(gathers), 3.) * min(1., pulls) * resolved;
-    var canvas = .67 + .26 * field + .16 * rnd(vec2f(floor(panel), 6.)) + .031 * threads;
-    canvas *= 1. - .16 * doubled - .32 * exp(-hem.y * 3.5) - .19 * exp(-hem.x * 2.1);
-    canvas *= 1. - .34 * creases - .13 * cos(crease);
+    // Reinforced hems, lap seams and reef bands block more of the sun.
+    let seam = repeating_stripe(panel, .033, dp);
+    let reefY = min(abs(i.x.y - .26), abs(i.x.y - .42)) * size.y;
+    let reef = stripe(reefY, .042, px.y);
+    let border = max(stripe(hem.x, .069, px.x), stripe(hem.y, .089, px.y));
+    let corner = 1. - smoothstep(.67, .85, length(hem));
+    let doubler = max(max(border, corner), max(seam, reef));
+    let needle = stripe(repeatDist(panel) - .025, .003, dp);
+    let stitch = needle * repeating_stripe(uv.y * 43., .32, px.y * 43.);
+    let span = size.x / panels;
+    let hole = length(vec2f(repeatDist(panel) * span, reefY));
+    let width = max(px.x, px.y);
+    let eyelet = disc_coverage(hole, .020, width);
+    let rim = disc_coverage(hole, .031, width) - eyelet;
+    let lining = disc_coverage(hole, .073, width);
+    let creaseShadow = pow(.5 + .5 * cos(gather), 3.) * min(1., pull) * resolved;
+    let weather = exp(-hem.y * 3.5) + .72 * exp(-hem.x * 2.1);
+    let wear = .19 + .15 * slub;
+    var canvas = .76 + .24 * (linen - .5) + .14 * (bolt - .5) + .10 * (slub - .5) * resolved;
+    canvas *= 1. + woven(uv, px) - .14 * doubler - .26 * stitch - .14 * lining;
+    canvas = mix(canvas, .14, eyelet) + rim * .16;
+    canvas *= 1. - weather * wear - .35 * creaseShadow - .20 * (crease - .5) * resolved;
     var f = surface(vec3f(.88, .775, .605) * canvas, .022);
-    f.transmission = (1. - .90 * i.furl) * (1. - .42 * doubled) * (1. - .41 * creases);
+    f.transmission = (1. - .90 * i.furl) * (1. - .42 * doubler) * (1. - .41 * creaseShadow);
     f.scatter = .12 + .38 * f.transmission;
     return f;
+}
+
+fn longGrain(uv: vec2f, pixel: vec2f) -> f32 {
+    let drift = val(uv * vec2f(6., 3.));
+    let broad = val(uv * vec2f(28., 7.) + drift);
+    let streak = val(vec2f(106. * uv.x + 7. * broad, 18. * uv.y));
+    return .95 + .29 * (drift - .5)
+         + .35 * (broad - .5) * (1. - smoothstep(.012, .046, pixel.x))
+         + .53 * (streak - .5) * (1. - smoothstep(.004, .015, pixel.x));
 }
 
 fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<function, vec3f>) -> Finish {
@@ -231,12 +295,25 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
     }
     if m < 1.5 {
         let scale = vec2f(.28, 4.2);
-        let planks = timber(l.xy * scale, pixel.local.xy * scale);
-        return surface(vec3f(.38, .235, .13) * planks * mix(1., .65, u.gale), .14 + .38 * u.gale);
+        let boards = l.xy * scale;
+        let plank = timber(boards, pixel.local.xy * scale);
+        // Rain darkens the low side and the seams before the ridges.
+        let wear = val(l.xy * vec2f(.59, 1.8));
+        let seam = repeating_stripe(boards.y, .067, pixel.local.y * scale.y);
+        let wet = u.gale * smoothstep(.05, .90, wear + .23 * seam);
+        let timberColor = mix(vec3f(.42, .246, .116), vec3f(.46, .34, .216), wear);
+        return surface(timberColor * plank * (1. - .46 * wet), .14 + .55 * wet);
     }
     if m < 2.5 {
-        let streaks = val(x * vec2f(21., 3.5) + val(x * vec2f(4., 6.)));
-        return surface(vec3f(.185, .084, .035) * (.66 + .61 * streaks), .20);
+        // Spar grain runs lengthwise. Dark iron hoops reinforce the
+        // stepped ends without aliasing into stripes on distant yards.
+        let grain = longGrain(x, px);
+        let end = abs(x.y - .5);
+        let band = stripe(end - .458, .0025, px.y);
+        let hoop = max(band, stripe(end - .467, .0025, px.y));
+        var spar = surface(mix(vec3f(.19, .085, .036) * grain, vec3f(.037, .024, .019), hoop), .21);
+        spar.metal = hoop;
+        return spar;
     }
     if m < 3.5 {
         return sailcloth(i, pixel, n);
@@ -255,10 +332,32 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
     if m < 8.5 {
         let brass = smoothstep(.55, .6, tint.r) * (1. - smoothstep(.13, .18, tint.b));
         let iron = 1. - smoothstep(.028, .05, tint.r);
-        let grain = val(vec2f(l.x + .43 * l.y, l.z * 19. + l.y * 4.));
-        var hardware = surface(tint * (.71 + .50 * grain), .12);
-        hardware.metal = max(brass, iron);
-        return hardware;
+        let ring = repeatDist(x.y);
+        let band = stripe(ring - .071, .023, px.y);
+        let lip = stripe(ring - .051, .006, px.y);
+        if iron > .5 {
+            let scale = val(x * vec2f(32., 11.)) * (1. - smoothstep(.008, .062, px.x));
+            var black = surface(tint * (.69 + .52 * scale + .89 * band + .65 * lip), .27);
+            black.metal = .83;
+            return black;
+        }
+        if brass > .5 {
+            let stain = val(l.xy * 14. + l.z * 12.);
+            let alloy = mix(tint, vec3f(.10, .12, .073), .45 * stain);
+            var fitting = surface(alloy * (.78 + .52 * band + .87 * lip), .31);
+            fitting.metal = .86;
+            return fitting;
+        }
+        // The helm has a cylindrical UV frame that turns with the wheel.
+        // Fixed furniture takes its grain from the face of the sawn block.
+        let face = abs(u.hull * (*n));
+        let board = select(l.zy, l.yx, face.z > .68);
+        let size = select(pixel.local.zy, pixel.local.yx, face.z > .68);
+        let scale = vec2f(1.9, .62);
+        let axis = select(board, l.zx, face.y > .68);
+        let footprint = select(size, pixel.local.zx, face.y > .68);
+        let grain = longGrain(select(axis * scale, x, m > 7.5), select(footprint * scale, px, m > 7.5));
+        return surface(tint * grain, .19);
     }
     if m < 9.5 {
         var light = surface(vec3f(.018, .012, .008), .05);
