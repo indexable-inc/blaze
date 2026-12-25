@@ -33,8 +33,8 @@ const PAIR: usize = 2*EYE.vertices().unwrap()+EYE.holes*LANYARD+turn_count(6,STR
 const CHANNEL: usize = (4*7+2)*6;
 // Leave one foothold in front of the first stay, with room for a
 // sailor to round it. The first loaded stance lies just aft of it.
-const ENTRY:f64 = 0.68;
-const STANCE:f64 = 0.15;
+const ENTRY:f64 = 0.55;
+const STANCE:f64 = 0.04;
 const TURN:f64 = ENTRY+STANCE;
 pub const VERTICES: usize = 2*FANS.len()*(6*PAIR+CHANNEL);
 pub type Standing(vertices:[[f32;14];VERTICES])
