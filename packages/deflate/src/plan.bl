@@ -240,13 +240,13 @@ fn the_random_sample_cutoff_is_strict() {
 }
 
 /// Above any part's cost.
-const NEVER: u32 = 1 << 28;
+const NEVER: u64 = 1 << 60;
 
 /// What sending each symbol costs with its extra bits, in sixteenths of a bit.
 struct Prices {
     literals: [u16; 256],
-    /// By length: that of less than three is above any part's cost.
-    lengths: [u32; MAX_MATCH + 1],
+    /// Cost in the high word and the length portion of the step below it. The distance fills the lowest 16 bits.
+    lengths: [u64; MAX_MATCH + 1],
     /// By [`distance_slot`].
     distances: [u16; 512],
 }
@@ -268,8 +268,9 @@ impl Prices {
         for ((price, &count), extra) in codes.iter_mut().zip(rest.iter().skip(1)).zip(LEN_EXTRA) {
             *price = u32::from(of(total, count)) + 16 * u32::from(extra);
         }
-        for (price, &code) in self.lengths.iter_mut().skip(MIN_MATCH).zip(&LEN_CODE) {
-            *price = codes.get(usize::from(code)).copied().unwrap_or_default();
+        for ((length, price), &code) in self.lengths.iter_mut().enumerate().skip(MIN_MATCH).zip(&LEN_CODE) {
+            let cost = codes.get(usize::from(code)).copied().unwrap_or_default();
+            *price = u64::from(cost) << 32 | length.widen_to::<u64>() << 16;
         }
         let total = all(&counts.distances);
         let mut codes = [0u16; DIST_SYMBOLS];
@@ -511,13 +512,14 @@ impl Planner {
             best = best.max(link);
             // A way to go on, after its cost: the least is the cheapest.
             let way = |cost: u32, step: Step| u64::from(cost) << 32 | u64::from(step);
-            let after = |length: usize, like: Step| {
+            let after = |length: usize| {
                 // What is too short to send need not wait for the costs that were written last.
                 let after = costs.get(at.wrapping_add(length.max(MIN_MATCH))).copied().unwrap_or_default();
-                way(after.wrapping_add(prices.lengths.get(length).copied().unwrap_or(NEVER)), matched(length, like))
+                (u64::from(after) << 32).wrapping_add(prices.lengths.get(length).copied().unwrap_or(NEVER))
             };
             let distance = |step: Step| {
-                u64::from(prices.distances.get(distance_slot(less_one(step))).copied().unwrap_or_default()) << 32
+                let cost = prices.distances.get(distance_slot(less_one(step))).copied().unwrap_or_default();
+                way(u32::from(cost), step & 0xffff)
             };
             let literal = u32::from(prices.literals.get(usize::from(byte)).copied().unwrap_or_default());
             rest = rest.wrapping_add(literal);
@@ -529,8 +531,8 @@ impl Planner {
             } else {
                 let whole = length(best).min(MAX_MATCH);
                 let least = way(rest, run)
-                    .min(after(whole, best).min(after(whole - 1, best)).wrapping_add(distance(best)))
-                    .min(after(length(link), link).wrapping_add(distance(link)));
+                    .min(after(whole).min(after(whole - 1)).wrapping_add(distance(best)))
+                    .min(after(length(link)).wrapping_add(distance(link)));
                 let cheapest = least.truncate_to::<u32>();
                 *step = cheapest;
                 rest = (least >> 32).truncate_to::<u32>();
@@ -641,8 +643,8 @@ mod tests {
             let other = matched(3, 0xffee);
             planner.links.as_mut_slice()[..4].copy_from_slice(&[direct, other, NONE, NONE]);
             planner.prices.distances.fill(16);
-            planner.prices.lengths[3] = 16;
-            planner.prices.lengths[4] = 16;
+            planner.prices.lengths[3] = 16u64 << 32 | 3 << 16;
+            planner.prices.lengths[4] = 16u64 << 32 | 4 << 16;
             planner.plan(&data, 28, &data[28..]);
             assert_eq!(planner.steps[0], direct);
             planner.free();
