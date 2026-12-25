@@ -25,8 +25,9 @@ const PREFIX: [u128; 16] = {
 
 /// A text of at most 15 bytes.
 ///
-/// The bytes stand in the low places in their order, and the length plus one in the highest, which
-/// is never 0. So `"a"` and `"a\0"` differ.
+/// The bytes stand in the low places in their order. The top four bits
+/// give a length bounded by [`Short::MOST`], so `"a"` and `"a\0"` differ.
+/// A marker in the last byte keeps even the empty key nonzero.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type Short(u128)
 
@@ -49,12 +50,12 @@ impl Short {
     }
 
     fn of(bytes: u128, len: usize) -> Short {
-        Short(bytes | (len as u128 + 1) << 120)
+        Short(bytes | (len as u128) << 124 | 1 << 120)
     }
 
     /// Number of bytes.
     pub fn len(self) -> usize {
-        (self.0 >> 120) as usize - 1
+        (self.0 >> 124) as usize
     }
 
     pub fn is_empty(self) -> bool {
