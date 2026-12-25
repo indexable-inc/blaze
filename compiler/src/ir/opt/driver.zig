@@ -251,7 +251,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     @memset(settled, false);
     var copies: @import("short_copies.zig") = .{};
     for (module.functions.items, 0..) |*f, i| {
-        _ = pipeline.forget(f, .words);
+        const forgot = pipeline.forget(f, .words);
         var local = heap.ArenaAllocator.init(heap.smp_allocator);
         defer local.deinit();
         const claimed: Before = .of(f);
@@ -269,7 +269,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             f.insts.items(.op),
             &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul },
         ) != null;
-        if (trusted or gathered or written or divides) changes[i] = true;
+        if (forgot or trusted or gathered or written or divides or pipeline.hasBorrows(f)) changes[i] = true;
         if (opts.vectors and !changes[i] and @import("loop_lanes.zig").candidate(f)) {
             changes[i] = true;
             settled[i] = true;
