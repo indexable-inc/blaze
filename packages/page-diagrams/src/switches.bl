@@ -20,7 +20,8 @@ fn arguments(out: &mut impl core::fmt::Write, grants: u32, typed: bool) -> core:
 fn explain(out: &mut impl core::fmt::Write, grants: u32) -> core::fmt::Result {
     out.write_str(r##"<template data-target="#grants pre"><span class="q">fn</span> main<span class="q">()</span>"##)?;
     if grants != 0 {
-        out.write_str("\n    <span class=\"m\">using</span> ")?;
+        out.write_str(r#"
+    <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> "#)?;
         arguments(mut *out, grants, true)?;
     }
     out.write_str(r#"

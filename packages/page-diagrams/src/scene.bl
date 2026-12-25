@@ -58,7 +58,11 @@ fn mesh(out: &mut impl core::fmt::Write) -> core::fmt::Result {
         arc[FINE - i] = (-offset, -1);
         arc[FINE + 1 + i] = (offset, 1);
     }
-    out.write_str(r#"{"shadow":2048,"paper":3,"vertex":[3,3],"instance":[3,3,2,4],"vertices":["#)?;
+    out.write_str(r#"{"shadow":2048,"paper":3,"vertex":["#)?;
+    super::light::widths(mut *out, &super::light::VERTEX)?;
+    out.write_str(r#"],"instance":["#)?;
+    super::light::widths(mut *out, &super::light::INSTANCE)?;
+    out.write_str(r#"],"vertices":["#)?;
     let mut first = true;
     for axis in 0..3 {
         for side in [1, -1] {

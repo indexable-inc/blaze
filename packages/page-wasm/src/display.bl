@@ -1,8 +1,9 @@
-//! The sheet and its pins share one WebGL buffer. The light and the eye
+//! The sheet and its pins share one vertex buffer. The light and the eye
 //! see the same mesh. Only the projection and shading differ.
 #![forbid(unsafe_code)]
 
 mod layout;
+mod shader;
 
 type Vertex = [f32; 12];
 type Picture = own::Vec<Vertex, own::Alloc<'static>>;
@@ -13,7 +14,7 @@ fn reserve(triangles: usize, alloc: own::Alloc<'static>) -> Picture ! own::Alloc
 }
 
 #[derive(Default)]
-type Margin(wide: bool, calm: f64, gone: f64, projection: layout::Layout)
+type Margin(wide: bool, calm: f64, gone: f64, projection: layout::Layout, draws: layout::Passes)
 
 impl Margin {
     fn layout(mut self, width: f64, height: f64, density: f64, extra: f64, scale: f64) -> usize {
@@ -73,149 +74,3 @@ fn draw(sheet: cloth::Sheet, mut out: Picture) {
         }
     }
 }
-
-const VERTEX: &str = r#"#version 300 es
-precision highp float;
-precision highp int;
-layout(location=0) in vec4 point;
-layout(location=1) in vec4 facing;
-layout(location=2) in vec4 detail;
-uniform int phase;
-uniform vec2 at;
-out vec4 surface;
-out vec4 weave;
-out vec2 shadow;
-flat out int layer;
-
-vec2 fall(vec3 p) { return (p.xy + p.z * vec2(0.52,-0.50)) * at; }
-void main() {
-  layer = int(point.w);
-  surface = facing;
-  weave = vec4(detail.xyz,point.z);
-  shadow = fall(point.xyz + facing.xyz * 0.004) * 0.5 + 0.5;
-  if (phase == 0) {
-    gl_Position = vec4(fall(point.xyz),0.0,1.0);
-  } else if (phase < 6) {
-    shadow = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-    gl_Position = vec4(shadow * 2.0 - 1.0,0.0,1.0);
-  } else {
-    vec2 p = point.xy / (1.0 - point.z * 0.16);
-    if (layer == 2) p += detail.xy / 30.0;
-    gl_Position = vec4(p * at,layer == 2 ? -0.95 : -point.z * 0.8,1.0);
-  }
-}
-"#;
-
-const FRAGMENT: &str = r#"#version 300 es
-precision highp float;
-precision highp int;
-in vec4 surface;
-in vec4 weave;
-in vec2 shadow;
-flat in int layer;
-uniform int phase;
-uniform float night;
-uniform sampler2D up;
-uniform sampler2D soft;
-uniform vec2 by;
-out vec4 color;
-
-float noise1(float x) { return fract(sin(x * 91.7) * 43758.5); }
-float band(float y, float lo, float hi, float w) {
-  return smoothstep(lo-w, lo+w, y) * (1.0 - smoothstep(hi-w, hi+w, y));
-}
-
-vec4 blur() {
-  vec2 sum = vec2(0.0);
-  float total = 0.0;
-  for (int i=-9; i<=9; i++) {
-    float weight = exp(-float(i*i)/28.0);
-    sum += texture(up, shadow + by * float(i)).rg * weight;
-    total += weight;
-  }
-  return vec4(sum/total,0.0,1.0);
-}
-
-vec4 wall() {
-  vec2 a = texture(up,shadow).rg;
-  vec2 b = texture(soft,shadow).rg;
-  float h = b.g/max(b.r,0.02);
-  float shade = mix(a.r,b.r,smoothstep(0.03,0.34,h));
-  vec2 e = min(shadow,1.0-shadow);
-  shade *= smoothstep(0.0,0.05,min(e.x,e.y));
-  return vec4(0.0,0.0,0.0,shade*mix(0.42,0.62,night)*mix(1.0,0.72,smoothstep(0.1,0.9,h)));
-}
-
-vec4 pinHead(vec2 p) {
-  float r = dot(p,p);
-  if (r > 1.0) discard;
-  vec3 n = vec3(p,sqrt(1.0-r));
-  float d = max(dot(n,normalize(vec3(-0.52,0.5,1.0))),0.0);
-  float specular = pow(max(dot(n,normalize(vec3(-0.3,0.3,1.0))),0.0),60.0)*0.8;
-  return vec4(vec3(1.0,0.40,0.03)*(0.32+d*0.8)+specular,1.0)*(1.0-smoothstep(0.86,1.0,r));
-}
-
-// The light through this point meets the wall at shadow. Threads higher
-// along the same ray take sunlight away from this fold.
-float sunlight() {
-  float sum = 0.0;
-  float start = fract(sin(dot(gl_FragCoord.xy,vec2(12.9,78.2)))*43758.5)*6.283;
-  vec2 px = 1.5 / vec2(textureSize(up,0));
-  for (int i=0; i<10; i++) {
-    float a = start + float(i)*2.4;
-    float r = sqrt((float(i)+0.5)/10.0)*3.6;
-    float h = texture(up,shadow+vec2(cos(a),sin(a))*r*px).g;
-    sum += 1.0-smoothstep(0.030,0.075,h-weave.w);
-  }
-  return sum / 10.0;
-}
-
-vec4 linen() {
-  vec2 u = weave.xy;
-  vec2 ed = u * vec2(228.0,201.0);
-  float cut = weave.z;
-  float cutWidth = fwidth(cut);
-  vec2 t = ed * 3.14159;
-  float fine = 1.0-smoothstep(0.7,2.2,max(fwidth(t.x),fwidth(t.y)));
-  float y = u.y, w = fwidth(y)*0.7;
-  vec2 edge = min(u,1.0-u);
-  float hem = min(edge.x,edge.y), wh = fwidth(hem);
-  if (cut > 0.02 && cutWidth > 1e-5) {
-    float fray = max(noise1(floor(ed.x)+3.0),noise1(floor(ed.y)+71.0));
-    if (cut > 0.62+0.38*fray) discard;
-  }
-  vec3 m = normalize(surface.xyz);
-  if (!gl_FrontFacing) m = -m;
-  if (m.z < 0.0) m.z *= 0.3;
-  m = normalize(m);
-  vec3 face = m, light = normalize(vec3(-0.52,0.50,1.0));
-  float over = sign(sin(t.x*0.5+1.57)*sin(t.y*0.5+1.57)+1e-4);
-  float raised = mix(abs(sin(t.y)),abs(sin(t.x)),over*0.5+0.5);
-  float slub = noise1(floor(ed.x))*0.5+noise1(floor(ed.y)+40.0)*0.5;
-  m = normalize(m + vec3(over>0.0?cos(t.x)*0.15:0.0,over<0.0?-cos(t.y)*0.15:0.0,0.0)*fine);
-  vec3 k = vec3(0.905,0.875,0.81)*(1.0-(slub-0.5)*0.075);
-  k = mix(k,vec3(0.055,0.27,0.33),band(y,0.795,0.875,w));
-  float line = band(y,0.76,0.772,w)+band(y,0.898,0.910,w)+band(y,0.09,0.102,w);
-  k = mix(k,vec3(1.0,0.40,0.02),min(line,1.0));
-  if (!gl_FrontFacing) k = mix(k,vec3(0.8),0.12);
-  k *= 1.0-0.16*(1.0-smoothstep(0.0,0.0015+wh,abs(hem-0.014)));
-  k *= 1.0+0.03*step(hem,0.014);
-  float sun = sunlight(), d = dot(m,light);
-  float lit = max(d*0.90+0.10,0.0)*sun, back = max(-d,0.0)*0.35*sun;
-  float ao = exp(-max(surface.w,0.0)*15.0)*(1.0+clamp(-surface.w,0.0,0.03)*3.0);
-  ao *= mix(0.80,1.0,sun);
-  float sheen = pow(1.0-abs(m.z),3.0)*0.18;
-  vec3 r = k * (mix(vec3(0.23,0.22,0.21),vec3(0.33,0.36,0.41),face.y*0.5+0.5)*ao
-    + vec3(1.04,0.985,0.91)*(lit*mix(0.6,1.0,ao)+back)*0.84) + sheen*lit*k;
-  r *= 1.0-(1.0-raised)*0.20*fine;
-  return vec4(pow(r*mix(1.0,0.86,night),vec3(0.88)),1.0);
-}
-
-void main() {
-  if (phase == 0) color = vec4(1.0,weave.w,0.0,1.0);
-  else if (phase < 5) color = blur();
-  else if (phase == 5) color = wall();
-  else if (layer == 2) color = pinHead(weave.xy);
-  else color = linen();
-}
-"#;
