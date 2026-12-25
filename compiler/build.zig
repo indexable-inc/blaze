@@ -531,6 +531,20 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
     // A program that runs cannot be replaced there, and no build waits for a slot.
     put.addCopyFileToSource(exe.getEmittedBin(), if (windows) "tools/bin/dev.exe" else "tools/bin/dev");
     if (!windows) put.addCopyFileToSource(exe.getEmittedBin(), "tools/bin/zig");
+    if (b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64) {
+        // `dev asm-diff --run` has the system load it into the program that it measures.
+        const sampler = b.addLibrary(.{
+            .name = "dev-sampler",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/dev/asm_sampler.zig"),
+                .target = b.graph.host,
+                .optimize = .fast,
+                .link_libc = true,
+            }),
+        });
+        put.addCopyFileToSource(sampler.getEmittedBin(), "tools/bin/libdev-sampler.dylib");
+    }
     b.step("dev", "Install the maintainer's tools in compiler/tools/bin").dependOn(&put.step);
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
