@@ -1083,7 +1083,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
     try part.record(group, &root);
 }
 
-fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer, part: ?*parts.Part) !u8 {
+fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, out: *Io.Writer, part: ?*parts.Part) !u8 {
     const target = opts.target;
     if (roots.len == 0) return error.EmptyCorpus;
     var budget = Budget.init(heap.smp_allocator, 6_000_000_000);
@@ -1117,7 +1117,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     var base_library: ?*Library = null;
     var known: []const ?[]const u64 = &.{};
     var before: ?*ledger.Table = null;
-    var forms: ?sample.File = if (opts.forms) |at| try .open(a, io, at) else null;
+    var forms: ?sample.File = if (opts.forms) |location| try .open(a, io, location) else null;
     defer if (forms) |*x| x.file.close(io);
     defer if (part) |p| if (p.answers) |s| s.close();
     const lease = try pool.acquirePool(io, opts.jobs);
@@ -1162,7 +1162,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         for (units, 0..) |unit, index| {
             broken[index] = try .initEmpty(a, units.len);
             reached[index] = try .initEmpty(a, units.len);
-            const c = plan.built[index] orelse continue;
+            const built_crate = plan.built[index] orelse continue;
             const elapsed = plan.ns[index];
             const missing = plan.missingOutput(index);
             for (unit.dependencies) |dep| {
@@ -1170,32 +1170,35 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
                 reached[index].setUnion(reached[dep.unit]);
             }
             defer reached[index].set(index);
-            broken[index].setValue(index, missing or c.faults().len != 0 or c.total != c.resolved);
+            broken[index].setValue(
+                index,
+                missing or built_crate.faults().len != 0 or built_crate.total != built_crate.resolved,
+            );
             const selected = requested.remove(unit.package.dir);
             if (!all and !selected) continue;
-            const r = &results[pkgs.items.len];
+            const result = &results[pkgs.items.len];
             try pkgs.append(a, .{ .root = unit.package.dir, .base = dir });
-            if (part) |p| r.slot = &p.slots[0];
-            if (score_library) try r.sourcesOf(a, c);
-            targets[@backingInt(c.options.id)] = r;
-            r.ns = elapsed;
-            r.bytes = c.bytes;
-            r.resolved = c.resolved;
-            r.total = c.total;
+            if (part) |p| result.slot = &p.slots[0];
+            if (score_library) try result.sourcesOf(a, built_crate);
+            targets[@backingInt(built_crate.options.id)] = result;
+            result.ns = elapsed;
+            result.bytes = built_crate.bytes;
+            result.resolved = built_crate.resolved;
+            result.total = built_crate.total;
             const needs = try a.alloc(S, reached[index].count());
             var each = reached[index].iterator(.{});
             for (needs) |*name| name.* = path.basename(units[each.next().?].package.dir);
-            r.needs.set(.sysroot, needs);
-            if (missing) try r.whole(a, .names, .gap, no_outputs);
+            result.needs.set(.sysroot, needs);
+            if (missing) try result.whole(a, .names, .gap, no_outputs);
             var unwhole = broken[index].iterator(.{});
             while (unwhole.next()) |i| {
                 if (i != index and !starved[i]) {
-                    try r.waits(a, units[i].package.name, plan.built[i].?, lacks[i], plan.missingOutput(i));
+                    try result.waits(a, units[i].package.name, plan.built[i].?, lacks[i], plan.missingOutput(i));
                 }
             }
-            r.show_sites = part == null and (stage == .items or stage == .names);
-            try r.report(a, c, lacks[index], index);
-            r.name_faults = r.counts.count();
+            result.show_sites = part == null and (stage == .items or stage == .names);
+            try result.report(a, built_crate, lacks[index], index);
+            result.name_faults = result.counts.count();
         }
         if (requested.count() != 0) return error.OutsideDependencyPlan;
         const libraries = library.front.crates.items;
@@ -1208,11 +1211,18 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         if (stage != .names) {
             var watch: ?*carry.Watch = null;
             if (part) |p| {
-                if (p.answers_at) |at| {
+                if (p.answers_at) |location| {
                     const old: ?ledger.All = if (opts.from) |file| try ledger.loadAll(a, io, file) else null;
                     const answers = try a.create(carry.Answers);
                     const taken: ?carry.Old = if (old) |x| try .open(a, x.answers) else null;
-                    answers.* = try .init(heap.smp_allocator, io, at, libraries, target, if (taken) |x| x else null);
+                    answers.* = try .init(
+                        heap.smp_allocator,
+                        io,
+                        location,
+                        libraries,
+                        target,
+                        if (taken) |x| x else null,
+                    );
                     p.answers = answers;
                     watch = try answers.watchLibrary(a, libraries.len);
                     library.front.above = &watch.?.above;
@@ -1220,15 +1230,15 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
                         before = try a.create(ledger.Table);
                         before.?.* = x.table;
                     }
-                    for (pkgs.items, sys) |pkg, *r| {
-                        r.built = watch.?.token(targets[0..libraries.len], r);
-                        if (before) |table| r.before = table.getPtrConst(.sysroot).getPtr(path.basename(pkg.root));
+                    for (pkgs.items, sys) |pkg, *result| {
+                        result.built = watch.?.token(targets[0..libraries.len], result);
+                        if (before) |table| result.before = table.getPtrConst(.sysroot).getPtr(path.basename(pkg.root));
                     }
                 }
             }
             if (forms) |*x| {
-                for (sys) |*r| {
-                    r.forms = .{ .file = x, .name = sample.library };
+                for (sys) |*result| {
+                    result.forms = .{ .file = x, .name = sample.library };
                 }
             }
             if (score_library or (vendored and corpus == null)) {
@@ -1250,7 +1260,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
             } else {
                 const q = try library.index(a, backing, whole.size());
                 if (corpus != null) {
-                    try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{
+                    try out.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{
                         q.faults.items.len,
                         library.db.?.index.unplaced.items.len,
                     });
@@ -1258,12 +1268,12 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
             }
         }
         if (score_library) {
-            for (pkgs.items, sys) |pkg, *r| {
-                r.graph_ns = @max(1, graph_ns / sys.len);
-                r.graph_instructions = library.graph_instructions / sys.len;
+            for (pkgs.items, sys) |pkg, *result| {
+                result.graph_ns = @max(1, graph_ns / sys.len);
+                result.graph_instructions = library.graph_instructions / sys.len;
                 // Units are read side by side, so only their sum is known.
-                r.instructions = library.names_instructions / sys.len;
-                try record(a, part.?, .sysroot, pkg, r);
+                result.instructions = library.names_instructions / sys.len;
+                try record(a, part.?, .sysroot, pkg, result);
             }
         }
         if (vendored and corpus == null) {
@@ -1279,7 +1289,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
                 budget.exceeded(),
                 opts.top,
                 opts.failures,
-                w,
+                out,
             );
         }
     }
@@ -1332,8 +1342,8 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     else
         null;
     defer if (shared) |*s| s.deinit();
-    var files_of: ?stored.Store = if (opts.stored) |at|
-        try .init(a, io, at, base_library.?.front.crates.items, &budget, w)
+    var files_of: ?stored.Store = if (opts.stored) |location|
+        try .init(a, io, location, base_library.?.front.crates.items, &budget, out)
     else
         null;
     var faces: Faces = .{
@@ -1342,8 +1352,8 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         .home = home,
     };
     defer faces.deinit();
-    var kept: ?stored.Kept = if (opts.bodies) |at|
-        try .init(a, backing, io, at, base_library.?.front.crates.items, if (opts.seed_only) null else 24 << 30)
+    var kept: ?stored.Kept = if (opts.bodies) |location|
+        try .init(a, backing, io, location, base_library.?.front.crates.items, if (opts.seed_only) null else 24 << 30)
     else
         null;
     const together: ?together_mod.Together = if (opts.together) |file| try together_mod.load(a, io, file) else null;
@@ -1360,7 +1370,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         lane.library = base_library;
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .wait = if (part) |p| &p.slots[i].wait else null };
-        if (home) |at| lane.scripts = try Replay.open(lane.outputs.allocator(), io, at, null);
+        if (home) |location| lane.scripts = try Replay.open(lane.outputs.allocator(), io, location, null);
         lane.cache = .{
             .until = graph.corpus_date,
             .a = lane.registry.allocator(),
@@ -1371,7 +1381,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         };
     }
     if (home != null and lanes[0].scripts == null) {
-        try w.writeAll(
+        try out.writeAll(
             "no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n",
         );
     }
@@ -1393,15 +1403,17 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     if (kept != null) {
         var made: usize = 0;
         var read: usize = 0;
-        for (results) |*r| {
-            made += r.made;
-            read += r.read;
+        for (results) |*result| {
+            made += result.made;
+            read += result.read;
         }
-        try w.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ made, read });
+        try out.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ made, read });
     }
     if (files_of) |*x| {
-        for (packages.items, results) |pkg, r| {
-            if (r.failed) |err| try w.print("stored: {s} was not made: {t}\n", .{ path.basename(pkg.root), err });
+        for (packages.items, results) |pkg, result| {
+            if (result.failed) |err| {
+                try out.print("stored: {s} was not made: {t}\n", .{ path.basename(pkg.root), err });
+            }
         }
         return x.end();
     }
@@ -1417,7 +1429,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         budget.exceeded(),
         opts.top,
         opts.failures,
-        w,
+        out,
     );
 }
 

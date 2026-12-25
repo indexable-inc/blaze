@@ -379,7 +379,9 @@ async function start() {
   addEventListener('popstate',() => requestAnimationFrame(syncLocation));
   addEventListener('blur',() => { w.walk_key(2,0); if (w.playing()) send(dialog.dataset.blur); });
   const deck=document.querySelector('[data-walk]');
-  deck.addEventListener('focusout',() => w.walk_key(2,0));
+  deck.addEventListener('focusout',e => {
+    if (!deck.contains(e.relatedTarget)) w.walk_key(2,0);
+  });
   deck.addEventListener('pointerdown',e => {
     const target=e.target.closest('canvas,button');
     if (target) target.focus({preventScroll:true});
@@ -423,7 +425,8 @@ async function start() {
   });
   for (const event of ['keydown','keyup']) document.addEventListener(event,e => {
     const node=e.target;
-    if (deck.contains(node) && !e.ctrlKey && !e.metaKey && !e.altKey && !w.playing()) {
+    // A modifier pressed after a movement key must never hide its release.
+    if (deck.contains(node) && !w.playing() && (event==='keyup' || !e.ctrlKey && !e.metaKey && !e.altKey)) {
       input(e.key);
       if (w.walk_key(+(event==='keydown'),+still.matches)) {
         e.preventDefault();

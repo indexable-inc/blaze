@@ -9,6 +9,7 @@ fn test_voyage() -> Voyage<'static> {
 
 mod ship;
 mod loads;
+mod bedding;
 
 const SKY: &str = r##"
 <defs>
@@ -227,6 +228,9 @@ fn the_graph_sizes_crew_and_wave_targets_from_their_inputs() {
     wgsl(mut out).unwrap();
     for name in ["full","flatScreen","water","front","lookShip","lookMan","spectrum","probe","lightning"] {
         assert!(out.contains(&std::format!("fn {name}(")));
+    }
+    for name in ["settleLayer","fabric","bedLight"] {
+        assert_eq!(out.matches(&std::format!("fn {name}(")).count(),1);
     }
 }
 

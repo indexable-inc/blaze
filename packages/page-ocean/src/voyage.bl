@@ -87,6 +87,7 @@ type Voyage<'a>(
     motion:physics::platform::Frame,
     flood:Flood,
     fire:page_ship::fire::Fire, status:u32,
+    anchors:[Option<(ecs::Entity,crate::lightning::Contact)>;page_ship::fire::SITES],
     cabin:page_ship::cabin::Interior<'a>,
     deck: crate::deck::Deck,
     watch: page_ship::Watch,
@@ -115,6 +116,7 @@ impl<'a> Voyage<'a> {
     pub fn furnished(move cabin:page_ship::cabin::Interior<'a>) -> Self {
         Self {
             motion:Default::default(), flood:Default::default(), fire:Default::default(), status:0, cabin,
+            anchors:[None;page_ship::fire::SITES],
             deck:Default::default(), watch:Default::default(), rig:Default::default(), mooring:Default::default(),
             flex:Default::default(), joint:0.0, strain_at:0.0, bend:0.0, timber:None, chain:None,
             wheel:0.0, wheel_speed:0.0, side_load:0.0, leeway:0.0,
@@ -151,14 +153,97 @@ impl<'a> Voyage<'a> {
         self.sampled = false;
     }
 
+    // Combine independent sources of wetting at the contact itself. The
+    // lee rail can be awash while the opposite topsail sees only rain.
+    fn wetness(self, at:[f64;3]) -> f64 {
+        let [x,y,z] = at;
+        let rain = self.gale();
+        let mut dry = 1.0-rain*rain;
+        if self.flood.water.deck>0.0 {
+            if let Some(floor) = page_ship::planks::height(x,y) {
+                let bias = self.flood.water.bias*(y/4.6).clamp(-1.0,1.0);
+                let depth = (1.0+bias)*self.flood.water.deck/DRAINS.area;
+                let splash = 1.0-crate::storm::ramp(depth,depth+0.35,z-floor);
+                dry *= 1.0-splash*(depth/0.12).min(1.0);
+            }
+        }
+        // Compare the fitted sea plane against the actual rotated hull.
+        // A fixed opening or a pending first read supplies no wave data.
+        if (self.sampled && !self.fixed_hull) || self.flood.sunk>0.0 {
+            let (sp,cp) = math::sin_cos(self.sea.pitch);
+            let (sr,cr) = math::sin_cos(self.sea.roll);
+            let water = self.sea.lift+x*sp/cp+y*sr/cr;
+            let height = self.lift.x+self.axes().apply(math::Vec3::from_array(at)).z;
+            dry *= crate::storm::ramp(0.0,0.25,height-water);
+        }
+        1.0-dry
+    }
+
+    /// A missed bolt has no contact, even while earlier fires are burning.
+    fn strike_at(self) -> Option<[f64;3]> { self.deck.strike() }
+
+    /// A pointer release ignites only the surface it hit. Painting a
+    /// second view never consumes a click or starts another fire.
+    pub fn lightning(mut self) {
+        let Some(contact) = self.deck.contact else { return; };
+        let Some(at) = self.strike_at() else { return; };
+        let wet = self.wetness(at);
+        let Some(id) = self.fire.strike(at,wet) else { return; };
+        if let Some(anchor) = self.anchors.get_mut(id.slot() as usize) {
+            if !anchor.is_some_and(|(old,_)|old==id) {
+                *anchor = Some((id,contact));
+                if contact.cloth { self.fire.canvas(id); }
+            }
+        }
+        self.deck.dirty = true;
+    }
+
+    fn air(self) -> math::Vec3 {
+        let (s,c) = math::sin_cos(-2.35-COURSE-self.heading);
+        math::Vec3::new(c*self.wind-self.speed,s*self.wind-self.leeway,0.0)
+    }
+
+    // Resolve the material coordinates against this frame's rig before
+    // applying local flow and dispatching the pump and repair parties.
+    fn incidents(mut self, sheets:crate::lightning::Canvas, dt:f64, crewed:bool) {
+        let mut wet = [0.0;page_ship::fire::SITES];
+        let mut wind = [0.0;page_ship::fire::SITES];
+        let air = self.air();
+        let spin = self.rates().1;
+        for i in 0..page_ship::fire::SITES {
+            let id = self.fire.id(i);
+            if let Some((owner,contact)) = self.anchors[i] {
+                if Some(owner)!=id {
+                    // A spent site's successor must not inherit its sail.
+                    self.anchors[i] = None;
+                } else if let Some(p) = contact.point(sheets) {
+                    self.fire.relocate(owner,p);
+                }
+            }
+            if dt<=0.0 || id.is_none() { continue; }
+            let [x,y,z,_,_,_,_,_] = self.fire.site(i);
+            wet[i] = self.wetness([x,y,z]);
+            wind[i] = (air-spin.cross(math::Vec3::new(x,y,z))).length();
+        }
+        self.fire.advance_local(mut self.watch,wet,wind,dt,crewed);
+        // A sailor fighting a fire cannot simultaneously pump the bilge.
+        self.flood.pumps = if crewed { self.watch.workers(page_ship::watch::PUMP) as u32 } else { 0 };
+    }
+
+    pub fn reset_incidents(mut self) {
+        self.reset_flood();
+        self.fire.reset(mut self.watch);
+        self.anchors = [None;page_ship::fire::SITES];
+        self.deck.contact = None;
+        self.watch.water = 0.0;
+        self.deck.dirty = true;
+    }
+
     /// Levels for the original wind and surf effects in the page mixer.
     /// Air moves relative to the deck. Water grows louder during a turn
     /// and as the bow meets a rising wave.
     pub fn levels(self) -> [f64;2] {
-        let (s,c) = math::sin_cos(-2.35-COURSE-self.heading);
-        let air = self.wind*c-self.speed;
-        let side = self.wind*s-self.leeway;
-        let breeze = crate::storm::ramp(2.0,26.0,sqrt(air*air+side*side));
+        let breeze = crate::storm::ramp(2.0,26.0,self.air().length());
         let wind = 0.26+0.6*breeze+0.14*self.side_load.abs();
         let wash = (self.speed/8.0).clamp(0.0,1.0);
         let turn = (self.rate.abs()*3.0).min(1.0);
@@ -764,4 +849,57 @@ fn steering_and_drift_are_consistent_across_frame_rates() {
     let fast = track(120);
     assert!((slow[0]-0.7).abs() < 0.05, "{slow:?} vs {fast:?}");
     for i in 0..6 { assert!((slow[i]-fast[i]).abs() < 0.02); }
+}
+
+// Each click owns its surface, even when the next click misses.
+#[test]
+fn two_strikes_follow_separate_sails_and_release_both_teams_on_reset() {
+    let mut ship = crate::test_voyage();
+    let mut out = crate::std::string::String::new();
+    crate::render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    for x in [-0.42,-0.14] {
+        ship.deck.pointer(1,x,0.196,0.0,24,false);
+        assert!(ship.deck.pointer(2,x,0.196,0.0,24,false));
+        ship.lightning();
+    }
+    let first = ship.fire.site(0);
+    let second = ship.fire.site(1);
+    assert!(first[3]>0.0 && second[3]>0.0 && first[0]-second[0]>6.0);
+    ship.deck.pointer(1,1.2,-0.42,0.0,24,false);
+    assert!(ship.deck.pointer(2,1.2,-0.42,0.0,24,false));
+    ship.lightning();
+    assert!(ship.strike_at().is_none());
+    assert_eq!(ship.fire.site(0),first);
+    assert_eq!(ship.fire.site(1),second);
+    // Reef the foremast alone. No time has elapsed, so particle placement
+    // changes but no fire can lose heat or complete any repairs.
+    let mut sheets = ship.deck.sheets;
+    sheets.set[..4].fill(0.0);
+    ship.incidents(sheets,0.0,true);
+    let reefed = ship.fire.site(0);
+    assert!(reefed[2]>first[2]+0.05);
+    assert_eq!(reefed[3..],first[3..]);
+    assert_eq!(ship.fire.site(1),second);
+    ship.incidents(sheets,1.0/30.0,true);
+    assert_eq!(ship.flood.pumps,ship.watch.workers(page_ship::watch::PUMP) as u32);
+    ship.reset_incidents();
+    assert_eq!(ship.fire.summary(),[0.0;5]);
+    assert!(ship.anchors.iter().all(|a|a.is_none()));
+    assert!(ship.watch.hands.iter().all(|q|!q.responding));
+    assert!(ship.strike_at().is_none());
+}
+
+#[test]
+fn water_crosses_the_low_deck_without_soaking_the_sails() {
+    let mut ship = crate::test_voyage();
+    ship.flood.water.deck = DRAINS.area*0.06;
+    ship.flood.water.bias = 0.9;
+    let port = ship.wetness([0.0,3.5,2.1]);
+    let starboard = ship.wetness([0.0,-3.5,2.1]);
+    let mast = ship.wetness([0.0,3.5,12.0]);
+    assert!(port>starboard && starboard>mast);
+    ship.sampled = true;
+    ship.sea.lift = 3.0;
+    assert_eq!(ship.wetness([0.0,-3.5,2.1]),1.0);
+    assert_eq!(ship.wetness([0.0,3.5,12.0]),mast);
 }

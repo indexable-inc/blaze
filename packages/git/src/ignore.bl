@@ -251,16 +251,16 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     // Only the latest **/ needs a retry point. It can absorb every complete
     // segment that a retry of an earlier **/ could have skipped.
     let mut globstar = None;
-    let mut pi = 0usize;
-    let mut ti = 0usize;
+    let mut pat_pos = 0usize;
+    let mut text_pos = 0usize;
     let mut star_pi: Option<usize> = None;
     let mut star_ti: usize = 0;
 
-    while let Some(&ch) = text.get(ti) {
+    while let Some(&ch) = text.get(text_pos) {
         // Handle `**` segment wildcard.
-        if pat.get(pi..).is_some_and(|tail| tail.starts_with(b"**")) {
-            let at_start = pi == 0 || pat.get(pi - 1) == Some(&b'/');
-            let after = pi + 2;
+        if pat.get(pat_pos..).is_some_and(|tail| tail.starts_with(b"**")) {
+            let at_start = pat_pos == 0 || pat.get(pat_pos - 1) == Some(&b'/');
+            let after = pat_pos + 2;
             let at_end = after == pat.len() || pat.get(after) == Some(&b'/');
             if at_start && at_end {
                 if after == pat.len() {
@@ -268,43 +268,43 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
                     return true;
                 }
                 // `**/` matches zero or more path segments.
-                pi = after + 1;
-                globstar = Some((pi, ti));
+                pat_pos = after + 1;
+                globstar = Some((pat_pos, text_pos));
                 star_pi = None;
                 continue;
             }
         }
 
-        if let Some(&token) = pat.get(pi) {
+        if let Some(&token) = pat.get(pat_pos) {
             match token {
-                b'\\' if pi + 1 < pat.len() => {
-                    if pat.get(pi + 1) == Some(&ch) {
-                        pi += 2;
-                        ti += 1;
+                b'\\' if pat_pos + 1 < pat.len() => {
+                    if pat.get(pat_pos + 1) == Some(&ch) {
+                        pat_pos += 2;
+                        text_pos += 1;
                         continue;
                     }
                 }
                 b'*' => {
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    pi += 1;
+                    star_pi = Some(pat_pos);
+                    star_ti = text_pos;
+                    pat_pos += 1;
                     continue;
                 }
                 b'?' if ch != b'/' => {
-                    pi += 1;
-                    ti += 1;
+                    pat_pos += 1;
+                    text_pos += 1;
                     continue;
                 }
                 b'[' if ch != b'/' => {
-                    if let Some((true, next_pi)) = match_char_class(pat, pi + 1, ch) {
-                        pi = next_pi;
-                        ti += 1;
+                    if let Some((true, next_pi)) = match_char_class(pat, pat_pos + 1, ch) {
+                        pat_pos = next_pi;
+                        text_pos += 1;
                         continue;
                     }
                 }
                 b if b == ch => {
-                    pi += 1;
-                    ti += 1;
+                    pat_pos += 1;
+                    text_pos += 1;
                     continue;
                 }
                 _ => {}
@@ -315,16 +315,16 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
             // Single `*` never crosses `/`.
             if text.get(star_ti).is_some_and(|&b| b != b'/') {
                 star_ti += 1;
-                ti = star_ti;
-                pi = sp + 1;
+                text_pos = star_ti;
+                pat_pos = sp + 1;
                 continue;
             }
         }
         if let Some((resume, start)) = globstar {
             if let Some(slash) = text.get(start..).and_then(|tail| memchr(b'/', tail)) {
-                ti = start + slash + 1;
-                pi = resume;
-                globstar = Some((pi, ti));
+                text_pos = start + slash + 1;
+                pat_pos = resume;
+                globstar = Some((pat_pos, text_pos));
                 star_pi = None;
                 continue;
             }
@@ -333,16 +333,16 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     }
 
     // Consume trailing `*` or `/**` or `**`.
-    while pi < pat.len() {
-        if pat.get(pi) == Some(&b'*') {
-            pi += 1;
-        } else if pat.get(pi..) == Some(b"/**".as_slice()) {
-            pi += 3;
+    while pat_pos < pat.len() {
+        if pat.get(pat_pos) == Some(&b'*') {
+            pat_pos += 1;
+        } else if pat.get(pat_pos..) == Some(b"/**".as_slice()) {
+            pat_pos += 3;
         } else {
             break;
         }
     }
-    pi == pat.len()
+    pat_pos == pat.len()
 }
 
 fn match_char_class(pat: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {

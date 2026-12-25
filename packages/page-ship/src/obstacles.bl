@@ -1,0 +1,269 @@
+//! Shoulder clearances in ship space. The walker and crew share the same
+//! fittings. Rails, stairs and the deck height belong to their support.
+use crate::{deck,gunnery,helm,walk};
+
+#[derive(Clone,Copy)]
+type Block(x:f64, y:f64, half:f64, beam:f64)
+
+// Centre and half extents, including room for the torso. The wheel bearing
+// is forward of the wheel, leaving the operator's station clear aft.
+const FITTINGS: &[[f64;4]] = &[
+    [-15.9,0.0,1.10,1.0], [-12.58,0.0,0.88,1.02], [-11.0,0.0,0.58,0.58],
+    [-5.8,0.0,1.23,1.18], [-3.6,0.0,1.13,1.05],
+    [-1.75,0.95,0.40,0.40], [-1.75,-0.95,0.40,0.40],
+    [-0.5,0.0,0.61,0.61], [4.7,0.0,2.78,1.33],
+    [8.75,0.0,0.34,0.81], [10.2,0.0,0.58,0.58],
+    [12.7,0.0,0.82,0.82], [17.4,0.0,2.6,0.7],
+];
+
+// The old hull stream puts the bell frame after the capstan, followed by
+// five turned casks. Opposite points on a hoop give the barrel axis.
+const CASKS: usize = helm::CAPSTAN_END+3*36+3*12*6;
+const CASK: usize = 5*10*6;
+
+fn block(x:f64,y:f64) -> Option<Block> {
+    for &[a,b,w,h] in FITTINGS {
+        if (x-a).abs()<w && (y-b).abs()<h {
+            return Some(Block(x:a,y:b,half:w,beam:h));
+        }
+    }
+    if x.abs()>8.0 { return None; }
+    if y.abs()<1.85 {
+        for i in 0..5 {
+            let start = CASKS+i*CASK;
+            let p = (gunnery::point(start)+gunnery::point(start+5*6))*0.5;
+            if (x-p.x).abs()<0.49 && (y-p.y).abs()<0.49 {
+                return Some(Block(x:p.x,y:p.y,half:0.49,beam:0.49));
+            }
+        }
+    }
+    if y.abs()>1.8 {
+        // A narrower breech projects past the carriage. The planks beyond
+        // the muzzle end at the rail, so there is no passage behind a gun.
+        for i in 0..gunnery::DECK/2 {
+            let p = gunnery::breech(2*i);
+            let dx = (x-p.x).abs();
+            let (width,edge) = if dx<0.30 { (0.30,p.y-0.28) } else { (0.55,p.y+0.04) };
+            if dx<width && y.abs()>edge {
+                return Some(Block(x:p.x,y:y.signum()*(edge+2.0),half:width,beam:2.0));
+            }
+        }
+    }
+    None
+}
+
+fn clear(x:f64,y:f64) -> bool { block(x,y).is_none() }
+
+// As in the walking camera, low coils can be stepped over. Treating
+// them as full-height posts narrows the passage alongside the pumps
+// to 42 cm, too little for two sailors to pass one another.
+fn contact(x:f64,y:f64,z:f64) -> Option<Block> {
+    if x.abs()>6.5 && x.abs()<9.0 && z<3.0 {
+        let ([low,lane,_],[high,_,_]) = walk::flight(x);
+        if (x-low)*(high-x)>0.0 && (y.abs()-lane).abs()<0.64 {
+            return Some(Block(x:(low+high)*0.5,y:y.signum()*lane,half:(high-low).abs()*0.5,beam:0.64));
+        }
+    }
+    block(x,y)
+}
+
+// A local recovery step spans at most this far on either axis.
+const RECOVERY:f64 = 0.70;
+
+// Hold the support level on each side of a bulkhead. Only a stair leg
+// may change it. Recheck the swept rail after sliding along a fitting.
+fn support(at:deck::Point, candidate:[f64;2]) -> [f64;2] {
+    let [x,y,z] = at;
+    let [a,b] = candidate;
+    let mut u = a.clamp(x-RECOVERY,x+RECOVERY).clamp(-18.2,16.0);
+    let v = b.clamp(y-RECOVERY,y+RECOVERY);
+    if u.abs()>6.5 && u.abs()<9.0 {
+        let ([low,lane,_],[high,_,_]) = walk::flight(u);
+        let span = high-low;
+        let t = (u-low)/span;
+        let edge = if z<3.0 { t.min(0.70) }
+            else if (v.abs()-lane).abs()<=0.34 { t.max(1.0) }
+            else { t.max(1.14) };
+        u = low+edge*span;
+    }
+    let limit = deck::rail(u);
+    [u,v.clamp(-limit,limit)]
+}
+
+#[cfg(test)]
+fn project(at:deck::Point, delta:[f64;2]) -> [f64;2] {
+    slide(at,delta,at)
+}
+
+// Keep the graph's distances for route planning, but use the walkable
+// side of each fitting as the actual goal of a deck leg. Some fittings
+// are wider than the original grid allowed for.
+fn waypoint(p:deck::Point) -> deck::Point {
+    if clear(p[0],p[1]) { return p; }
+    let [a,b] = slide(p,[0.0;2],p);
+    [p[0]+a,p[1]+b,p[2]]
+}
+
+// Stay on the face approached last frame. The route can cut across
+// a corner while the sailor is still sliding along the previous side.
+fn slide(at:deck::Point, delta:[f64;2], old:deck::Point) -> [f64;2] {
+    let [x,y,z] = at;
+    // The route cursor can be ahead of a body yielding to traffic.
+    // Bound a step around the last accepted position. A bound around
+    // the route itself would forbid backing out at the end of its reach.
+    let from = [old[0],old[1],z];
+    let mut p = support(from,[x+delta[0],y+delta[1]]);
+    for _ in 0..3 {
+        let [u,v] = p;
+        let Some(b) = contact(u,v,z) else { break; };
+        let dx = old[0]-b.x;
+        let dy = old[1]-b.y;
+        let a = [b.x+dx.signum()*(b.half+1e-6),v];
+        let c = [u,b.y+dy.signum()*(b.beam+1e-6)];
+        // At a corner both faces are reachable. Prefer the one that
+        // preserves more of the requested movement. Otherwise retain
+        // the side already in contact to avoid cutting through a post.
+        let corner = dx.abs()>=b.half && dy.abs()>=b.beam;
+        let across = if corner { (c[1]-v).abs()<(a[0]-u).abs() }
+            else { dy.abs()-b.beam>dx.abs()-b.half };
+        let (first,second) = if across { (c,a) } else { (a,c) };
+        let candidate = support(from,first);
+        // A head-on move can be entirely consumed by the normal. Use
+        // the remaining step to reach a nearby corner along this face.
+        let turn = [a[0],c[1]];
+        let advancing = if across { (turn[0]-old[0])*(candidate[0]-old[0])>=0.0 }
+            else { (turn[1]-old[1])*(candidate[1]-old[1])>=0.0 };
+        let touching = if across { (dy.abs()-b.beam).abs()<1e-5 } else { (dx.abs()-b.half).abs()<1e-5 };
+        p = if !corner && touching && advancing {
+            let step = (u-old[0])*(u-old[0])+(v-old[1])*(v-old[1]);
+            let x = turn[0]-old[0];
+            let y = turn[1]-old[1];
+            if x*x+y*y<=step { support(from,turn) } else { candidate }
+        } else { candidate };
+        if contact(p[0],p[1],z).is_none() { break; }
+        let q = support(from,second);
+        if contact(q[0],q[1],z).is_none() { p=q;break; }
+    }
+    [p[0]-x,p[1]-y]
+}
+
+#[test]
+fn every_deck_leg_ends_clear_of_the_installed_fittings() {
+    for n in 0..deck::N {
+        if !deck::deck(n) { continue; }
+        let leg = deck::Leg(n:n,mode:0,spot:None);
+        let [x,y,_] = leg.point();
+        assert!(clear(x,y),"node {n} obstructed at {x}, {y}");
+    }
+}
+
+#[test]
+fn a_head_on_step_can_round_a_corner_without_crossing_the_post() {
+    let p = [11.9,-0.820001,3.865];
+    let [a,b] = slide(p,[0.0,0.1],p);
+    let corner = [p[0]+a,p[1]+b,p[2]];
+    assert!(a.abs()<=0.10 && b.abs()<1e-7 && clear(corner[0],corner[1]));
+    let [dx,dy] = slide(corner,[-a,0.1],corner);
+    assert!(dy>0.09 && clear(corner[0]+dx,corner[1]+dy));
+}
+
+#[test]
+fn every_deck_node_can_brace_without_leaving_its_support() {
+    for i in 0..deck::N {
+        if !deck::deck(i) && !(245..253).contains(&i) { continue; }
+        let p = deck::node(i);
+        for dx in [-0.70,-0.35,0.0,0.35,0.70] {
+            for dy in [-0.70,-0.35,0.0,0.35,0.70] {
+                let [a,b] = project(p,[dx,dy]);
+                let x = p[0]+a;
+                let y = p[1]+b;
+                assert!(y.abs()<=deck::rail(x)+1e-8);
+                assert!(contact(x,y,p[2]).is_none(),"node {i} at {x} {y}, offset {dx} {dy}");
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_steps_along_routes_clear_fittings() {
+    for spot in 0..deck::spots(22).end {
+        let mut path = deck::Path::default();
+        path.n = deck::HATCH;
+        path.at = deck::node(path.n);
+        path.route(spot).unwrap();
+        let mut start = path.at;
+        for leg in path.legs[..path.left].iter().rev() {
+            let end = leg.point();
+            if leg.mode==0 {
+                let steps = (deck::distance(start,end)*5.0) as usize+1;
+                for i in 0..=steps {
+                    let mut p = start;
+                    for j in 0..3 { p[j]+=(end[j]-start[j])*i as f64/steps as f64; }
+                    for d in [[0.0,0.0],[0.7,-0.7],[0.7,0.7],[-0.7,-0.7],[-0.7,0.7]] {
+                        let [a,b] = project(p,d);
+                        let x = p[0]+a;
+                        let y = p[1]+b;
+                        assert!(y.abs()<=deck::rail(x)+1e-8);
+                        assert!(contact(x,y,p[2]).is_none(),"spot {spot} from {p:?} by {d:?}, at {x} {y}");
+                    }
+                }
+            }
+            start=end;
+        }
+    }
+}
+
+#[test]
+fn a_hand_at_full_reach_can_back_up_along_a_fitting() {
+    let at = [6.54,1.48,2.18];
+    let old = [at[0]-RECOVERY,1.330001,at[2]];
+    let [a,b] = slide(at,[-RECOVERY-0.10,-0.18],old);
+    assert!((at[0]+a-old[0]+0.10).abs()<1e-7);
+    assert!((at[1]+b-old[1]).abs()<1e-7);
+    assert!(clear(at[0]+a,at[1]+b));
+}
+
+#[test]
+fn traffic_can_pass_both_pumps_on_the_same_planks_as_the_walking_camera() {
+    for side in [-1.0,1.0] {
+        let lane = [-2.05,1.70*side,2.18];
+        for across in [-0.30,0.35] {
+            let y = lane[1]+across*side;
+            assert!(walk::floor(lane[0],y).is_some());
+            let [dx,dy] = project(lane,[0.0,across*side]);
+            assert!(dx.abs()+(lane[1]+dy-y).abs()<1e-7);
+        }
+        assert!(contact(lane[0],0.95*side,lane[2]).is_some());
+    }
+}
+
+#[test]
+fn a_turn_around_a_pump_keeps_the_side_already_in_contact() {
+    let [x,y] = slide([-1.38,1.27,2.18],[-0.20,-0.06],[-1.6,1.35,2.18]);
+    assert!((x+0.20).abs()<1e-7);
+    assert!((y-0.08).abs()<1e-5);
+}
+
+#[test]
+fn the_mast_stops_normal_motion_but_preserves_the_tangent() {
+    let [a,b] = project([-0.5,0.80,2.18],[0.24,-0.6]);
+    assert!((a-0.24).abs()<1e-7);
+    assert!((b+0.19).abs()<1e-5);
+}
+
+#[test]
+fn fittings_track_the_rendered_deck() {
+    let [x,y,_] = crate::deck::station(0);
+    assert!(clear(x,y));
+    for i in 0..gunnery::DECK {
+        let p = gunnery::breech(i);
+        assert!(!clear(p.x,p.y));
+        assert!(!clear(p.x+0.41,p.y+p.y.signum()*0.32));
+    }
+    for (i,(a,b)) in [(-6.7,0.55),(-6.6,-0.5),(1.1,1.3),(7.3,0.3),(7.25,-0.6)].into_iter().enumerate() {
+        let start = CASKS+i*CASK;
+        let p = (gunnery::point(start)+gunnery::point(start+5*6))*0.5;
+        assert!((p.x-a).abs()+(p.y-b).abs()<0.00001);
+        assert!(!clear(a,b));
+    }
+}

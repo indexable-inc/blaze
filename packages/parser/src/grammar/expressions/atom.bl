@@ -107,8 +107,8 @@ pub(super) fn atom_expr<S: Sink>(
     p: &mut Parser<'_, S>,
     r: Restrictions,
 ) -> Option<(CompletedMarker, BlockLike)> {
-    if let Some(m) = literal(p) {
-        return Some((m, BlockLike::NotBlock));
+    if let Some(node) = literal(p) {
+        return Some((node, BlockLike::NotBlock));
     }
     if p.at_contextual_kw(BUILTIN_KW) && p.nth_at(1, POUND) {
         return Some((builtin_expr(p)?, BlockLike::NotBlock));
@@ -141,12 +141,12 @@ pub(super) fn atom_expr<S: Sink>(
         && (p.at_contextual_kw(GHOST_KW) || p.at_contextual_kw(PROOF_KW))
         && p.nth(1) == L_CURLY
     {
-        let m = p.start();
+        let node = p.start();
         if !p.eat_contextual_kw(GHOST_KW) {
             p.bump_remap(PROOF_KW);
         }
         stmt_list(p);
-        return Some((m.complete(p, BLOCK_EXPR), BlockLike::Block));
+        return Some((node.complete(p, BLOCK_EXPR), BlockLike::Block));
     }
     if paths::is_path_start(p) {
         let (mut cm, blocklike) = path_expr(p, r);
@@ -157,7 +157,7 @@ pub(super) fn atom_expr<S: Sink>(
         }
         return Some((cm, blocklike));
     }
-    let la = p.nth(1);
+    let next = p.nth(1);
     let kind = p.current();
     let done = if kind == L_PAREN {
         tuple_expr(p)
@@ -173,9 +173,9 @@ pub(super) fn atom_expr<S: Sink>(
         //     _ = 1;
         //     Some(_) = None;
         // }
-        let m = p.start();
+        let node = p.start();
         p.bump(UNDERSCORE);
-        m.complete(p, UNDERSCORE_EXPR)
+        node.complete(p, UNDERSCORE_EXPR)
     } else if kind == LOOP_KW {
         loop_expr(p, None)
     } else if kind == WHILE_KW {
@@ -198,19 +198,19 @@ pub(super) fn atom_expr<S: Sink>(
         continue_expr(p)
     } else if kind == BREAK_KW {
         break_expr(p, r)
-    } else if kind == LIFETIME_IDENT && la == COLON {
+    } else if kind == LIFETIME_IDENT && next == COLON {
         labeled_expr(p)?
-    } else if kind == CONST_KW && la == STATIC_KW && p.nth(2) == L_CURLY {
+    } else if kind == CONST_KW && next == STATIC_KW && p.nth(2) == L_CURLY {
         // `const static { .. }` (blaze's `#![feature(blaze_comptime)]`): a `const` block whose
         // body is evaluated with no const checking. No Rust program has it: rustc takes
         // `const static` only before a closure's `|`.
-        let m = p.start();
+        let node = p.start();
         p.bump(CONST_KW);
         p.bump(STATIC_KW);
         stmt_list(p);
-        m.complete(p, BLOCK_EXPR)
-    } else if kind == UNSAFE_KW && la == L_PAREN && p.blaze_enabled_at(0) {
-        let m = p.start();
+        node.complete(p, BLOCK_EXPR)
+    } else if kind == UNSAFE_KW && next == L_PAREN && p.blaze_enabled_at(0) {
+        let node = p.start();
         p.bump(UNSAFE_KW);
         crate::grammar::items::hazard_list(p);
         if p.at(L_CURLY) {
@@ -218,18 +218,18 @@ pub(super) fn atom_expr<S: Sink>(
         } else {
             p.error("expected a block after scoped unsafe");
         }
-        m.complete(p, BLOCK_EXPR)
-    } else if matches!(kind, CONST_KW | UNSAFE_KW | ASYNC_KW | GEN_KW) && la == L_CURLY {
+        node.complete(p, BLOCK_EXPR)
+    } else if matches!(kind, CONST_KW | UNSAFE_KW | ASYNC_KW | GEN_KW) && next == L_CURLY {
         // test effect_blocks
         // fn f() { unsafe { } }
         // fn f() { const { } }
         // fn f() { async { } }
         // fn f() { async move { } }
-        let m = p.start();
+        let node = p.start();
         p.bump_any();
         stmt_list(p);
-        m.complete(p, BLOCK_EXPR)
-    } else if kind == ASYNC_KW && la == GEN_KW && p.nth(2) == L_CURLY {
+        node.complete(p, BLOCK_EXPR)
+    } else if kind == ASYNC_KW && next == GEN_KW && p.nth(2) == L_CURLY {
         // test gen_blocks 2024
         // pub fn main() {
         //     gen { yield ""; };
@@ -237,37 +237,37 @@ pub(super) fn atom_expr<S: Sink>(
         //     gen move { yield ""; };
         //     async gen move { yield ""; };
         // }
-        let m = p.start();
+        let node = p.start();
         p.bump(ASYNC_KW);
         p.eat(GEN_KW);
         stmt_list(p);
-        m.complete(p, BLOCK_EXPR)
-    } else if matches!(kind, ASYNC_KW | GEN_KW) && la == MOVE_KW && p.nth(2) == L_CURLY {
-        let m = p.start();
+        node.complete(p, BLOCK_EXPR)
+    } else if matches!(kind, ASYNC_KW | GEN_KW) && next == MOVE_KW && p.nth(2) == L_CURLY {
+        let node = p.start();
         p.bump_any();
         p.bump(MOVE_KW);
         stmt_list(p);
-        m.complete(p, BLOCK_EXPR)
-    } else if kind == ASYNC_KW && la == GEN_KW && p.nth(2) == MOVE_KW && p.nth(3) == L_CURLY {
-        let m = p.start();
+        node.complete(p, BLOCK_EXPR)
+    } else if kind == ASYNC_KW && next == GEN_KW && p.nth(2) == MOVE_KW && p.nth(3) == L_CURLY {
+        let node = p.start();
         p.bump(ASYNC_KW);
         p.bump(GEN_KW);
         p.bump(MOVE_KW);
         stmt_list(p);
-        m.complete(p, BLOCK_EXPR)
-    } else if kind == DOT && la == L_CURLY && p.records_gate() {
+        node.complete(p, BLOCK_EXPR)
+    } else if kind == DOT && next == L_CURLY && p.records_gate() {
         // An explicit record value, including forms that also have a block spelling.
-        let m = p.start();
+        let node = p.start();
         p.bump(DOT);
         record_expr_field_list(p);
-        m.complete(p, RECORD_EXPR)
+        node.complete(p, RECORD_EXPR)
     } else if kind == L_CURLY && at_record_value(p) {
         // blaze, under `#![blaze::records]`: `fn f() { open(p, { create: true, .. }); }`
         //
         // A record value: a struct literal's field list with no path before it.
-        let m = p.start();
+        let node = p.start();
         record_expr_field_list(p);
-        m.complete(p, RECORD_EXPR)
+        node.complete(p, RECORD_EXPR)
     } else if kind == L_CURLY {
         // test for_range_from
         // fn foo() {
@@ -275,11 +275,11 @@ pub(super) fn atom_expr<S: Sink>(
         //        break;
         //    }
         // }
-        let m = p.start();
+        let node = p.start();
         stmt_list(p);
-        m.complete(p, BLOCK_EXPR)
+        node.complete(p, BLOCK_EXPR)
     } else if matches!(kind, CONST_KW | STATIC_KW | ASYNC_KW | MOVE_KW | PIPE)
-        || (kind == FOR_KW && la == L_ANGLE)
+        || (kind == FOR_KW && next == L_ANGLE)
     {
         closure_expr(p)
     } else if kind == FOR_KW {
@@ -345,7 +345,7 @@ fn tuple_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     builtin#cfg(any(true, x = "y"));
 // }
 fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
-    let m = p.start();
+    let open_node = p.start();
     p.bump_remap(BUILTIN_KW);
     p.bump(POUND);
     if p.eat_contextual_kw(OFFSET_OF_KW) {
@@ -365,9 +365,9 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         while !p.at(EOF) && !p.at(R_PAREN) && !p.at(R_CURLY) {
             // `0.1` is lexed as a float; whoever reads the name splits it.
             if p.at(FLOAT_NUMBER) {
-                let m = p.start();
+                let open_node = p.start();
                 p.bump_any();
-                m.complete(p, NAME_REF);
+                open_node.complete(p, NAME_REF);
                 p.eat(DOT);
                 continue;
             }
@@ -380,7 +380,7 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         if wrapped_in_parens {
             p.expect_token(R_PAREN);
         }
-        Some(m.complete(p, OFFSET_OF_EXPR))
+        Some(open_node.complete(p, OFFSET_OF_EXPR))
     } else if p.eat_contextual_kw(FORMAT_ARGS_KW) {
         // test format_args_named_arg_keyword
         // fn main() {
@@ -390,16 +390,16 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         expr(p);
         if p.eat(COMMA) {
             while !p.at(EOF) && !p.at(R_PAREN) {
-                let m = p.start();
+                let open_node = p.start();
                 if p.current().is_any_identifier() && p.nth_at(1, EQ) && !p.nth_at(2, EQ) {
                     name_any_identifier(p);
                     p.bump(EQ);
                 }
                 if expr(p).is_none() {
-                    m.abandon(p);
+                    open_node.abandon(p);
                     break;
                 }
-                m.complete(p, FORMAT_ARGS_ARG);
+                open_node.complete(p, FORMAT_ARGS_ARG);
 
                 if !p.at(R_PAREN) {
                     p.expect_token(COMMA);
@@ -407,7 +407,7 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
             }
         }
         p.expect_token(R_PAREN);
-        Some(m.complete(p, FORMAT_ARGS_EXPR))
+        Some(open_node.complete(p, FORMAT_ARGS_EXPR))
     } else if p.eat_contextual_kw(ASM_KW)
         || p.eat_contextual_kw(GLOBAL_ASM_KW)
         || p.eat_contextual_kw(NAKED_ASM_KW)
@@ -418,13 +418,13 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         //     builtin#global_asm("");
         //     builtin#naked_asm("");
         // }
-        parse_asm_expr(p, m)
+        parse_asm_expr(p, open_node)
     } else if p.eat_contextual_kw(INCLUDE_BYTES_KW) {
         // Name the keyword directly. Passing `include_bytes` to a macro
         // would make code identity track a possible deferred host read.
         // test include_bytes
         // fn foo() { builtin # include_bytes }
-        Some(m.complete(p, INCLUDE_BYTES_EXPR))
+        Some(open_node.complete(p, INCLUDE_BYTES_EXPR))
     } else if p.eat_contextual_kw(WRAP_BINDER_KW) || p.eat_contextual_kw(UNWRAP_BINDER_KW) {
         // As rustc's `parse_expr_unsafe_binder_cast`: an expression, then a type after a comma
         // or nothing; no trailing comma.
@@ -439,16 +439,16 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
             type_(p);
         }
         p.expect_token(R_PAREN);
-        Some(m.complete(p, UNSAFE_BINDER_CAST_EXPR))
+        Some(open_node.complete(p, UNSAFE_BINDER_CAST_EXPR))
     } else if p.eat_contextual_kw(CFG_KW) {
         p.expect_token(L_PAREN);
         attributes::cfg_predicate(p);
         p.eat(COMMA);
         p.expect_token(R_PAREN);
-        Some(m.complete(p, CFG_PRED_EXPR))
+        Some(open_node.complete(p, CFG_PRED_EXPR))
     } else {
         p.error("expected a builtin expression after `builtin #`");
-        m.complete(p, ERROR);
+        open_node.complete(p, ERROR);
         None
     }
 }

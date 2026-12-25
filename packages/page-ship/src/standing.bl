@@ -188,6 +188,68 @@ pub fn pin(mast:usize,port:bool,line:usize) -> Option<Vec3> {
     Some(p+axis*(DROP+0.035))
 }
 
+// The same two endpoints as rigging() in the ocean renderer. The lower
+// fan follows the deadeyes, the topmast fan is baked into the hull.
+#[derive(Clone,Copy)]
+type Ratlines(a:Vec3,b:Vec3,head:Vec3,lower:usize,upper:usize,top:usize,tip:f64,port:bool)
+
+impl Ratlines {
+    fn at(p:Vec3) -> Option<Self> {
+        let (mast,h,x) = if p.x>5.0 { (0,29.0,10.2) }
+            else if p.x< -6.0 { (2,25.0,-11.0) } else { (1,33.0,-0.5) };
+        let port = p.y>0.0;
+        let lower = ((0.58*h-3.0)/0.42) as usize;
+        let upper = (0.36*h/0.42) as usize;
+        let top = crate::SOLID as usize+*FANS.get(mast)?+2*(lower+5+3);
+        Some(Self { a:pin(mast,port,0)?,b:pin(mast,port,5)?,head:head(mast,port)?,lower,upper,top,tip:x-0.85,port })
+    }
+
+    fn rung(self, index:usize) -> (Vec3,Vec3) {
+        if index<self.lower {
+            let k = index as f64/self.lower as f64;
+            return (self.a+(self.head-self.a)*k,self.b+(self.head-self.b)*k);
+        }
+        let i = self.top+2*(index-self.lower).min(self.upper-2);
+        let at = |j| {
+            let p = point(j);
+            let tip = self.tip;
+            if self.port { Vec3::new(tip+0.5*(p.x-tip)-0.47*(p.y.abs()-0.12),p.y.abs(),p.z) }
+            else { Vec3::new(p.x,-p.y.abs(),p.z) }
+        };
+        (at(i),at(i+1))
+    }
+
+    fn level(self, z:f64) -> f64 {
+        let bottom = (self.a.z+self.b.z)*0.5;
+        if z<=self.head.z {
+            (z-bottom)*self.lower as f64/(self.head.z-bottom)
+        } else {
+            let first = self.rung(self.lower).0.z;
+            let second = self.rung(self.lower+1).0.z;
+            self.lower as f64+(z-first)/(second-first).max(0.1)
+        }
+    }
+
+    fn grip(self, level:f64, centre:Vec3, across:Vec3, side:f64) -> (Vec3,Vec3) {
+        let rung = level.clamp(1.0,(self.lower+self.upper-2) as f64);
+        let i = math::floor(rung) as usize;
+        let target = |j| {
+            let (p,q) = self.rung(j);
+            let d = q-p;
+            let axis = d.normalized().unwrap_or(across);
+            let span = if axis.dot(across)<0.0 { axis*(-1.0) } else { axis };
+            let half = d.length()*0.5;
+            let middle = (p+q)*0.5;
+            let room = (half-0.20).max(0.0);
+            let offset = ((centre.x-middle.x)*span.x).clamp(-room,room);
+            (middle+span*(offset+side*half.min(0.19)),span)
+        };
+        let (a,axis) = target(i);
+        let (b,_) = target(i+1);
+        (a+(b-a)*(rung-i as f64),axis)
+    }
+}
+
 #[test]
 fn each_shroud_meets_the_rail_on_its_own_side() {
     assert!(foot(3,true,0).is_none() && foot(0,false,6).is_none());

@@ -804,9 +804,9 @@ fn together(a: A, work: A, tests: []Test, groups: []u32, through: []const S) !vo
 /// walk costs what the test reaches, so the others go without.
 pub fn of(
     a: A,
-    q: *Worker,
+    worker: *Worker,
     root: *const names.Crate,
-    m: *const ssa.Module,
+    module: *const ssa.Module,
     owners: []const Def,
     spans: []const Span,
     threads: []const Span,
@@ -821,19 +821,19 @@ pub fn of(
     const work = arena.allocator();
     const placed = try work.dupe(Span, spans);
     mem.sortUnstable(Span, placed, {}, Span.less);
-    const tables = try work.dupe(ssa.VtableEntry, m.vtable_entries.items);
+    const tables = try work.dupe(ssa.VtableEntry, module.vtable_entries.items);
     mem.sortUnstable(ssa.VtableEntry, tables, {}, struct {
         fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
             return x.rodata_offset < y.rodata_offset;
         }
     }.less);
-    const total = m.functions.items.len + placed.len + threads.len + m.extern_syms.items.len;
+    const total = module.functions.items.len + placed.len + threads.len + module.extern_syms.items.len;
     const nodes = try work.alloc(?Node, total);
     @memset(nodes, null);
-    var g: Graph = .{
+    var graph: Graph = .{
         .a = work,
-        .q = q,
-        .m = m,
+        .q = worker,
+        .m = module,
         .owners = owners,
         .spans = placed,
         .threads = threads,
@@ -841,13 +841,13 @@ pub fn of(
         .nodes = nodes,
     };
     if (root.options.os) |os| {
-        g.darwin = mem.eql(u8, os, "macos");
-        g.schedules = g.darwin or mem.eql(u8, os, "linux");
+        graph.darwin = mem.eql(u8, os, "macos");
+        graph.schedules = graph.darwin or mem.eql(u8, os, "linux");
     }
-    var by: std.AutoHashMapUnmanaged(Def, u32) = .empty;
-    for (root.tests) |d| try by.put(work, d, math.maxInt(u32));
+    var owner_index: std.AutoHashMapUnmanaged(Def, u32) = .empty;
+    for (root.tests) |d| try owner_index.put(work, d, math.maxInt(u32));
     for (owners, 0..) |d, i| {
-        if (by.getPtr(d)) |to| {
+        if (owner_index.getPtr(d)) |to| {
             to.* = @intCast(i);
         }
     }
@@ -856,23 +856,23 @@ pub fn of(
     const number = try work.alloc(u32, total);
     var order: ArrayList(u32) = .empty;
     if (root.harness == Def.none) {
-        g.child = true;
+        graph.child = true;
         // A fresh process has no shared state with the harness. Its main
         // still has to obey the same limits on unrecorded observations.
-        const entry = try @import("../items/entry.zig").find(q, root) orelse return error.MissingMain;
+        const entry = try @import("../items/entry.zig").find(worker, root) orelse return error.MissingMain;
         const one = try a.alloc(Test, 1);
         one[0] = .{ .path = "main", .key = @splat(0), .outside = "unknown startup code" };
         if (!begins) {
             for (owners, 0..) |d, i| {
                 if (d == entry) {
-                    const key, const why = try g.walk(@intCast(i), "main", "", seen, 1, number, &order);
+                    const key, const why = try graph.walk(@intCast(i), "main", "", seen, 1, number, &order);
                     if (why) |reason| {
                         one[0].outside = try a.dupe(u8, reason);
                         break;
                     }
                     one[0] = .{ .path = "main", .key = key, .fixed = true, .outside = null };
-                    for (order.items) |at| {
-                        if (g.nodes[at]) |n| {
+                    for (order.items) |node_index| {
+                        if (graph.nodes[node_index]) |n| {
                             if (n.does.streams) {
                                 one[0].streams = true;
                                 break;
@@ -898,7 +898,7 @@ pub fn of(
     @memset(does, .{});
     timer.lap("footprint index");
     for (out, root.tests, root.cases, 1..) |*to, d, case, round| {
-        const f = by.get(d).?;
+        const f = owner_index.get(d).?;
         to.* = .{ .path = try a.dupe(u8, case.path), .key = @splat(0), .outside = null };
         if (runs) |r| {
             if (!r[round - 1]) {
@@ -911,7 +911,7 @@ pub fn of(
             to.outside = "the compiler has no code of it";
             continue;
         }
-        const key, const why = try g.walk(f, case.path, case.how, seen, @intCast(round), number, &order);
+        const key, const why = try graph.walk(f, case.path, case.how, seen, @intCast(round), number, &order);
         to.key = key;
         if (case.ignored) {
             // --ignored runs it in the same world, but it cannot affect an ordinary run.
@@ -920,16 +920,18 @@ pub fn of(
             continue;
         }
         if (why) |w| to.outside = try a.dupe(u8, w);
-        for (order.items) |at| if (g.nodes[at]) |n| does[round - 1].add(n.does);
-        for (order.items) |at| {
-            if (g.kindOf(at) == .shared and try g.role(g.spans[at - g.functions()].def) != .settled) {
-                const first = try shared.getOrPut(work, at);
+        for (order.items) |node_index| if (graph.nodes[node_index]) |n| does[round - 1].add(n.does);
+        for (order.items) |node_index| {
+            if (graph.kindOf(node_index) == .shared and
+                try graph.role(graph.spans[node_index - graph.functions()].def) != .settled)
+            {
+                const first = try shared.getOrPut(work, node_index);
                 if (first.found_existing) {
                     join(groups, first.value_ptr.*, @intCast(round - 1));
                     for ([_]u32{ first.value_ptr.*, @intCast(round - 1) }) |i| {
                         if (through[i].len == 0) {
-                            const def = g.spans[at - g.functions()].def;
-                            through[i] = if (def == Def.none) "memory" else g.q.text(g.q.name(def));
+                            const def = graph.spans[node_index - graph.functions()].def;
+                            through[i] = if (def == Def.none) "memory" else graph.q.text(graph.q.name(def));
                         }
                     }
                 } else first.value_ptr.* = @intCast(round - 1);
@@ -941,8 +943,8 @@ pub fn of(
     const last: u32 = @intCast(out.len + 1);
     order.clearRetainingCapacity();
     for (root.tests) |d| {
-        if (by.get(d).? != math.maxInt(u32)) {
-            seen[by.get(d).?] = last;
+        if (owner_index.get(d).? != math.maxInt(u32)) {
+            seen[owner_index.get(d).?] = last;
         }
     }
     for (owners, 0..) |d, i| {
@@ -953,16 +955,16 @@ pub fn of(
     }
     timer.lap("footprint walks");
     if (order.items.len == 0) return error.MissingMain;
-    if (shared.count() != 0) try g.rest(seen, last, &order);
-    for (order.items) |at| {
-        if (shared.get(at)) |i| {
-            const def = g.spans[at - g.functions()].def;
+    if (shared.count() != 0) try graph.rest(seen, last, &order);
+    for (order.items) |node_index| {
+        if (shared.get(node_index)) |i| {
+            const def = graph.spans[node_index - graph.functions()].def;
             for (out, 0..) |*t, x| {
                 if (find(groups, @intCast(x)) == find(groups, i) and t.outside == null) {
                     t.outside = try fmt.allocPrint(
                         a,
                         "it uses `{s}`, which the harness changes too",
-                        .{if (def == Def.none) "memory" else g.q.text(g.q.name(def))},
+                        .{if (def == Def.none) "memory" else graph.q.text(graph.q.name(def))},
                     );
                 }
             }

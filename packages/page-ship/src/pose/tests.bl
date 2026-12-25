@@ -1,6 +1,253 @@
 use crate::{body::Rig,pose::Pose,watch::Sailor};
 use math::Vec3;
 
+test both_lenses_stage_the_same_skeleton_on_a_rolling_deck {
+    let mut q = Sailor::default();
+    q.body.height = figure::HEIGHT*1.12;
+    q.clothing = figure::Clothing::default();
+    q.path.at = [-13.53,0.0,4.4915];
+    let mut near = Pose::default();
+    let mut far = Pose::default();
+    for tick in 0..30 {
+        let dt = 1.0/60.0;
+        q.time = tick as f64*dt;
+        let motion = physics::platform::Frame {
+            up:Vec3::new(-0.5,2.0*math::sin(q.time*6.0),9.81),
+            ..physics::platform::Frame::default()
+        };
+        let mut a = near.footing.follow(q,motion,dt,1.0);
+        let mut b = far.footing.follow(q,motion,dt,1.32);
+        assert_eq!(a.size,q.body.scale());
+        assert_eq!(b.size,a.size);
+        near.advance(q,1,q.time,dt,a);
+        far.advance(q,1,q.time,dt,b);
+        assert_eq!(near.frame,far.frame);
+        let mut detailed = [[0.0;16];crate::body::LIMIT];
+        let mut distant = [[0.0;16];crate::body::LIMIT];
+        a.draw(mut detailed,q,near.frame,figure::HairPose::default());
+        b.draw(mut distant,q,far.frame,figure::HairPose::default());
+        assert!(a.count>b.count);
+        // The elbow crease changes with detail. The head, boots,
+        // shoulders, wrists and grips stay at the same world points.
+        for (index,offset) in [(3,0),(9,4),(10,0),(11,4),(12,0),(15,4),(16,0),(17,4),(18,0)] {
+            let close = *detailed.get(index).unwrap();
+            let wide = *distant.get(index).unwrap();
+            assert_eq!(end(close,offset),end(wide,offset));
+        }
+    }
+}
+
+fn end(part:[f32;16], i:usize) -> Vec3 {
+    assert!(i<14);
+    Vec3::new(part[i] as f64,part[i+1] as f64,part[i+2] as f64)
+}
+
+test a_full_scrub_stroke_keeps_the_brush_on_the_deck_and_knees_above_it {
+    let mut q = Sailor::default();
+    q.slot = 15;
+    q.path.at = [0.0,1.8,2.18];
+    for scale in [1.0,1.51] {
+        let mut pose = Pose::default();
+        for tick in 0..90 {
+            q.time = tick as f64/60.0;
+            q.start = if tick<30 { 0.5 } else { 0.0 };
+            let rig = Rig::new(q,Vec3::new(0.10,-0.25,1.0),scale);
+            pose.advance(q,0,0.0,1.0/60.0,rig);
+            let deck = |v:Vec3| {
+                let p = rig.origin+rig.direction(v)*rig.size;
+                let over = Vec3::new(p.x,p.y,rig.origin.z);
+                (p.z-crate::pose::gait::landing(over,None).z)/rig.size
+            };
+            let mut knees = 0;
+            let joints = figure::parts(q.body,q.clothing,pose.frame,false,|part| {
+                if part.kind==figure::Material::Trousers && part.r>0.09 {
+                    assert!(deck(part.b)>part.s);
+                    knees+=1;
+                }
+            });
+            assert_eq!(knees,2);
+            for i in 0..2 {
+                assert!((pose.frame.hands[i]-joints.hands[i]).length()<1e-5);
+                assert!((deck(joints.hands[i])-crate::pose::equipment::BRUSH).abs()<1e-5);
+            }
+        }
+    }
+}
+
+test pump_handles_share_one_pivot_and_clock_across_watch_changes {
+    use crate::{Formation,Watch,deck,watch::PUMP};
+    let mut watch = Watch::default();
+    watch.step(0.0,4,18.0,0.6,0.0,0.0);
+    let mut frame = Formation::default();
+    for (i,q) in watch.hands[1..3].iter_mut().enumerate() {
+        q.slot = PUMP;
+        q.spot = deck::spots(PUMP).start+i;
+        q.path.arrive(q.spot);
+        q.hidden = false;
+        q.responding = i==0;
+    }
+    let mut previous = Vec3::ZERO;
+    for tick in 0..120 {
+        watch.hands[0].time = tick as f64/60.0;
+        if tick==60 { watch.hands.swap(1,2); }
+        frame.update(watch,1.0/60.0,0.0,[0.0,0.0,1.0],1.32);
+        let lever = |i| {
+            let p = frame.station(i).unwrap();
+            let part = *frame.instances.get(p.end-2).unwrap();
+            end(part,4)-end(part,0)
+        };
+        assert!((lever(1)+lever(2)).length()<1e-5);
+        let handle = lever(if tick<60 {1} else {2});
+        if tick>0 { assert!((handle-previous).length()<0.010); }
+        previous = handle;
+    }
+}
+
+test a_step_can_cross_a_fall_with_both_endpoints_clear {
+    for spot in crate::deck::spots(13) {
+        let q = Sailor { slot:13, spot, ..Sailor::default() };
+        let line = crate::pose::equipment::line(q);
+        let at = Vec3::new(line.low.x,line.low.y,line.socket.z);
+        let side = Vec3::new(0.0,1.0,0.0);
+        assert!(line.crossing(at-side,at-side,0.31).is_none());
+        assert!(line.crossing(at+side,at+side,0.31).is_none());
+        let hit = line.crossing(at-side,at+side,0.31).unwrap();
+        assert!((hit-at).length()<1e-5);
+        let below = Vec3::new(0.0,0.0,2.0);
+        assert!(line.crossing(at-side-below,at+side-below,0.31).is_none());
+    }
+}
+
+test a_free_or_worked_fall_clears_the_next_sailors_sleeves {
+    // The two files alternate. An unloaded fall used to pass through
+    // the next shoulder even though both torsos cleared the line.
+    let spots = crate::deck::spots(13);
+    for (a,b) in spots.clone().zip(spots.skip(2)) {
+        for (spot,next) in [(a,b),(b,a)] {
+            for tick in 0..8 {
+                let time = tick as f64/(8.0*crate::pose::equipment::HAUL_RATE);
+                let station = |spot,arriving| {
+                    let mut q = Sailor { slot:13,activity:13,spot,time,..Sailor::default() };
+                    q.body.height = figure::HEIGHT*1.05;
+                    q.path.arrive(spot);
+                    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+                    let mut pose = Pose { ready:arriving,..Pose::default() };
+                    pose.advance(q,spot,0.0,1.0/60.0,rig);
+                    (q,rig,pose.frame)
+                };
+                let (neighbor,body,frame) = station(next,false);
+                for free in [true,false] {
+                    let (q,mut rig,pose) = station(spot,free);
+                    assert_eq!(pose.tangent==[Vec3::ZERO;2],free);
+                    let mut buf = [[0.0;16];crate::body::LIMIT];
+                    rig.draw(mut buf,q,pose,figure::HairPose::default());
+                    let line = buf.get(rig.count-2..rig.count).unwrap();
+                    let mut sleeves = 0;
+                    figure::parts(neighbor.body,neighbor.clothing,frame,true,|part| {
+                        if let figure::Material::Sleeve(_) = part.kind {
+                            sleeves += 1;
+                            let start = body.origin+body.direction(part.a);
+                            let end_arm = body.origin+body.direction(part.b);
+                            for &span in line {
+                                let (t,_,arm,rope) = math::closest_points_segment_segment(
+                                    start,end_arm,end(span,0),end(span,4));
+                                let radius = part.r+(part.s-part.r)*t;
+                                assert!((arm-rope).length()>=radius+span[3] as f64,
+                                    "fall {spot} crosses sleeve at {next}, phase {tick}, free {free}");
+                            }
+                        }
+                    });
+                    assert_eq!(sleeves,2);
+                }
+            }
+        }
+    }
+}
+
+test deck_hands_grip_the_drawn_line_or_pump_within_arm_reach {
+    use crate::{body::LIMIT,deck,watch::PUMP};
+    for job in [13,PUMP] {
+        for spot in deck::spots(job) {
+            let mut q = Sailor::default();
+            q.spot = spot;
+            q.slot = job;
+            q.activity = job;
+            q.path.arrive(spot);
+            for scale in [1.0,1.51] {
+                let mut pose = Pose::default();
+                let mut held = [0;2];
+                let mut previous:Option<Vec3> = None;
+                let mut low = f64::INFINITY;
+                let mut high = f64::NEG_INFINITY;
+                for tick in 0..120 {
+                    q.time = tick as f64/60.0;
+                    q.start = if (60..90).contains(&tick) { 0.5 } else { 0.0 };
+                    let up = Vec3::new(0.18*math::sin(q.time*3.0),0.29*math::cos(q.time*3.0),1.0);
+                    let mut rig = Rig::new(q,up,scale);
+                    pose.advance(q,spot,0.0,1.0/60.0,rig);
+                    let mut buf = [[0.0;16];LIMIT];
+                    rig.draw(mut buf,q,pose.frame,figure::HairPose::default());
+                    let bar = *buf.get(rig.count-1).unwrap();
+                    let a = end(bar,0);
+                    let b = end(bar,4);
+                    let support = *buf.get(rig.count-2).unwrap();
+                    let start = end(support,0);
+                    let joint = end(support,4);
+                    if job==PUMP {
+                        assert!((start-crate::helm::pump(q.path.at[1])).length()<1e-5);
+                        assert!((joint-(a+b)*0.5).length()<1e-5);
+                        assert!(((joint-start).length()-0.25).abs()<1e-5);
+                        // At the edge of the iron barrel, even a fully
+                        // depressed handle must clear the lid.
+                        let slope = (joint.z-start.z)/(joint.x-start.x);
+                        let thickness = support[3] as f64*math::sqrt(1.0+slope*slope);
+                        assert!(start.z-slope.abs()*0.13-thickness>3.10);
+                    } else {
+                        assert!((joint-a).length()<1e-5);
+                        let post = *buf.get(rig.count-3).unwrap();
+                        assert!((end(post,0)-crate::pose::equipment::cleat(spot)).length()<1e-5);
+                        assert!((end(post,4)-start).length()<1e-5);
+                        let line = crate::pose::equipment::line(q);
+                        let mid = (start+a)*0.5;
+                        let at = Vec3::new(mid.x,mid.y,start.z);
+                        assert!(line.crossing(at,at,0.001).is_some());
+                        if let Some(p) = previous { assert!((a-p).length()<0.09); }
+                        previous = Some(a);
+                        low = low.min(a.z);
+                        high = high.max(a.z);
+                        assert!((b.z-(33.0*0.455+0.12)).abs()<1e-5);
+                        assert!(b.y*q.path.at[1]>0.0);
+                    }
+                    let axis = (b-a).normalized().unwrap();
+                    let joints = figure::parts(q.body,q.clothing,pose.frame,false,|_| {});
+                    let mut grips = 0;
+                    for i in 0..2 {
+                        let grip = pose.frame.tangent[i];
+                        if grip==Vec3::ZERO {
+                            assert_eq!(pose.frame.grip_radius[i],0.0);
+                            continue;
+                        }
+                        assert!((pose.frame.grip_radius[i]*rig.size-bar[3] as f64).abs()<1e-6);
+                        assert!((0.194..0.622).contains(&reach(pose,i)),"spot {spot} scale {scale} tick {tick} arm {i}");
+                        let d = rig.origin+rig.direction(joints.hands[i])*rig.size-a;
+                        assert!(d.dot(axis)>0.0 && d.dot(axis)<(b-a).length());
+                        assert!(d.cross(axis).length()<1e-5,"missed at {spot} scale {scale} tick {tick} arm {i}: {joints:?}");
+                        assert!(rig.direction(grip).dot(axis).abs()>0.999);
+                        grips += 1;
+                        held[i] += 1;
+                    }
+                    assert!(grips>=if job==PUMP { 2 } else { 1 });
+                    assert!((joints.hands[0]-joints.hands[1]).length()>0.105);
+                }
+                if job==13 {
+                    assert!(held.iter().all(|&n| n>=50 && n<95));
+                    assert!(high-low>0.14);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_recovery_step_uses_the_space_inside_the_rail_and_returns_to_its_mark() {
     let mut sailor = Sailor::default();
@@ -95,9 +342,11 @@ fn working_a_yard_keeps_the_other_hand_on_the_spar() {
     for frame in 0..240 {
         q.time = frame as f64/60.0;
         pose.advance(q,1,0.0,1.0/60.0,rig);
+        let model = figure::Body { height:figure::HEIGHT, ..q.body };
+        let joints = figure::parts(model,q.clothing,pose.frame,false,|_| {});
         let mut holding = 0;
         for i in 0..2 {
-            let grip = pose.frame.hands[i]*rig.size;
+            let grip = joints.hands[i]*rig.size;
             if (grip.x-0.32).abs()<1e-5 && (grip.z-1.105).abs()<1e-5 { holding += 1; }
             assert!(reach(pose,i)<0.63);
         }
@@ -146,6 +395,157 @@ fn climbing_up_and_down_holds_the_same_rung() {
         if frame==0 { anchor = foot; grip = hand; }
         assert!((foot-anchor).length()<1e-6);
         assert!((hand-grip).length()<1e-6);
+    }
+}
+
+test recalled_deck_hands_release_their_grip_before_swinging_into_stride {
+    use crate::{deck,watch::PUMP};
+    let dt = 1.0/30.0;
+    for job in [13,PUMP,17] {
+        let mut q = Sailor::default();
+        q.slot = job;
+        q.spot = deck::spots(job).start;
+        q.path.arrive(q.spot);
+        let mut pose = Pose::default();
+        let up = Vec3::new(0.0,0.0,1.0);
+        pose.advance(q,0,0.0,dt,Rig::new(q,up,1.0));
+        q.path.left = 1;
+        q.path.legs[0] = deck::Leg(n:q.path.n,mode:0,spot:None);
+        q.path.speed = 3.0;
+        for _ in 0..12 {
+            q.path.at[0] += q.path.speed*dt;
+            let old = pose.frame.hands;
+            pose.advance(q,0,0.0,dt,Rig::new(q,up,1.0));
+            assert_eq!(pose.frame.tangent,[Vec3::ZERO;2]);
+            assert_eq!(pose.frame.grip_radius,[0.0;2]);
+            for i in 0..2 {
+                assert!((pose.frame.hands[i]-old[i]).length()<=5.0*dt+1e-8);
+            }
+        }
+    }
+}
+
+test boarding_and_leaving_the_first_rung_is_one_continuous_reach {
+    use crate::deck::{Leg,node};
+    for (inside,foot) in [(202,285),(210,253)] {
+        for climbing in [true,false] {
+            let mut q = Sailor::default();
+            q.path.n = if climbing { inside } else { foot };
+            q.path.left = 1;
+            q.path.legs[0] = Leg(n:if climbing { foot } else { inside },mode:2,spot:None);
+            let side = if node(inside)[1]<0.0 { 1.0 } else { -1.0 };
+            q.path.facing = side*core::f64::consts::FRAC_PI_2;
+            q.path.target = q.path.facing;
+            q.path.speed = 1.1;
+            let mut crossing = q.path.landing().unwrap();
+            let mut pose = Pose::default();
+            let mut last = [Vec3::ZERO;2];
+            for tick in 0..=40 {
+                let step = if climbing { tick } else { 40-tick };
+                crossing.progress = 0.4+0.005*step as f64;
+                q.path.at = crossing.point();
+                let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+                pose.advance(q,0,0.0,1.0/60.0,rig);
+                let joints = figure::parts(q.body,q.clothing,pose.frame,false,|_|{});
+                for i in 0..2 {
+                    let palm = rig.origin+rig.direction(joints.hands[i])*rig.size;
+                    if tick>0 { assert!((palm-last[i]).length()<0.20); }
+                    last[i] = palm;
+                }
+            }
+        }
+    }
+}
+
+test a_displaced_sailor_finishes_the_reach_even_after_waiting_at_the_rail {
+    use crate::deck::Leg;
+    let dt = 1.0/24.0;
+    for climbing in [true,false] {
+        let mut q = Sailor::default();
+        q.path.n = if climbing { 210 } else { 253 };
+        q.path.left = 1;
+        q.path.legs[0] = Leg(n:if climbing { 253 } else { 210 },mode:2,spot:None);
+        q.path.facing = -core::f64::consts::FRAC_PI_2;
+        q.path.target = q.path.facing;
+        q.offset = [0.54,-0.04];
+        let mut landing = q.path.landing().unwrap();
+        let mut pose = Pose::default();
+        // Wait on the same leg, then ascend or descend through the
+        // support change. At mid-edge the queue still offsets the torso.
+        for tick in 0..42 {
+            let phase = ((tick as f64-15.0)/10.0).clamp(0.0,1.0);
+            landing.progress = 0.35+0.35*if climbing { phase } else { 1.0-phase };
+            q.path.at = landing.point();
+            let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+            let old = pose.frame;
+            pose.advance(q,0,0.0,dt,rig);
+            if tick==0 { continue; }
+            for i in 0..2 {
+                if old.tangent[i]==Vec3::ZERO || pose.frame.tangent[i]==Vec3::ZERO {
+                    assert!((pose.frame.hands[i]-old.hands[i]).length()<=5.0*dt+1e-8);
+                }
+            }
+        }
+        assert_eq!(pose.frame.tangent!=[Vec3::ZERO;2],climbing);
+    }
+}
+
+test reach_across_the_top_before_grasping_the_yard {
+    use crate::deck::{Leg,node};
+    let mut q = Sailor::default();
+    q.path.at = node(322);
+    q.path.left = 1;
+    q.path.n = 319;
+    q.path.legs[0] = Leg(n:322,mode:2,spot:None);
+    q.path.facing = -core::f64::consts::FRAC_PI_2;
+    q.path.target = q.path.facing;
+    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    let mut pose = Pose::default();
+    pose.advance(q,0,0.0,0.0,rig);
+    q.path.n = 322;
+    q.path.legs[0] = Leg(n:321,mode:3,spot:None);
+    let mut yard = Pose::default();
+    yard.yard(rig,q,true);
+    for _ in 0..30 {
+        let old = pose.frame.hands;
+        pose.advance(q,0,0.0,1.0/60.0,rig);
+        for i in 0..2 {
+            assert!((pose.frame.hands[i]-old[i]).length()<0.084);
+            if pose.frame.tangent[i]!=Vec3::ZERO {
+                assert!((pose.frame.hands[i]-yard.frame.hands[i]).length()<1e-6);
+            }
+        }
+    }
+    assert_eq!(pose.frame.tangent,yard.frame.tangent);
+}
+
+test loaded_hands_reach_the_standing_lines_on_either_side {
+    for x in [10.2,-0.5,-11.0] {
+        for side in [1.0,-1.0] {
+            let fan = crate::standing::Ratlines::at(Vec3::new(x,side,8.0)).unwrap();
+            let (a,b) = fan.rung(6);
+            let axis = (a-b).normalized().unwrap();
+            let centre = (a+b)*0.5;
+            let mut q = Sailor::default();
+            q.path.facing = -side*core::f64::consts::FRAC_PI_2;
+            q.path.target = q.path.facing;
+            // Begin just below rung six with the hand on the loaded half
+            // of the cycle. The palm should stay on that same segment.
+            let mut previous:Option<Vec3> = None;
+            for i in 0..8 {
+                let at = centre+Vec3::new(0.0,side*0.32,-1.26+i as f64*0.01);
+                q.path.at = at.to_array();
+                let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+                let mut pose = Pose::default();
+                pose.climb(q,rig,at+Vec3::new(0.0,0.0,1.0));
+                let solved = figure::parts(q.body,q.clothing,pose.frame,false,|_| {});
+                let palm = rig.origin+rig.direction(solved.hands[1]);
+                assert!(rig.direction(pose.frame.tangent[1]).dot(axis).abs()>0.999);
+                assert!((palm-b).cross(axis).length()<1e-5);
+                if let Some(last) = previous { assert!((palm-last).length()<1e-5); }
+                previous = Some(palm);
+            }
+        }
     }
 }
 

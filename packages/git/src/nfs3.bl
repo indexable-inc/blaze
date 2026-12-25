@@ -319,7 +319,7 @@ using alloc: Alloc<'_> {
 fn handle_nfs3<'a>(
     xid: u32,
     proc_id: u32,
-    r: &mut XdrReader<'_>,
+    request: &mut XdrReader<'_>,
     vfs: &mut LazyVfs<'a>,
     store: &impl ObjectStore<'a>,
     now_sec: u32,
@@ -327,12 +327,12 @@ fn handle_nfs3<'a>(
 ) -> Option<()> using alloc: Alloc<'a> {
     match proc_id {
         NFS_PROC_NULL => {
-            r.accept(xid, out)?;
+            request.accept(xid, out)?;
         }
 
         NFS_PROC_GETATTR => {
-            let ino = r.fh()?;
-            r.accept(xid, out)?;
+            let ino = request.fh()?;
+            request.accept(xid, out)?;
             match vfs.getattr(ino, store) {
                 Ok(attr) => {
                     put_u32(out, NFS3_OK);
@@ -343,11 +343,11 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_SETATTR => {
-            let ino = r.fh()?;
-            let sattr = r.sattr3(now_sec)?;
+            let ino = request.fh()?;
+            let sattr = request.sattr3(now_sec)?;
             // guard: sattrguard3 (bool + optional nfstime3)
-            let guard = if r.boolean()? { Some(r.time()?) } else { None };
-            r.accept(xid, out)?;
+            let guard = if request.boolean()? { Some(request.time()?) } else { None };
+            request.accept(xid, out)?;
             if let Some(expected) = guard {
                 match vfs.getattr(ino, store) {
                     Ok(attr) => {
@@ -377,8 +377,8 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_LOOKUP => {
-            let (dir_ino, name) = r.lookup_args()?;
-            r.accept(xid, out)?;
+            let (dir_ino, name) = request.lookup_args()?;
+            request.accept(xid, out)?;
             match vfs.lookup(dir_ino, name, store) {
                 Ok((child_ino, child_attr)) => {
                     put_u32(out, NFS3_OK);
@@ -394,9 +394,9 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_ACCESS => {
-            let ino = r.fh()?;
-            let want = r.u32()?;
-            r.accept(xid, out)?;
+            let ino = request.fh()?;
+            let want = request.u32()?;
+            request.accept(xid, out)?;
             match vfs.getattr(ino, store) {
                 Ok(attr) => {
                     let mut allowed = ACCESS3_READ | ACCESS3_LOOKUP;
@@ -418,8 +418,8 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_READLINK => {
-            let ino = r.fh()?;
-            r.accept(xid, out)?;
+            let ino = request.fh()?;
+            request.accept(xid, out)?;
             let mut target = Scratch::new();
             match vfs.readlink(ino, store, &mut target) {
                 Ok(()) if target.len() > 1024 => {
@@ -439,11 +439,11 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_READ => {
-            let ino = r.fh()?;
-            let offset = r.u64()?;
-            let count = r.u32()?;
+            let ino = request.fh()?;
+            let offset = request.u64()?;
+            let count = request.u32()?;
             let clamped = usize::try_from(count.min(MAX_TRANSFER_BYTES)).ok()?;
-            r.accept(xid, out)?;
+            request.accept(xid, out)?;
             let mut data = Scratch::new();
             match vfs.read(ino, offset, clamped, store, &mut data) {
                 Ok(eof) => {
@@ -461,15 +461,15 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_WRITE => {
-            let ino = r.fh()?;
-            let offset = r.u64()?;
-            let count = r.u32()?;
-            let stable = r.u32()?;
-            let data = r.opaque()?;
+            let ino = request.fh()?;
+            let offset = request.u64()?;
+            let count = request.u32()?;
+            let stable = request.u32()?;
+            let data = request.opaque()?;
             if stable > 2 || count > MAX_TRANSFER_BYTES || data.len() != usize::try_from(count).ok()? {
                 return None;
             }
-            r.accept(xid, out)?;
+            request.accept(xid, out)?;
             match vfs.write(ino, offset, data, now_sec, store) {
                 Ok(attr) => {
                     put_u32(out, NFS3_OK);
@@ -486,18 +486,18 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_CREATE | NFS_PROC_MKDIR | NFS_PROC_SYMLINK => {
-            let (dir_ino, name) = r.diropargs()?;
+            let (dir_ino, name) = request.diropargs()?;
             let result = if proc_id == NFS_PROC_CREATE {
-                let how = r.u32()?;
+                let how = request.u32()?;
                 let attrs = match how {
-                    0 | 1 => r.sattr3(now_sec)?, // UNCHECKED or GUARDED
+                    0 | 1 => request.sattr3(now_sec)?, // UNCHECKED or GUARDED
                     2 => {
-                        r.fixed(8)?; // EXCLUSIVE createverf3
+                        request.fixed(8)?; // EXCLUSIVE createverf3
                         ParsedSattr3 { mode: None, size: None, mtime_sec: None }
                     }
                     _ => return None,
                 };
-                r.accept(xid, out)?;
+                request.accept(xid, out)?;
                 // A nonexclusive VFS create implicitly truncates. NFS UNCHECKED
                 // may resize an existing file only when size was supplied.
                 if attrs.size.unwrap_or(0) > crate::offset(vfs.opts().limits.most_file_bytes) {
@@ -524,16 +524,16 @@ fn handle_nfs3<'a>(
                     })
                 }
             } else {
-                r.sattr3(now_sec)?;
+                request.sattr3(now_sec)?;
                 if proc_id == NFS_PROC_MKDIR {
-                    r.accept(xid, out)?;
+                    request.accept(xid, out)?;
                     vfs.mkdir(dir_ino, name, now_sec, store)
                 } else {
-                    let target = r.opaque()?;
+                    let target = request.opaque()?;
                     if target.len() > 1024 {
                         return None;
                     }
-                    r.accept(xid, out)?;
+                    request.accept(xid, out)?;
                     vfs.symlink(dir_ino, name, target, now_sec, store)
                 }
             };
@@ -550,8 +550,8 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_REMOVE | NFS_PROC_RMDIR => {
-            let (dir_ino, name) = r.diropargs()?;
-            r.accept(xid, out)?;
+            let (dir_ino, name) = request.diropargs()?;
+            request.accept(xid, out)?;
             let result = if proc_id == NFS_PROC_REMOVE {
                 vfs.remove(dir_ino, name, now_sec, store)
             } else {
@@ -562,9 +562,9 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_RENAME => {
-            let (from_dir, from_name) = r.diropargs()?;
-            let (to_dir, to_name) = r.diropargs()?;
-            r.accept(xid, out)?;
+            let (from_dir, from_name) = request.diropargs()?;
+            let (to_dir, to_name) = request.diropargs()?;
+            request.accept(xid, out)?;
             let result = vfs.rename(from_dir, from_name, to_dir, to_name, now_sec, store);
             put_u32(out, result.map_or_else(vfs_err_to_nfs3, |()| NFS3_OK));
             put_wcc_data(out, vfs.getattr(from_dir, store).ok());
@@ -572,17 +572,17 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_READDIR | NFS_PROC_READDIRPLUS => {
-            let dir_ino = r.fh()?;
-            let cookie = r.u64()?;
-            r.fixed(8)?; // cookieverf
+            let dir_ino = request.fh()?;
+            let cookie = request.u64()?;
+            request.fixed(8)?; // cookieverf
             let plus = proc_id == NFS_PROC_READDIRPLUS;
             let (mut dir_budget, limit, extra) = if plus {
-                (usize::try_from(r.u32()?).ok()?, 512, 88 + 16)
+                (usize::try_from(request.u32()?).ok()?, 512, 88 + 16)
             } else {
                 (usize::MAX, 2048, 0)
             };
-            let count = usize::try_from(r.u32()?).ok()?;
-            r.accept(xid, out)?;
+            let count = usize::try_from(request.u32()?).ok()?;
+            request.accept(xid, out)?;
             // Status, post_op_attr, cookie verifier, list terminator and EOF.
             let overhead = 4 + 88 + 8 + 8;
             let mut budget = count.saturating_sub(overhead);
@@ -631,8 +631,8 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_FSSTAT => {
-            let ino = r.fh()?;
-            r.accept(xid, out)?;
+            let ino = request.fh()?;
+            request.accept(xid, out)?;
             if !put_fs_status(out, vfs.getattr(ino, store)) {
                 return Some(());
             }
@@ -650,8 +650,8 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_FSINFO => {
-            let ino = r.fh()?;
-            r.accept(xid, out)?;
+            let ino = request.fh()?;
+            request.accept(xid, out)?;
             if !put_fs_status(out, vfs.getattr(ino, store)) {
                 return Some(());
             }
@@ -669,8 +669,8 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_PATHCONF => {
-            let ino = r.fh()?;
-            r.accept(xid, out)?;
+            let ino = request.fh()?;
+            request.accept(xid, out)?;
             if !put_fs_status(out, vfs.getattr(ino, store)) {
                 return Some(());
             }
@@ -684,10 +684,10 @@ fn handle_nfs3<'a>(
 
         NFS_PROC_COMMIT => {
             // COMMIT3res carries only WCC and the same verifier as WRITE.
-            let ino = r.fh()?;
-            r.u64()?;
-            r.u32()?;
-            r.accept(xid, out)?;
+            let ino = request.fh()?;
+            request.u64()?;
+            request.u32()?;
+            request.accept(xid, out)?;
             match vfs.getattr(ino, store) {
                 Ok(attr) => {
                     put_u32(out, NFS3_OK);

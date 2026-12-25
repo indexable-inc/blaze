@@ -746,10 +746,9 @@ fn withProgram(a: A, io: Io, packages: S) ![]const S {
 const waiting = [_][2]S{
     .{ "bfind", "a pointer inside the formatting of a panic counts as state" },
     .{ "bgit", "slices made inside derived formatting count as state" },
-    .{ "fmt", "or_insert of own's BTreeMap drops a value that has to be used up" },
     .{ "gpu", "casts of pointers inside iterators count as state" },
-    .{ "shell", "sorting values that have to be used up" },
-    .{ "site-gen", "free_in of own's IndexedVec drops values that have to be used up" },
+    .{ "shell", "core sorts, and own ends vectors of triples, without using up what has to be" },
+    .{ "site-gen", "casts and slices count as state, and the end of a capability as alloc, in limited functions" },
 };
 
 fn whyNot(name: S) ?S {

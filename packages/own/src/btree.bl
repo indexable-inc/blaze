@@ -276,24 +276,21 @@ impl<K, V> Leaf<K, V> {
     #[inline]
     fn push_kv(&mut self, key: K, val: V) {
         let n = self.len();
-        debug_assert!(n < CAPACITY);
-        if let (Some(k), Some(v)) = (self.keys.get_mut(n), self.vals.get_mut(n)) {
-            OutRef::from_uninit(k).write(key);
-            OutRef::from_uninit(v).write(val);
-            self.set_len(n + 1);
-        }
+        let (k, v) = (&mut self.keys[n], &mut self.vals[n]);
+        OutRef::from_uninit(k).write(key);
+        OutRef::from_uninit(v).write(val);
+        self.set_len(n + 1);
     }
 
     /// Inserts `(key, val)` at `idx` of a non-full node, shifting `idx..len` right by one.
     #[inline]
     fn insert_kv(&mut self, idx: usize, key: K, val: V) {
         let n = self.len();
-        debug_assert!(n < CAPACITY && idx <= n);
-        if let (Some(ks), Some(vs)) = (self.keys.get_mut(idx..=n), self.vals.get_mut(idx..=n)) {
-            push_front(ks, key);
-            push_front(vs, val);
-            self.set_len(n + 1);
-        }
+        // Both runs are taken before anything moves, so a node is never left half changed.
+        let (ks, vs) = (&mut self.keys[idx..=n], &mut self.vals[idx..=n]);
+        push_front(ks, key);
+        push_front(vs, val);
+        self.set_len(n + 1);
     }
 
     /// Removes and returns the entry at `idx`, shifting `idx + 1..len` left by one.

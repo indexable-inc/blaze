@@ -594,8 +594,8 @@ pub fn optimize(
     // The unwinder enters a landing pad without a branch word.
     for (patches.landings) |l| entries[l.pad].incoming +|= 1;
     for (words, 0..) |w, i| {
-        if (Branch.decode(w)) |br| {
-            const dest = br.target(w, i);
+        if (Branch.decode(w)) |branch| {
+            const dest = branch.target(w, i);
             if (dest < 0 or dest > words.len) return error.BranchOutOfRange;
             entries[@intCast(dest)].incoming +|= 1;
         }
@@ -634,10 +634,10 @@ pub fn optimize(
             // Who comes in at the first of them still finds all of them.
             var ends: [reach + 1]bool = undefined;
             const last_use = ends[0 .. moved[1] - moved[0]];
-            for (last_use, entries[moved[0]..moved[1]]) |*to, e| to.* = e.last_use;
+            for (last_use, entries[moved[0]..moved[1]]) |*to, entry| to.* = entry.last_use;
             std.mem.rotate(bool, last_use, by);
-            for (last_use, entries[moved[0]..moved[1]]) |from, *e| e.last_use = from;
-            for (entries[i + 1 .. i + k + 1]) |*e| e.inside = true;
+            for (last_use, entries[moved[0]..moved[1]]) |from, *entry| entry.last_use = from;
+            for (entries[i + 1 .. i + k + 1]) |*entry| entry.inside = true;
         }
         const a = w[0];
         map[i] = out;
@@ -665,7 +665,7 @@ pub fn optimize(
             if (known == literals.items.len) try literals.append(allocator, c.value);
             try loads.append(allocator, .{ .at = out, .literal = @intCast(known) });
             @memset(map[i..][0..c.words], out);
-            for (entries[i + 1 ..][0 .. c.words - 1]) |*e| e.inside = true;
+            for (entries[i + 1 ..][0 .. c.words - 1]) |*entry| entry.inside = true;
             words[out] = 0x58000000 | @as(u32, rd(a));
             out += 1;
             i += c.words;
@@ -681,7 +681,7 @@ pub fn optimize(
                     out += 1;
                 }
                 @memset(map[i + 6 ..][0..2], out);
-                for (entries[i + 1 ..][0..7]) |*e| e.inside = true;
+                for (entries[i + 1 ..][0..7]) |*entry| entry.inside = true;
                 i += 8;
                 continue;
             }
@@ -711,7 +711,7 @@ pub fn optimize(
         {
             if (diamond(w)) |sel| {
                 @memset(map[i..][0..4], out);
-                for (entries[i + 1 ..][0..3]) |*e| e.inside = true;
+                for (entries[i + 1 ..][0..3]) |*entry| entry.inside = true;
                 words[out] = sel;
                 out += 1;
                 i += 4;
@@ -834,8 +834,8 @@ pub fn optimize(
         i += 1;
     }
     map[words.len] = out;
-    for (patches.cuts, map[0..patches.cuts.len], entries[0..patches.cuts.len]) |*to, pc, e| {
-        to.* = if (e.inside) math.maxInt(u32) else pc;
+    for (patches.cuts, map[0..patches.cuts.len], entries[0..patches.cuts.len]) |*to, pc, entry| {
+        to.* = if (entry.inside) math.maxInt(u32) else pc;
     }
     if (out == words.len) return out;
     // A consumed run maps to a single PC. The last input index owns the
@@ -844,9 +844,9 @@ pub fn optimize(
         const pc = map[src];
         if (pc == map[src + 1]) continue;
         const w = words[pc];
-        if (Branch.decode(w)) |br| {
-            const dest = map[@intCast(br.target(w, src))];
-            words[pc] = br.relocate(w, @as(i64, dest) - pc);
+        if (Branch.decode(w)) |branch| {
+            const dest = map[@intCast(branch.target(w, src))];
+            words[pc] = branch.relocate(w, @as(i64, dest) - pc);
         }
     }
     inline for (.{ patches.calls, patches.functions, patches.rodata, patches.globals, patches.externs }) |list| {

@@ -455,6 +455,9 @@ pub extern "C" fn pointer(view: u32, event: u32, x: f64, y: f64, left: f64, top:
             let pose = s.voyage.pose as f32;
             if s.voyage.deck.pointer(kind,(2.0*u-1.0)*aspect,1.0-2.0*v,pose,s.crew,touch!=0) {
                 s.flash = t;
+                s.voyage.deck.fittings(&s.helm.vertices);
+                s.voyage.deck.fittings(&s.guns.vertices);
+                s.voyage.deck.fittings(&s.standing.vertices);
                 s.voyage.lightning();
                 s.fx.send((9,0.9,(u-0.5)*aspect,0.0,0.0));
             }
