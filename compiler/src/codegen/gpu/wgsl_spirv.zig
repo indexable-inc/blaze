@@ -327,8 +327,13 @@ pub fn wgsl(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
     try out.print(a, "@compute @workgroup_size(64) fn {s}(@builtin(global_invocation_id) tid: vec3<u32>) {{\nvar pc:u32; var pred:u32;\n", .{f.name});
     for (f.insts.items(.ty), 0..) |ty, i| {
         if (ty == .void) continue;
-        if (ty == .u8 or (ty == .u64 and f.insts.items(.op)[i] != .load32)) return error.UnsupportedGpuOp;
-        try out.print(a, "var v{d}:u32;\n", .{i});
+        const name = switch (ty) {
+            .u32, .ptr, .i1 => "u32",
+            .u64 => if (f.insts.items(.op)[i] == .load32) "u32" else return error.UnsupportedGpuOp,
+            .f32 => "f32",
+            else => return error.UnsupportedGpuOp,
+        };
+        try out.print(a, "var v{d}:{s};\n", .{ i, name });
     }
     try out.appendSlice(a, "loop { switch pc {\n");
     for (f.blocks.items, 0..) |blk, b| {
@@ -336,7 +341,7 @@ pub fn wgsl(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
         // Stage every incoming value before committing any loop-carried phi.
         for (blk.inst_start..blk.inst_end) |i| {
             if (f.insts.items(.op)[i] != .phi) continue;
-            try out.print(a, "var p{d}:u32;\n", .{i});
+            try out.print(a, "var p{d}:{s};\n", .{ i, if (f.insts.items(.ty)[i] == .f32) "f32" else "u32" });
             for (f.phiArgsOf(i)) |edge|
                 try out.print(a, "if pred == {d}u {{ p{d} = v{d}; }}\n", .{ edge.block, i, edge.value });
         }
@@ -349,7 +354,15 @@ pub fn wgsl(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
             switch (x.op) {
                 .block, .nop => continue,
                 .param => try out.appendSlice(a, if (x.ty == .ptr) "0u" else "tid.x"),
-                .const_u64 => try out.print(a, "{d}u", .{l}),
+                .const_u64 => if (x.ty == .f32)
+                    try out.print(a, "bitcast<f32>({d}u)", .{l})
+                else
+                    try out.print(a, "{d}u", .{l}),
+                .reinterpret => {
+                    if (x.ty != .f32 or f.insts.items(.op)[l] != .load32) return error.UnsupportedGpuOp;
+                    try out.print(a, "bitcast<f32>(v{d})", .{l});
+                },
+                .fneg => try out.print(a, "-v{d}", .{l}),
                 .copy => try out.print(a, "v{d}", .{l}),
                 .phi => try out.print(a, "p{d}", .{i}),
                 .gep => {
@@ -360,7 +373,12 @@ pub fn wgsl(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
                     const offset = if (x.op == .load32) r else k;
                     if (offset % 4 != 0) return error.UnsupportedGpuOp;
                     try out.print(a, "buf{d}[v{d} + {d}u]", .{ try wgBinding(f, l), l, offset / 4 });
-                    if (x.op == .store32) try out.print(a, " = v{d}", .{r});
+                    if (x.op == .store32) {
+                        if (f.insts.items(.ty)[r] == .f32)
+                            try out.print(a, " = bitcast<u32>(v{d})", .{r})
+                        else
+                            try out.print(a, " = v{d}", .{r});
+                    }
                 },
                 .select => try out.print(a, "select(v{d}, v{d}, v{d} != 0u)", .{ k, r, l }),
                 .branch => try out.print(a, "pred = pc; pc = select({d}u, {d}u, v{d} != 0u)", .{ k, r, l }),
@@ -371,10 +389,10 @@ pub fn wgsl(a: std.mem.Allocator, f: *const ssa.Function) ![]u8 {
                 .asr => try out.print(a, "u32(i32(v{d}) >> v{d})", .{ l, r }),
                 else => {
                     const op: []const u8 = switch (x.op) {
-                        .add => "+",
-                        .sub => "-",
-                        .mul => "*",
-                        .udiv => "/",
+                        .add, .fadd => "+",
+                        .sub, .fsub => "-",
+                        .mul, .fmul => "*",
+                        .udiv, .fdiv => "/",
                         .urem => "%",
                         .shl => "<<",
                         .lsr => ">>",

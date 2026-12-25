@@ -168,6 +168,54 @@ test "GPU CLI Rust to Metal" {
     try @import("../cli/gpu_cmd.zig").liveTest();
 }
 
+test "GPU CLI WGSL maps f32 parameters to separate storage buffers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = testing.allocator;
+    const io = testing.io;
+    const cli = @import("../cli/gpu_cmd.zig");
+    const file = "distance.bl";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data =
+        \\pub fn kernel(x: f32, y: f32, radius: f32) -> f32 {
+        \\    (x * x + y * y) / 2.0 - radius * radius
+        \\}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, file, a);
+    defer a.free(path);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try testing.expectEqual(0, try cli.command(a, io, &.{ "emit", "--target=wgsl", path }, &out.writer));
+    const text = out.written();
+    try testing.expectEqual(4, std.mem.count(u8, text, "@binding("));
+    for ([_][]const u8{ "= buf0[", "= buf1[", "= buf2[", "buf3[", ":f32;", " * ", " + ", " / ", " - ", "bitcast<f32>(1073741824u)", "= bitcast<u32>(" }) |part|
+        try testing.expect(std.mem.find(u8, text, part) != null);
+    try testing.expectEqual(3, std.mem.count(u8, text, "= bitcast<f32>(v"));
+    const len = text.len;
+    try testing.expectEqual(0, try cli.command(a, io, &.{ "emit", "--target=wgsl", path }, &out.writer));
+    try testing.expectEqualSlices(u8, out.written()[0..len], out.written()[len..]);
+}
+
+test "GPU CLI WGSL rejects mixed types and wider arithmetic" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cli = @import("../cli/gpu_cmd.zig");
+    const a = testing.allocator;
+    for ([_][]const u8{
+        "pub fn kernel(x: f32, y: u32) -> f32 { x }",
+        "pub fn kernel(x: f64) -> f64 { x * x }",
+        "pub fn kernel(x: f32) -> u32 { 0 }",
+        "pub fn kernel(x: f32) -> f32 { (x as f64 * 2.0) as f32 }",
+    }) |source| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.bl", .data = source });
+        const path = try tmp.dir.realPathFileAlloc(testing.io, "bad.bl", a);
+        defer a.free(path);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        try testing.expectError(error.Diagnosed, cli.command(a, testing.io, &.{ "emit", "--target=wgsl", path }, &out.writer));
+        try testing.expectEqual(0, out.written().len);
+    }
+}
+
 test "GPU persistent batched shared slots" {
     const a = testing.allocator;
     const n = 1 << 20;
