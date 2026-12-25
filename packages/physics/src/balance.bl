@@ -1,0 +1,101 @@
+//! Balance in the frame of a moving surface. A rider on a turning vehicle,
+//! a walking robot and a character crossing a bridge all need the same
+//! correction relative to their planned motion.
+//!
+//! Linear inverted pendulum with capture point feedback (Englsberger et al.,
+//! IROS 2011). For a rectangular footprint, check centre of pressure and
+//! Coulomb friction separately (Caron et al., ICRA 2015). There is no yaw
+//! torque in this model. It plans a recovery assuming the controller can
+//! step or brace when requested. It does not simulate a fall.
+use math::{Vec2,Vec3};
+
+/// Height of the centre of mass above the plane and half extents of the
+/// loaded footprint in metres. Friction is the static coefficient.
+#[derive(Clone,Copy,Debug,PartialEq)]
+type Support(height:f64, half:Vec2, friction:f64)
+
+/// Horizontal displacement divided by height and its time derivative.
+/// Keep both in the same surface axes between calls. Start at rest.
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+type Balance(lean:Vec2, speed:Vec2)
+
+/// Aim the body along (lean.x, lean.y, 1). Move the support by step metres
+/// in the plane. Brace ranges from zero at rest to one at full effort.
+#[derive(Clone,Copy,Debug,PartialEq)]
+type Recovery(lean:Vec2, step:Vec2, brace:f64)
+
+fn limit(v:Vec2, radius:f64) -> Vec2 {
+    let square = v.dot(v);
+    if square>radius*radius { v*(radius/math::sqrt(square)) } else { v }
+}
+
+impl Balance {
+    /// Supply the acceleration of the support minus gravity, expressed
+    /// in its local axes (m/s²). For example, (0,0,9.81) on level ground.
+    /// Use finite SI inputs. Zero time samples the current state.
+    fn step(mut self, support:Support, up:Vec3, dt:f64) -> Recovery {
+        let height = support.height;
+        if height<=0.0 || up.z<=0.0 {
+            // No compressive contact. Do not seek a foothold in mid-air.
+            return Recovery(lean:self.lean, step:Vec2::ZERO, brace:1.0);
+        }
+        let friction = support.friction.max(0.0);
+        let slope = Vec2::new(up.x/up.z,up.y/up.z);
+        // A deeper lean needs a change of stance or a handhold.
+        let target = limit(slope,friction.min(0.45));
+        let w = math::sqrt(up.z/height);
+        if dt>0.0 {
+            // For lean error e and pressure offset p, e'' = w²(e - p/h).
+            // Set p/h = 2(e + e'/w). The capture error e + e'/w then
+            // decays at rate w. Integrate exactly over each constant input.
+            let error = self.lean-target;
+            let drift = (self.speed+error*w)*dt;
+            let decay = math::exp(-w*dt);
+            self.speed = (self.speed-drift*w)*decay;
+            self.lean = target+(error+drift)*decay;
+            let reach = self.lean.dot(self.lean);
+            if reach>0.45*0.45 {
+                let outward = self.speed.dot(self.lean).max(0.0)/reach;
+                self.speed -= self.lean*outward;
+                self.lean = limit(self.lean,0.45);
+            }
+        }
+        // The horizontal contact force divided by normal force includes
+        // both the platform motion and the requested change of lean.
+        let force = slope+(target-self.lean)-self.speed*(2.0/w);
+        let traction = limit(force,friction);
+        let pressure = (self.lean-traction)*height;
+        let x = support.half.x.max(0.0);
+        let y = support.half.y.max(0.0);
+        let edge = Vec2::new(pressure.x.clamp(-x,x),pressure.y.clamp(-y,y));
+        let step = pressure-edge;
+        let grip = if force.dot(force)==0.0 { 0.0 } else if friction==0.0 { 1.0 }
+            else { force.length()/friction };
+        let brace = grip.max(step.length()/(0.2*height)).min(1.0);
+        Recovery(lean:self.lean, step:limit(step,0.5*height), brace:brace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stance() -> Support {
+        Support(height:1.0, half:Vec2::new(0.14,0.17), friction:0.65)
+    }
+
+    #[test]
+    fn sudden_acceleration_calls_for_a_step_before_the_body_leans() {
+        let mut state = Balance::default();
+        let up = Vec3::new(2.0,0.0,10.0);
+        let start = state.step(stance(),up,0.0);
+        assert_eq!(state,Balance::default());
+        assert_eq!(start.lean,Vec2::ZERO);
+        assert!((start.step.x+0.26).abs()<1e-12);
+        assert_eq!(start.step.y,0.0);
+        let settled = state.step(stance(),up,10.0);
+        assert!((settled.lean.x-0.2).abs()<1e-11);
+        assert_eq!(settled.step,Vec2::ZERO);
+        assert!(settled.brace<0.5);
+    }
+}
