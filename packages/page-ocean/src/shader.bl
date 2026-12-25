@@ -13,7 +13,7 @@ pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     for [x,y] in crate::voyage::SITES { write!(out,"vec2f({x},{y}),")?; }
     out.write_str("vec2f(17,0));\n")?;
     for source in [COMMON,crate::sky::SOURCE,crate::rig::SOURCE,crate::portrait::SOURCE,crate::material::SOURCE,
-        crate::spectrum::SOURCE,crate::water::SOURCE,crate::spray::SOURCE] {
+        crate::spectrum::SOURCE,crate::water::SOURCE,crate::fire::SOURCE,crate::spray::SOURCE] {
         out.write_str(source)?;
     }
     Ok(())
@@ -41,6 +41,7 @@ struct Frame {
   strain: vec4f, flow: array<vec4f,11>,
   lamps: array<vec4f,6>,
   winch: f32,
+  flood: vec4f, fire: vec4f, damage: vec4f,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
 struct Quad {

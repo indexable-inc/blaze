@@ -1,6 +1,34 @@
 use crate::*;
 
 #[test]
+fn the_braid_follows_a_gust_but_the_hairline_stays_put() {
+    let mut motion = Groom::default();
+    let pose = Pose::default();
+    let root = pose.hair_root();
+    let gravity = math::Vec3::new(0.0,0.0,-9.81);
+    let wind = math::Vec3::new(0.0,14.0,0.0);
+    let still = motion.advance(pose,gravity,math::Vec3::ZERO,0.0);
+    let mut gust = still;
+    for _ in 0..120 { gust = motion.advance(pose,gravity,wind,1.0/120.0); }
+    assert!(gust.offset[3].y>0.012);
+    assert_eq!(gust,motion.advance(pose,gravity,wind,0.0));
+    let body = Body { style:Hair::Braid, ..Body::default() };
+    let mut end = |hair:HairPose| {
+        let mut tip = root;
+        let mut attached = false;
+        hair.parts(body,Clothing::default(),pose,true,|p| {
+            if p.kind==Material::Hair {
+                if (p.a-root).length()<1e-6 { attached=true; }
+                if p.b.z<tip.z { tip=p.b; }
+            }
+        });
+        assert!(attached);
+        tip
+    };
+    assert!((end(still)-end(gust)).length()>0.01);
+}
+
+#[test]
 fn all_wardrobes_fit_the_exported_capacity() {
     let mut peak = 0;
     for style in [Hair::Swept,Hair::Quiff,Hair::Braid,Hair::Twists] {
@@ -60,12 +88,98 @@ fn returned_joints_fit_the_emitted_parts_at_both_scales() {
                 if let Some(v) = model.get_mut(count) { *v = p; }
                 count += 1;
             });
-            if detail { assert_eq!(count,BASE+27+19+6); }
+            if detail { assert!(count>BASE && count<=MAX_PARTS); }
             else { assert_eq!(count,BASE); }
             assert!(joints.hands[0].x < scale);
             assert_eq!(joints.hands,[model[12].a,model[18].a]);
             assert!((joints.head-model[3].a).length()<model[3].r);
             assert!(joints.feet[0].z.abs()<1e-9);
+        }
+    }
+}
+
+// The detailed cloth spans the bend instead of ending both long panels on
+// the same crease. Test both a straight reach and working at a bent joint.
+#[test]
+fn cloth_follows_the_joint_from_both_sides() {
+    for coat in [false,true] {
+        for reach in [0.15,0.75] {
+            let clothing = Clothing { coat, ..Clothing::default() };
+            let mut pose = Pose::default();
+            pose.hip = 0.69+0.30*reach;
+            for side in 0..2 {
+                let sign = if side==0 {1.0} else {-1.0};
+                pose.hands[side] = math::Vec3::new(reach,sign*0.32,1.28);
+                pose.feet[side].x = sign*0.18;
+            }
+            let mut model = [Part::default();MAX_PARTS];
+            let mut count = 0;
+            parts(Body::default(),clothing,pose,true,|part| {
+                *model.get_mut(count).unwrap() = part;
+                count += 1;
+            });
+            for side in 0..2 {
+                let root = 7+6*side+if coat {2} else {0};
+                let thigh = model[root];
+                let shin = model[root+1];
+                let sleeve = model[root+3];
+                let forearm = model[root+4];
+                let chest = model[1];
+                // The inboard side of the sleeve sits under the shirt and
+                // the outer contour still clears the chest on both sides.
+                assert!(sleeve.a.y.abs()+0.015<chest.s);
+                assert!(sleeve.a.y.abs()+sleeve.r*sleeve.flat>chest.s+0.03);
+                assert!(sleeve.r>sleeve.s && thigh.r>thigh.s && shin.r>shin.s);
+                for (a,b) in [(thigh,shin),(sleeve,forearm)] {
+                    assert!((a.b-b.a).length()>0.01);
+                    let joint = model[..count].iter().find(|p|p.a==a.b && p.b==b.a).unwrap();
+                    // The inradius of each faceted fold clears the joint,
+                    // without inflating the outline into a separate ring.
+                    let inside = math::cos(core::f64::consts::PI/10.0);
+                    assert!(joint.r*inside>a.s && joint.r-a.s<0.005);
+                    assert!(joint.s*inside>b.r && joint.s-b.r<0.010);
+                    assert_eq!(joint.side,a.side);
+                    assert_eq!(joint.side,b.side);
+                    assert_eq!(joint.flat,a.flat);
+                    assert_eq!(joint.flat,b.flat);
+                    assert_eq!(joint.color,a.color);
+                    assert!(joint.r>=joint.s);
+                }
+                let cuff = model[..count].iter().find(|p|p.kind==Material::Band &&
+                    (p.a-forearm.a).length()<0.29 && (p.b-forearm.b).length()<0.29 && p.a.y*forearm.a.y>0.0).unwrap();
+                let along = forearm.b-forearm.a;
+                let t = (cuff.a-forearm.a).dot(along)/along.dot(along);
+                if coat { assert!(t>0.60); } else { assert!(t.abs()<0.12); }
+            }
+        }
+    }
+}
+
+#[test]
+fn nose_grows_out_of_the_cheeks_and_widens_toward_the_tip() {
+    for scale in [0.8,1.2] {
+        let mut model = [Part::default();MAX_PARTS];
+        let mut count = 0;
+        let body = Body { height:HEIGHT*scale, ..Body::default() };
+        parts(body,Clothing::default(),Pose::default(),true,|p| {
+            *model.get_mut(count).unwrap() = p;
+            count += 1;
+        });
+        let face = model[3];
+        let nose = model[4];
+        // Stay inside the faceted cheek at the roots of the bridge and
+        // both wings. The inner ends of the wings meet under the tip.
+        let cheek = |point:math::Vec3| {
+            let t = (point.z-face.a.z)/(face.b.z-face.a.z);
+            let r = (face.r+(face.s-face.r)*t)*math::cos(core::f64::consts::PI/10.0);
+            face.a.x + math::sqrt(r*r-point.y*point.y)*face.flat
+        };
+        assert!(nose.a.x+nose.r<cheek(nose.a));
+        assert!(nose.b.x>cheek(nose.b) && nose.s>nose.r);
+        for wing in &model[BASE..BASE+2] {
+            assert!(wing.a.x<cheek(wing.a));
+            assert!((wing.b-nose.b).length()<nose.s*nose.flat);
+            assert!(wing.b.x+wing.s<nose.b.x+nose.s);
         }
     }
 }

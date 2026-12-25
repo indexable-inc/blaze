@@ -85,6 +85,19 @@ fn portEdge(i: Model) -> vec2f {
     return vec2f(1.);
 }
 
+// The gallery projects beyond the hull. Its curved outer wall uses
+// angle along the arc, while its planked back follows the sloping stern.
+fn galleryOffset(p: vec3f) -> f32 {
+    let centre = -18.15-1.37635*pow((p.z+.4)/6.6,1.15);
+    return abs(p.x-centre);
+}
+
+fn galleryFrame(i: Model) -> f32 {
+    let angle = abs(i.x.x-.5)*3.14159265;
+    let dz = min(abs(i.l.z-2.54),abs(i.l.z-3.70));
+    return max(min(angle,abs(angle-.8))-.247,dz-.291);
+}
+
 // Apertures are measured in the hull's own coordinates. Cut through the
 // backing planks as well as the outer skin, including the coaming under
 // the skylight. The whole quarter gallery looks into one furnished room.
@@ -111,12 +124,10 @@ fn backing(i: Model, view: vec3f) -> bool {
         if abs(i.m-1.)<.5 && abs(p.x+15.90)<.84 && abs(p.y)<.74 { return true; }
         if abs(i.m-7.)<.5 && abs(abs(p.x+15.90)-.4)<.29 && abs(p.y)<.54 { return true; }
     }
-    if abs(p.y)<3.20 || p.z<2.2 || p.z>4.05 { return false; }
-    if i.m<.5 || (abs(i.m-7.)<.5 && abs(i.tint.r-.075)<.003) {
-        let b = (p.x+18.15+1.37635*pow((p.z+.4)/6.6,1.15))/1.45;
-        let angle = abs(asin(clamp(b,-1.,1.)));
-        let dz = min(abs(p.z-2.54),abs(p.z-3.70));
-        return min(angle,abs(angle-.8)) < .235 && dz < .275;
+    if abs(p.y)<3.20 || p.z<1.82 || p.z>4.31 { return false; }
+    if i.m==0. { return galleryOffset(p)<1.36; }
+    if i.m==7. && abs(i.tint.r-.075)<.003 {
+        return galleryFrame(i)<0.;
     }
     return false;
 }
@@ -164,6 +175,20 @@ fn lantern(p: vec3f, n: vec3f, light: vec3f) -> f32 {
     return (.22+.78*max(dot(n,normalize(toLight)),0.))/(.18+r2);
 }
 
+// Use the side of the surface facing the ray, even through the opposite
+// window. The ship's mirrored sides have opposite triangle winding.
+fn lining(i: Model, view: vec3f) -> bool {
+    let p = i.l;
+    if p.x> -13.9 || p.z<1.34 || p.z>4.76 { return false; }
+    let n = (u.hull*i.n)*dot(i.n,view);
+    if i.m==6. { return n.x>0.; }
+    if i.m==1. { return n.z<0.; }
+    // The sill behind the glazing narrows with the gallery.
+    if i.m==0. && p.z<1.82 && galleryOffset(p)<min(1.36,3.6*(p.z-1.35)) { return true; }
+    let side = i.m==0. || (i.m==7. && abs(i.tint.r-.075)<.003);
+    return side && n.y*p.y<0.;
+}
+
 fn cabinLight(i: Model, view: vec3f) -> vec3f {
     if i.tint.r>2. { return i.tint; }
     let p = i.l;
@@ -175,6 +200,16 @@ fn cabinLight(i: Model, view: vec3f) -> vec3f {
     let grain = vec2f(p.x+p.y,p.z*5.+abs(n.z)*p.y*3.);
     let boards = timber(grain,vec2f(.016,.06));
     let glow = vec3f(2.65,1.32,.47)*warmth+sky*vec3f(.4,.57,.8);
+    if i.m<10.5 {
+        var trim = min(abs(p.z-2.09),abs(p.z-4.13));
+        if i.m==7. { trim=min(trim,galleryFrame(i)); }
+        if i.m==6. {
+            let cell = fract(vec2f(i.x.x*7.,(i.x.y-.505)/.155));
+            trim = min(trim,abs(max(abs(cell.x-.5),abs(cell.y-.5))-.35));
+        }
+        let oak = mix(vec3f(.053,.017,.006),vec3f(.13,.068,.035),smoothstep(.033,.047,trim));
+        return oak*(.18+.82*boards)*(vec3f(.19,.19,.20)+glow*vec3f(.65,.71,.76));
+    }
     let floor = smoothstep(1.46,1.60,p.z);
     let under = 1.-smoothstep(.0,.28,length(max(abs(p.xy-vec2f(-18.38,0))-vec2f(.77,1.23),vec2f(0))));
     let foot = length(abs(p.xy-vec2f(-18.37,0))-vec2f(.595,1.06));
@@ -612,7 +647,7 @@ fn deckVisibility(p: vec3f) -> f32 {
     let view = normalize(u.eye-i.w);
     if backing(i,view) { discard; }
     let depth = dot(i.w-u.eye,u.F);
-    if i.m>10.5 {
+    if i.m>10.5 || lining(i,view) {
         return vec4f(min(cabinLight(i,view),vec3f(2.)),depth);
     }
     let n = normalize(select(-i.n,i.n,dot(i.n,view)>=0.));
@@ -662,11 +697,87 @@ fn indirect(i: Model, n: vec3f) -> vec4f {
     return mix(neutral,light,smoothstep(.25,.85,u.close));
 }
 
+// A grated bronze mouth bedded in the waterway. Resolve its slots only
+// when close enough to distinguish them from a single dark fitting.
+fn scupper(wood: vec3f, outlet: vec2f, pixel: f32) -> vec3f {
+    let radius = length(outlet);
+    if radius > .16 + pixel { return wood; }
+    let plate = disc_coverage(radius,.128,pixel);
+    let bore = disc_coverage(radius,.103,pixel);
+    let bar = repeating_stripe(outlet.x / .044,.135,pixel / .044);
+    let rim = stripe(radius-.122,.004,pixel);
+    let metal = bronze * (.33+.65*rim+.20*bar);
+    return mix(wood,mix(metal,vec3f(.009,.007,.004),bore*(1.-bar)),plate);
+}
+
+// Water on the weather deck. The volume and lateral displacement come
+// from the hull solver. Shape a shallow sheet on each side of the camber,
+// with a falling surface around each scupper along the waterways.
+fn runoff(p: vec2f, pixel: f32, base: vec3f, view: vec3f, sun: vec3f, open: f32) -> vec3f {
+    let beam = max(.4, railWidth(saturate((p.x + 19.) / 36.)));
+    let across = clamp(p.y / beam, -1., 1.);
+    let outlet = vec2f(4. * fract(p.x * .25) - 2., abs(p.y) - beam + .34);
+    let wood = scupper(base,outlet,pixel);
+    let level = u.flood.x;
+    if level <= 0. { return wood; }
+    let radius = length(outlet);
+    let draw = 1. - smoothstep(.04,.57,radius);
+    let gravity = -u.hull[2].xy;
+    let bias = clamp(u.flood.y + gravity.y * 1.7,-1.,1.);
+    // An even strike comes over the bows. Its first few millimetres
+    // run aft on the forecastle before reaching the waist.
+    let bow = smoothstep(2.,13.,p.x) * (1. - abs(u.flood.y));
+    let low = .42 * bias * across + .14 * across * across
+            + clamp(p.x * gravity.x * .23,-.16,.16) + .31 * bow;
+    let shore = level + low * (1. - level) - .43;
+
+    // Follow the lower side through the roll. In the waterways the
+    // travelling fronts turn into converging arcs around the drains.
+    let t = u.time;
+    let acrossFlow = mix(abs(p.y),p.y * sign(bias),smoothstep(.1,.35,abs(bias)));
+    let current = acrossFlow - .47 * max(0.,p.x - 3.);
+    let bend = val(p * vec2f(1.4,.75)) - .5;
+    let q = vec2f(p.x,current + bend * .39);
+    let surge = val(q * vec2f(1.7,2.1) + vec2f(.17,-1.7) * t);
+    let ripples = val(q * vec2f(5.,9.) + vec2f(-.27,-4.5) * t + surge);
+    let phase = q.y * 12. - t * 5.8 + 6.3 * surge;
+    let ripple = mix(sin(phase),sin(-radius * 37. - t * 8. + surge),draw);
+    let contact = 1. - open;
+    let depth = shore + .34 * (surge-.5) + .14 * (ripples-.5) + .064 * ripple
+                + .12 * contact - .21 * draw * draw;
+    let width = .009 + min(.24,pixel * 1.5);
+    let wet = smoothstep(.0,.085,level);
+    let pool = wet * smoothstep(-width,width,depth);
+    let stain = wet * smoothstep(-.24,.06,depth);
+    let boards = wood * (1. - .66 * stain);
+    if pool <= 0. { return boards; }
+
+    // Use the same sky and direct irradiance as the fittings. A thin
+    // moving meniscus bends the reflection at boots and pedestal bases.
+    let fine = 1. - smoothstep(.016,.18,pixel);
+    let fleck = mix(.5,val(q*vec2f(19.,31.)+vec2f(.8,-13.)*t+2.*ripples),fine);
+    let drift = vec2f(.22 * (surge-.5), .115 * cos(phase)) +
+                fine * vec2f(.29 * (ripples-.5), .09 * sin(2.4 * phase + ripples)) +
+                vec2f(.14,-.20) * (fleck-.5);
+    let slope = drift * (1. + contact + draw) - gravity * .84;
+    let n = normalize(u.body * vec3f(slope,1.));
+    let reflected = reflect(-view,n);
+    let fresnel = .035 + .84 * pow(1. - saturate(dot(n,view)),4.);
+    let sky = edge(reflected.xy + 1e-4) * open * (.06 + .83 * smoothstep(.11,.56,reflected.z));
+    let body = mix(boards,vec3f(.010,.079,.122) * open,smoothstep(.0,.64,depth) * .84);
+    let gloss = pow(saturate(dot(reflected,u.S)),110.);
+    let water = mix(body,sky,.115 + .88 * fresnel) + sun * gloss * .88;
+    let edgeFoam = 1. - smoothstep(.0,.05 + width,depth);
+    let broken = smoothstep(.52,.96,.53 * ripples + .47 * fleck + .14 * ripple);
+    let foam = saturate(edgeFoam + .92 * draw + 1.2 * contact + .23 * ripple) * broken;
+    return mix(boards, mix(water,vec3f(.60,.78,.84) * open + .22 * sun,foam), pool);
+}
+
 fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, visibility: f32, incoming: vec4f) -> vec3f {
-    if i.m>10.5 {
+    if i.m>10.5 || lining(i,view) {
         let light = cabinLight(i, view);
         if i.tint.r>2. { return light; }
-        return light*mix(.38,1.,incoming.w)+incoming.rgb*i.tint;
+        return light*mix(.38,1.,incoming.w)+incoming.rgb*select(i.tint,vec3f(.153,.061,.027),i.m<10.5);
     }
     var n = normalize(select(-i.n, i.n, facing));
     if dot(n, view) < 0. { n = -n; }
@@ -687,12 +798,21 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     var c = f.albedo * (ambient * visibility + direct * s);
     c += f.albedo * sun * (f.scatter * (.13 + .55 * max(-k, 0.)) * (.18 + .82 * s) + rim * .08 * s);
     let halfVector = normalize(u.S + view);
-    let shine = pow(max(dot(n, halfVector), 0.), mix(47., 94., f.metal));
-    let spec = mix(vec3f(.38), f.albedo * 2.7, f.metal);
-    c += sun * spec * shine * s * (f.sheen + f.metal * .81);
-    let gleam = exp(-abs(reflect(-view, n).z - .1) * 9.);
-    c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
+    let hair = i.m==10. && abs(i.x.y+5.)<.98;
+    if hair {
+        c = hairLight(i,pixel,n,halfVector,sun*s,c);
+    } else {
+        let shine = pow(max(dot(n, halfVector), 0.), mix(47., 94., f.metal));
+        let spec = mix(vec3f(.38), f.albedo * 2.7, f.metal);
+        c += sun * spec * shine * s * (f.sheen + f.metal * .81);
+        let gleam = exp(-abs(reflect(-view, n).z - .1) * 9.);
+        c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
+    }
     c += f.emission;
+    if i.m == 1. && (u.hull*n).z > .78 && i.l.z >= 2. && (u.flood.x > 0. || u.close > .25) {
+        let width = max(pixel.local.x,pixel.local.y);
+        c = runoff(i.l.xy,width,c,view,sun*s,visibility*incoming.w);
+    }
     if i.m==10. {
         // Cool fill from the sky, warm reflected light from the deck and
         // a narrow edge light keep faces legible in the shadow of the sails.
@@ -700,11 +820,12 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         let bounce = mix(vec3f(.094,.057,.037),vec3f(.15,.185,.255),sky)*incoming.w;
         let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
-        let rimWeight = select(1.,.38,abs(i.x.y+5.)<.98);
+        let rimWeight = select(1.,.38,hair);
         c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*vec3f(1.,.73,.42);
     }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
     c += f.albedo * vec3f(.65, .78, 1.) * u.flash * (.5 + .7 * flashFacing);
+    c = incidentLight(i,n,view,c);
     let haze = 1. - exp(-pow(length(u.eye - i.w) / mix(2050., 810., u.gale), 1.32));
     return mix(c, edge(i.w.xy - u.eye.xy) * .86, haze);
 }

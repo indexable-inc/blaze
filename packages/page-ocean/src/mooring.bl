@@ -3,7 +3,8 @@
 use math::{Mat3,Vec3};
 use crate::anchor::{CATHEAD,STOW};
 
-const BED: f64 = -9.0+2.76; // Height of the eye with the flukes on the bottom.
+const SEABED: f64 = -9.0;
+const BED: f64 = SEABED+2.76; // Height of the eye with the flukes on the bottom.
 const PAID: f64 = 28.0;
 const MASS: f64 = 580000.0;
 const LINK: f64 = 0.22;
@@ -36,20 +37,21 @@ impl crate::Voyage<'_> {
         let force = self.mooring.step(origin+bow,velocity,axes,dt);
         // Moment about the centre of mass. The roll radius of gyration
         // is smaller than the longitudinal and vertical radii.
-        let moment = axes.transpose().apply(bow.cross(force))*(dt/MASS);
+        let mass = MASS+self.flood.mass();
+        let moment = axes.transpose().apply(bow.cross(force))*(dt/mass);
         self.rate += moment.z/105.0;
         if !self.fixed_hull {
             self.pitch.v -= moment.y/105.0;
             self.roll.v += moment.x/14.0;
-            self.lift.v += force.z*dt/MASS;
+            self.lift.v += force.z*dt/mass;
         }
-        Vec3::new(c*force.x+s*force.y,c*force.y-s*force.x,force.z)*(1.0/MASS)
+        Vec3::new(c*force.x+s*force.y,c*force.y-s*force.x,force.z)*(1.0/mass)
     }
 
     fn cable(self, out:&mut impl core::fmt::Write, still:bool) -> core::fmt::Result {
         let a = &self.mooring;
         let axes = self.axes();
-        let mut eye = Vec3::from_array(STOW);
+        let mut eye = Vec3::from_array(crate::anchor::HUNG);
         let top = Vec3::from_array(CATHEAD);
         let mut sag = 0.0;
         let mut release = 0.0;
@@ -58,10 +60,15 @@ impl crate::Voyage<'_> {
             eye = top-axes.transpose().apply(Vec3::new(0.0,0.0,span));
             release = 1.0;
         } else if !still && a.length>0.0 {
-            release = crate::storm::ramp(1.5,3.1,a.length);
+            let (swing,payout) = crate::anchor::handling(a.length);
+            release = swing;
             let world = axes.transpose().apply(a.eye-self.origin3());
-            eye += (world-eye)*release;
-            sag = a.sag*release;
+            // Guide the stock straight down past the rail before it
+            // follows the horizontal drift of the falling tether.
+            let drift = crate::storm::ramp(5.2,8.0,a.length);
+            let delta = world-eye;
+            eye += Vec3::new(delta.x*drift,delta.y*drift,delta.z*payout);
+            sag = a.sag*payout;
         }
         let links = (math::ceil(((eye-top).length()+sag)* (1.0/LINK)) as u32).clamp(1,144);
         let count = crate::anchor::BODY + links*crate::anchor::LINK;

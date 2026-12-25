@@ -1,0 +1,134 @@
+//! Cast the released pointer through the lens that drew the ship. Trace
+//! in ship metres, so a hit survives hull motion and a second camera.
+use gpu::vec::{Vec3,vec3};
+
+#[derive(Default)]
+type Canvas(trim:[[f32;4];11],set:[f64;12])
+
+fn local(m:[f64;9], p:[f64;3]) -> Vec3 {
+    let axis = |a:f64,b:f64,c:f64| (p[0]*a+p[1]*b+p[2]*c) as f32;
+    vec3(axis(m[0],m[1],m[2]),axis(m[3],m[4],m[5]),axis(m[6],m[7],m[8]))
+}
+
+fn value(data:&[u8], index:usize) -> f32 {
+    let mut bytes = [0;4];
+    bytes.copy_from_slice(&data[4*index..4*index+4]);
+    f32::from_le_bytes(bytes)
+}
+
+impl Canvas {
+    fn pick(self, lens:crate::deck::Lens, x:f64, y:f64) -> Option<[f64;3]> {
+        if lens.tall<=0.0 || !x.is_finite() || !y.is_finite() { return None; }
+        let mut eye = lens.eye;
+        eye[2] -= lens.lift;
+        let start = local(lens.body,eye);
+        let mut ray = lens.forward;
+        for i in 0..3 { ray[i] += lens.tall*(x*lens.right[i]+y*lens.up[i]); }
+        let dir = local(lens.body,ray);
+        // Stream exactly the solid CAD triangles, including the deck, yards
+        // and cloth. Ignore the line list and never allocate a second hull.
+        let zero = Vec3::splat(0.0);
+        let mut batch = [gpu::Triangle::new(zero,zero,zero);32];
+        let mut depth = 3000.0;
+        let step = 14*4;
+        let hull = &page_ship::hull()[..page_ship::SOLID as usize*step];
+        for block in hull.chunks(batch.len()*3*step) {
+            let mut used = 0;
+            for (slot,tri) in batch.iter_mut().zip(block.chunks_exact(3*step)) {
+                let material = value(tri,8);
+                let corner = |i:usize| {
+                    let data = &tri[i*step..];
+                    let p = vec3(value(data,0),value(data,1),value(data,2));
+                    if material!=3.0 { return Some(p); }
+                    let yard = value(data,13);
+                    let u = value(data,6);
+                    let v = value(data,7);
+                    if yard<0.0 { self.staysail(p,u,v) }
+                    else { self.square(yard as usize,u*2.0-1.0,v) }
+                };
+                *slot = gpu::Triangle::new(corner(0)?,corner(1)?,corner(2)?);
+                used += 1;
+            }
+            let mesh = gpu::Tlas::from_triangles(&batch[..used]);
+            depth = mesh.trace_closest(start,dir,0.12,depth,255).t;
+        }
+        let hit = start+dir*depth;
+        if depth>=3000.0 || hit.z<0.0 { return None; }
+        Some([hit.x as f64,hit.y as f64,hit.z as f64])
+    }
+
+    fn yard(self, i:usize) -> Option<Vec3> {
+        let t = self.trim.get(i)?;
+        Some(vec3(t[2],0.0,t[3]))
+    }
+
+    // Preserve the loaded head, foot, draft, arch and reefed silhouette
+    // from squareSail. The small wind ripples affect only the display.
+    fn square(self, i:usize, s:f32, v:f32) -> Option<Vec3> {
+        let spar = vec3(-0.40776045,0.91308894,0.0);
+        let ahead = vec3(0.91308894,0.40776045,0.0);
+        let up = vec3(0.0,0.0,1.0);
+        let origin = self.yard(i)?;
+        let scale = *[1.0f32,1.08,0.8].get(i/4)?;
+        let course = i%4+usize::from(i>=8);
+        let a = *[8.3f32,7.0,5.3,3.8].get(course)?*scale;
+        let width = if course==0 { a*1.10*0.84 } else { *[7.7f32,7.7,6.5,5.0].get(course)?*scale };
+        let head = (a*0.91).min(width*0.88);
+        let foot = if course==0 { origin+ahead*0.4-up*(if i==4 {6.6} else {5.8}) }
+            else if i==8 { origin+ahead*0.34-up*5.495 }
+            else { self.yard(i-1)?+ahead*(0.12*scale)+up*0.10 };
+        let radius = (0.19-0.09*s.abs()*head/(1.1*a))*scale;
+        let top = origin+spar*(s*head)+ahead*radius;
+        let open = *self.set.get(i)? as f32;
+        let furled = top-spar*(s*head*0.053*v)-up*(v*(0.115+0.38*(1.0-0.57*s*s)*scale));
+        if open<=0.0 { return Some(furled); }
+        let [fill,side,_,_] = *self.trim.get(i)?;
+        let free = course==0 || i==8;
+        let span = 1.0-s*s;
+        let bow = 4.0*v*(1.0-v);
+        let height = origin.z-foot.z;
+        let reach = (if free {0.65} else {0.38})+0.11*fill;
+        let bias = side/(0.24+side.abs());
+        let draft = height*(0.048+0.25*fill)*(reach*v+(0.93-0.42*reach)*bow)
+            *span*(1.0+0.36*s*s)*(1.0+bias*(0.28+0.53*v)*s);
+        let arch = height*(0.11+0.079*fill)*(if free {0.72} else {1.0})
+            *span*v*v*(1.0-0.57*bias*s);
+        let tuck = (0.022+0.035*fill)*(head+(width-head)*v)*s*bow;
+        let full = top+(foot+spar*(s*width)-top)*v+ahead*draft-spar*tuck+up*arch;
+        Some(furled+(full-furled)*open)
+    }
+
+    fn staysail(self, p:Vec3, s:f32, v:f32) -> Option<Vec3> {
+        if p.x<=0.0 {
+            let root = vec3(-11.2,0.0,16.4-8.1*v);
+            let tip = vec3(-19.0-1.6*v,1.5+0.1*v,19.6-10.6*v);
+            let draft = math::sin(3.14159265*s as f64) as f32*(0.3+self.trim[8][0]);
+            return Some(root+(tip-root)*s+vec3(0.0,4.0*v*(1.0-v)*draft,0.0));
+        }
+        let height = |z:f32,drop:f32,peak:f32| ((1.0-v)*(z-drop*s)+v*peak-p.z).abs()<0.001;
+        let (i,tack,clew) = if height(10.6,2.4,26.0) {
+            (3,vec3(28.8,0.0,10.4),vec3(24.3,1.26,10.0))
+        } else if height(8.6,1.2,21.5) {
+            (2,vec3(26.0,0.0,9.0),vec3(22.3,0.91,8.55))
+        } else { (1,vec3(22.2,0.0,7.2),vec3(19.1,0.62,6.8)) };
+        let top = self.yard(i)?+vec3(0.91308894,0.40776045,0.0)*0.30;
+        let fill = self.trim[1][0];
+        let base = tack+(clew-tack)*s;
+        Some(base+(top-base)*v+vec3(v*(0.19+0.14*fill),4.0*(1.0-s+v)*(0.037+0.093*fill),
+            (1.0-s)*(0.27+0.19*fill))*(s*(1.0-v)*(tack.x-clew.x)))
+    }
+}
+
+#[test]
+fn deck_uses_the_actual_rail_and_ship_space_height() {
+    let lens = crate::deck::Lens {
+        eye:[4.0,2.1,8.0],forward:[0.0,0.0,-1.0],right:[1.0,0.0,0.0],up:[0.0,1.0,0.0],
+        body:[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],lift:0.7,tall:1.0,
+    };
+    let canvas = Canvas::default();
+    let [x,y,z] = canvas.pick(lens,0.0,0.0).unwrap();
+    assert!((x-4.0).abs()+(y-2.1).abs()<0.001);
+    assert!(z>1.0 && z<5.0);
+    assert!(canvas.pick(lens,0.0,1.3).is_none());
+    assert!(canvas.pick(lens,f64::NAN,0.0).is_none());
+}

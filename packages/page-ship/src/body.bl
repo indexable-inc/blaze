@@ -68,7 +68,7 @@ fn eyes_follow_the_sailors_clock_across_skin_tones_and_detail_levels() {
         q.body.skin = skin;
         let mut rig = Rig::new(q,UP,scale);
         let mut parts = [[0.0;16];LIMIT];
-        rig.draw(mut parts,q,figure::Pose::default());
+        rig.draw(mut parts,q,figure::Pose::default(),figure::HairPose::default());
         let mut faces = parts.iter().filter(|part| (-2.5..=-2.0).contains(&part[15]));
         let face = faces.next().unwrap()[15];
         assert!(faces.next().is_none());
@@ -132,10 +132,10 @@ impl Rig {
         self.part(mut buf,Part { a,b,r,s,color,side:Vec3::new(0.0,1.0,0.0),flat:1.0,kind:figure::Material::Plain });
     }
 
-    fn draw(mut self, mut buf:[Limb], q:Sailor, pose:figure::Pose) {
+    fn draw(mut self, mut buf:[Limb], q:Sailor, pose:figure::Pose, hair:figure::HairPose) {
         // The ship frame already contains both height and camera scale.
         let model = Body { height:figure::HEIGHT, ..q.body };
-        let joints = figure::parts(model,q.clothing,pose,self.close,|part| self.part(mut buf,part));
+        let joints = hair.parts(model,q.clothing,pose,self.close,|part| self.part(mut buf,part));
         if q.path.left==0 { self.tools(mut buf,q.slot,joints.hands[0],joints.hands[1]); }
     }
 

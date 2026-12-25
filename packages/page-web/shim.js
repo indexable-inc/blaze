@@ -265,7 +265,14 @@ async function start() {
       });
     }
   }
+  let reduced = still.matches;
   function tick(ms) {
+    // A media query can change before its event arrives. Repaint every
+    // visible surface once before Blaze can stop its animation.
+    if (still.matches !== reduced) {
+      reduced = still.matches;
+      refresh();
+    }
     for (const [el,v] of views) {
       if (!v.visible || el.closest('[inert]')) continue;
       const r = w.listening(v.id,ms/1000) ? el.getBoundingClientRect() : null;
@@ -273,7 +280,7 @@ async function start() {
       const period = 1000/v.fps;
       // RAF timestamps are rounded. Keep the cadence across refresh rates,
       // but never replay missed frames after a pause or force a dirty frame to wait.
-      if (!v.dirty && (!v.fps || ms+.5 < v.last+period || !w.animated(v.id,+still.matches,v.link?.matches(':hover'),ms/1000))) continue;
+      if (!v.dirty && (!v.fps || ms+.5 < v.last+period || !w.animated(v.id,+reduced,v.link?.matches(':hover'),ms/1000))) continue;
       try { v.paint(ms/1000,v.entered); v.entered = false; }
       catch (e) { report(e); v.visible = false; }
       v.last = v.dirty || ms-v.last >= 2*period ? ms : v.last+period;
@@ -283,7 +290,6 @@ async function start() {
     requestAnimationFrame(tick);
   }
   addEventListener('resize',refresh);
-  still.addEventListener('change',refresh);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change',refresh);
   for (const id of document.body.dataset.init.split(' ')) send(+id,0,'');
   requestAnimationFrame(tick);
@@ -419,7 +425,7 @@ async function start() {
     const node=e.target;
     if (deck.contains(node) && !e.ctrlKey && !e.metaKey && !e.altKey && !w.playing()) {
       input(e.key);
-      if (w.walk_key(+(event==='keydown'),+matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+      if (w.walk_key(+(event==='keydown'),+still.matches)) {
         e.preventDefault();
         refresh();
         return;

@@ -1,7 +1,9 @@
-//! Stations along a tapered strand under uniform transverse load.
-//! The small-sag approximation to a hanging cable, in any dimension.
+//! Tapered strands under uniform load and inextensible chains with a fixed root.
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod guide;
+pub use guide::Guide;
 
 /// For endpoints A, B and uniform transverse force per unit length F, set
 /// D = F * length_squared(B - A) / tension. The centre is
