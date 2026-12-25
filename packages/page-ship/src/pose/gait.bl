@@ -26,6 +26,8 @@ fn stride(speed:f64) -> f64 {
 }
 
 const TREAD_ROOM:f64 = 0.27;
+// Half a stance at its narrowest, including clearance for the boot shaft.
+const BOOT_ROOM:f64 = 0.075;
 
 // A shoulder can lean over the stringer. The boots need a common
 // centre inside it, otherwise both heels clamp to the same edge.
@@ -49,7 +51,7 @@ fn fit(at:Vec3, rig:Rig, q:Sailor, side:f64, center:Vec3) -> Vec3 {
     let d = at-center;
     let x = c*d.x+s*d.y;
     let y = side*(c*d.y-s*d.x);
-    let inner = if center==rig.origin { 0.075 } else { 0.11 };
+    let inner = if center==rig.origin { BOOT_ROOM } else { 0.11 };
     let width = y.clamp(inner*rig.size,0.235*rig.size);
     let reach = 0.445*q.body.proportions.legs.min(1.0)*rig.size;
     let along = math::sqrt((reach*reach-width*width).max(0.0));
@@ -244,6 +246,42 @@ test trailing_boot_leaves_the_sill_before_the_ankle_reaches_the_hip {
 }
 
 impl Gait {
+    // At a sill the stance centres on deck and between the stringers
+    // can differ. Stop the closing part of the swing at the other boot.
+    // Share the correction in proportion to each heel's inward motion,
+    // so neither has to move farther than its original travel budget.
+    fn separate(mut self, feet:[Vec3;2], left:Vec3, size:f64,
+        supports:[Option<Vec3>;2], soles:[[f32;3];2]) -> [Vec3;2] {
+        let missing = 2.0*BOOT_ROOM*size-(feet[0]-feet[1]).dot(left);
+        // The previous sole positions are stored as f32. A rounding
+        // difference at the limit must not cancel a landing.
+        if missing<=f32::EPSILON as f64*size { return feet; }
+        let mut closing = [0.0;2];
+        for i in 0..2 {
+            if supports[i].is_some() && supports[i]==self.planted[i] { continue; }
+            let from = Vec3::from_array(soles[i].map(|v|v as f64));
+            closing[i] = ((from-feet[i]).dot(left)*sign(i)).max(0.0);
+        }
+        let total = closing[0]+closing[1];
+        if total<=0.0 { return feet; }
+        let mut result = feet;
+        for i in 0..2 {
+            if closing[i]<=0.0 { continue; }
+            let held = closing[i]*(missing/total).min(1.0);
+            result[i] -= left*(sign(i)*held);
+            if let Some(goal) = self.planted[i].take() {
+                // Delay touchdown until there is room. Use only travel
+                // saved by the shorter swing to keep the sole in the air.
+                let from = Vec3::from_array(soles[i].map(|v|v as f64));
+                let raised = result[i]+Vec3::new(0.0,0.0,0.085*size);
+                result[i] = limited_swing(from,result[i],raised,(feet[i]-from).length());
+                self.goal[i] = goal;
+                self.lift_off[i] = result[i];
+            }
+        }
+        result
+    }
+
     fn walk(mut self, mut pose: Pose, q: Sailor, rig: Rig, stair: bool, dt:f64) {
         // The crowd may divert or stop this sailor after route planning.
         // Measure the final displacement, including those lateral steps.
@@ -336,6 +374,7 @@ impl Gait {
         pose.frame.lean = 0.085+0.155*run+0.14*path.z.abs()-(0.018+0.017*run)*bob;
         pose.frame.yaw = -0.075*sin(self.step*TAU);
         let supports = self.planted;
+        let mut feet = [Vec3::ZERO;2];
         for i in 0..2 {
             let side = sign(i);
             let k = cycle(self.step+i as f64*0.5);
@@ -457,12 +496,14 @@ impl Gait {
                     foot = limited_swing(from,recovery,foot,limit);
                 }
             }
-            pose.frame.feet[i] = rig.local_offset(foot-rig.origin);
+            feet[i] = foot;
             let a = cos(k*TAU+0.46);
             let swing = 0.20+0.10*run;
             let high = 0.865+0.205*run;
             pose.frame.hands[i] = Vec3::new(0.10-a*swing,side*(0.23+0.035*a),high-0.055*a);
         }
+        if stair && self.walking { feet = self.separate(feet,left,rig.size,supports,pose.soles); }
+        pose.frame.feet = feet.map(|foot|rig.local_offset(foot-rig.origin));
         self.walking = true;
         self.previous = rig.origin;
     }
@@ -634,6 +675,45 @@ mod tests {
                 pose.advance(q,2,0.0,1.0/60.0,rig);
                 let foot = rig.origin+rig.direction(pose.frame.feet[0])*rig.size;
                 assert!((foot-anchor).length()<1e-7,"{start} step {tick} at {foot:?} expected {anchor:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_swing_onto_the_sill_cannot_close_through_the_other_boot() {
+        for start in [246,248] {
+            let mut q = walking();
+            q.path.n = start;
+            q.path.legs[0] = crate::deck::Leg { n:start-1,mode:1,spot:None };
+            let [x,y,z] = crate::deck::node(start);
+            let inward = -y.signum();
+            q.path.at = [x+0.015,y,z];
+            q.path.facing = 0.0;
+            q.offset[1] = inward*0.32;
+            let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+            let moving = if inward<0.0 { 1 } else { 0 };
+            let fixed = 1-moving;
+            let anchor = rig.origin+Vec3::new(-0.08,-inward*0.08,0.0);
+            let from = rig.origin+Vec3::new(-0.04,inward*0.14,0.05);
+            let goal = Vec3::new(x+0.025,y+inward*crate::pose::gait::TREAD_ROOM,z);
+            for hz in [24,60] {
+                let mut pose = Pose::default();
+                pose.soles[fixed] = anchor.to_array().map(|v|v as f32);
+                pose.soles[moving] = from.to_array().map(|v|v as f32);
+                let mut gait = crate::pose::gait::Gait::default();
+                gait.walking = true;
+                gait.previous = rig.origin;
+                gait.step = moving as f64*0.5;
+                gait.planted[fixed] = Some(anchor);
+                gait.goal[moving] = goal;
+                let dt = 1.0/hz as f64;
+                gait.walk(mut pose,q,rig,true,dt);
+                let soles = pose.frame.feet.map(|p| rig.origin+rig.direction(p)*rig.size);
+                assert!((soles[fixed]-anchor).length()<1e-7);
+                assert_eq!(gait.planted[fixed],Some(anchor));
+                assert!(soles[0].y-soles[1].y>=0.15*rig.size-1e-7,"{start} {hz} {soles:?}");
+                assert!((soles[moving]-from).length()<=5.0*dt+1e-6);
+                assert!(gait.planted[moving].is_none());
             }
         }
     }
