@@ -195,7 +195,7 @@ impl Watch {
         for q in &mut self.hands {
             // Plan on the straight graph edge. Retain the actual rendered
             // origin for the sweep even when a new job changes the edge.
-            if let Some(at) = q.course {
+            if let Some(at) = q.course.take() {
                 q.course = Some(q.path.at);
                 q.path.at = at;
             }
