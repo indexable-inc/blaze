@@ -1966,6 +1966,84 @@ fn mesher_is_adaptive() {
     check(Config::cases(6), |tape| adaptive_case(tape, NoPlant));
 }
 
+/// The mesh of `t` at `tolerance_mm` on the grid that an export uses, whose cells are far larger
+/// than the walls and holes in the tests below.
+fn export_mesh(t: &blaze_cad_field::Tape<'_>, tolerance_mm: f64) -> crate::Meshed<'static> {
+    let o = contour_opts(tolerance_mm);
+    let grid = auto_grid(&t.aabb(), o.tolerance, None);
+    ok(mesh(t, MeshOpts { piece: grid.piece, feature: grid.feature, ..o }), "export mesh")
+}
+
+/// How far the middle of the worst triangle is from the surface, metres.
+fn worst_middle(t: &blaze_cad_field::Tape<'_>, made: &crate::Meshed<'_>) -> f64 {
+    let mut sc = blaze_cad_field::Scratch::new(heap());
+    let v = made.mesh.view();
+    let at = |i: u32| wide(v.positions()[idx(i)]);
+    v.triangles().iter().fold(0.0f64, |worst, &[a, b, c]| {
+        let [x, y, z] = scale(add(at(a), add(at(b), at(c))), 1.0 / 3.0);
+        worst.max(ok(blaze_cad_field::eval_point(t, blaze_math::Vec3::new(x, y, z), &mut sc), "field").abs())
+    })
+}
+
+/// Cells of 1 mm saw nothing of an 0.8 mm floor between their samples and dropped all of it.
+#[test]
+fn mesher_keeps_thin_walls() {
+    use blaze_cad_field::{BoxOpts, CompileOpts, Graph, GraphOpts, Placement, compile};
+    use blaze_units::Length;
+    let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+    let outer = ok(g.cuboid(BoxOpts { size: [Length::mm(24.0), Length::mm(16.0), Length::mm(8.0)], .. }), "outer");
+    let inner = ok(g.cuboid(BoxOpts { size: [Length::mm(22.4), Length::mm(14.4), Length::mm(8.0)], .. }), "inner");
+    let inner = ok(g.place(inner, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(0.8))), "raised");
+    let tray = ok(g.difference(outer, inner), "tray");
+    let t = ok(compile(&g, tray.id(), CompileOpts { alloc: heap(), .. }), "tray tape");
+    let made = export_mesh(&t, 0.4);
+    let shape = ok(topology(&made.mesh.view(), heap()), "topology");
+    assert_eq!((shape.components, shape.genus), (1, Some(0)));
+    let volume = mass_properties(&made.verified()).volume.as_mm3();
+    let exact = 24.0 * 16.0 * 8.0 - 22.4 * 14.4 * 7.2;
+    assert!((volume - exact).abs() < 0.01 * exact, "{volume} mm³, {exact} drawn");
+    assert!(worst_middle(&t, &made) < 0.4e-3);
+}
+
+/// A hole that no sample of a face's cell fell into was closed or left out.
+#[test]
+fn mesher_keeps_small_holes() {
+    use blaze_cad_field::{Bound, BoxOpts, CompileOpts, CylinderOpts, Graph, GraphOpts, Placement, Solid, compile};
+    use blaze_units::Length;
+    let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+    let plate = ok(g.cuboid(BoxOpts { size: [Length::mm(100.0), Length::mm(40.0), Length::mm(5.0)], .. }), "plate");
+    let mut plate: Solid<Bound> = plate.weaken();
+    for i in 0..6u32 {
+        let hole = ok(g.cylinder(CylinderOpts { radius: Length::mm(1.0), height: Length::mm(12.0), .. }), "hole");
+        let at = Placement::shift(Length::mm(-40.3 + 15.1 * f64::from(i)), Length::mm(-11.7 + 4.3 * f64::from(i)), Length::ZERO);
+        let hole = ok(g.place(hole, at), "placed");
+        plate = ok(g.difference(plate, hole), "bored");
+    }
+    let t = ok(compile(&g, plate.id(), CompileOpts { alloc: heap(), .. }), "plate tape");
+    let made = export_mesh(&t, 0.4);
+    let shape = ok(topology(&made.mesh.view(), heap()), "topology");
+    assert_eq!((shape.components, shape.genus), (1, Some(6)));
+}
+
+/// Where a round edge crossed a cell's face, the mesh cut the corner by several times the tolerance.
+#[test]
+fn mesher_follows_curved_edges() {
+    use blaze_cad_field::{Axis, BoxOpts, CompileOpts, CylinderOpts, Graph, GraphOpts, Placement, compile};
+    use blaze_units::{Angle, Length};
+    let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+    let block = ok(g.cuboid(BoxOpts { size: [Length::mm(24.0), Length::mm(20.0), Length::mm(6.0)], .. }), "block");
+    let bore = ok(g.cylinder(CylinderOpts { radius: Length::mm(5.0), height: Length::mm(30.0), .. }), "bore");
+    let bored = ok(g.difference(block, bore), "bored");
+    let turned = Placement::rotation(Axis::Z, Angle::degrees(31.0))
+        .then_after(&Placement::rotation(Axis::Y, Angle::degrees(17.0)))
+        .then_after(&Placement::rotation(Axis::X, Angle::degrees(43.0)));
+    let bored = ok(g.place(bored, turned), "turned");
+    let t = ok(compile(&g, bored.id(), CompileOpts { alloc: heap(), .. }), "bored tape");
+    let made = ok(mesh(&t, MeshOpts { feature: Length::nm(1 << 22), ..contour_opts(0.1) }), "bored mesh");
+    let worst = worst_middle(&t, &made) * 1e3;
+    assert!(worst < 0.1, "a triangle's middle is {worst} mm off at a tolerance of 0.1 mm");
+}
+
 #[test]
 fn mesher_plants_are_caught() {
     // The adaptive case first: it ignores the key plant and catches the uniform walk.
@@ -2140,7 +2218,7 @@ fn target_budget_enforces_triangle_cap_and_error_ceiling() {
 
 #[test]
 fn topology_counts_exact_holes_and_crease_profile_detects_bevels() {
-    use blaze_cad_field::{BoxOpts, CompileOpts, CylinderOpts, Graph, GraphOpts, Placement, compile};
+    use blaze_cad_field::{Bound, BoxOpts, CompileOpts, CylinderOpts, Graph, GraphOpts, Placement, Solid, compile};
     use blaze_units::Length;
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
 
