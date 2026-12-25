@@ -2,6 +2,8 @@
 //! wheel and binnacle in the hull without touching the adjacent skylight.
 use math::Vec3;
 mod capstan;
+mod fittings;
+pub use fittings::pump;
 mod rose;
 mod stairs;
 pub use capstan::{CAPSTAN_FIRST,CAPSTAN_END,WINDING_RADIUS};

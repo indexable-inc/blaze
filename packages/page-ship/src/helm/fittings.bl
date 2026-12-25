@@ -1,0 +1,28 @@
+//! Caps, bearing cheeks and cooperage fitted to the original lathed wood.
+use crate::gunnery::point;
+use math::Vec3;
+
+// First vertices of the turned rods in the hull stream. The two rings
+// are interleaved in strips of six vertices per side.
+const BARS: usize = 46068;
+const POSTS: usize = BARS + 4*6*6;
+
+/// Axis of the pump handle, clear of the well even at full stroke.
+pub fn pump(y:f64) -> Vec3 { Vec3::new(-1.75,y,3.23) }
+
+fn center(first:usize, sides:usize) -> Vec3 {
+    (point(first)+point(first+3*sides))*0.5
+}
+
+#[test]
+fn pump_handles_clear_the_well_at_both_stops() {
+    for (i,y) in [0.95,-0.95].into_iter().enumerate() {
+        let ring = POSTS+i*8*6+2;
+        let lip = center(ring,8);
+        let pivot = pump(y);
+        assert!((pivot.x-lip.x).abs()<1e-6 && (pivot.y-lip.y).abs()<1e-6);
+        let radius = (point(ring)-lip).length();
+        let (s,c) = math::sin_cos(0.62);
+        assert!((pivot.z-lip.z)*c > radius*s+0.029);
+    }
+}
