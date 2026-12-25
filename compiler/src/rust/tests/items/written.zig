@@ -25,9 +25,9 @@ test "rust.items inferred named constants use the initializer signature rather t
     try t.expectEqual(null, try source.checkIn(.blaze2027, "fn first()->u16{N} const N = 0xf32u16;" ++ lang));
     try t.expectEqual(null, try source.checkIn(.blaze2027, "fn first()->u7{N} const N = 5u7;" ++ lang));
     try t.expectEqual(null, try source.checkIn(.blaze2027, "fn first()->f32{X} const X = 1.5f32;" ++ lang));
-    const need = "E0282 write `: Type` after the constant name because its type is unknown before checking the initializer";
     inline for (.{ "const N = 1;", "const N = 0xf32;", "const N = make(); const fn make<T>()->T{loop{}}" }) |src|
-        try expectItems(.blaze2027, src ++ lang, need);
+        try expectItems(.blaze2027, src ++ lang, "E0282");
+    try expectItems(.blaze2027, "const A = B; const B = A;" ++ lang, "E0391 ConstantCycle");
 }
 
 test "rust.items a path to a trait is a trait object before edition 2021" {

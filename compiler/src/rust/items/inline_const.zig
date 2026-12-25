@@ -237,10 +237,25 @@ fn groundArgs(q: anytype, d: Def, def: Def, path: Index) Error!?ty.List {
 pub fn named(q: anytype, d: Def) Error!ty.Ty {
     q.read(d, .body);
     const value = q.node(d).item_const.value;
-    if (try tailType(q, d, value, 0)) |t| {
+    const before = q.mark();
+    const inferred = tailType(q, d, value, 0) catch |err| {
+        if (err != error.Cycle) return err;
+        // An alias loop has no starting type. Report the first declaration
+        // in source order regardless of which worker discovered the cycle.
+        const fault = q.behind(err) orelse return err;
+        if (fault.path.len == 0) return err;
+        var first = fault.path[0].def;
+        for (fault.path) |step| {
+            if (step.topic != .typeOf or q.kind(step.def) != .const_ or q.node(step.def).item_const.ty != .none) return err;
+            if (step.def.raw() < first.raw()) first = step.def;
+        }
+        q.forget(before);
+        return q.failAt(first, q.node(first).item_const.value, "E0391 ConstantCycle");
+    };
+    if (inferred) |t| {
         if (fixed(q, t)) return t;
     }
-    return q.failAt(d, value, "E0282 write `: Type` after the constant name because its type is unknown before checking the initializer");
+    return q.failAt(d, value, "E0282");
 }
 
 // Only forms whose type is fixed without contextual body inference.
