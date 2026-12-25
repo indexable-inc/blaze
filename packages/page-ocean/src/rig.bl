@@ -284,6 +284,10 @@ fn placeShip(vertex: ShipVertex) -> Model {
         r.l = rigging(vertex.index-SOLID,p,uv.x==0.);
     } else if m==4. {
         r.l += vec3f(0,sin(u.time*7.-uv.x*8.)*.55*uv.x,sin(u.time*5.-uv.x*6.)*.30*uv.x);
+    } else if m==7. && abs(p.x+13.42)<.2 && abs(p.y)<.2 && p.z>4. {
+        // The original binnacle intrudes into the helmsman's stance. Keep
+        // its upright under the forward end of the axle, clear of both knees.
+        r.l = vec3f(p.x+.22,p.y*.53,p.z);
     } else if m==8. {
         let a = sin(u.helm);
         let b = cos(u.helm);

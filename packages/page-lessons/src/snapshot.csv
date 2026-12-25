@@ -228,7 +228,7 @@ manifest,10083,343,104,0
 markdown,1833,56,8,0
 markdown-html,40,2,0,0
 markup,2977,106,11,0
-math,4245,383,24,0
+math,4274,385,25,0
 measured-run,61,4,0,0
 mem,29379,1545,251,606
 memchr,3319,249,24,63
@@ -243,7 +243,7 @@ net,3045,140,17,0
 newtype,1791,234,6,0
 npc,72,4,3,0
 objc,360,36,1,70
-ocean,39,2,1,0
+ocean,86,4,2,0
 opener,107,8,1,0
 order,1014,77,6,0
 otp,1404,45,10,0
@@ -260,11 +260,11 @@ page-games,2307,104,28,0
 page-hill,647,35,7,14
 page-lessons,1313,68,17,0
 page-mixer,2199,118,29,0
-page-ocean,2460,50,17,0
+page-ocean,2921,65,22,0
 page-play,151,7,3,0
 page-relations,918,50,16,0
-page-ship,1120,69,12,0
-page-wasm,1271,112,4,102
+page-ship,1846,94,25,0
+page-wasm,1280,113,4,103
 parallel,1642,81,11,2
 parquet,325,19,3,0
 parser,30447,1404,323,24
@@ -347,7 +347,7 @@ sniff,817,19,6,0
 solve,37243,1499,200,0
 sort,3329,239,24,83
 sort-lines,1868,105,12,0
-sort-records,535,32,6,0
+sort-records,566,34,7,0
 spin,274,19,4,0
 sql,11501,456,96,0
 sqlite,4999,212,38,41

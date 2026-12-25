@@ -133,6 +133,7 @@ mod sky;
 mod rig;
 mod spray;
 mod material;
+mod portrait;
 mod spectrum;
 mod water;
 mod shader;

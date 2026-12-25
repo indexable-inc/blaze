@@ -65,7 +65,7 @@ type Voyage(
 impl Voyage {
     pub fn gale(self) -> f64 { crate::storm::ramp(6.0,27.0,self.wind) }
 
-    /// Levels for the original wind and surf recordings in the page mixer.
+    /// Levels for the original wind and surf effects in the page mixer.
     /// Air moves relative to the deck. Water grows louder during a turn
     /// and as the bow meets a rising wave.
     pub fn levels(self) -> [f64;2] {
