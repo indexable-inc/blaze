@@ -355,11 +355,32 @@ fn placeMan(limb: LimbVertex) -> Model {
     r.x = vec2f(c.w*len+axial*radius*cap,limb.color.w);
     if kind <= -11. {
         r.x = vec2f(atan2(c.y,c.x),kind+.62*(c.w-.5)+.15*axial);
+        r.furl = c.x;
     }
     if kind == -2. || kind == -5. {
         // Local longitude turns with the head. The back seam lies under hair.
         let latitude = .72*axial+.25*(2.*c.w-1.);
         r.x = vec2f(atan2(c.y,c.x),kind+latitude);
+        if kind == -5. && limb.side.w<.8 && max(limb.a.w,limb.b.w)>.016 {
+            // Run the existing ten rings along a swept lock. The centreline
+            // bows out from the scalp and the cross section tapers at both
+            // ends. Blend the two joined ends into one curl.
+            let t = .5+.5*latitude;
+            let a = limb.a.w;
+            let b = limb.b.w;
+            let lengthwise = len+.74*(a+b);
+            let unit = 4.*t*(1.-t);
+            let arch = .14*max(a,b);
+            let falloff = sqrt(sqrt(max(0.,1.-pow(abs(latitude/.97),3.))));
+            let reach = mix(a,b,smoothstep(.22,.94,t))*falloff;
+            let tip = select(reach,0.,abs(axial)>.999);
+            r.l = limb.a.xyz + d*(t*lengthwise-.74*a) + s*unit*arch
+                + (s*c.x*limb.side.w+e*c.y)*tip;
+            let slope = (a-b-4.*arch*(1.-2.*t)*c.x)/lengthwise;
+            let roll = slope+latitude*smoothstep(.52,.97,abs(latitude))*1.9;
+            r.n = u.body*normalize(s*c.x/limb.side.w+e*c.y+d*roll);
+            r.w = u.body*r.l+vec3f(0,0,u.lift);
+        }
         if kind == -2. {
             // A sloping forehead, a broad cheek plane and a projected chin.
             let jaw = smoothstep(.17,.93,-latitude);

@@ -37,7 +37,7 @@ impl crate::Voyage {
         self.deck.dirty = false;
         self.deck.next = t+0.4;
         let cursor = if self.deck.hover > 0 { "pointer" } else { "grab" };
-        let button = if self.deck.selected > 0 { "View the whole ship" } else { "Go aboard" };
+        let button = if self.deck.selected > 0 { "Whole ship" } else { "Go aboard" };
         let show = if self.deck.selected>0 { "flex" } else { "none" };
         write!(out,r##"<template data-target="#ocean canvas" data-attr="style">cursor: {cursor}</template><template data-target="#ocean [data-do]">{button}</template><template data-target="#ocean .wardrobe" data-attr="style">display:{show}</template><template data-target="#ocean .mind">"##)?;
         if self.deck.selected > 0 {

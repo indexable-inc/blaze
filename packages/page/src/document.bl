@@ -79,10 +79,11 @@ pre b[data-set]{cursor:pointer}
 #relations pre{padding:6px 14px;margin:-6px -14px}[data-ask]:focus-visible{outline-offset:1px}[data-ask]{cursor:pointer;display:inline-block;border-radius:3px;padding:0 .35em;margin-left:-.35em}[data-ask]:hover{background:light-dark(#0000000a,#ffffff12)}[data-ask][aria-checked=true]{background:light-dark(#ff6a0022,#ff6a0038)}
 #ocean pre{padding-left:1.35em}#ocean .code{margin-left:-1.35em}#ocean .code>:not(pre){margin-left:1.35em}
 #ocean .says{min-height:1.5em;margin-top:.8em;color:var(--soft)}
-#ocean .orders{position:absolute;right:7.5%;bottom:13%;display:flex;gap:1em;align-items:center;padding:.5em .9em;color:var(--ink);background:color-mix(in srgb,var(--page) 92%,transparent);box-shadow:0 3px 14px #0003;border-radius:5px;font-size:clamp(12px,1.2vw,15px)}
-#ocean .orders button{color:inherit;text-decoration:none;min-height:2em}
-#ocean .orders button:is(:hover,:focus-visible){color:var(--name);text-decoration:underline}
-#ocean .wardrobe{position:absolute;bottom:calc(100% + .5em);right:0;gap:1em;padding:.4em .9em;border-radius:5px;background:var(--page);box-shadow:0 3px 14px #0003}
+#ocean .orders{position:absolute;right:9%;bottom:8%;display:flex;align-items:center;padding:0 .45em;color:#fff6df;background:#161a20dc;border:1px solid #fff3;border-radius:6px;box-shadow:0 2px 8px #0003;font-size:clamp(12px,1.1vw,15px)}
+#ocean .orders button{color:inherit;text-decoration:none;padding:.72em .65em;min-height:42px}
+#ocean .orders button:is(:hover,:focus-visible){color:#ffbc73;text-decoration:underline}
+#ocean .wardrobe{margin-left:.45em;padding-left:.45em;border-left:1px solid #fff4}
+@media(max-width:730px){#ocean .orders{right:50%;transform:translateX(50%);white-space:nowrap;flex-wrap:wrap;justify-content:center;width:max-content;max-width:86%;bottom:4%}#ocean .wardrobe{margin:0;padding:0;border:0;border-top:1px solid #fff4}}
 s{text-decoration:none;cursor:pointer;color:var(--num);border-bottom:1px solid currentColor;padding:.2em 0 .05em}s:hover{background:color-mix(in srgb,var(--num) 16%,transparent)}s.gone{text-decoration:line-through;color:var(--soft);border-color:transparent}
 #proof .stage{height:clamp(110px,13vw,180px)}#ask .words h2,.pair h2{max-width:none}#speed .code button{margin-left:0!important}
 #grants .stage{margin-bottom:0}.tags{grid-column:1/3;display:grid;grid-template-columns:repeat(4,1fr);margin:6px 0 40px}.tags button{color:var(--ink);text-decoration:none;padding:6px 0}.tags button:hover{color:var(--name)}

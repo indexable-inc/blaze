@@ -69,7 +69,7 @@ fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f, tangent: vec3f, n: ptr<functi
     color += skin*vec3f(.29,.22,.15)*glint;
     // Tight upper lid, raised outer corner and a small catchlight on the
     // same side of each pupil. The iris stays clipped to the eye opening.
-    let blink = smoothstep(.971,1.,cos(1.72*u.time+skin.r*17.));
+    let blink = smoothstep(.982,1.,cos(1.72*(u.time-46.3)+1.+skin.r*4.));
     let lid = vec2f(eye.x,angle+.42*eye.x*eye.x+.028*blink);
     let white = softOval(lid,vec2f(.194,.063-.060*blink),pixel)*(1.-blink);
     let lash = softOval(lid-vec2f(0.,.016),vec2f(.227,.078-.052*blink),pixel);
@@ -90,7 +90,7 @@ fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f, tangent: vec3f, n: ptr<functi
     let lowerLip = softOval(vec2f(p.x,lip+.041),vec2f(.285,.049),pixel);
     let upperLip = softOval(vec2f(p.x,lip-.027),vec2f(.316,.048),pixel);
     color = mix(color,skin*vec3f(.72,.36,.31),upperLip);
-    color = mix(color,skin*vec3f(1.21,.74,.65),lowerLip);
+    color = mix(color,skin*vec3f(1.11,.77,.72),lowerLip);
     color = mix(color,vec3f(.052,.014,.010),mouth*.93);
     let chin = 1.-smoothstep(.0,1.,length(vec2f(p.x,lip+.109)/vec2f(.22,.062)));
     let nose = 1.-smoothstep(.0,1.,length((p-vec2f(.022,-.226))/vec2f(.174,.082)));
@@ -110,11 +110,13 @@ fn dressed(i: Model, pixel: Footprint, n:ptr<function,vec3f>) -> Finish {
     if abs(kind+3.)<.015 { return complexion(i.tint); }
     var f = surface(i.tint,.035);
     if abs(kind+5.)<.98 {
-        let grain = i.x.x+.20*sin(3.*i.x.y);
-        let lock = sin(grain*6.);
-        let comb = sin(grain*23.)*(1.-smoothstep(.025,.18,pixel.uv.x));
-        f.albedo *= .84+.21*lock+.12*comb;
-        f.sheen = .17+.05*lock;
+        let t = i.x.y+5.;
+        let grain = i.x.x+.17*sin(2.*t);
+        let lock = sin(grain*5.);
+        let comb = sin(grain*21.)*(1.-smoothstep(.025,.18,pixel.uv.x));
+        let tip = smoothstep(.7,1.,abs(t));
+        f.albedo *= .91+.10*lock+.06*comb-.24*tip;
+        f.sheen = (.09+.03*lock)*(1.-tip);
     } else if abs(kind+6.)<.015 {
         // Soft bunching around a bent knee and at the top of a boot.
         let d = i.x.x;
@@ -134,7 +136,7 @@ fn dressed(i: Model, pixel: Footprint, n:ptr<function,vec3f>) -> Finish {
         let pattern = -11.-base;
         let angle = i.x.x;
         let pleat = sin(15.*angle+6.*t);
-        let front = 1.-smoothstep(.064,.25,pixel.uv.x);
+        let front = select(0.,1.-smoothstep(.064,.25,pixel.uv.x),i.furl>0.);
         let placket = front*stripe(angle,.105,pixel.uv.x);
         let button = front*softOval(vec2f(angle,fract(t*6.+.11)-.5),vec2f(.064,.106),pixel.uv*vec2f(1.,6.));
         let seam = front*stripe(abs(angle)-.117,.018,pixel.uv.x);

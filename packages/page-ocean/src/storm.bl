@@ -90,6 +90,8 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let (sp,cp) = math::sin_cos(pitch);
     let (sr,cr) = math::sin_cos(roll);
     let scale = if print.is_some_and(|i| i>0) { 1.0 } else { 1.32-0.32*ship.board };
+    let selected = print.unwrap_or(ship.deck.selected);
+    ship.deck.actors.focus = if selected==0 { 1 } else { selected-1 };
     ship.deck.actors.update(ship.watch,seconds,ship.wheel,[sp,cp*sr,cp*cr],scale);
     if let Some(index) = print {
         (ship.pan,ship.tilt,ship.board) = saved;
@@ -157,7 +159,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let arc = if photo { 0.0 } else { 19.0*close*(1.0-close) };
     let eye = [blend(side-88.0*sin(az),x)+arc,blend(-88.0*cos(az),y),
         blend((high*0.62+5.4).max(7.5)-tilt*3.0,z)];
-    let [x,y,z] = local(0.0,0.0,if photo { 1.30 } else { 1.13 });
+    let [x,y,z] = local(0.0,0.0,if photo { 1.43 } else { 1.24 });
     let to = [blend(side+sin(az)*10.0,x),blend(0.0,y),
         blend((if photo { 16.0 } else { 15.2 })+lift*0.45,z)];
     let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);

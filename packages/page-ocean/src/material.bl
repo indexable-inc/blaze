@@ -484,7 +484,8 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
         let bounce = mix(vec3f(.23,.117,.071),vec3f(.22,.29,.39),sky);
         let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
         let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
-        c += f.albedo*bounce + (.035+.18*facingSky)*edgeLight*vec3f(1.,.73,.42);
+        let rimWeight = select(1.,.38,abs(i.x.y+5.)<.98);
+        c += f.albedo*bounce + (.025+.116*facingSky)*edgeLight*rimWeight*vec3f(1.,.73,.42);
     }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
     c += f.albedo * vec3f(.65, .78, 1.) * u.flash * (.5 + .7 * flashFacing);

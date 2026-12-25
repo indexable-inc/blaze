@@ -11,7 +11,7 @@ paused, wind at 18 m/s, crew at 24 and physics enabled. Use the original
 32-bit words. Only the hull, capsule mesh and navigation geometry are assets.
 
 * Save `Vessel.data` as `hull.bin`. The first `Vessel.solid` vertices are
-  triangles. Draw the remaining vertices as lines.
+  triangles. The remaining pairs are endpoints for the curved rigging.
 * Save the four-component capsule vertices from `ocean.js` as `capsule.bin`
   at the point where it sets `manN`.
 * Run `begin()` once to settle the sea and the crew. At each sample after
@@ -29,8 +29,12 @@ paused, wind at 18 m/s, crew at 24 and physics enabled. Use the original
 The watch selects work, reserves stations and walks the navigation graph.
 Each sailor has an individual stride and clock. [Pose targets](src/pose.bl)
 follow the current leg of the route, the wheel angle and the activity at
-the station. [The body](src/body.bl) solves elbows and knees from wrist
-and ankle targets and draws the tools at the solved hand positions.
+the station. [Figure](/packages/figure/src/lib.bl) solves elbows and knees
+from wrist and ankle targets. [The ship](src/body.bl) places each figure
+on deck and draws tools at the solved hand positions. The same attachments
+fit [CAD parts to ECS entities](/packages/figure-cad/src/lib.bl).
+The [graph](/packages/page-ocean/src/graph.bl) replaces ranges of the original
+hull with the fitted helm, gun carriages, cabin and moving anchor.
 The same [formation](src/formation.bl) supplies picking and both cameras.
 
 The watch count changes when the crew control moves. Dismissed sailors

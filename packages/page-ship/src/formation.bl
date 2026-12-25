@@ -4,12 +4,16 @@ use crate::{Watch,pose::Pose,body::{Rig,Limb}};
 
 #[derive(Clone,Copy)]
 type Station(at:[f32;3], first:usize, end:usize)
-const MAX: usize = 40*crate::body::LIMIT;
-type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize)
+// A distant figure needs a body, up to two coat parts and two tools.
+// Keep enough room for fingers and individual locks on the nearest group.
+const NEAR:usize = 8;
+const SHORT:usize = figure::BASE+2+2;
+const MAX:usize = NEAR*crate::body::LIMIT + (40-NEAR)*SHORT;
+type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize, focus:usize)
 
 impl Default for Formation {
     fn default() -> Self {
-        Self { stations:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX], count:0 }
+        Self { stations:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX], count:0, focus:1 }
     }
 }
 
@@ -22,14 +26,31 @@ impl Formation {
 
     fn station(self, index: usize) -> Option<Station> { *self.stations.get(index)? }
 
+    fn nearest(self, crew:Watch) -> u64 {
+        let Some(subject) = crew.hands.get(self.focus) else { return 0; };
+        let mut order = [(f64::INFINITY,0u64);40];
+        for (i,(entry,q)) in order.iter_mut().zip(crew.hands.iter()).enumerate() {
+            if !q.away && !q.hidden {
+                let range = if i==self.focus { -1.0 } else { crate::deck::distance(subject.path.at,q.path.at) };
+                *entry = (range,1u64<<i);
+            }
+        }
+        order.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut bits = 0;
+        for (_,bit) in order.iter().take(NEAR) { bits |= *bit; }
+        bits
+    }
+
     fn update(mut self, crew: Watch, dt:f64, helm:f64, up:[f64;3], scale:f64) {
         self.count = 0;
+        let detail = if scale<1.29 { self.nearest(crew) } else { 0 };
         for i in 0..40 {
             self.stations[i] = None;
             let hand = crew.hands[i];
             if crew.n == 0 || hand.away || hand.hidden { continue; }
             let first = self.count;
             let mut rig = Rig::new(hand,math::Vec3::from_array(up),scale);
+            rig.close = detail & (1u64<<i) != 0;
             self.poses[i].advance(hand,i,helm,dt,rig);
             rig.draw(mut self.instances[first..],hand,self.poses[i].frame);
             self.count += rig.count;
@@ -37,6 +58,22 @@ impl Formation {
             self.stations[i] = Some(Station { at, first, end:self.count });
         }
     }
+}
+
+#[test]
+fn close_view_keeps_its_subject_and_bounds_the_instance_buffer() {
+    let mut crew = Watch::default();
+    crew.step(0.0,40,18.0,0.6,0.0,0.0);
+    let mut frame = Formation::default();
+    for id in 0..40 {
+        frame.focus = id;
+        frame.update(crew,0.0,0.0,[0.0,0.0,1.0],1.0);
+        let Some(subject) = frame.station(id) else { continue; };
+        assert!(subject.end-subject.first>SHORT);
+        assert!(frame.stations.iter().flatten().filter(|p|p.end-p.first>SHORT).count() <= NEAR);
+        assert!(frame.count<=MAX);
+    }
+    assert!(core::mem::size_of::<Formation>()<128*1024);
 }
 
 #[test]
@@ -209,7 +246,8 @@ fn head_and_hands_overlap_the_neck_and_wrists_on_both_cameras() {
             end = p.end;
             let q = crew.hands.get(id).unwrap();
             let mut size = 0;
-            figure::parts(q.body,q.clothing,frame.pose(id).unwrap(),scale<1.29,|_|size+=1);
+            let detailed = scale<1.29 && frame.nearest(crew)&(1u64<<id)!=0;
+            figure::parts(q.body,q.clothing,frame.pose(id).unwrap(),detailed,|_|size+=1);
             let extra = if id==0 {2} else {0};
             assert!((size..=size+2).contains(&(p.end-p.first)));
             for (a,b) in [(2,3),(11+extra,12+extra),(17+extra,18+extra)] {

@@ -102,6 +102,8 @@ enum_int,154,10,1,0
 env,621,48,8,0
 error,1517,89,19,0
 eval,1863,154,11,0
+figure,643,36,4,0
+figure-cad,146,6,2,0
 file-diff,247,9,1,0
 file-effects,486,10,1,0
 file-lines,292,13,2,0
@@ -250,7 +252,7 @@ otp,1404,45,10,0
 output,1304,85,15,0
 own,50556,3506,327,1290
 ownership,616,48,2,0
-page,1233,30,15,0
+page,1234,30,15,0
 page-cad,687,28,10,0
 page-city,3643,147,22,0
 page-code,158,14,5,0
@@ -260,10 +262,10 @@ page-games,2307,104,28,0
 page-hill,647,35,7,14
 page-lessons,1313,68,17,0
 page-mixer,2199,118,29,0
-page-ocean,4013,88,32,0
+page-ocean,4039,88,32,0
 page-play,151,7,3,0
 page-relations,918,50,16,0
-page-ship,2239,117,30,0
+page-ship,2278,119,31,0
 page-wasm,1310,115,4,105
 parallel,1642,81,11,2
 parquet,325,19,3,0
@@ -359,6 +361,7 @@ stdio-effects,279,18,0,0
 stop,133,6,0,0
 storage,9521,350,8,0
 store,646,31,3,0
+strand,52,4,3,0
 streams,340,18,1,0
 strx,1068,45,10,0
 swiss,2082,114,25,9
