@@ -89,7 +89,7 @@ impl<'t> Place<'t> {
     #[inline]
     fn node<L: Language>(self, at: u32) -> Node<'t, L> {
         let (place, at) = self.resolve(at);
-        Node { file: place.file, tree: place.tree, part: place.part, at, _l: PhantomData }
+        Node::new(place.file, place.tree, place.part, at)
     }
 
     /// Token `at` of this tree; a part's root is a node, so no token needs resolving.
@@ -131,6 +131,16 @@ pub type Element<'t, L> = NodeOrToken<Node<'t, L>, Token<'t, L>>;
 
 // Nodes and tokens share file-relative identity and navigation. Only nodes can have children.
 impl<'t, L: Language> Node<'t, L> {
+    #[inline]
+    pub(crate) fn new(
+        file: &'t Arc<FlatTree>,
+        tree: &'t FlatTree,
+        part: u32,
+        at: u32,
+    ) -> Node<'t, L> {
+        Node { file, tree, part, at, _l: PhantomData }
+    }
+
     #[inline]
     fn place(self) -> Place<'t> {
         Place { file: self.file, tree: self.tree, part: self.part }
