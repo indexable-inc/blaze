@@ -14,10 +14,7 @@ const FACE:usize = 3*VERTEX;
 type Contact(surface:Surface,depth:f32,cloth:bool)
 
 #[derive(Clone,Copy)]
-enum Surface {
-    Hull(usize,f32,f32),
-    Fitting(Vec3,f32),
-}
+type Surface { Hull(usize,f32,f32) | Fitting(Vec3,f32) }
 
 fn location(tri:gpu::Triangle, u:f32, v:f32) -> Vec3 {
     tri.v0+(tri.v1-tri.v0)*u+(tri.v2-tri.v0)*v
