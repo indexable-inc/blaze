@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn bytes_include_the_entire_input_and_all_digest_positions() {
+    let sample = core::array::from_fn::<u8, 32, _>(|i| i as u8);
+    assert_eq!(fold_digest(sample), 0xdc4a_2915_93f9_e4cc);
+    for input in [b"".as_slice(), b"abc", b"a\0b\xff"] {
+        assert_eq!(blake3_4mb(input), Some(fold_digest(blaze_blake3::hash(input))));
+        assert_eq!(sha256_4mb(input), Some(fold_digest(sha256::digest(input))));
+    }
+}
+
+#[test]
 fn count_and_visit_preserve_the_original_quoted_contents() {
     let input = b"a,\"b,b\",\"c\"\"d\",,\r\n";
     let mut h = START;

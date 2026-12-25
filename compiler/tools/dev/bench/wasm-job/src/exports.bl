@@ -50,3 +50,13 @@ pub extern "C" fn b_bench_regex_teddy(ptr: usize, len: usize, seed: u32, iters: 
 pub extern "C" fn b_bench_json_ndjson(ptr: usize, len: usize, seed: u32, iters: u32) -> u64 {
     drive(ptr, len, seed, iters, json_ndjson)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn b_bench_blake3_4mb(ptr: usize, len: usize, seed: u32, iters: u32) -> u64 {
+    drive(ptr, len, seed, iters, blake3_4mb)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn b_bench_sha256_4mb(ptr: usize, len: usize, seed: u32, iters: u32) -> u64 {
+    drive(ptr, len, seed, iters, sha256_4mb)
+}
