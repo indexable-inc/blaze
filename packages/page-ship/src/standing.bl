@@ -6,7 +6,9 @@ use crate::helm::{Mesh,Color,IRON,WALNUT,BRONZE,X,Y,Z,turn_count};
 use blaze_cad_mesh::bolt_circle::{Plate,Surface};
 use blaze_units::Length;
 
-const FANS: [usize;3] = [0,260,560];
+// First vertex and vertices per side in the rigging stream. Each side
+// ends in two independent stays running to different heights aloft.
+const FANS: [(usize,usize);3] = [(0,130),(260,150),(560,114)];
 const RAIL: usize = 11700;
 const BAYS: usize = 150;
 
@@ -28,15 +30,24 @@ const STRAP: &[(f64,f64,Color)] = &[
 ];
 const SEIZING: &[(f64,f64,Color)] = &[(0.0,0.058,TAR),(0.060,0.055,TAR)];
 const LANYARD: usize = 4*4*6;
-const PAIR: usize = 2*EYE.vertices().unwrap()+EYE.holes*LANYARD+turn_count(6,STRAP)
-    +4*6+2*turn_count(8,SEIZING);
-const CHANNEL: usize = (4*7+2)*6;
+// Spend the facets of the small pins and bindings on the two sockets.
+// Keep the eyes, lanyards and bores at full resolution.
+const PIN_SIDES: usize = 4;
+const WRAP_SIDES: usize = 5;
+const CHAIN: usize = 4*6;
+const PAIR: usize = 2*EYE.vertices().unwrap()+EYE.holes*LANYARD+turn_count(PIN_SIDES,STRAP)
+    +CHAIN+2*turn_count(WRAP_SIDES,SEIZING);
+const SOCKET: &[(f64,f64,Color)] = &[
+    (0.0,0.052,IRON),(0.203,0.074,BRONZE),(0.276,0.074,IRON),(0.332,0.022,TAR),
+];
+const STAY: usize = CHAIN+turn_count(6,SOCKET);
+const CHANNEL: usize = (4*9+2)*6;
 // Leave one foothold in front of the first stay, with room for a
 // sailor to round it. The first loaded stance lies just aft of it.
 const ENTRY:f64 = 0.55;
 const STANCE:f64 = 0.04;
 const TURN:f64 = ENTRY+STANCE;
-pub const VERTICES: usize = 2*FANS.len()*(6*PAIR+CHANNEL);
+pub const VERTICES: usize = 2*FANS.len()*(6*PAIR+2*STAY+CHANNEL);
 pub type Standing(vertices:[[f32;14];VERTICES])
 
 impl Standing {
@@ -51,6 +62,9 @@ impl Standing {
                     let base = foot(mast,port,line).unwrap();
                     mesh.shroud(base,tip);
                 }
+                for line in 0..2 {
+                    mesh.socket(Backstay::at(mast,port,line).unwrap());
+                }
             }
         }
         debug_assert_eq!(mesh.cursor,VERTICES);
@@ -58,20 +72,22 @@ impl Standing {
 }
 
 impl Mesh<'_> {
-    // One continuous shelf follows the six pins. Leave a short length
-    // beyond each end and close only the two exposed cross sections.
+    // One continuous shelf follows the six pins and both backstays.
+    // Leave a short length beyond each end and close the exposed faces.
     fn channel(mut self, mast:usize, port:bool) {
         let side = if port { 1.0 } else { -1.0 };
         let mut bow = foot(mast,port,0).unwrap()+X*(ENTRY+0.17);
         let span = math::Aabb3::new(Vec3::new(0.0,-0.32,-0.216),Vec3::new(1.0,0.085,-0.131));
-        for i in 0..7 {
-            let stern = if i==6 { bow-X*0.17 } else { foot(mast,port,i).unwrap() };
+        for i in 0..9 {
+            let stern = if i<6 { foot(mast,port,i).unwrap() }
+                else if i<8 { Backstay::at(mast,port,7-i).unwrap().base }
+                else { bow-X*0.17 };
             let place = |v:Vec3| {
                 let at = if v.x>0.0 { bow } else { stern };
                 at+Y*(v.y*side)+Z*v.z
             };
             for [a,b,c,d] in span.faces() {
-                if a.x==b.x && a.x==d.x && (if a.x>0.0 { i!=0 } else { i!=6 }) { continue; }
+                if a.x==b.x && a.x==d.x && (if a.x>0.0 { i!=0 } else { i!=8 }) { continue; }
                 let p = place(a);
                 let q = place(if port { b } else { d });
                 let r = place(c);
@@ -92,11 +108,16 @@ impl Mesh<'_> {
                 height = height.min(base.z-port.z-crate::gunnery::PORT.z-0.06);
             }
         }
-        let start = base-Z*0.175;
+        let start = seat(base);
         // Sink the tip into the shell without crossing the inner lining.
         let end = base-Y*(base.y.signum()*0.338)-Z*height;
         let d = end-start;
         self.turn(start,d,X,4,&[(0.0,0.055,IRON),(d.length(),0.036,IRON)]);
+    }
+
+    fn socket(mut self, stay:Backstay) {
+        self.chainplate(stay.base);
+        self.turn(seat(stay.base),stay.axis,X,6,SOCKET);
     }
 
     fn shroud(mut self, base:Vec3, tip:Vec3) {
@@ -106,9 +127,9 @@ impl Mesh<'_> {
         let top = base+up*DROP;
         let side = base.y.signum();
         self.chainplate(base);
-        self.turn(base-Y*(side*0.205)-Z*0.098,Y*side,Z,6,STRAP);
+        self.turn(base-Y*(side*0.205)-Z*0.098,Y*side,Z,PIN_SIDES,STRAP);
         for z in [0.093,0.218] {
-            self.turn(top+up*z,up,along,8,SEIZING);
+            self.turn(top+up*z,up,along,WRAP_SIDES,SEIZING);
         }
         for (origin,sign) in [(base,1.0),(top,-1.0)] {
             let frame = |v:Vec3| up*(v.x*sign)+along*v.y+normal*(v.z*sign);
@@ -168,15 +189,43 @@ fn gunwale(x:f64, port:bool) -> Vec3 {
     if port { p } else { Vec3::new(x,-p.y,p.z) }
 }
 
+fn station(x:f64,port:bool) -> Vec3 {
+    gunwale(x,port)+Vec3::new(0.0,if port { 0.125 } else { -0.125 },0.03)
+}
+
+fn seat(base:Vec3) -> Vec3 {
+    base-Z*0.175
+}
+
+#[derive(Clone,Copy)]
+type Backstay(base:Vec3,axis:Vec3)
+
+impl Backstay {
+    fn at(mast:usize,port:bool,line:usize) -> Option<Self> {
+        if line>=2 { return None; }
+        let &(start,side) = FANS.get(mast)?;
+        let i = crate::SOLID as usize+start+side-4+2*line;
+        let base = station(point(i).x,port);
+        Some(Self { base,axis:(point(i+1)-seat(base)).normalized()? })
+    }
+}
+
+/// Lead a topmast backstay into the socket bore. In hull order the aft
+/// stay comes first. Both end at the original masthead on the centreline.
+pub fn backstay(mast:usize,port:bool,line:usize) -> Option<Vec3> {
+    let stay = Backstay::at(mast,port,line)?;
+    Some(seat(stay.base)+stay.axis*0.302)
+}
+
 /// Bottom deadeye centre in metres. Masts 0 to 2 run from fore to mizzen.
 /// Each fan has six lines in order from the bow. Port is positive y.
 pub fn foot(mast:usize,port:bool,line:usize) -> Option<Vec3> {
     if line>=6 { return None; }
-    let i = crate::SOLID as usize+*FANS.get(mast)?+line*2;
+    let i = crate::SOLID as usize+FANS.get(mast)?.0+line*2;
     let p = point(i);
     let tip = point(i+1);
     let x = if port { tip.x+0.50*(p.x-tip.x)-0.47*(p.y-tip.y) } else { p.x };
-    Some(gunwale(x,port)+Vec3::new(0.0,if port { 0.125 } else { -0.125 },0.03))
+    Some(station(x,port))
 }
 
 // Mount from the forward edge. The rail supports the boot while the
@@ -188,7 +237,7 @@ fn boarding(mast:usize,port:bool) -> Vec3 {
 
 /// The upper ends of the six shrouds converge here on the mast.
 pub fn head(mast:usize,port:bool) -> Option<Vec3> {
-    let p = point(crate::SOLID as usize+*FANS.get(mast)?+1);
+    let p = point(crate::SOLID as usize+FANS.get(mast)?.0+1);
     Some(Vec3::new(p.x,if port { p.y } else { -p.y },p.z))
 }
 
@@ -212,7 +261,7 @@ impl Ratlines {
         let port = p.y>0.0;
         let lower = ((0.58*h-3.0)/0.42) as usize;
         let upper = (0.36*h/0.42) as usize;
-        let top = crate::SOLID as usize+*FANS.get(mast)?+2*(lower+5+3);
+        let top = crate::SOLID as usize+FANS.get(mast)?.0+2*(lower+5+3);
         Some(Self { a:pin(mast,port,0)?,b:pin(mast,port,5)?,head:head(mast,port)?,lower,upper,top,tip:x-0.85,port })
     }
 
@@ -292,9 +341,62 @@ fn channels_continue_past_the_outermost_pins() {
             mesh.channel(mast,port);
             assert_eq!(mesh.cursor,CHANNEL);
             let bow = foot(mast,port,0).unwrap();
-            let stern = foot(mast,port,5).unwrap();
+            let stern = Backstay::at(mast,port,0).unwrap().base;
             assert!(mesh.vertices.iter().any(|v|(v[0] as f64)>bow.x+ENTRY+0.15));
             assert!(mesh.vertices.iter().any(|v|(v[0] as f64)<stern.x-0.15));
+            for line in 0..2 {
+                let p = seat(Backstay::at(mast,port,line).unwrap().base);
+                // At the joint the channel must enclose the chainplate
+                // and socket centre, on both axes of the cross section.
+                for (y,z) in [(-1.0,-1.0),(-1.0,1.0),(1.0,-1.0),(1.0,1.0)] {
+                    assert!(mesh.vertices.iter().any(|v| (v[0] as f64-p.x).abs()<1e-5
+                        && (v[1] as f64-p.y)*y>0.04 && (v[2] as f64-p.z)*z>0.03));
+                }
+            }
+        }
+    }
+}
+
+test backstays_enter_the_sockets_outside_the_rail {
+    assert!(VERTICES<=46_224);
+    assert!(backstay(3,true,0).is_none() && backstay(0,false,2).is_none());
+    let mut data = [[0.0;14];STAY];
+    for (mast,&(start,side)) in FANS.iter().enumerate() {
+        for port in [false,true] {
+            let end = crate::SOLID as usize+start+if port { side } else { 2*side };
+            let mut previous = foot(mast,port,5).unwrap();
+            for line in [1,0] {
+                let i = end-4+2*line;
+                let stay = Backstay::at(mast,port,line).unwrap();
+                let pin = backstay(mast,port,line).unwrap();
+                assert!(stay.base.x<previous.x-0.30);
+                previous=stay.base;
+                assert!((point(i).x-stay.base.x).abs()<1e-10);
+                assert_eq!(point(i+1).y,0.0);
+                assert!((point(i+1)-pin).cross(stay.axis).length()<1e-8);
+                let edge = gunwale(pin.x,port);
+                assert!(pin.y.abs()>edge.y.abs()+0.028 && pin.z>edge.z+0.10);
+                let mut mesh = Mesh { vertices:&mut data,cursor:0,material:7.0 };
+                mesh.socket(stay);
+                assert_eq!(mesh.cursor,STAY);
+                let mut lip = false;
+                for (j,v) in mesh.vertices.iter().enumerate() {
+                    let p = Vec3::new(v[0] as f64,v[1] as f64,v[2] as f64);
+                    assert!(p.y.abs()>crate::deck::rail(p.x));
+                    for opening in crate::gunnery::openings() {
+                        let half = crate::gunnery::PORT;
+                        assert!((p.x-opening.x).abs()>half.x || (p.z-opening.z).abs()>half.z);
+                    }
+                    if j<CHAIN { continue; }
+                    let rail = gunwale(p.x,port);
+                    assert!(p.y.abs()>rail.y.abs() || p.z>rail.z+0.017);
+                    if (p-pin).dot(stay.axis)>0.0 {
+                        lip = true;
+                        assert!((p-pin).cross(stay.axis).length()<0.028);
+                    }
+                }
+                assert!(lip);
+            }
         }
     }
 }
@@ -303,7 +405,7 @@ fn channels_continue_past_the_outermost_pins() {
 fn deadeyes_match_each_shroud_and_the_lanyards_pass_through_the_bores() {
     // Test a fitting at a time without putting a whole broadside on the stack.
     let mut data = [[0.0;14];PAIR];
-    for (mast,&start) in FANS.iter().enumerate() {
+    for (mast,&(start,_)) in FANS.iter().enumerate() {
         for port in [false,true] {
             let p = point(crate::SOLID as usize+start+1);
             let tip = Vec3::new(p.x,if port { p.y } else { -p.y },p.z);

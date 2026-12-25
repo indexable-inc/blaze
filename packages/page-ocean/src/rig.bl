@@ -58,10 +58,14 @@ impl crate::Voyage<'_> {
 
 // The lower six stays meet the upper deadeyes 32 cm from the centres
 // of the lower ones. Share each head and all six feet with every rung.
-fn fan(mast:usize, port:bool) -> Option<[math::Vec3;7]> {
-    let mut points = [page_ship::standing::head(mast,port)?;7];
+// The final two lines lead from sockets to separate topmast anchors.
+fn fan(mast:usize, port:bool) -> Option<[math::Vec3;9]> {
+    let mut points = [page_ship::standing::head(mast,port)?;9];
     for (line,p) in points[..6].iter_mut().enumerate() {
         *p = page_ship::standing::pin(mast,port,line)?;
+    }
+    for (line,p) in points[7..].iter_mut().enumerate() {
+        *p = page_ship::standing::backstay(mast,port,line)?;
     }
     Some(points)
 }
@@ -398,10 +402,13 @@ fn rigging(index: u32, p: vec3f, first: bool) -> vec3f {
         let end = select(select(fore,main,mast==1),mizzen,mast==2);
         let side = (end-start)/2;
         let k = (index-start)%side;
-        if k>=side-4 { return p; }
+        let pins = 18u*mast+select(9u,0u,p.y>0.);
+        if k>=side-4u {
+            if !first { return p; }
+            return shroudPins[pins+7u+(k-(side-4u))/2u];
+        }
         let lower = ladder(height);
         if k < 2u*lower {
-            let pins = 14u*mast+select(7u,0u,p.y>0.);
             let head = shroudPins[pins+6u];
             let line = k/2u;
             if line<6u {
@@ -993,6 +1000,10 @@ fn shrouds_clear_the_lanyards_and_meet_the_deadeyes() {
         for port in [true,false] {
             let points = fan(mast,port).unwrap();
             let head = points[6];
+            for (line,pin) in points[7..].iter().enumerate() {
+                assert_eq!(*pin,page_ship::standing::backstay(mast,port,line).unwrap());
+                assert!(pin.y.is_sign_positive()==port && pin.x<points[5].x);
+            }
             for (line,pin) in points[..6].iter().enumerate() {
                 let foot = page_ship::standing::foot(mast,port,line).unwrap();
                 let link = *pin-foot;
