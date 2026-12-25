@@ -105,7 +105,34 @@ fn eyes_follow_the_sailors_clock_across_skin_tones_and_detail_levels() {
     assert_eq!(face(1.0,1.0,skin),face(9.0,1.0,skin));
 }
 
-type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool, time:f64,
+test the_helmsmans_drawn_heels_and_toes_rest_on_the_quarterdeck {
+    let mut q = Sailor::default();
+    q.path.arrive(crate::deck::spots(q.slot).start);
+    for scale in [1.0,1.12] {
+        q.body.height = figure::HEIGHT*scale;
+        for roll in [-0.2,0.0,0.2] {
+            let mut rig = Rig::new(q,Vec3::new(0.0,roll,1.0),1.0);
+            let mut pose = crate::pose::Pose::default();
+            pose.advance(q,1,0.0,0.0,rig);
+            let mut parts = [[0.0;16];LIMIT];
+            rig.draw(mut parts,q,pose.frame,figure::HairPose::default());
+            let mut count = 0;
+            for p in &parts {
+                if p[15]!= -7.0 || p[11]!=figure::SHOE[1].flat as f32 { continue; }
+                let up = Vec3::new(p[8] as f64,p[9] as f64,p[10] as f64);
+                for [x,y,z,r] in [[p[0],p[1],p[2],p[3]],[p[4],p[5],p[6],p[7]]] {
+                    let bottom = Vec3::new(x as f64,y as f64,z as f64)-up*(r as f64*p[11] as f64);
+                    let gap = bottom.z-crate::planks::height(bottom.x,bottom.y).unwrap();
+                    assert!(gap.abs()<0.001,"scale {scale}, roll {roll}, boot {count}, gap {gap}");
+                }
+                count += 1;
+            }
+            assert_eq!(count,2);
+        }
+    }
+}
+
+type Rig(origin:Vec3, front:Vec3, left:Vec3, up:Vec3, size:f64, count:usize, close:bool, standing:bool, time:f64,
     draft:math::Vec2)
 
 impl Rig {
@@ -114,8 +141,8 @@ impl Rig {
             Some(leg) => leg.mode >= 2,
             None => (2..13).contains(&q.slot),
         };
-        // A hand on a wheel, rung or spar shares the load with the legs.
-        let braced = q.path.left==0 && matches!(q.slot,0|13|PUMP);
+        // A hand on the wheel, rail or rigging shares the load with the legs.
+        let braced = q.path.left==0 && matches!(q.slot,0|13|PUMP|17);
         let tilt = if q.slot==15 && q.path.left==0 { 0.0 }
             else if climbing { 0.25 } else if braced { 0.15 } else { 1.0 };
         let up = unit(UP+(up-UP)*tilt);
@@ -125,11 +152,34 @@ impl Rig {
         let left = up.cross(front);
         let origin = Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0);
         Rig { origin, front, left, up, size:q.body.scale(), count:0, close:scale<1.29, time:q.time,
-            draft:math::Vec2::ZERO }
+            standing:q.path.left==0 && crate::deck::deck(q.path.n), draft:math::Vec2::ZERO }
     }
 
     fn direction(self, v: Vec3) -> Vec3 { self.front*v.x+self.left*v.y+self.up*v.z }
 
+    // Both shoe layers turn about the same footprint. Read the slope
+    // under the actual outsole, independent of the current camera detail.
+    // The tread solver owns the stairs. A step over a coil stays raised.
+    fn planted(self, part:Part, along:Vec3) -> Option<(Vec3,Vec3,Vec3)> {
+        if !self.standing { return None; }
+        let [upper,sole] = figure::SHOE;
+        let layer = if part.flat==sole.flat { sole } else { upper };
+        let foot = self.origin+self.direction(part.a-layer.a-UP*figure::ANKLE)*self.size;
+        if crate::pose::gait::treads::near(foot,self).is_some() { return None; }
+        let heel = foot+along*(self.size*sole.a.x);
+        let toe = foot+along*(self.size*sole.b.x);
+        let a = crate::planks::height(heel.x,heel.y)?;
+        let b = crate::planks::height(toe.x,toe.y)?;
+        let slope = (b-a)/(self.size*(sole.b.x-sole.a.x));
+        let z = a-slope*self.size*sole.a.x;
+        if (foot.z-z).abs()>0.002 || (b-a).abs()>figure::ANKLE*self.size { return None; }
+        let normal = unit(UP-along*slope);
+        let front = unit(along+UP*slope);
+        let pivot = Vec3::new(foot.x,foot.y,z);
+        let ankle = pivot+normal*((sole.r*sole.flat-sole.a.z)*self.size);
+        let place = |p:Vec3| ankle+(front*p.x+normal*p.z)*self.size;
+        Some((place(layer.a),place(layer.b),normal))
+    }
 
     fn part(mut self, mut buf:[Limb], part:Part) {
         if let Some(item) = buf.get_mut(self.count) {
@@ -142,9 +192,15 @@ impl Rig {
             // toe through the deck. Preserve the shoe's own heel-to-toe drop.
             if part.kind==figure::Material::Shoe {
                 let along = unit(Vec3::new(self.front.x,self.front.y,0.0));
-                let d = (part.b-part.a)*self.size;
-                world.b = world.a+along*d.x+UP*d.z;
-                world.side = UP;
+                if let Some((heel,toe,normal)) = self.planted(part,along) {
+                    world.a = heel;
+                    world.b = toe;
+                    world.side = normal;
+                } else {
+                    let d = (part.b-part.a)*self.size;
+                    world.b = world.a+along*d.x+UP*d.z;
+                    world.side = UP;
+                }
             }
             // placeMan projects side onto the cross section then normalizes
             // it. Its length and axial component therefore carry the shirt's

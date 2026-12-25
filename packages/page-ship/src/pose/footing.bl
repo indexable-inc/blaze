@@ -120,7 +120,7 @@ impl Footing {
             return;
         }
         // Grip limits crouch. Feet on a rung or a footrope cannot step out.
-        pose.hip -= self.crouch(aloft || wheel);
+        pose.hip -= self.crouch(aloft || wheel || mode.is_none() && q.slot==17);
         if mode.is_some() || aloft {
             self.catch = Step::default();
             return;
@@ -164,6 +164,23 @@ test the_helm_stance_follows_the_slope_without_moving_the_grips {
         let p = rig.origin+rig.direction(hand)*rig.size;
         assert!((p.x+13.13).abs()<1e-7);
     }
+}
+
+test turning_the_wheel_loads_the_knees_without_sliding_the_feet {
+    let mut q = Sailor::default();
+    q.path.arrive(crate::deck::spots(q.slot).start);
+    let mut pose = Pose::default();
+    let rig = Rig::new(q,Vec3::new(0.0,0.0,1.0),1.0);
+    pose.advance(q,1,0.0,0.0,rig);
+    let ready = pose.frame;
+    let spread = ready.feet[0]-ready.feet[1];
+    assert!(spread.x.abs()<figure::SHOE[1].b.x && spread.y<2.0*q.body.proportions.shoulder());
+    assert!(ready.hip>0.90);
+    for tick in 1..=30 {
+        pose.advance(q,1,tick as f64/30.0,1.0/60.0,rig);
+        assert_eq!(pose.frame.feet,ready.feet);
+    }
+    assert!(pose.frame.hip<ready.hip-0.05);
 }
 
 /// The walker's centre leaves 42 cm clear. Give 15 cm to the ankle and

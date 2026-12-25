@@ -24,12 +24,14 @@ fn lift(x: f64) -> f64 {
 
 impl Pose {
     fn steer(mut self, rig: Rig, helm: f64, speed: f64, t: f64) {
-        self.frame.hip = 0.85-(rig.size-1.0)*0.24;
+        // A turning wheel loads the legs. At rest keep a soft knee,
+        // with the same two footprints through a change of direction.
+        self.frame.hip = 0.915-0.065*speed-(rig.size-1.0)*0.24;
         self.frame.lean = 0.23+0.036*sin(helm*2.0);
         self.frame.yaw = 0.15*sin(t*0.57)+0.10*sin(helm);
         for i in 0..2 {
             let side = sign(i);
-            self.frame.feet[i] = rig.local_offset(Vec3::new(0.125*side,0.205*side,0.0));
+            self.frame.feet[i] = rig.local_offset(Vec3::new(0.055*side,0.17*side,0.0));
             // Two spokes per reach. During contact the hand follows the
             // wheel exactly. Stagger releases by one spoke, with a little
             // overlap at either end. A reversal retraces the same arc.
