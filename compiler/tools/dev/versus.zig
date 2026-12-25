@@ -635,8 +635,9 @@ const Bench = struct {
         for (scales, &args) |scale, *of| {
             of.* = .{ try b.given(row.our_args orelse row.args, scale), try b.given(row.args, scale) };
         }
-        // The answers first. No time counts before both sides give the same one.
-        for (scales, args) |scale, both| {
+        // The empty input can have a different answer from the measured inputs.
+        var verified: [scales.len]u8 = undefined;
+        for (scales, args, &verified) |scale, both, *exit| {
             const dir = try b.input(scale, row.inputs);
             var outputs: [2]S = undefined;
             var codes: [2]u8 = undefined;
@@ -649,6 +650,7 @@ const Bench = struct {
                 try d.note("{s} at {d}: exit {d}, the rival {d}\n", .{ row.name, scale, codes[0], codes[1] });
                 return error.WrongExit;
             }
+            exit.* = codes[0];
             if (!try b.same(outputs, if (row.any_order) .lines else .bytes)) {
                 try d.note("{s} at {d}: another output than the rival\n", .{ row.name, scale });
                 return error.WrongOutput;
@@ -679,7 +681,13 @@ const Bench = struct {
                 const dir = try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) });
                 for (0..2) |slot| {
                     const side = slot ^ (round % 2);
-                    samples[side][at][round] = try b.sample(programs[side], args[at][side], row, dir, "/dev/null");
+                    const timed = try b.sample(programs[side], args[at][side], row, dir, "/dev/null");
+                    recordSample(&samples[side][at][round], timed, verified[at]) catch |err| {
+                        try d.note("{s} at {d}: {s} exited {d} during timing, verified {d}\n", .{
+                            row.name, scale, programs[side], timed.code, verified[at],
+                        });
+                        return err;
+                    };
                 }
             }
         }
@@ -813,6 +821,11 @@ fn grown(side: Side) f64 {
     const once = @as(f64, @floatFromInt(side.once.instructions)) - base;
     const twice = @as(f64, @floatFromInt(side.twice.instructions)) - base;
     return if (once <= 0) 0 else twice / once;
+}
+
+fn recordSample(slot: *Sample, timed: Sample, verified: u8) error{WrongExit}!void {
+    if (timed.code != verified) return error.WrongExit;
+    slot.* = timed;
 }
 
 /// Of each counter by itself. Alternating sides share what else the machine does.
@@ -1015,6 +1028,19 @@ fn example(start: u64, once: u64, twice: u64) Side {
 
 test {
     _ = Bench;
+}
+
+test "versus rejects a timed exit that differs from the answer at that scale" {
+    const zero = example(10, 200, 400).start;
+    var one = example(10, 200, 400).once;
+    one.code = 1;
+    var saved: Sample = undefined;
+    try recordSample(&saved, zero, 0);
+    try testing.expectError(error.WrongExit, recordSample(&saved, one, 0));
+    try testing.expectEqual(zero, saved);
+    try recordSample(&saved, one, 1);
+    try testing.expectError(error.WrongExit, recordSample(&saved, zero, 1));
+    try testing.expectEqual(one, saved);
 }
 
 test "versus refuses a run that measures the start of a program or a constant" {
