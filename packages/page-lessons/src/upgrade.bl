@@ -88,11 +88,38 @@ fn align(old: &'static str, new: &'static str) -> Result<Match, core::fmt::Error
     Ok(result)
 }
 
-fn removed(from: usize, to: usize) -> Result<usize, core::fmt::Error> {
-    let old = AGES.get(from).ok_or(core::fmt::Error)?.1;
-    let new = AGES.get(to).ok_or(core::fmt::Error)?.1;
-    let matches = align(old, new)?;
-    Ok(matches.kept.iter().take(matches.before).filter(|&&saved| !saved).count())
+/// Horizontal drift in pixels and delay in milliseconds, shared by each
+/// falling token and its contact event.
+fn fall(i: usize) -> (f64, usize) {
+    ((i * 37 % 60) as f64 - 30.0, i * 12)
+}
+
+fn motion(out: &mut impl core::fmt::Write, matched: Match) -> Result<usize, core::fmt::Error> {
+    out.write_str(r##"<template data-target="#change pre" data-layout=":scope > span" data-threshold=".5" data-motion='{"from":["##)?;
+    for (i, slot) in matched.from.iter().take(matched.after).enumerate() {
+        if i != 0 { out.write_str(",")?; }
+        if let Some(old) = slot { write!(out, "{old}")?; } else { out.write_str("null")?; }
+    }
+    out.write_str(r#"],
+        "move":{"duration":420,"delay":160,"fill":"backwards","easing":"cubic-bezier(.3,.9,.3,1)"},
+        "enter":[[{"transform":"scale(0)"},{"transform":"scale(1.12)","offset":0.7},{"transform":"none"}],
+                 {"duration":260,"delay":420,"fill":"backwards"}],
+        "leaveClass":"fallen","leave":["#)?;
+    let mut gone = 0;
+    for (i, &kept) in matched.kept.iter().take(matched.before).enumerate() {
+        if kept { continue; }
+        if gone != 0 { out.write_str(",")?; }
+        let (side, delay) = fall(gone);
+        let drop = 190 + gone * 23 % 90;
+        write!(out, r#"[{i},[
+            {{"transform":"none","easing":"cubic-bezier(.5,0,.9,.6)"}},
+            {{"transform":"translate({side}px,{drop}px) rotate({}deg)","opacity":1,"offset":0.8}},
+            {{"transform":"translate({:.1}px,{drop}px) rotate({:.1}deg)","opacity":0}}],
+            {{"duration":620,"delay":{delay},"fill":"both"}}]"#, side * 2.0, side * 1.2, side * 2.2)?;
+        gone += 1;
+    }
+    out.write_str("]}'>")?;
+    Ok(gone)
 }
 
 fn tokens(out: &mut impl core::fmt::Write, source: &str, wrap: bool) -> Result<usize, core::fmt::Error> {
@@ -119,12 +146,14 @@ fn tokens(out: &mut impl core::fmt::Write, source: &str, wrap: bool) -> Result<u
     Ok(count)
 }
 
-fn show(out: &mut impl core::fmt::Write, age: usize) -> core::fmt::Result {
+fn show(out: &mut impl core::fmt::Write, previous: usize, age: usize) -> Result<usize, core::fmt::Error> {
+    let old = AGES.get(previous).ok_or(core::fmt::Error)?.1;
     let (name, text) = *AGES.get(age).ok_or(core::fmt::Error)?;
-    out.write_str("<template data-target=\"#change pre\">")?;
+    let gone = motion(mut *out, align(old, text)?)?;
     let n = tokens(mut *out, text, true)?;
     write!(out, "</template><template data-target=\"#change output\">{name} · {n} tokens")?;
     if age != 0 { write!(out, " ({} fewer than Rust)", FIRST - n)?; }
     let button = if age == 2 { "Start over" } else { "project.upgrade()" };
-    write!(out, ".</template><template data-target=\"#change button\">{button}</template>")
+    write!(out, ".</template><template data-target=\"#change button\">{button}</template>")?;
+    Ok(gone)
 }

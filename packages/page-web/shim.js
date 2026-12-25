@@ -20,22 +20,39 @@ import {audio} from './audio.js';
 const pick = s => document.querySelector(s);
 const templates = document.createElement('template');
 
+// Match by stable ID or by previous index when Blaze supplies an edit script.
+// Read geometry before starting any animations, including on interrupted moves.
 function layout(node, fragment) {
-  const {layout,moveMs,enterMs,scale,easing,threshold} = fragment.dataset;
-  const labels = () => node.querySelectorAll(layout);
-  const old = new Map(Array.from(labels(), label => [label.dataset.id, label.getBoundingClientRect()]));
+  const {layout,moveMs,enterMs,scale,easing,threshold,motion} = fragment.dataset;
+  const plan = motion ? JSON.parse(motion) : {};
+  const measure = () => Array.from(node.querySelectorAll(layout),
+      label => ({label,box:label.getBoundingClientRect()}));
+  const old = measure();
+  const ids = new Map(old.map(({label},i) => [label.dataset.id,i]));
+  const base = node.getBoundingClientRect();
   node.innerHTML = fragment.innerHTML;
-  for (const label of labels()) {
-    const a = old.get(label.dataset.id);
-    if (!a) {
-      label.animate([{transform:'scale('+scale+')'}, {transform:'none'}], {duration:+enterMs});
+  const move = plan.move ?? {duration:+moveMs,easing};
+  const enter = plan.enter ?? [[{transform:'scale('+scale+')'}, {transform:'none'}], {duration:+enterMs}];
+  for (const [i,{label,box}] of measure().entries()) {
+    const prior = old[plan.from ? plan.from[i] : ids.get(label.dataset.id)];
+    if (!prior) {
+      label.animate(...enter);
       continue;
     }
-    const b = label.getBoundingClientRect();
-    const x = a.left-b.left, y = a.top-b.top;
+    const x = prior.box.left-box.left, y = prior.box.top-box.top;
     if (Math.abs(x)+Math.abs(y) > +threshold) {
-      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], {duration:+moveMs,easing});
+      label.animate([{transform:'translate('+x+'px,'+y+'px)'}, {transform:'none'}], move);
     }
+  }
+  for (const [index,frames,timing] of plan.leave ?? []) {
+    const {label,box} = old[index];
+    const copy = label.cloneNode(true);
+    copy.className = plan.leaveClass;
+    copy.setAttribute('aria-hidden','true');
+    copy.style.cssText = 'left:'+(box.left-base.left)+'px;top:'+(box.top-base.top)+'px';
+    node.parentElement.append(copy);
+    const animation = copy.animate(frames,timing);
+    animation.onfinish = animation.oncancel = () => copy.remove();
   }
 }
 
