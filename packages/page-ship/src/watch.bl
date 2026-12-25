@@ -203,7 +203,7 @@ impl Watch {
         self.advance(dt,size,wind,gale,turn,flash,mut previous);
         for q in &mut self.hands {
             q.course = None;
-            if let Some(landing) = q.path.landing() {
+            if let Some(landing) = q.path.crossing() {
                 q.course = Some(q.path.at);
                 q.path.at = landing.point();
             }
