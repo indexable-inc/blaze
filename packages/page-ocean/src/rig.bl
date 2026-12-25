@@ -52,6 +52,7 @@ impl crate::Voyage {
 pub const SOURCE: &str = r#"
 // Positions in ship coordinates: forward, port and height above waterline.
 struct ShipVertex {
+    @builtin(vertex_index) index: u32,
     @location(0) p: vec3f,
     @location(1) n: vec3f,
     @location(2) uv: vec2f,
@@ -150,6 +151,105 @@ fn squareSail(i: u32, uv: vec2f) -> Model {
     return r;
 }
 
+// One fan on each side of each mast. The outer two stays begin aft
+// of the deck ladder. Its six shrouds and the three topmast shrouds
+// carry a ratline every 42 cm. Vary the pitch of the port fan behind
+// the braced yards with one affine transform so each rung stays joined.
+fn ladder(height: f32) -> u32 {
+    return 6u+u32((.58*height-3.)/.42)-1u;
+}
+
+fn shrouds(height: f32) -> u32 {
+    let upper = 3u+u32(.36*height/.42)-1u;
+    return 4u*(ladder(height)+upper+2u);
+}
+
+fn yardTip(i: u32, side: f32) -> vec3f {
+    let a = yard(i);
+    return a.origin+spar*(a.span*1.08*side);
+}
+
+fn nearestYard(start: u32, end: u32, h: f32) -> u32 {
+    var id = start;
+    for (var i=start+1u; i<=end; i++) {
+        if abs(u.trim[i].w-h)<abs(u.trim[id].w-h) { id=i; }
+    }
+    return id;
+}
+
+fn stay(i: u32) -> vec3f { return yard(i).origin+.30*ahead; }
+
+fn rigging(index: u32, p: vec3f, first: bool) -> vec3f {
+    let fore = shrouds(29.);
+    let main = fore+shrouds(33.);
+    let mizzen = main+shrouds(25.);
+    if index<mizzen {
+        if p.y<=0. { return p; }
+        let mast = select(select(0u,1u,index>=fore),2u,index>=main);
+        let base = vec3f(10.2,-.5,-11.)[mast];
+        let height = vec3f(29.,33.,25.)[mast];
+        let start = select(select(0u,fore,mast==1),main,mast==2);
+        let end = select(select(fore,main,mast==1),mizzen,mast==2);
+        let side = (end-start)/2;
+        let k = (index-start)%side;
+        if k>=side-4 { return p; }
+        let upper = k>=2u*ladder(height);
+        let tip = base-select(.6,.85,upper);
+        return vec3f(tip+.50*(p.x-tip)-.47*(p.y-select(.55,.12,upper)),p.yz);
+    }
+    // Match each brace to the nearest exposed yardarm, leaving the aft
+    // attachments of the return braces behind the mainmast.
+    if !first && abs(p.y)==.2 {
+        if p.x< -5. { return yardTip(nearestYard(8u,10u,p.z),sign(p.y)); }
+        if p.x> -1. { return yardTip(nearestYard(4u,7u,p.z),sign(p.y)); }
+    }
+    // The jibs fly from the foremast stays. The other stays lead down
+    // opposite sides of the rig to clear the full belly of the courses.
+    if first && p.y==0. && p.z>11. {
+        if p.x>0. {
+            return stay(nearestYard(0u,3u,p.z));
+        }
+        if p.x< -5. {
+            let i = nearestYard(8u,10u,p.z);
+            return yardTip(i,select(-1.,1.,i==10));
+        }
+        let i = nearestYard(4u,7u,p.z);
+        return yardTip(i,select(-1.,1.,i==7));
+    }
+    if first {
+        // Move the paired sheets with the clew, even mid-reef.
+        let a = yard(select(4u,0u,p.x>5.));
+        let s = sign(p.y);
+        let end = a.foot+spar*(s*a.width);
+        if distance(p,end)<.001 { return mix(bundle(a,s,1.),end,a.open); }
+    }
+    return p;
+}
+
+// Recover the three sail plans from their straight, unwarped height.
+// Each stay runs from the forward side of a yard down to the bowsprit.
+fn headsail(uv: vec2f, z: f32, fill: f32, pulse: f32) -> vec3f {
+    let s = uv.x;
+    let v = uv.y;
+    var i = 1u;
+    var tack = vec3f(22.2,0.,7.2);
+    var clew = vec3f(11.6,1.4,6.6);
+    if abs(z-mix(mix(10.6,8.2,s),26.,v))<.001 {
+        i = 3u;
+        tack = vec3f(28.8,0.,10.4);
+        clew = vec3f(14.5,1.4,8.2);
+    } else if abs(z-mix(mix(8.6,7.4,s),21.5,v))<.001 {
+        i = 2u;
+        tack = vec3f(26.,0.,9.);
+        clew = vec3f(12.6,1.4,7.4);
+    }
+    let top = stay(i);
+    var p = mix(mix(tack,clew,s),top,v);
+    p.x += s*v*(1.-v)*((.60+.20*fill)*(tack.x-clew.x));
+    p.y += 4.*s*(1.-v)*(1.-s+v)*(.22+fill+v*pulse);
+    return p;
+}
+
 fn placeShip(vertex: ShipVertex) -> Model {
     let p = vertex.p;
     let uv = vertex.uv;
@@ -169,7 +269,7 @@ fn placeShip(vertex: ShipVertex) -> Model {
             let pulse = sin(u.time*6.8-8.*v-p.x*.9)*(.025+.05*u.blow);
             if jib {
                 // A taut leading edge on the stay and three fixed corners.
-                r.l.y = 1.4*s*(1.-v)+4.*s*(1.-v)*(1.-s+v)*(.22+fill+v*pulse);
+                r.l = headsail(uv,p.z,fill,pulse);
                 r.tint = vec3f(12.,15.,fill);
             } else {
                 // Follow the actual gaff and boom, including at their tips.
@@ -180,12 +280,8 @@ fn placeShip(vertex: ShipVertex) -> Model {
                 r.tint = vec3f(8.6,9.35,fill);
             }
         }
-    } else if m==5. && uv.x==0. {
-        // Move the paired sheets with the clew, even mid-reef.
-        let a = yard(select(4u,0u,p.x>5.));
-        let s = sign(p.y);
-        let end = a.foot+spar*(s*a.width);
-        if distance(p,end)<.001 { r.l = mix(bundle(a,s,1.),end,a.open); }
+    } else if m==5. {
+        r.l = rigging(vertex.index-SOLID,p,uv.x==0.);
     } else if m==4. {
         r.l += vec3f(0,sin(u.time*7.-uv.x*8.)*.55*uv.x,sin(u.time*5.-uv.x*6.)*.30*uv.x);
     } else if m==8. {
