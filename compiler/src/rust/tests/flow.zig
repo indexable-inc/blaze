@@ -2038,6 +2038,21 @@ test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     });
 }
 
+test "rust.flow many independent higher-ranked callbacks keep the caller's obligations" {
+    // Each conversion binds twelve independent lifetimes. T ties the signature to the body.
+    const bind = "let _:fn(&T,&T,&T,&T,&T,&T,&T,&T,&T,&T,&T,&T) = step::<T>;";
+    const calls = comptime blk: {
+        var text: [200 * bind.len]u8 = undefined;
+        for (0..200) |i| @memcpy(text[i * bind.len ..][0..bind.len], bind);
+        break :blk text;
+    };
+    const body = "{" ++ &calls ++ "x} fn step<T>(_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T,_:&T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a:'b, 'b:'c, 'c, T>(x:&'a u8)->&'c u8" ++ body, 0 },
+        .{ "fn f<'a, 'b, T>(x:&'a u8)->&'b u8" ++ body, 1 },
+    });
+}
+
 test "rust.flow a projection that names a pointer's binder has its value once that is open" {
     const m = " trait Cv{type In;} impl<T> Cv for T{type In=T;} fn k<'x>(a:<&'x i32 as Cv>::In){} fn st<'x>(a:<&'x i32 as Cv>::In,b:&'x i32)-><&'x i32 as Cv>::In{a}";
     try sources(false, [_]struct { []const u8, u16 }{

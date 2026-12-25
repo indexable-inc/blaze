@@ -412,7 +412,6 @@ pub const Gap = error{
     GapUnionReborrow,
     GapUnionStorage,
     GapUnitValue,
-    GapUniversalRegionCount,
     GapUnknownMetadata,
     GapUnnormalizedAlias,
     GapUnresolvedField,
