@@ -191,17 +191,21 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     // The projected pixel can be a long, sheared strip near the horizon.
     // Add a circular reconstruction filter to its covariance J J^T.
     // The two columns of the positive square root give sampler gradients
-    // continuous even when the longer axis changes. Keep about 4:1 detail
-    // along the crest without undersampling the thin axis of a grazing face.
+    // continuous even when the longer axis changes. As the footprint
+    // stretches over metres of water, use the tile sampler's full 8:1
+    // anisotropy. Broadening both axes here erases the crosswave chop.
     let xx = dx.x * dx.x + dy.x * dy.x;
     let yy = dx.y * dx.y + dy.y * dy.y;
     let xy = dx.x * dx.y + dy.x * dy.y;
-    let blur = max(.0625 * (xx + yy), 1e-9);
+    let extent = max(0., xx + yy - .09);
+    let strip = extent / (extent + .50);
+    let blur = max(mix(.0625, .016, strip) * (xx + yy), 1e-9);
     let area = sqrt(max(0., (xx + blur) * (yy + blur) - xy * xy));
-    let scale = 1.4 * inverseSqrt(xx + yy + 2. * (area + blur));
+    let width = mix(1.4, 1.1, strip);
+    let scale = width * inverseSqrt(xx + yy + 2. * (area + blur));
     let gx = vec2f(xx + blur + area, xy) * scale;
     let gy = vec2f(xy, yy + blur + area) * scale;
-    let footprint = 1.4 * sqrt(area);
+    let footprint = width * sqrt(area);
     // Account for foam stretched across steep faces in the mip choice.
     let face = q - pixel.wakeSlope * .24;
     let fx = dpdx(face);
@@ -218,7 +222,10 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     // of unresolved facets. Each FFT band spans a different set of octaves.
     let texels = vec3f(footprint * 256.) / u.size;
     let lost = saturate(log2(max(texels, vec3f(1.))) / vec3f(6., 4.5, 4.5));
-    let resolved = vec3f(1.) - lost * lost;
+    // Slope amplitude scales with the square root of retained power. Keep
+    // the close reconstruction filter around the ship and its wake.
+    let power = vec3f(1.) - lost * lost;
+    let resolved = mix(power, sqrt(power), strip);
     var slopes = vec4f(0);
     var turn = vec3f(1.);
     var mirrorSlope = vec2f(0);
@@ -231,7 +238,7 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
         slopes += bandSlope;
         mirrorSlope += bandSlope.xy * vec3f(1., .54, .13)[band];
         let history = textureSampleGrad(disp, tileSampler, uv, band, du, dv).w;
-        turn[band] = mix(1., history, resolved[band]);
+        turn[band] = mix(1., history, power[band]);
     }
     let gradient = pixel.wakeSlope + slopes.xy / max(1. + slopes.zw, vec2f(.42));
 
@@ -278,14 +285,33 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     let pooled = smoothstep(foamSpan / 97., foamSpan / 17., footprint);
     let whitecap = smoothstep(.68, 1.19, lace + much + broken) * smoothstep(0., .16, much);
     let wet = whitecap * (.25 + .48 * lace + .27 * bubbles);
-    let coverage = mix(mix(wet, 1., beads), much * (.46 + .20 * crushing), pooled);
+    // Small bubbles average out before windrows do. Resolve longer
+    // streaks in the same water coordinates as the entrained bubbles.
+    // Average the streaks as well when the pixel spans a whole row.
+    let wind = vec3f(cos(u.dir), sin(u.dir), 0.);
+    let detail = pooled * (1. - smoothstep(5., 18., footprint)) * (1. - breaker);
+    var streak = .5;
+    if detail > .01 {
+        let axis = mat2x2f(wind.xy, vec2f(-wind.y, wind.x));
+        let stretch = vec2f(1./103., 1./39.);
+        let uv = (fo * axis) * stretch;
+        let row = textureSampleGrad(foamTex, tileSampler, uv, (fx * axis) * stretch, (fy * axis) * stretch);
+        streak = mix(.5, smoothstep(.31, .69, .64 * row.b + .36 * row.r), detail);
+    }
+    // Fresh, collapsing lips are bright. The same bubble population
+    // spread across the back of a swell leaves a thinner broken film.
+    let film = (.24 + .32 * crushing) * (.16 + 1.68 * streak);
+    let mean = much * mix(film, .46 + .20 * crushing, breaker);
+    let coverage = mix(mix(wet, 1., beads), mean, pooled);
 
     var N = normalize(vec3f(-gradient + (froth.rg - .5) * .20 * coverage, 1.));
     // Cox & Munk (1954), clean-sea slope variance upwind and crosswind.
     // Extend the measured wind trend into gales. The Beckmann parameters
     // are twice the variance per tangent axis. Foam broadens both equally.
     let missing = dot(lost, vec3f(.17, .33, .50));
-    let variance = vec2f(.00316 * u.wind, .003 + .00192 * u.wind) * missing;
+    // Gusts roughen the water under the streaks, varying the width of
+    // the reflected sky even where the air has not entrained bubbles.
+    let variance = vec2f(.00316 * u.wind, .003 + .00192 * u.wind) * missing * (.68 + .64 * streak);
     let spread = 2. * variance + vec2f(.0016 + .018 * coverage);
     let mss = .5 * (spread.x + spread.y);
     // Back-facing ripples are masked by the facets in front of them.
@@ -298,7 +324,6 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     let nl = max(dot(N, u.S), 0.);
     // For sky reflection use the variance in the plane of incidence.
     // Let it approach the mean at normal incidence where azimuth vanishes.
-    let wind = vec3f(cos(u.dir), sin(u.dir), 0.);
     let tangent = normalize(wind - N * dot(N, wind));
     let alongWind = (waveSquare(dot(V, tangent)) + .005) / (1.01 - nv * nv);
     let roughness = sqrt(mix(spread.y, spread.x, saturate(alongWind)));
