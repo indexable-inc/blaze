@@ -422,7 +422,7 @@ fn print_over_wide_char_at_col_0_keeps_previous_row() {
 }
 
 #[test]
-fn only_a_standalone_zero_or_empty_sgr_resets_the_pen() {
+fn sgr_resets_the_pen_but_a_malformed_zero_group_keeps_it() {
     let input = b"\x1b[1;31ma\x1b[0:mb\x1b[0mc\x1b[1;31md\x1b[me";
     for split in 0..=input.len() {
         let mut t = term(8, 1);

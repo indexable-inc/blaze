@@ -349,6 +349,9 @@ fn mixed_text_stops_before_the_first_unhandled_character() {
         (7, "\u{301}x".as_bytes(), ""),
         (7, "αb\u{301}中".as_bytes(), "αb"),
         (7, "漢x\x1b[31mβ".as_bytes(), "漢x"),
+        // U+044A, U+4E00 and U+030D occupy the same width cache slot.
+        (7, "ъ一ъ一ъ".as_bytes(), "ъ一ъ一ъ"),
+        (7, "一ъ\u{30D}一".as_bytes(), "一ъ"),
         (7, "π\u{10EEEE}🙂".as_bytes(), "π"),
         (7, b"\xc3\xa9\xffx", "é"),
         (7, b"\xc3\xa9\xe2\x82\x1b[0m", "é"),
