@@ -106,6 +106,24 @@ fn permission_hit_area_is_in_stage_units() {
 }
 
 #[test]
+fn both_apis_draw_the_same_instanced_mesh_and_filter_the_shadow_depth() {
+    let mut s = new();
+    let module = frame(mut s, 857, 0.0);
+    for entry in ["fromSun", "paper", "surface"] {
+        assert!(module.contains(&std::format!("@vertex fn {entry}(")));
+    }
+    assert_eq!(module.matches("@fragment fn ").count(), 2);
+    assert!(module.contains("texture_depth_2d") && module.contains("sampler_comparison"));
+    assert!(module.contains("textureSampleCompareLevel"));
+    let gl = frame(mut s, 854, 0.0);
+    for (i, (kind, name)) in light::VERTEX.iter().chain(light::INSTANCE.iter()).enumerate() {
+        let width = kind.width();
+        assert!(gl.contains(&std::format!("layout(location={i}) in vec{width} {name};")));
+        assert!(module.contains(&std::format!("@location({i}) {name}: vec{width}f,")));
+    }
+}
+
+#[test]
 fn camera_and_mesh_fit_the_host() {
     let mut s = new();
     let mesh = frame(mut s, 856, 0.0);
