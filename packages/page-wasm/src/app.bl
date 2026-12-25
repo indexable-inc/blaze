@@ -554,7 +554,7 @@ pub extern "C" fn view(id: u32, t: f64, w: f64, h: f64, still: u32) -> usize {
                 out.write_str("</template>")
             }),
             803 => page_cad::wgsl(mut *out),
-            30..=35 | 850..=857 => page_diagrams::draw(mut *out, mut s.diagrams, id, t, still != 0),
+            30..=35 | 856..=857 => page_diagrams::draw(mut *out, mut s.diagrams, id, t, still != 0),
             40..=47 => {
                 let game = if id == 47 { s.play.game } else { id - 40 };
                 page_games::draw(mut s.games, mut *out, game, t, w / h, id != 47).and_then(|_| {

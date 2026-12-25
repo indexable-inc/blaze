@@ -1,36 +1,11 @@
 // WebGPU binding for the pass list, resources and shader module emitted by Blaze.
 import {device,unavailable} from './device.js';
 
-function pinch(canvas,wasm,invalidate) {
-  function send(e,kind,value) {
-    const r = canvas.getBoundingClientRect();
-    const x = e.clientX == null ? 0 : 2*(e.clientX-r.left)/r.width-1;
-    const y = e.clientY == null ? 0 : 1-2*(e.clientY-r.top)/r.height;
-    if (wasm.sea_zoom(kind,value,x,y)) {
-      e.preventDefault();
-      invalidate();
-    }
-  }
-  canvas.addEventListener('wheel',e => {
-    if (e.ctrlKey) send(e,0,e.deltaY);
-  },{passive:false});
-  ['gesturestart','gesturechange','gestureend'].forEach((type,i) => {
-    canvas.addEventListener(type,e => send(e,i+1,e.scale ?? 1),{passive:false});
-  });
-  addEventListener('blur',() => wasm.sea_zoom(3,1,0,0));
-  canvas.addEventListener('keydown',e => {
-    if (e.altKey || e.ctrlKey || e.metaKey) return;
-    const kind = {'+':4,'=':4,'-':5,'0':6}[e.key];
-    if (kind) send(e,kind,1);
-  });
-}
-
 export function ocean(canvas,wasm,text,patch,invalidate) {
   const night = matchMedia('(prefers-color-scheme: dark)');
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   let mouse = NaN, draw;
   canvas.addEventListener('pointermove',e => { mouse = e.clientX; });
-  if (canvas.hasAttribute('data-pinch')) pinch(canvas,wasm,invalidate);
   addEventListener('scroll',() => { if (still.matches) invalidate(); },{passive:true});
   function packet(t,limit) {
     const r = canvas.getBoundingClientRect();
