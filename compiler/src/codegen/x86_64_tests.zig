@@ -158,11 +158,16 @@ test "compute has integer multiply and add in both modes" {
         var c = try x.compileModule(a, &m, mode);
         defer c.deinit(a);
         const bytes = c.functionBytes(0);
-        try expect(bytes[bytes.len - 1] == 0xc3 and has(bytes, "\x0f\xaf"));
+        try expect(bytes[bytes.len - 1] == 0xc3);
         if (mode.isSfi()) {
+            try expect(has(bytes, "\x0f\xaf"));
             const stats = try inspect(bytes, c.fn_frame_sizes.items[0]);
             try expect(stats.multiplies == 1 and stats.adds == 1);
-        } else try expect(mem.startsWith(u8, bytes, "\x55\x48\x89\xe5"));
+        } else {
+            // Zero-frame native leaf omits push rbp and uses 3-operand imul imm8.
+            try expect(!mem.startsWith(u8, bytes, "\x55\x48\x89\xe5"));
+            try expect(has(bytes, "\x6b"));
+        }
     }
 }
 
@@ -341,6 +346,33 @@ test "REX, SIB, zero displacements and extended fuel immediates" {
         "\x45\x89\xe4\x4f\x8b\x0c\x27" ++
         "\x49\x81\xee\xff\xff\x00\x00" ++
         "\x41\xff\x55\x10", buf.items);
+}
+
+test "cmov, imul immediate, and scaled SIB encodings handle r12/r13/rbp edge cases" {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+    try x.enc.cmovReg64(&buf, a, .l, .rax, .r10);
+    try x.enc.cmovReg64(&buf, a, .ae, .r12, .rdi);
+    try x.enc.imulImm64(&buf, a, .rax, .rdi, -128);
+    try x.enc.imulImm64(&buf, a, .r9, .r12, std.math.minInt(i32));
+    try x.enc.leaIndexed64(&buf, a, .rax, .r13, .r12, .x8, 0);
+    try x.enc.loadIndexed64(&buf, a, .r8, .rbp, .r12, .x4, 0);
+    try x.enc.loadIndexed8Z(&buf, a, .rdi, .r12, .rsi, .x1, 7);
+    try x.enc.storeIndexed16(&buf, a, .r11, .r13, .rbx, .x2, 300);
+    try x.enc.storeIndexed8(&buf, a, .rsi, .rax, .rcx, .x1, 0);
+    try testing.expectEqualSlices(
+        u8,
+        "\x49\x0f\x4c\xc2" ++ // cmovl rax, r10
+            "\x4c\x0f\x43\xe7" ++ // cmovae r12, rdi
+            "\x48\x6b\xc7\x80" ++ // imul rax, rdi, -128
+            "\x4d\x69\xcc\x00\x00\x00\x80" ++ // imul r9, r12, minInt(i32)
+            "\x4b\x8d\x44\xe5\x00" ++ // lea rax, [r13 + r12*8 + 0]
+            "\x4e\x8b\x44\xa5\x00" ++ // mov r8, [rbp + r12*4 + 0]
+            "\x41\x0f\xb6\x7c\x34\x07" ++ // movzx edi, byte [r12 + rsi*1 + 7]
+            "\x66\x45\x89\x9c\x5d\x2c\x01\x00\x00" ++ // mov word [r13 + rbx*2 + 300], r11w
+            "\x40\x88\x34\x08", // mov byte [rax + rcx*1], sil
+        buf.items,
+    );
 }
 
 test "parallel moves preserve register and spill aliases across cycles and fanout" {

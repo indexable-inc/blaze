@@ -21,6 +21,7 @@ const mem = std.mem;
 const testing = std.testing;
 const assert = std.debug.assert;
 const lang = std.lang;
+const heap = std.heap;
 
 /// The system the code is for: what C means there, and how its stack grows. A function or a call can
 /// name another convention.
@@ -172,8 +173,91 @@ fn loadFloatMem(c: *Lower, x: ssa.Inst, dst: u4, single: bool) CodegenError!void
 }
 
 const scalar = @import("x86_64/scalar.zig");
+const alive_ = @import("alive.zig");
 const mir = @import("mfunc.zig");
 const selection = @import("selection.zig");
+
+fn isNativeMem(op: ssa.Op) bool {
+    return switch (op) {
+        .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => true,
+        else => false,
+    };
+}
+
+fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32) bool {
+    const inst_ops = c.f.insts.items(.op);
+    const alive = c.alive.?;
+    for (values) |v| {
+        const loc = c.loc[v];
+        if (loc.tag == .remat or loc.tag == .stack_obj or alive_.holds(alive.of(v), alive_.reads(u))) continue;
+        if (loc.tag != .reg and loc.tag != .spill) return false;
+        for (i + 1..u) |g| {
+            if (m.op(@intCast(g)) == .folded) continue;
+            if (c.counts.len != 0 and c.counts[g] == .dead) continue;
+            const gap = c.loc[g];
+            if (gap.tag == loc.tag and gap.val == loc.val) return false;
+            if (loc.tag == .reg) switch (inst_ops[g]) {
+                .call,
+                .call_indirect,
+                .syscall,
+                .memchr,
+                .thread_addr,
+                .vector,
+                .v128,
+                .encoded,
+                .caught,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                .atomic_cas,
+                => return false,
+                else => {},
+            };
+        }
+    }
+    return true;
+}
+
+fn emitIndexedMem(c: *Lower, i: usize, x: ssa.Inst, row: mir.Inst) CodegenError!Reg {
+    assert(!c.strict);
+    const b = c.b;
+    const a = c.a;
+    const store = row.op == .str_index;
+    const off = if (store) x.aux else x.rhs;
+    const disp: i32 = @intCast(off);
+    const scale: enc.Scale = @fromBackingInt(@intCast(row.shift.amount));
+    const base = try c.regOr(row.lhs.id(), .r10);
+    const index = try c.regOr(row.rhs.id(), .r11);
+    if (store and (x.op == .store32 or (x.op == .store64 and c.f.insts.items(.ty)[x.rhs] != .f32))) {
+        if (floats.xmmHome(c.loc[x.rhs])) |src| {
+            try floats.storeXmmMemIndexed(b, a, src, base, index, scale, disp, x.op == .store32);
+            return .rax;
+        }
+    }
+    const direct_load = c.loc[i].tag == .reg and floats.xmmHome(c.loc[i]) == null and
+        (x.ty != .u16 or x.op == .load8 or x.op == .load16);
+    const target: Reg = if (store)
+        try c.regOr(x.rhs, .rax)
+    else if (direct_load)
+        reg(c.loc[i])
+    else
+        .rax;
+    switch (x.op) {
+        .load8 => try enc.loadIndexed8Z(b, a, target, base, index, scale, disp),
+        .load16 => try enc.loadIndexed16(b, a, target, base, index, scale, disp),
+        .load32 => try enc.loadIndexed32(b, a, target, base, index, scale, disp),
+        .load64 => try enc.loadIndexed64(b, a, target, base, index, scale, disp),
+        .store8 => try enc.storeIndexed8(b, a, target, base, index, scale, disp),
+        .store16 => try enc.storeIndexed16(b, a, target, base, index, scale, disp),
+        .store32 => try enc.storeIndexed32(b, a, target, base, index, scale, disp),
+        .store64 => try enc.storeIndexed64(b, a, target, base, index, scale, disp),
+        else => return error.UnsupportedOp,
+    }
+    return target;
+}
 
 fn arithmetic(f: *const ssa.Function, i: u32) ?mir.Inst {
     if (selection.alu(f.insts.items(.op)[i])) |op| {
@@ -182,16 +266,15 @@ fn arithmetic(f: *const ssa.Function, i: u32) ?mir.Inst {
     return selection.float(f, i);
 }
 
-fn selectScalar(
-    a: Allocator,
-    f: *const ssa.Function,
-    locs: []const Loc,
-    use_count: []const u32,
-    single_user: []const u32,
-    last_use: []const u32,
-) !mir.MFunc {
-    var m = try mir.MFunc.init(a, f.blocks.items);
+fn selectScalar(c: *const Lower) !mir.MFunc {
+    const f = c.f;
+    var m = try mir.MFunc.init(c.tmp, f.blocks.items);
     m.begin(0, @intCast(f.insts.len));
+    const inst_ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    const aux = f.insts.items(.aux);
+    const tys = f.insts.items(.ty);
     for (f.blocks.items) |block| {
         var i = block.inst_start + 1;
         while (i < block.inst_end) : (i += 1) {
@@ -213,10 +296,10 @@ fn selectScalar(
             }
             const next = i + 1;
             const prod = mir.VReg.of(i);
-            const sole = (use_count[i] == 1 and single_user[i] == next) or
-                (use_count[i] == 2 and last_use[i] == next and lhss[next] == prod and rhss[next] == prod);
-            if (chain_len == 0) chain_homes[0] = locs[i];
-            const next_loc = locs[next];
+            const sole = (c.use_count[i] == 1 and c.single_user[i] == next) or
+                (c.use_count[i] == 2 and c.last_use[i] == next and lhss[next] == prod and rhss[next] == prod);
+            if (chain_len == 0) chain_homes[0] = c.loc[i];
+            const next_loc = c.loc[next];
             const collides = for (chain_homes[0 .. chain_len + 1]) |prev| {
                 if (prev.tag != .none and prev.tag == next_loc.tag and prev.val == next_loc.val) break true;
             } else false;
@@ -229,6 +312,97 @@ fn selectScalar(
                 chain_homes[chain_len] = next_loc;
             } else {
                 chain_len = 0;
+            }
+        }
+        i = block.inst_start + 1;
+        while (i < block.inst_end) : (i += 1) {
+            if (c.counts.len != 0 and c.counts[i] != .ordinary) continue;
+            if (c.use_count[i] != 1) continue;
+            const u = c.single_user[i];
+            if (u <= i or u >= block.inst_end) continue;
+            if (c.counts.len != 0 and c.counts[u] != .ordinary) continue;
+            if (condition(inst_ops[i]) != null and
+                inst_ops[u] == .select and
+                lhs[u] == i and
+                rhs[u] != i and
+                aux[u] != i)
+            {
+                if (survive(c, &m, .{ lhs[i], rhs[i] }, i, u)) {
+                    m.set(i, .{ .op = .folded });
+                    m.set(u, .{ .op = .cmp_select, .lhs = .of(i) });
+                }
+                continue;
+            }
+            if (inst_ops[i] == .shl and
+                tys[i].byteWidth() == 8 and
+                inst_ops[rhs[i]] == .const_u64 and
+                inst_ops[u] == .add and
+                tys[u].byteWidth() == 8 and
+                m.op(u) == .add and
+                m.get(u).shift.amount == 0)
+            {
+                const k = f.constValueAt(rhs[i]);
+                if (k >= 1 and k <= 3) {
+                    const base = if (lhs[u] == i) rhs[u] else lhs[u];
+                    const idx = lhs[i];
+                    if (inst_ops[base] != .const_u64 and
+                        c.loc[base].tag != .remat and
+                        inst_ops[idx] != .const_u64 and
+                        c.loc[idx].tag != .remat and
+                        c.loc[idx].tag != .stack_obj and
+                        survive(c, &m, .{ idx, idx }, i, u))
+                    {
+                        m.set(i, .{ .op = .folded });
+                        m.set(u, .{
+                            .op = .add,
+                            .lhs = .of(base),
+                            .rhs = .of(idx),
+                            .shift = .{ .amount = @intCast(k), .how = .lsl },
+                        });
+                    }
+                }
+                continue;
+            }
+            if (isNativeMem(inst_ops[u]) and lhs[u] == i and (!inst_ops[u].isStore() or rhs[u] != i)) {
+                const off = if (inst_ops[u].isStore()) aux[u] else rhs[u];
+                if (off > math.maxInt(i32) or tys[i].byteWidth() != 8) continue;
+                const mem_op: mir.Op = if (inst_ops[u].isStore()) .str_index else .ldr_index;
+                if (inst_ops[i] == .add and m.op(i) == .add) {
+                    const row = m.get(i);
+                    if (row.shift.amount != 0) {
+                        const base = row.lhs.id();
+                        const idx = row.rhs.id();
+                        if (survive(c, &m, .{ base, idx }, i, u)) {
+                            m.set(i, .{ .op = .folded });
+                            m.set(u, .{ .op = mem_op, .lhs = .of(base), .rhs = .of(idx), .shift = row.shift });
+                        }
+                    } else if (inst_ops[lhs[i]] != .const_u64 and
+                        inst_ops[rhs[i]] != .const_u64 and
+                        c.loc[lhs[i]].tag != .remat and
+                        c.loc[rhs[i]].tag != .remat)
+                    {
+                        var base = lhs[i];
+                        var idx = rhs[i];
+                        if (c.loc[idx].tag == .stack_obj) {
+                            if (c.loc[base].tag == .stack_obj) continue;
+                            mem.swap(u32, &base, &idx);
+                        }
+                        if (survive(c, &m, .{ base, idx }, i, u)) {
+                            m.set(i, .{ .op = .folded });
+                            m.set(u, .{ .op = mem_op, .lhs = .of(base), .rhs = .of(idx) });
+                        }
+                    }
+                } else if (inst_ops[i] == .gep and (aux[i] == 1 or aux[i] == 2 or aux[i] == 4 or aux[i] == 8)) {
+                    if (c.loc[rhs[i]].tag != .stack_obj and survive(c, &m, .{ lhs[i], rhs[i] }, i, u)) {
+                        m.set(i, .{ .op = .folded });
+                        m.set(u, .{
+                            .op = mem_op,
+                            .lhs = .of(lhs[i]),
+                            .rhs = .of(rhs[i]),
+                            .shift = .{ .amount = @intCast(@ctz(aux[i])), .how = .lsl },
+                        });
+                    }
+                }
             }
         }
     }
@@ -252,10 +426,19 @@ fn imm32(f: *const ssa.Function, v: u32) ?i32 {
 }
 
 fn emitAlu(c: *Lower, row: mir.Inst, dst: Loc, ty: ssa.IrType) CodegenError!Reg {
+    const direct = !c.strict and ty != .u16;
+    if (row.op == .add and row.shift.amount != 0) {
+        assert(direct);
+        const target: Reg = if (dst.tag == .reg) reg(dst) else .rax;
+        const base = try c.regOr(row.lhs.id(), .r10);
+        const idx = try c.regOr(row.rhs.id(), .r11);
+        const scale: enc.Scale = @fromBackingInt(@intCast(row.shift.amount));
+        try enc.leaIndexed64(c.b, c.a, target, base, idx, scale, 0);
+        return target;
+    }
     var lhs = row.lhs.id();
     var rhs = row.rhs.id();
     const commutative = row.op != .sub;
-    const direct = !c.strict and ty != .u16;
     // Native group-1 arithmetic sign extends its immediate. Keep SFI's
     // existing register-only encoding and explicit stack addresses.
     var imm: ?i32 = if (!c.strict and c.loc[lhs].tag != .stack_obj) imm32(c.f, rhs) else null;
@@ -293,6 +476,12 @@ fn emitAlu(c: *Lower, row: mir.Inst, dst: Loc, ty: ssa.IrType) CodegenError!Reg 
             else => unreachable,
         }
         return target;
+    }
+    if (row.op == .add and direct and dst.tag == .reg and lhs_loc.tag == .reg and rhs_loc.tag == .reg and
+        reg(lhs_loc) != reg(dst) and reg(rhs_loc) != reg(dst))
+    {
+        try enc.leaIndexed64(c.b, c.a, reg(dst), reg(lhs_loc), reg(rhs_loc), .x1, 0);
+        return reg(dst);
     }
     try c.read(lhs, target);
     // `xor r, r` decodes as an immediate zero rather than reading `r`.
@@ -364,6 +553,30 @@ fn emitCompare(c: *Lower, x: ssa.Inst) CodegenError!Cond {
     const r = try c.regOr(x.rhs, .r10);
     try enc.cmpReg64(c.b, c.a, l, r);
     return cc;
+}
+
+/// Lowers `cc ? t_val : f_val` after RFLAGS are already set for `cc`.
+/// Always keeps `f_val` in `dst` (`s.b`) and `t_val` in `src` (`s.a`) so `cmovcc` preserves `.choose` order.
+fn emitCmov(c: *Lower, cc: Cond, dst: Loc, ty: ssa.IrType, t_val: u32, f_val: u32) CodegenError!Reg {
+    assert(!c.strict);
+    const target: Reg = if (ty != .u16 and dst.tag == .reg and floats.xmmHome(dst) == null) reg(dst) else .rax;
+    const t_loc = c.loc[t_val];
+    const f_loc = c.loc[f_val];
+    if (f_loc.tag == .reg and floats.xmmHome(f_loc) == null and reg(f_loc) == target) {
+        const src = try c.regOrNoFlags(t_val, .r10);
+        try enc.cmovReg64(c.b, c.a, cc, target, src);
+        return target;
+    }
+    if (t_loc.tag == .reg and floats.xmmHome(t_loc) == null and reg(t_loc) == target) {
+        try enc.movReg64(c.b, c.a, .r10, target);
+        try c.readNoFlags(f_val, target);
+        try enc.cmovReg64(c.b, c.a, cc, target, .r10);
+        return target;
+    }
+    try c.readNoFlags(f_val, target);
+    const src = try c.regOrNoFlags(t_val, .r10);
+    try enc.cmovReg64(c.b, c.a, cc, target, src);
+    return target;
 }
 
 fn emitShift(c: *Lower, i: usize, x: ssa.Inst) CodegenError!Reg {
@@ -449,18 +662,69 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!Reg {
     }
     const dst = c.loc[i];
     const direct = !c.strict and x.ty != .u16;
-    if (x.op == .mul and direct) {
+    if (x.op == .mul and !c.strict) {
         var lhs = x.lhs;
         var rhs = x.rhs;
-        if (dst.tag == .reg and c.loc[rhs].tag == .reg and c.loc[rhs].val == dst.val and
+        var mul_imm = imm32(c.f, rhs);
+        if (mul_imm == null) {
+            if (imm32(c.f, lhs)) |v| {
+                mem.swap(u32, &lhs, &rhs);
+                mul_imm = v;
+            }
+        }
+        const target: Reg = if (direct and dst.tag == .reg) reg(dst) else .rax;
+        if (mul_imm) |v| {
+            const src = try c.regOr(lhs, target);
+            try enc.imulImm64(b, a, target, src, v);
+            return target;
+        }
+        if (direct and dst.tag == .reg and c.loc[rhs].tag == .reg and c.loc[rhs].val == dst.val and
             !(c.loc[lhs].tag == .reg and c.loc[lhs].val == dst.val))
         {
             mem.swap(u32, &lhs, &rhs);
         }
-        const target: Reg = if (dst.tag == .reg) reg(dst) else .rax;
         try c.read(lhs, target);
         const rhs_reg = try c.regOr(rhs, .r10);
         try enc.imulReg64(b, a, target, rhs_reg);
+        return target;
+    }
+    if (x.op == .select and !c.strict) {
+        const cr = try c.regOr(x.lhs, .rax);
+        try enc.testReg64(b, a, cr, cr);
+        return emitCmov(c, .ne, dst, x.ty, x.rhs, x.aux);
+    }
+    if (x.op == .gep and direct) {
+        const target: Reg = if (dst.tag == .reg) reg(dst) else .rax;
+        const base = try c.regOr(x.lhs, .r10);
+        const idx = try c.regOr(x.rhs, .r11);
+        const scale: ?enc.Scale = switch (x.aux) {
+            1 => .x1,
+            2 => .x2,
+            4 => .x4,
+            8 => .x8,
+            else => null,
+        };
+        if (scale) |s| {
+            try enc.leaIndexed64(b, a, target, base, idx, s, 0);
+            return target;
+        }
+        if (math.cast(i32, x.aux)) |k| {
+            try enc.imulImm64(b, a, .r11, idx, k);
+            try enc.leaIndexed64(b, a, target, base, .r11, .x1, 0);
+            return target;
+        }
+        // Stride > maxInt(i32): split as 2 * (aux >> 1) + (aux & 1) in rax so `idx`
+        // (which may live in scratch r11 when spilled) stays intact and imulImm64
+        // preserves .arith index-operand ordering.
+        const half: i32 = @intCast(x.aux >> 1);
+        try enc.imulImm64(b, a, .rax, idx, half);
+        if (x.aux & 1 == 0) {
+            try enc.leaIndexed64(b, a, target, base, .rax, .x2, 0);
+        } else {
+            try enc.shlImm64(b, a, .rax, 1);
+            try enc.addReg64(b, a, .rax, idx);
+            try enc.leaIndexed64(b, a, target, base, .rax, .x1, 0);
+        }
         return target;
     }
     if (condition(x.op) != null and !c.strict) {
@@ -655,7 +919,7 @@ fn compileFunction(
         });
         return m.frame;
     }
-    var scratch = std.heap.ArenaAllocator.init(a);
+    var scratch = heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const vector_homes = @import("vector_homes.zig");
     const x86_vecs = @import("x86_64/vector_registers.zig");
@@ -766,6 +1030,7 @@ fn ArchConfig(comptime win: bool) type {
                         (is_rhs or (x.ty != .u16 and other != .const_u64));
                 },
                 .sub => is_rhs and fits_i32 and inst_ops[x.lhs] != .stack_alloc and inst_ops[x.lhs] != .argument_area,
+                .mul => fits_i32 and (is_rhs or inst_ops[x.rhs] != .const_u64),
                 .shl, .lsr, .asr, .ror, .ror32 => is_rhs,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => fits_i32 and
                     func.insts.items(.ty)[x.lhs] != .u16 and
@@ -875,12 +1140,17 @@ const Lower = struct {
     use_count: []const u32 = &.{},
     single_user: []const u32 = &.{},
     last_use: []const u32 = &.{},
+    alive: ?*const alive_.Alive = null,
     counts: []Scan = &.{},
     /// Of the first saved register from RBP, which realigning SP leaves where the unwinder finds it.
     save_base: i32 = 0,
     vector_base: u32 = 0,
     register_save: ?usize = null,
+    has_calls: bool = false,
     has_syscall: bool = false,
+    has_arg_area: bool = false,
+    has_thread: bool = false,
+    has_fp: bool = false,
     refs: *ArrayListUnmanaged(Relocation),
     landings: *ArrayListUnmanaged(common.Landing),
     loc: []const Loc = &.{},
@@ -948,7 +1218,12 @@ const Lower = struct {
                 @as(u32, Config.ARG_REGS.len)
             else
                 Config.MAX_PARAMS)) return error.TooManyCallArgs,
-            .call, .call_indirect => if (c.strict) return error.DirectCallForbiddenInSfi,
+            .call, .call_indirect => {
+                if (c.strict) return error.DirectCallForbiddenInSfi;
+                c.has_calls = true;
+            },
+            .unwind, .caught => c.has_calls = true,
+            .argument_area => c.has_arg_area = true,
             .syscall => {
                 if (c.strict) return error.SyscallForbiddenInSfi;
                 const aux = c.f.insts.items(.aux)[i];
@@ -957,7 +1232,11 @@ const Lower = struct {
             .const_u64 => if (c.f.insts.items(.ty)[i] == .u16 and c.f.constValueAt(i) > 0xffff) {
                 return error.UnsupportedOp;
             },
-            .global_addr, .extern_addr, .thread_addr, .vector => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
+            .thread_addr => {
+                if (c.strict) return error.UnconfinedMemForbiddenInSfi;
+                c.has_thread = true;
+            },
+            .global_addr, .extern_addr, .vector => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
             else => {},
         };
         return if (c.target() == .win64) c.allocate(Win) else c.allocate(Config);
@@ -1075,10 +1354,19 @@ const Lower = struct {
         c.use_count = allocation.use_count;
         c.single_user = allocation.single_user;
         c.last_use = allocation.alive.last;
+        c.alive = allocation.alive;
         c.loc = allocation.locs;
         c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
         c.call_saves = allocation.saves;
         c.frame = @intCast(frame);
+        c.has_fp = !c.strict and (c.frame != 0 or
+            c.has_calls or
+            c.has_syscall or
+            c.has_arg_area or
+            c.has_thread or
+            c.saves.len != 0 or
+            c.vector_saves != 0 or
+            c.alignment > 16);
     }
 
     /// Goes on with `f`, where instruction `i` of the old function is `map[i]`.
@@ -1110,6 +1398,7 @@ const Lower = struct {
         for (c.f.insts.items(.op)) |op| {
             if (op == .call or op == .call_indirect) break;
         } else return null;
+        assert(c.has_fp);
         const link = 16;
         const numbers = [16]u8{ 0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15 };
         var f: tables.Frame = .{ .base = numbers[@backingInt(Reg.rbp)], .size = link };
@@ -1170,6 +1459,24 @@ const Lower = struct {
     fn regOr(c: *Lower, v: u32, scratch: Reg) CodegenError!Reg {
         if (!c.strict and c.loc[v].tag == .reg and floats.xmmHome(c.loc[v]) == null) return reg(c.loc[v]);
         try c.read(v, scratch);
+        return scratch;
+    }
+
+    fn readNoFlags(c: *Lower, v: u32, r: Reg) CodegenError!void {
+        const src = c.loc[v];
+        if (src.tag == .remat and c.f.constValueAt(src.val) == 0) {
+            try enc.movImm32(c.b, c.a, r, 0);
+            return;
+        }
+        if (floats.xmmHome(src)) |s| {
+            return floats.movXmmToGpr(c.b, c.a, r, s, c.f.insts.items(.ty)[v] == .f32);
+        }
+        try c.emitMove(register(r), src);
+    }
+
+    fn regOrNoFlags(c: *Lower, v: u32, scratch: Reg) CodegenError!Reg {
+        if (!c.strict and c.loc[v].tag == .reg and floats.xmmHome(c.loc[v]) == null) return reg(c.loc[v]);
+        try c.readNoFlags(v, scratch);
         return scratch;
     }
 
@@ -1263,7 +1570,7 @@ const Lower = struct {
         } else if (c.frame != 0) {
             try enc.addImm64(c.b, c.a, .rsp, c.frame);
         }
-        if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
+        if (c.has_fp) try enc.popReg(c.b, c.a, .rbp);
     }
 
     fn vectors(c: *Lower, comptime move: anytype) !void {
@@ -1301,21 +1608,11 @@ const Lower = struct {
         const whole = lowering.f;
         try lowering.plan();
         if (trace) |t| if (t.enabled and lowering.f != whole) try t.lower(lowering.f);
-        const machine: mir.MFunc = if (lowering.strict)
-            .{}
-        else
-            try selectScalar(
-                lowering.tmp,
-                lowering.f,
-                lowering.loc,
-                lowering.use_count,
-                lowering.single_user,
-                lowering.last_use,
-            );
         try BitCount.prune(lowering.tmp, lowering.f, lowering.counts, lowering.use_count);
+        const machine: mir.MFunc = if (lowering.strict) .{} else try selectScalar(lowering);
         const machine_code = lowering.b;
         const a = lowering.a;
-        if (!lowering.strict) {
+        if (lowering.has_fp) {
             try enc.pushReg(machine_code, a, .rbp);
             try enc.movReg64(machine_code, a, .rbp, .rsp);
         }
@@ -1447,6 +1744,7 @@ const Lower = struct {
                     .exit = exit,
                     .frame = @intCast(lowering.frame),
                     .alignment = lowering.alignment,
+                    .framed = lowering.has_fp,
                     .landings = lowering.landings.items,
                     .vectors = lowering.vec_regs,
                 },
@@ -1486,6 +1784,11 @@ const Lower = struct {
         if (ssa_inst.ty.isVector() or (lowering.strict and (ssa_inst.ty == .u16 or ssa_inst.ty.isFloat()))) {
             return error.UnsupportedOp;
         }
+        const selected = if (lowering.strict)
+            arithmetic(lowering.f, @intCast(inst_index)) orelse mir.Inst{ .op = .expand }
+        else
+            machine.get(@intCast(inst_index));
+        if (selected.op == .folded) return;
         if (!lowering.strict and
             lowering.use_count[inst_index] == 1 and
             inst_index + 1 < inst_end and
@@ -1501,6 +1804,7 @@ const Lower = struct {
         }
         // Fuse a single-use load followed immediately by reinterpret into a float XMM home.
         if (!lowering.strict and
+            (selected.op == .expand or selected.op == .ldr_index) and
             (ssa_inst.op == .load64 or ssa_inst.op == .load32) and
             lowering.use_count[inst_index] == 1 and
             inst_index + 1 < inst_end and
@@ -1511,7 +1815,23 @@ const Lower = struct {
             const want_ty: ssa.IrType = if (ssa_inst.op == .load32) .f32 else .f64;
             if (next_inst.op == .reinterpret and next_inst.lhs == inst_index and next_inst.ty == want_ty) {
                 if (floats.xmmHome(lowering.loc[inst_index + 1])) |dst_xmm| {
-                    try loadFloatMem(lowering, ssa_inst, dst_xmm, want_ty == .f32);
+                    if (selected.op == .ldr_index) {
+                        const scale: enc.Scale = @fromBackingInt(@intCast(selected.shift.amount));
+                        const base = try lowering.regOr(selected.lhs.id(), .r10);
+                        const index = try lowering.regOr(selected.rhs.id(), .r11);
+                        try floats.loadXmmMemIndexed(
+                            machine_code,
+                            a,
+                            dst_xmm,
+                            base,
+                            index,
+                            scale,
+                            @intCast(ssa_inst.rhs),
+                            want_ty == .f32,
+                        );
+                    } else {
+                        try loadFloatMem(lowering, ssa_inst, dst_xmm, want_ty == .f32);
+                    }
                     skip_next.* = true;
                     return;
                 }
@@ -1539,16 +1859,24 @@ const Lower = struct {
             }
             return;
         }
-        const selected = if (lowering.strict)
-            arithmetic(lowering.f, @intCast(inst_index)) orelse mir.Inst{ .op = .expand }
-        else
-            machine.get(@intCast(inst_index));
         var result: Reg = .rax;
         if (selected.op == .fp) {
             if (lowering.strict) return error.UnsupportedOp;
             try floats.arithmetic(lowering, inst_index, selected, held.*);
             held.* = if (selected.fp.forward) mir.VReg.of(@intCast(inst_index)) else .zero;
             return;
+        } else if (selected.op == .cmp_select) {
+            const cc = try emitCompare(lowering, lowering.f.insts.get(selected.lhs.id()));
+            result = try emitCmov(
+                lowering,
+                cc,
+                lowering.loc[inst_index],
+                ssa_inst.ty,
+                ssa_inst.rhs,
+                ssa_inst.aux,
+            );
+        } else if (selected.op == .ldr_index or selected.op == .str_index) {
+            result = try emitIndexedMem(lowering, inst_index, ssa_inst, selected);
         } else if (selected.op != .expand) {
             result = try emitAlu(lowering, selected, lowering.loc[inst_index], ssa_inst.ty);
         } else switch (ssa_inst.op) {
@@ -1653,7 +1981,7 @@ const Lower = struct {
         }
         if (ssa_inst.op.producesValue()) {
             if (ssa_inst.ty == .u16 and result == .rax) try scalar.narrow(lowering);
-            try lowering.emitMove(lowering.loc[inst_index], register(result));
+            try lowering.emitMoveKind(lowering.loc[inst_index], register(result), ssa_inst.ty == .f32);
         }
     }
 
@@ -2021,7 +2349,7 @@ const OtherConstant = struct {
                 own.* += 1;
             }
         }
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var other = in;
         other.marks = marks;
@@ -2431,7 +2759,7 @@ test "x86 handles FP pressure, Win64 callee-saved XMMs, f32/u16 reinterpret mask
 
             fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
                 const self: *@This() = @fieldParentPtr("witness", w);
-                var arena = std.heap.ArenaAllocator.init(testing.allocator);
+                var arena = heap.ArenaAllocator.init(testing.allocator);
                 defer arena.deinit();
                 const aa = arena.allocator();
                 var fault: regalloc_check.Fault = .{};
@@ -2859,5 +3187,435 @@ test "Win64 promoted vectors save and restore xmm6..xmm15 with over-aligned loca
         const res = run(@intFromPtr(&buf), 5, 11, 7);
         try t.expectEqual(@as(u64, 11 + 5 * 7 + (11 + 7)), res);
         try t.expectEqualSlices([2]u64, &ref, &buf);
+    }
+}
+
+test "x86 branchless cmov select and fused cmp+select cover aliasing and all comparisons" {
+    const t = testing;
+    const a = t.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+
+    // 1. Fused cmp+select across all 6 integer comparisons, including zero-remat false/true values.
+    const cmps = [_]ssa.Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule };
+    var cmp_ids: [cmps.len]u32 = undefined;
+    for (cmps, 0..) |op, idx| {
+        var b = try ssa.SsaBuilder.init(a, "cmp_sel", &.{ .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const tv = try b.param(2);
+        const fv = try b.param(3);
+        const c = try b.cmp(op, x, y);
+        try b.ret(try b.select(.u64, c, tv, fv));
+        cmp_ids[idx] = try m.addFunction(a, try b.finish());
+    }
+
+    // 2. Aliasing matrix: dst == true_val, dst == false_val, true_val == false_val, cond == dst,
+    //    distinct dst, remat 0 in true_val & false_val, and non-adjacent cmp+select.
+    const alias_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sel_alias", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const c = try b.param(0);
+        const x = try b.param(1);
+        const y = try b.param(2);
+        const zero = try b.constU64(0);
+        // Standalone select where cond dies and dst can reuse cond's register.
+        const s_cond_dst = try b.select(.u64, c, x, y);
+        // Fused cmp+select with rematerialized 0 (must not clobber flags via xor).
+        const s_zero_t = try b.select(.u64, try b.cmp(.cmp_lt, x, y), zero, x);
+        const s_zero_f = try b.select(.u64, try b.cmp(.cmp_ult, x, y), y, zero);
+        // True == false value.
+        const s_same = try b.select(.u64, try b.cmp(.cmp_eq, x, y), x, x);
+        // Non-adjacent cmp+select with independent ALU op in between.
+        const deferred_cmp = try b.cmp(.cmp_le, x, y);
+        const mid = try b.add(s_zero_t, s_zero_f);
+        const s_non_adj = try b.select(.u64, deferred_cmp, y, x);
+        // Select where dst aliases true_val (y dies) and another where dst aliases false_val (x dies).
+        const s_alias_t = try b.select(.u64, try b.cmp(.cmp_ne, s_cond_dst, zero), y, s_same);
+        const s_alias_f = try b.select(.u64, try b.cmp(.cmp_ne, mid, zero), s_non_adj, x);
+        try b.ret(try b.add(try b.add(s_cond_dst, mid), try b.add(s_alias_t, s_alias_f)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+        // Fused cmp+select must be branchless: cmov present, zero conditional jumps, zero test instructions.
+        for (cmp_ids) |id| {
+            const bytes = code.functionBytes(id);
+            const decoder = check.Decoder{ .code = bytes };
+            var pos: u32 = 0;
+            var saw_cmov = false;
+            var saw_cond = false;
+            var saw_cmp = false;
+            while (pos < bytes.len) {
+                const step = decoder.decode(pos).?;
+                if (step.kind == .cond) saw_cond = true;
+                if (step.kind == .op and step.flags_in and step.rd != regalloc_check.NO) saw_cmov = true;
+                if (step.kind == .op and step.flags_out and step.order == .compare) saw_cmp = true;
+                pos = step.next;
+            }
+            try t.expect(saw_cmov and saw_cmp and !saw_cond);
+        }
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const CmpFn = *const fn (u64, u64, u64, u64) callconv(abi) u64;
+            const pairs = [_][2]u64{
+                .{ 0, 0 },
+                .{ 5, 10 },
+                .{ 10, 5 },
+                .{ @bitCast(@as(i64, -5)), 3 },
+                .{ @bitCast(@as(i64, math.minInt(i64))), @bitCast(@as(i64, math.maxInt(i64))) },
+            };
+            for (cmps, cmp_ids) |op, id| {
+                const run = try arena.getFn(CmpFn, id);
+                for (pairs) |p| {
+                    const sx: i64 = @bitCast(p[0]);
+                    const sy: i64 = @bitCast(p[1]);
+                    const take = switch (op) {
+                        .cmp_eq => p[0] == p[1],
+                        .cmp_ne => p[0] != p[1],
+                        .cmp_lt => sx < sy,
+                        .cmp_le => sx <= sy,
+                        .cmp_ult => p[0] < p[1],
+                        .cmp_ule => p[0] <= p[1],
+                        else => unreachable,
+                    };
+                    try t.expectEqual(if (take) @as(u64, 0x1111) else 0x2222, run(p[0], p[1], 0x1111, 0x2222));
+                }
+            }
+            const runAlias = try arena.getFn(*const fn (u64, u64, u64) callconv(abi) u64, alias_id);
+            for ([_]u64{ 0, 1, 9 }) |vc| {
+                for (pairs) |p| {
+                    const vx = p[0];
+                    const vy = p[1];
+                    const sx: i64 = @bitCast(vx);
+                    const sy: i64 = @bitCast(vy);
+                    const s_cond_dst = if (vc != 0) vx else vy;
+                    const s_zero_t = if (sx < sy) @as(u64, 0) else vx;
+                    const s_zero_f = if (vx < vy) vy else @as(u64, 0);
+                    const mid = s_zero_t +% s_zero_f;
+                    const s_non_adj = if (sx <= sy) vy else vx;
+                    const s_alias_t = if (s_cond_dst != 0) vy else vx;
+                    const s_alias_f = if (mid != 0) s_non_adj else vx;
+                    try t.expectEqual((s_cond_dst +% mid) +% (s_alias_t +% s_alias_f), runAlias(vc, vx, vy));
+                }
+            }
+        }
+    }
+}
+
+test "x86 scaled SIB loads/stores, imul imm8/imm32, and frameless leaf functions" {
+    const t = testing;
+    const a = t.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+
+    // 1. Scaled loads & stores across widths 8/16/32/64 and scales 1/2/4/8 with non-zero displacement.
+    const sib_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sib_rw", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const base = try b.param(0);
+        const idx = try b.param(1);
+        const val = try b.param(2);
+        // Scale 1 via add(base, idx), scales 2/4/8 via add(base, shl(idx, 1|2|3)) and gep.
+        const a1 = try b.add(base, idx);
+        try b.store8(a1, val, 0);
+        const a2 = try b.add(base, try b.shl(idx, try b.constU64(1)));
+        try b.store16(a2, val, 16);
+        const a4 = try b.add(try b.shl(idx, try b.constU64(2)), base);
+        try b.store32(a4, val, 32);
+        const a8 = try b.gep(base, idx, 8);
+        try b.store64(a8, val, 64);
+        const r8 = try b.load8(try b.add(base, idx), 0);
+        const r16 = try b.load16(try b.add(base, try b.shl(idx, try b.constU64(1))), 16);
+        const r32 = try b.load32(try b.add(base, try b.shl(idx, try b.constU64(2))), 32);
+        const r64 = try b.load64(try b.add(base, try b.shl(idx, try b.constU64(3))), 64);
+        try b.ret(try b.add(try b.add(r8, r16), try b.add(r32, r64)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 2. High register pressure scaled SIB load forcing callee-saved regs (rbx/r12/r13) into base/index.
+    const pressure_sib_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "sib_pressure", &.{ .ptr, .u64, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const i = try b.param(1);
+        const k2 = try b.param(2);
+        const k3 = try b.param(3);
+        const k4 = try b.param(4);
+        const k5 = try b.param(5);
+        // Keep many values live across the indexed load so callee-saved r12/r13 are allocated.
+        const v1 = try b.add(k2, k3);
+        const v2 = try b.add(k3, k4);
+        const v3 = try b.add(k4, k5);
+        const v4 = try b.add(k2, k5);
+        const loaded = try b.load64(try b.add(p, try b.shl(i, try b.constU64(3))), 0);
+        const sum = try b.add(try b.add(try b.add(v1, v2), try b.add(v3, v4)), loaded);
+        try b.ret(try b.add(try b.add(sum, k2), try b.add(k3, try b.add(k4, k5))));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 3. imul imm8/imm32 boundaries (0, 1, -1, -128, -129, 127, 128, minInt(i32), maxInt(i32), +2^31).
+    const imul_consts = [_]u64{
+        0,
+        1,
+        @bitCast(@as(i64, -1)),
+        @bitCast(@as(i64, -128)),
+        @bitCast(@as(i64, -129)),
+        127,
+        128,
+        @bitCast(@as(i64, math.minInt(i32))),
+        @bitCast(@as(i64, math.maxInt(i32))),
+        0x8000_0000,
+    };
+    const imul_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "imul_imms", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        var acc = try b.constU64(0);
+        for (imul_consts, 0..) |k, idx| {
+            const c = try b.constU64(k);
+            // Use binop directly so 0 and 1 reach x86-64 lowering without builder simplification.
+            const prod = if (idx % 2 == 0) try b.binop(.mul, .u64, x, c) else try b.binop(.mul, .u64, c, x);
+            acc = try b.add(acc, prod);
+        }
+        try b.ret(acc);
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    // 4. Zero-frame leaf (including 8-arg stack-arg leaf) vs non-leaf caller (must keep rbp frame).
+    const leaf_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "leaf8", &@as([8]ssa.IrType, @splat(.u64)), .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.param(0), try b.param(7)));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+    const caller_id = blk: {
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        try b.ret(try b.call(leaf_id, .u64, &.{ x, x, x, x, x, x, x, x }));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        errdefer std.debug.print("mode={t}\n", .{mode});
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+        // Verify scaled SIB loads/stores emitted directly (no shl).
+        const sib_bytes = code.functionBytes(sib_id);
+        const sib_dec = check.Decoder{ .code = sib_bytes };
+        var pos: u32 = 0;
+        var scaled_loads: usize = 0;
+        var scaled_stores: usize = 0;
+        while (pos < sib_bytes.len) {
+            const step = sib_dec.decode(pos).?;
+            if (step.kind == .load and step.index != regalloc_check.NO) scaled_loads += 1;
+            if (step.kind == .store and step.index != regalloc_check.NO) scaled_stores += 1;
+            pos = step.next;
+        }
+        try t.expectEqual(@as(usize, 4), scaled_loads);
+        try t.expectEqual(@as(usize, 4), scaled_stores);
+        // Verify imul imm8 (0x6b) and imm32 (0x69) emitted; only +0x8000_0000 needs 0x0f 0xaf.
+        const imul_bytes = code.functionBytes(imul_id);
+        try t.expectEqual(@as(usize, 5), mem.count(u8, imul_bytes, "\x6b"));
+        try t.expectEqual(@as(usize, 4), mem.count(u8, imul_bytes, "\x69"));
+        try t.expectEqual(@as(usize, 1), mem.count(u8, imul_bytes, "\x0f\xaf"));
+        // Verify frameless leaf has no push/pop, while caller and high-pressure leaf keep standard frames.
+        const leaf_bytes = code.functionBytes(leaf_id);
+        const leaf_dec = check.Decoder{ .code = leaf_bytes };
+        var leaf_pos: u32 = 0;
+        while (leaf_pos < leaf_bytes.len) {
+            const step = leaf_dec.decode(leaf_pos).?;
+            try t.expect(step.kind != .push and step.kind != .pop);
+            leaf_pos = step.next;
+        }
+        try t.expectEqualSlices(u8, "\x55\x48\x89\xe5", code.functionBytes(caller_id)[0..4]);
+        try t.expectEqualSlices(u8, "\x55\x48\x89\xe5", code.functionBytes(pressure_sib_id)[0..4]);
+
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            const runSib = try arena.getFn(*const fn ([*]u8, u64, u64) callconv(abi) u64, sib_id);
+            const runPressure = try arena.getFn(
+                *const fn ([*]const u64, u64, u64, u64, u64, u64) callconv(abi) u64,
+                pressure_sib_id,
+            );
+            const runImul = try arena.getFn(*const fn (u64) callconv(abi) u64, imul_id);
+            const runLeaf = try arena.getFn(
+                *const fn (u64, u64, u64, u64, u64, u64, u64, u64) callconv(abi) u64,
+                leaf_id,
+            );
+            const runCaller = try arena.getFn(*const fn (u64) callconv(abi) u64, caller_id);
+
+            var buf: [128]u8 align(8) = @splat(0);
+            const v: u64 = 0x1234_5678_9abc_def5;
+            const got_sib = runSib(&buf, 3, v);
+            const exp_sib: u64 = (v & 0xff) +% (v & 0xffff) +% (v & 0xffff_ffff) +% v;
+            try t.expectEqual(exp_sib, got_sib);
+            try t.expectEqual(@as(u8, @truncate(v)), buf[3]);
+            try t.expectEqual(@as(u16, @truncate(v)), mem.readInt(u16, buf[16 + 6 ..][0..2], .little));
+            try t.expectEqual(@as(u32, @truncate(v)), mem.readInt(u32, buf[32 + 12 ..][0..4], .little));
+            try t.expectEqual(v, mem.readInt(u64, buf[64 + 24 ..][0..8], .little));
+
+            const arr = [_]u64{ 10, 20, 30, 40, 50 };
+            const exp_p: u64 = (1 + 2) + (2 + 3) + (3 + 4) + (1 + 4) + arr[3] + 1 + 2 + 3 + 4;
+            try t.expectEqual(exp_p, runPressure(&arr, 3, 1, 2, 3, 4));
+
+            for ([_]u64{ 0, 1, 7, 0x1234_5678_9abc_def0, math.maxInt(u64) }) |vx| {
+                var exp_m: u64 = 0;
+                for (imul_consts) |k| exp_m +%= vx *% k;
+                try t.expectEqual(exp_m, runImul(vx));
+            }
+            try t.expectEqual(@as(u64, 1 + 800), runLeaf(1, 2, 3, 4, 5, 6, 70, 800));
+            try t.expectEqual(@as(u64, 82), runCaller(41));
+        }
+    }
+}
+
+test "x86 validator rejects swapped cmov/gep operands and rsp destinations" {
+    const t = testing;
+    const a = t.allocator;
+
+    // 1. Decoder refuses RSP as destination of indexed LEA, immediate/reg IMUL, CMOV, and loads.
+    var bad_enc: ArrayListUnmanaged(u8) = .empty;
+    defer bad_enc.deinit(a);
+    try enc.leaIndexed64(&bad_enc, a, .rsp, .rdi, .rsi, .x8, 0);
+    try t.expectEqual(@as(?regalloc_check.Step, null), (check.Decoder{ .code = bad_enc.items }).decode(0));
+    bad_enc.clearRetainingCapacity();
+    try enc.imulImm64(&bad_enc, a, .rsp, .rdi, 3);
+    try t.expectEqual(@as(?regalloc_check.Step, null), (check.Decoder{ .code = bad_enc.items }).decode(0));
+    bad_enc.clearRetainingCapacity();
+    try enc.imulReg64(&bad_enc, a, .rsp, .rdi);
+    try t.expectEqual(@as(?regalloc_check.Step, null), (check.Decoder{ .code = bad_enc.items }).decode(0));
+    bad_enc.clearRetainingCapacity();
+    try enc.cmovReg64(&bad_enc, a, .ne, .rsp, .rdi);
+    try t.expectEqual(@as(?regalloc_check.Step, null), (check.Decoder{ .code = bad_enc.items }).decode(0));
+    bad_enc.clearRetainingCapacity();
+    try enc.loadIndexed64(&bad_enc, a, .rsp, .rdi, .rsi, .x8, 0);
+    try t.expectEqual(@as(?regalloc_check.Step, null), (check.Decoder{ .code = bad_enc.items }).decode(0));
+    bad_enc.clearRetainingCapacity();
+    try enc.loadRipRel32(&bad_enc, a, .rsp, 0);
+    try t.expectEqual(@as(?regalloc_check.Step, null), (check.Decoder{ .code = bad_enc.items }).decode(0));
+
+    // 2. Swapping cmov inputs, non-power-of-two/large GEP scale input, or corrupting select's test must fail.
+    const Swapper = struct {
+        const Kind = enum { swap_cmov, swap_gep_imul, bad_select_test };
+        const Isa = struct {
+            isa: check.Decoder,
+            kind: Kind,
+            other_reg: u8 = regalloc_check.NO,
+
+            pub fn decode(self: @This(), pos: u32) ?regalloc_check.Step {
+                var s = self.isa.decode(pos) orelse return null;
+                switch (self.kind) {
+                    .swap_cmov => if (s.kind == .op and s.order == .choose) mem.swap(u8, &s.a, &s.b),
+                    .swap_gep_imul => if (s.kind == .op and s.order == .arith and s.a == regalloc_check.NO) {
+                        s.b = self.other_reg;
+                    },
+                    .bad_select_test => if (s.kind == .op and s.flags_out and s.rd == regalloc_check.NO) {
+                        s.b = self.other_reg;
+                    },
+                }
+                return s;
+            }
+        };
+        witness: check.Witness = .{ .see = see },
+        kind: Kind,
+        refused: u32 = 0,
+        passed: u32 = 0,
+
+        fn see(w: *check.Witness, in: regalloc_check.Input, isa: check.Decoder) void {
+            const self: *@This() = @fieldParentPtr("witness", w);
+            var arena = heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var fault: regalloc_check.Fault = .{};
+            const other_idx: usize = if (self.kind == .bad_select_test) 2 else 1;
+            const other_reg: u8 = if (in.locs[other_idx].tag == .reg)
+                @intCast(in.locs[other_idx].val)
+            else
+                regalloc_check.NO;
+            const bad = Isa{ .isa = isa, .kind = self.kind, .other_reg = other_reg };
+            if (regalloc_check.For(Isa).run(arena.allocator(), in, bad, &fault)) |_| {
+                self.passed += 1;
+            } else |_| {
+                const want_kind = if (self.kind == .bad_select_test)
+                    @FieldType(regalloc_check.Fault, "kind").wrong_value
+                else
+                    .operands_swapped;
+                if (fault.kind == want_kind) self.refused += 1;
+            }
+        }
+    };
+
+    // Swapped cmov and corrupted test(cond, true_val) in standalone select.
+    for ([_]Swapper.Kind{ .swap_cmov, .bad_select_test }) |kind| {
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "sel", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.select(.u64, try b.param(0), try b.param(1), try b.param(2)));
+        _ = try m.addFunction(a, try b.finish());
+        var w = Swapper{ .kind = kind };
+        check.witness = &w.witness;
+        defer check.witness = null;
+        var out = try compileModule(a, &m, .native);
+        out.deinit(a);
+        if (check.on) try t.expectEqual([2]u32{ 1, 0 }, .{ w.refused, w.passed });
+    }
+    // Swapped base/index in non-power-of-two GEP (stride 12) and large strides (> maxInt(i32), even & odd),
+    // plus forced-spill live execution so `idx` lives in scratch r11.
+    for ([_]u32{ 12, 0x8000_0000, 0x8000_0001 }) |stride| {
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "gep", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.gep(try b.param(0), try b.param(1), stride));
+        _ = try m.addFunction(a, try b.finish());
+        var w = Swapper{ .kind = .swap_gep_imul };
+        check.witness = &w.witness;
+        defer check.witness = null;
+        var out = try compileModule(a, &m, .native);
+        defer out.deinit(a);
+        if (check.on) try t.expectEqual([2]u32{ 1, 0 }, .{ w.refused, w.passed });
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &out);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            try t.expectEqual(@as(u64, 100 +% 7 *% @as(u64, stride)), run(100, 7));
+        }
+        // Forced spill: withhold all allocatable GPRs so base/idx reload into r10/r11.
+        check.witness = null;
+        const prev = regalloc.withheld;
+        regalloc.withheld = ~@as(u32, 0);
+        defer regalloc.withheld = prev;
+        var spilled = try compileModule(a, &m, .native);
+        defer spilled.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &spilled);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+            try t.expectEqual(@as(u64, 100 +% 7 *% @as(u64, stride)), run(100, 7));
+        }
     }
 }

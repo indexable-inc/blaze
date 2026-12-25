@@ -24,6 +24,7 @@ pub const Emitted = struct {
     exit: usize,
     frame: u32,
     alignment: u32,
+    framed: bool = true,
     landings: []const common.Landing = &.{},
     vectors: []const u5 = &.{},
     pub const Edge = struct { end: usize, block: ?u32 };
@@ -53,7 +54,7 @@ const sysv = check.Abi{
     .syscall_args = &.{ RDI, RSI, RDX, 10, 8, 9 },
     .syscall_number = RAX,
     .memchr = .{ RCX, 10, 11 },
-    .staged = .{ RAX, 10, 11 },
+    .staged = null,
     .cas = .{ 10, RAX, RCX },
     .frame = RBP,
     .x86 = true,
@@ -74,6 +75,7 @@ fn convention(kind: Convention) check.Abi {
         .strict => {
             abi.pinned |= regs(&.{14});
             abi.preserved &= ~regs(&.{14});
+            abi.staged = .{ RAX, 10, 11 };
             abi.frame = NO;
         },
     }
@@ -121,8 +123,10 @@ pub fn input(
     e: Emitted,
 ) error{OutOfMemory}!check.Input {
     const named = [_]check.Abi{ convention(kind), convention(.sysv), convention(.win64) };
+    const framed = e.framed and kind != .strict;
     var abi = named[@backingInt(f.convention)];
     if (kind != .strict and canUseR15(f)) abi.pinned = 0;
+    if (!framed) abi.frame = NO;
     const starts = try a.alloc(u32, e.starts.len);
     for (starts, e.starts) |*to, from| to.* = @intCast(from);
     var jumps: std.ArrayListUnmanaged(check.Jump) = .empty;
@@ -150,7 +154,7 @@ pub fn input(
     // SP-relative access from an RBP-relative one.
     const gap: u32 = if (e.alignment > 16) 16 else 0;
     const top = e.frame + gap;
-    const link: u32 = if (kind == .strict) 0 else 8;
+    const link: u32 = if (framed) 8 else 0;
     return .{
         .f = f,
         .locs = locs,
@@ -266,23 +270,40 @@ const Reader = struct {
     }
 };
 
-/// Register field, then a register or `[base + index + disp]`.
+/// Register field, then a register or `[base + index * scale + disp]`.
 const Operands = struct {
     reg: u8,
     rm: u8 = NO,
     base: u8 = NO,
     index: u8 = NO,
+    scale: u2 = 0,
     disp: i64 = 0,
     rip: bool = false,
 
     fn load(m: Operands, rd: u8, width: u8) ?Step {
-        if (m.rm != NO or m.rip) return null;
-        return .{ .kind = .load, .rd = rd, .base = m.base, .index = m.index, .disp = m.disp, .width = width };
+        if (m.rm != NO or m.rip or rd == SP) return null;
+        return .{
+            .kind = .load,
+            .rd = rd,
+            .base = m.base,
+            .index = m.index,
+            .disp = m.disp,
+            .width = width,
+            .order = if (m.scale != 0) .arith else .none,
+        };
     }
 
     fn store(m: Operands, a: u8, width: u8) ?Step {
         if (m.rm != NO or m.rip) return null;
-        return .{ .kind = .store, .a = a, .base = m.base, .index = m.index, .disp = m.disp, .width = width };
+        return .{
+            .kind = .store,
+            .a = a,
+            .base = m.base,
+            .index = m.index,
+            .disp = m.disp,
+            .width = width,
+            .order = if (m.scale != 0) .arith else .none,
+        };
     }
 };
 
@@ -305,10 +326,14 @@ fn modrm(r: *Reader) ?Operands {
     }
     if (low == 4) {
         const sib = r.byte();
-        // No emitter scales an index.
-        if (sib >> 6 != 0) return null;
+        const scale: u2 = @intCast(sib >> 6);
         const index = (sib >> 3 & 7) | r.bit(1);
-        if (index != 4) m.index = index;
+        if (index == 4) {
+            if (scale != 0) return null;
+        } else {
+            m.index = index;
+            m.scale = scale;
+        }
         if (sib & 7 == 5 and mod == 0) return null;
         m.base = gpr((sib & 7) | r.bit(0));
     } else if (low == 5 and mod == 0) {
@@ -372,6 +397,8 @@ fn instruction(r: *Reader) ?Step {
         0x8b,
         0x8a,
         0x8d,
+        0x69,
+        0x6b,
         0x81,
         0x83,
         0xc1,
@@ -395,7 +422,7 @@ fn instruction(r: *Reader) ?Step {
         },
         0x88 => return m.store(reg, 1),
         0x8b => return if (m.rip)
-            (if (width == 8) .{ .kind = .op, .rd = reg } else null)
+            (if (width == 8 and reg != SP) .{ .kind = .op, .rd = reg } else null)
         else
             m.load(reg, if (width == 2) return null else width),
         0x8a => {
@@ -405,9 +432,18 @@ fn instruction(r: *Reader) ?Step {
             return s;
         },
         0x8d => {
-            if (!r.wide or m.index != NO) return null;
+            if (!r.wide or reg == SP) return null;
             if (m.rip) return .{ .kind = .op, .rd = reg };
             if (m.base == NO) return null;
+            if (m.index != NO) {
+                return .{
+                    .kind = .op,
+                    .rd = reg,
+                    .a = m.base,
+                    .b = m.index,
+                    .order = if (m.scale != 0) .arith else .none,
+                };
+            }
             return .{ .kind = .add, .rd = reg, .a = m.base, .disp = m.disp };
         },
         0x38 => {
@@ -446,6 +482,11 @@ fn instruction(r: *Reader) ?Step {
         0x20, 0x08 => {
             const to = low8(r, m.rm);
             return .{ .kind = .op, .rd = to, .a = to, .b = low8(r, m.reg), .flags_out = true };
+        },
+        0x69, 0x6b => {
+            if (!r.wide or reg == SP) return null;
+            _ = if (op == 0x6b) @as(i64, r.int(i8)) else r.int(i32);
+            return .{ .kind = .op, .rd = reg, .b = rm, .order = .arith, .flags_out = true };
         },
         0x81, 0x83 => {
             if (!r.wide) return null;
@@ -559,16 +600,16 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     }
     const m = modrm(r) orelse return null;
     if (prefix == .none or op == 0xb6 or op == 0xb7) switch (op) {
-        0x40...0x4f => return if (m.rm == NO)
+        0x40...0x4f => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
-            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_in = true },
+            .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .b = gpr(m.reg), .order = .choose, .flags_in = true },
         0x90...0x9f => {
             if (m.rm == NO) return null;
             const to = low8(r, m.rm);
             return .{ .kind = .op, .rd = to, .a = to, .flags_in = true };
         },
-        0xaf => return if (m.rm == NO)
+        0xaf => return if (m.rm == NO or gpr(m.reg) == SP)
             null
         else
             .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.reg), .b = gpr(m.rm), .flags_out = true },

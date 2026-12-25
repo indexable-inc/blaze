@@ -76,7 +76,8 @@ fn isXmm(loc: Loc) bool {
 pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
     if (c.f.param_count > ssa.MAX_PARAMS) return error.TooManyCallArgs;
     var slots: [ssa.MAX_PARAMS]Slot = undefined;
-    var cursor = Cursor{ .row = row, .stack = @as(u32, @intCast(c.frame)) + 16 + row.shadow };
+    const ret_and_fp: u32 = if (c.has_fp) 16 else 8;
+    var cursor = Cursor{ .row = row, .stack = @as(u32, @intCast(c.frame)) + ret_and_fp + row.shadow };
     for (c.f.param_types[0..c.f.param_count], 0..) |ty, i| {
         if (ty.isVector() or
             (c.strict and (ty.isFloat() or ty == .u16)) or

@@ -116,6 +116,7 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                         n += 1;
                     },
                     x86_enc.Cond => args[k] = .ne,
+                    x86_enc.Scale => args[k] = @fromBackingInt(@intCast(vector & 3)),
                     // Shift counts and narrow displacements.
                     u8, i8 => args[k] = 7,
                     u4 => args[k] = vector,
@@ -124,10 +125,10 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                 try @call(.auto, @field(x86_enc, name), args);
                 const use: Use = comptime if (named(name, .{ "loadBase8", "loadRsp8" }))
                     "ur" // The upper bits stay.
-                else if (starts(name, .{ "mov", "load", "lea", "pop" }))
-                    "wr"
+                else if (starts(name, .{ "mov", "load", "lea", "pop", "imulImm" }))
+                    "wrr"
                 else if (starts(name, .{ "cmp", "test", "push", "store", "call", "jmp" }))
-                    "rr"
+                    "rrr"
                 else if (starts(name, .{ "mulReg", "imulWide", "div", "idiv" }))
                     "r"
                 else

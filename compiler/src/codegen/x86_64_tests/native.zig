@@ -199,7 +199,9 @@ test "x86 eight arguments use aligned SysV and Win64 frames and home space" {
         const code = c.functionBytes(caller);
         try expect(mem.startsWith(u8, code, "\x55\x48\x89\xe5"));
         try expect(has(code, &.{ 0x24, last }));
-        try expect(has(c.functionBytes(target), &.{ 0x24, @intCast(c.fn_frame_sizes.items[target] + 16 + last) }));
+        // Zero-frame leaf omits push rbp, so incoming stack args sit at rsp + 8 + last.
+        try expect(!mem.startsWith(u8, c.functionBytes(target), "\x55\x48\x89\xe5"));
+        try expect(has(c.functionBytes(target), &.{ 0x24, @intCast(c.fn_frame_sizes.items[target] + 8 + last) }));
     }
 }
 
