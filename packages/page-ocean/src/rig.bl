@@ -452,6 +452,12 @@ fn placeMan(limb: LimbVertex) -> Model {
         // Local longitude turns with the head. The back seam lies under hair.
         let latitude = .72*axial+.25*(2.*c.w-1.);
         r.x = vec2f(atan2(c.y,c.x),select(kind,-2.,face)+latitude);
+        if kind == -5. {
+            // The same material covers the scalp, brows and locks. Only
+            // wide flattened locks carry a strong directional highlight.
+            r.furl = smoothstep(.009,.025,max(limb.a.w,limb.b.w))
+                   * (1.-smoothstep(.8,1.1,limb.side.w));
+        }
         if kind == -5. && limb.side.w<.8 && max(limb.a.w,limb.b.w)>.016 {
             // Run the existing ten rings along a swept lock. The centreline
             // bows out from the scalp and the cross section tapers at both
@@ -464,12 +470,16 @@ fn placeMan(limb: LimbVertex) -> Model {
             let arch = .14*max(a,b);
             let falloff = sqrt(sqrt(max(0.,1.-pow(abs(latitude/.97),3.))));
             let reach = mix(a,b,smoothstep(.22,.94,t))*falloff;
-            let tip = select(reach,0.,abs(axial)>.999);
+            let pole = abs(axial)>.999;
+            let tip = select(reach,0.,pole);
             r.l = limb.a.xyz + d*(t*lengthwise-.74*a) + s*unit*arch
                 + (s*c.x*limb.side.w+e*c.y)*tip;
             let slope = (a-b-4.*arch*(1.-2.*t)*c.x)/lengthwise;
             let roll = slope+latitude*smoothstep(.52,.97,abs(latitude))*1.9;
-            r.n = u.body*normalize(s*c.x/limb.side.w+e*c.y+d*roll);
+            // The last ring collapses to one point. All its vertices
+            // need one normal too, or each triangle catches a separate glint.
+            let normal = normalize(s*c.x/limb.side.w+e*c.y+d*roll);
+            r.n = u.body*select(normal,d*sign(latitude),pole);
             r.w = u.body*r.l+vec3f(0,0,u.lift);
         }
         if face {

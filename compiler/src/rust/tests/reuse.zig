@@ -784,6 +784,23 @@ test "rust.reuse deterministic edit fuel" {
     try t.expectError(error.EmptyEditRun, EditRun.parse("0", null));
 }
 
+test "rust.reuse moving a constant or static across its dependency keeps a cycle visible" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ "const", "static" }, .{ "X", "Y X" }) |kind, checked| {
+        const x = kind ++ " X: usize = Y;";
+        const y = kind ++ " Y: usize = X;";
+        const first = try Run.of(a, prelude ++ x ++ y, &.{});
+        const edited = prelude ++ y ++ x;
+        const fresh = try Run.of(a, edited, null);
+        try std.testing.expect(std.mem.indexOf(u8, fresh.report, "E0391") != null);
+        const again = try Run.of(a, edited, try first.left(a, &.{}));
+        try std.testing.expectEqualStrings(fresh.report, again.report);
+        try std.testing.expectEqualStrings(checked, again.bodies);
+    }
+}
+
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
     const trial = try EditRun.init();

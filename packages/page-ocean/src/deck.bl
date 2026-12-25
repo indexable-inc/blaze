@@ -51,9 +51,19 @@ impl Lens {
 #[derive(Default)]
 type Deck(lens: Lens, actors: page_ship::Formation, selected: usize, hover: usize, down: bool, x: f64, y: f64,
     walk:Option<page_ship::walk::Walker>, keys:u32, pitch:f64,
-    travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64)
+    travel: f64, steer: f64, dirty: bool, next: f64, bolt: f64, bolt_y:f64,
+    sheets:crate::lightning::Canvas, contact:Option<[f64;3]>)
 
 impl Deck {
+    /// The page can draw other cameras between pointer events. Only the
+    /// main lens publishes the rig it showed for the next click.
+    fn canvas(mut self, trim:[[f32;4];11], set:[f64;12]) {
+        self.sheets = crate::lightning::Canvas { trim, set };
+    }
+
+    /// Ship coordinates at release, even after the next roll of the hull.
+    pub fn strike(self) -> Option<[f64;3]> { self.contact }
+
     fn choose(mut self, sailor: usize) {
         self.walk = None;
         self.keys = 0;
@@ -168,6 +178,8 @@ impl Deck {
                     self.choose(0);
                 } else {
                     self.bolt = x;
+                    self.bolt_y = y;
+                    self.contact = self.sheets.pick(self.lens,x,y);
                     return true;
                 }
             }
@@ -234,8 +246,32 @@ fn drag_never_triggers_a_strike() {
     deck.pointer(1,0.7,0.4,0.0,24,false);
     assert!(deck.pointer(2,0.7,0.4,0.0,24,false));
     assert_eq!(deck.bolt,0.7);
+    assert_eq!(deck.bolt_y,0.4);
+    assert!(deck.strike().is_none());
     deck.choose(2);
     deck.pointer(1,0.7,0.4,0.0,24,false);
     assert!(!deck.pointer(2,0.7,0.4,0.0,24,false));
     assert_eq!(deck.selected,0);
+}
+
+#[test]
+fn the_strike_stays_at_the_clicked_sail_when_the_camera_moves() {
+    let mut ship = crate::test_voyage();
+    let mut out = crate::std::string::String::new();
+    crate::render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    let trim = ship.trim(0.0,true);
+    ship.deck.canvas(trim,[1.0;12]);
+    let mut deck = ship.deck;
+    let (x,y) = (-0.42,0.196);
+    assert!(!deck.pointer(1,x,y,0.0,24,false));
+    assert!(deck.pointer(2,x,y,0.0,24,false));
+    let hit = deck.strike().unwrap();
+    assert!(hit[0]>8.0 && hit[0]<12.0 && hit[2]>20.0 && hit[2]<23.0);
+    let point = deck.lens.project([hit[0] as f32,hit[1] as f32,(hit[2]-1.0) as f32]).unwrap();
+    assert!((point[0]-x).abs()+(point[1]-y).abs()<0.00001);
+    deck.lens.eye[0]+=1.0;
+    assert_eq!(deck.strike(),Some(hit));
+    deck.pointer(1,1.2,-0.42,0.0,24,false);
+    assert!(deck.pointer(2,1.2,-0.42,0.0,24,false));
+    assert!(deck.strike().is_none());
 }

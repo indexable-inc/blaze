@@ -1,7 +1,9 @@
 // WebGPU binding for the pass list, resources and shader module emitted by Blaze.
 import {device,unavailable} from './device.js';
 
+const lenses = new Set();
 export function ocean(canvas,wasm,text,patch,invalidate) {
+  lenses.add(invalidate);
   const night = matchMedia('(prefers-color-scheme: dark)');
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   let mouse = NaN, draw;
@@ -214,23 +216,24 @@ async function renderer(gpu,canvas,wasm,graph,code) {
 
   const idle = [];
   let busy = 0;
-  function read(encoder,name,callback,n,after) {
+  function read(encoder,name,callback,n,after,probe) {
     if (busy>=3) return;
     const {tex,w,h} = targets[name];
     const buffer = idle.pop() ?? gpu.createBuffer({size:256,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
     encoder.copyTextureToBuffer({texture:tex},{buffer,bytesPerRow:256},[w,h]);
     busy++;
     after.push(() => buffer.mapAsync(GPUMapMode.READ).then(() => {
-      wasm[callback](...new Float32Array(buffer.getMappedRange(),0,n));
+      const changed = wasm[callback](...new Float32Array(buffer.getMappedRange(),0,n),probe);
       buffer.unmap();
       idle.push(buffer);
+      if (changed) for (const invalidate of lenses) invalidate();
     },() => buffer.destroy()).finally(() => busy--));
   }
 
   function run(steps,encoder,frame,after) {
     for (const [op,name,list,other,layer,when] of steps) {
       if (op==='swap') [targets[name],targets[list]] = [targets[list],targets[name]];
-      else if (op==='read') read(encoder,name,list,other,after);
+      else if (op==='read') read(encoder,name,list,other,after,frame.probe);
       else if (op==='group') {
         pack(base,list);
         run(graph[name],encoder,frame,after);

@@ -1,0 +1,240 @@
+//! An incident is attached to the struck timber. Heat and ash rise in the
+//! world frame, but water and wood chips start with the motion of the ship.
+//! The range ends at the last group needed this frame. Each group tests
+//! its own strength before doing any work on motion or projection.
+pub fn count(state: [f64; 8]) -> u32 {
+    let [_, _, _, heat, _, smoke, repair, water] = state;
+    if water > 0.0 { 144 }
+    else if repair > 0.0 { 80 }
+    else if heat > 0.0 { 64 }
+    else if smoke > 0.0 { 20 }
+    else { 0 }
+}
+
+pub const SOURCE: &str = r#"
+fn flicker(t: f32) -> f32 {
+    return .84 + .10*sin(t*18.7) + .06*sin(t*32.9+2.);
+}
+
+// Add local radiance before the surface is tone mapped, including in
+// reflections. The mark follows the grain and shrinks as the crew repairs it.
+fn incidentLight(i: Model, n: vec3f, view: vec3f, color: vec3f) -> vec3f {
+    let heat = u.fire.w;
+    let damage = u.damage.x;
+    if heat + damage + u.damage.w <= 0. { return color; }
+    let q = i.l - u.fire.xyz;
+    let d2 = dot(q,q);
+    if d2 > 36. { return color; }
+    var c = color;
+    if i.m < 9. && d2 < 6.25 {
+        let grain = vec2f(q.x + q.z, q.y + .27*q.z);
+        let fibres = val(grain*vec2f(6.,52.));
+        let edge = .25*val(4.*grain) + .11*fibres - .18;
+        let radius = length(q*vec3f(.74,1.,.91)) + edge;
+        let burn = sqrt(damage);
+        let charred = smoothstep(0.,.16,burn)*(1.-smoothstep(.38*burn,1.32*burn+.04,radius));
+        let wet = max(u.damage.w, (1.-heat)*min(burn,u.damage.y+.4*u.damage.z));
+        let film = wet*(1.-smoothstep(.24,1.7,radius));
+        let gleam = pow(1.-saturate(dot(n,view)),3.);
+        c *= 1. - .48*film;
+        c += vec3f(.13,.20,.26)*film*(.15+gleam);
+        c = mix(c, (.046+.13*fibres)*c + vec3f(.009,.004,.002), charred);
+        let seam = (1.-smoothstep(.02,.21,abs(radius-.56*burn)))*smoothstep(.49,.91,fibres);
+        c += seam*charred*(vec3f(.43,.044,.005)*heat + vec3f(.35,.19,.07)*u.damage.z);
+    }
+    if heat > 0. {
+        let light = vec3f(.15*sin(13.*u.time),.08*cos(17.*u.time),.72) - u.body*q;
+        let reach = dot(light,light) + .23;
+        let facing = .18 + .82*saturate(dot(n,light)*inverseSqrt(reach));
+        let strength = heat*flicker(u.time)*facing*(1.-smoothstep(12.,36.,d2))/reach;
+        c += vec3f(1.,.21,.032)*(.10+4.8*c)*strength;
+    }
+    return c;
+}
+
+struct Incident {
+    @builtin(position) pos: vec4f,
+    @location(0) corner: vec2f,
+    @location(1) @interpolate(flat) group: u32,
+    @location(2) @interpolate(flat) age: f32,
+    @location(3) @interpolate(flat) opacity: f32,
+    @location(4) @interpolate(flat) seed: f32,
+    @location(5) height: f32,
+}
+
+@vertex fn incidentVertex(@builtin(vertex_index) id: u32) -> Incident {
+    let point = id/6u;
+    let heat = u.fire.w;
+    let smoke = u.damage.y;
+    let repair = u.damage.z;
+    let water = u.damage.w;
+    let hidden = Incident(vec4f(2,2,2,1),vec2f(0),0u,0.,0.,0.,0.);
+    if point < 20u && smoke <= 0. { return hidden; }
+    if point >= 20u && point < 64u && heat <= 0. { return hidden; }
+    if point >= 64u && point < 80u && repair <= 0. { return hidden; }
+
+    let seed = 13u*point;
+    let a = waveRandom(seed);
+    let b = waveRandom(seed+1u);
+    let c = waveRandom(seed+2u);
+    let phase = waveTau*c;
+    let radial = vec2f(cos(phase),sin(phase));
+    let source = u.body*u.fire.xyz + vec3f(0.,0.,u.lift);
+    let wind = vec2f(cos(u.dir),sin(u.dir))*u.wind - u.body[0].xy*u.speed;
+    var p = source;
+    var velocity = vec3f(0.);
+    var size = vec2f(0.);
+    var group = 0u;
+    var age = 0.;
+    var opacity = 0.;
+    if point < 20u {
+        // Stagger the rolling puffs. Accelerate toward the relative wind
+        // as the plume escapes the shelter of the hull.
+        age = fract(u.time*.29+f32(point)*.05);
+        let rise = age*(9.1+1.45*b);
+        let curl = sin(age*7.+u.time*1.2+phase);
+        let drift = wind*(.055+.73*age)*age + radial*(.14+.49*age)*curl;
+        p += vec3f(drift,.36+rise);
+        size = vec2f((.63+2.34*age)*(.83+.39*a));
+        opacity = smoke*.78*smoothstep(0.,.08,age)*(1.-smoothstep(.48,1.,age));
+    } else if point < 36u {
+        // Different speeds stretch the fronts of neighbouring tongues.
+        group = 1u;
+        let scale = sqrt(heat);
+        age = fract(u.time*(1.18+.67*b)+a);
+        let width = (.25+.25*c)*scale;
+        let lift = (.12+age*(.96+1.08*b))*scale;
+        let offset = radial*(.10+.43*a)*scale + wind*lift*lift*.019;
+        p += vec3f(offset,lift);
+        velocity = vec3f(wind*.038*lift,1.);
+        size = vec2f(width*(1.-.53*age),(.52+.42*b)*scale);
+        opacity = (.45+.55*scale)*smoothstep(0.,.095,age)*(1.-smoothstep(.54,1.,age));
+        // A low licking layer stays at the seat of the fire between fronts.
+        if point < 24u {
+            p = source + vec3f(.27*radial,.23)*scale;
+            size = vec2f(.51,.37+.17*cos(u.time*13.+phase))*scale;
+            age = .13;
+            opacity = scale*.81;
+        }
+    } else if point < 64u {
+        group = 2u;
+        age = fract(u.time*(.65+.86*b)+a);
+        let t = age*(.75+.7*c);
+        let up = 2.1+2.4*b;
+        let drift = radial*(.16+.58*a)+wind*t*.068;
+        p += vec3f(t*drift,.18+t*(up-.85*t));
+        velocity = vec3f(drift+wind*t*.068,up-1.7*t);
+        size = vec2f(.012);
+        opacity = heat*(1.-smoothstep(.45,1.,age));
+    } else if point < 80u {
+        // Pale shavings scatter in short bursts under the repair tools.
+        group = 3u;
+        age = fract(u.time*2.5+a*.24+step(.5,c)*.5);
+        let t = age*.40;
+        let v = vec3f(radial*(.6+1.62*b),1.7+1.23*a);
+        p += t*(v-vec3f(0.,0.,4.905*t));
+        velocity = v-vec3f(0.,0.,9.81*t);
+        size = vec2f(.014,.03+.03*b);
+        opacity = repair*(1.-smoothstep(.66,1.,age));
+    } else {
+        group = 4u;
+        age = fract(u.time*(1.74+.28*b)+a);
+        if point < 124u {
+            // The crew throws from inboard. On the rig the water comes
+            // from below the strike. Solve a ballistic arc to the hit.
+            let side = vec2f(-1.7,0.)-u.fire.xy;
+            let toward = side/max(.4,length(side));
+            let start = u.body*vec3f(toward*(1.48+.34*c),1.1-1.9*smoothstep(5.,9.,u.fire.z));
+            let spread = vec3f(radial*(.04+.29*a),.12*b);
+            let duration = .47+.08*c;
+            let rise = 4.905*duration*duration;
+            p += mix(start,spread,age)+vec3f(0.,0.,rise*age*(1.-age));
+            velocity = (spread-start+vec3f(0.,0.,rise*(1.-2.*age)))/duration;
+            size = vec2f(.009+.022*b);
+        } else {
+            let t = age*.46;
+            let v = vec3f(radial*(.6+1.72*a),1.1+1.63*b);
+            p += t*(v-vec3f(0.,0.,4.905*t));
+            velocity = v-vec3f(0.,0.,9.81*t);
+            size = vec2f(.018);
+        }
+        opacity = water*(.46+.51*b)*(1.-smoothstep(.84,1.,age));
+    }
+
+    let q = p-u.eye;
+    let depth = dot(q,u.F);
+    if depth < nearPlane() { return hidden; }
+    let meters = 2.*u.T*depth/u.view.y;
+    let motion = vec2f(dot(velocity,u.Q),dot(velocity,u.U));
+    let speed = length(motion);
+    let axis = select(vec2f(0.,1.),motion/max(.001,speed),speed>.001);
+    if group > 1u {
+        size = max(size,vec2f(.8*meters));
+        size.y += select(.021,.035,group==4u)*speed;
+    }
+    let corner = quadCorners[id%6u];
+    let offset = axis*size.y*corner.y + vec2f(axis.y,-axis.x)*size.x*corner.x;
+    let xy = vec2f(dot(q,u.Q),dot(q,u.U)) + offset;
+    let height = dot(u.body[2],p-source+u.Q*offset.x+u.U*offset.y);
+    let pos = vec4f(xy/(u.T*vec2f(u.A,1.)),clipDepth(depth),depth);
+    return Incident(pos,corner,group,age,opacity,phase,height);
+}
+
+@fragment fn incidentPixel(i: Incident) -> @location(0) vec4f {
+    let coord = vec2f(i.pos.x,u.view.y-i.pos.y);
+    if slash((coord/u.view*2.-1.)*vec2f(u.A,1.)) > u.over { discard; }
+    let q = i.corner;
+    let r2 = dot(q,q);
+    if r2 >= 1. { discard; }
+    if i.group == 0u {
+        let p = q*2.1+vec2f(i.seed,-.47*u.time);
+        let curl = val(p);
+        let billow = .63*curl+.27*val(2.6*p+curl)+.10*val(7.3*p);
+        let density = saturate(1.-r2+(billow-.55)*1.24);
+        let alpha = i.opacity*density*(1.-smoothstep(.65,1.,r2));
+        let steam = 1.-smoothstep(.03,.4,u.fire.w);
+        let soot = mix(vec3f(.073,.057,.049),vec3f(.34,.33,.34),billow+.23*q.y);
+        let color = mix(soot,vec3f(.72,.77,.80),steam) + vec3f(.43,.12,.02)*exp(-i.age*15.)*u.fire.w;
+        return vec4f(color*alpha,alpha);
+    }
+    if i.group == 1u {
+        let p = vec2f(q.x*1.2+i.seed,q.y*1.8-u.time*3.1);
+        let curl = val(p)-.5;
+        let strand = val(p*2.8+curl)-.5;
+        let lace = val(7.1*p+1.3*strand)-.5;
+        let width = abs(q.x + (.59*curl+.37*strand)*(1.+q.y));
+        let core = 1.-smoothstep(.17,.83,width+.39*q.y+.54*q.y*q.y+.31*strand+.14*lace);
+        let body = core*(1.-smoothstep(.48,1.,r2));
+        // Fade into the deck instead of cutting each billboard off on a
+        // straight line. The depth buffer still masks intervening solids.
+        let contact = smoothstep(.025,.20,i.height+.04*strand);
+        let alpha = i.opacity*body*contact;
+        let temp = saturate(core-.42*i.age-.17*q.y+.33*curl+.16*strand);
+        let flame = mix(vec3f(1.,.09,.003),vec3f(1.,.84,.32),temp*temp);
+        let glow = .13*i.opacity*contact*(1.-r2)*(1.-r2);
+        return vec4f(flame*alpha+vec3f(1.,.22,.01)*glow,alpha*.83);
+    }
+    let alpha = i.opacity*(1.-smoothstep(.18,1.,r2));
+    var color = mix(vec3f(1.,.82,.31),vec3f(1.,.24,.037),i.age);
+    if i.group == 3u { color = vec3f(.93,.72,.45); }
+    if i.group == 4u {
+        let shine = smoothstep(.34,.88,1.-abs(q.x+.23));
+        color = mix(vec3f(.32,.60,.73),vec3f(.85,.97,1.),shine);
+    }
+    return vec4f(color*alpha,alpha);
+}
+"#;
+
+test idle_marks_need_no_particles {
+    assert_eq!(count([0.0; 8]), 0);
+    let mut state = [2.0, 1.0, 3.0, 0.0, 0.8, 0.0, 0.0, 0.0];
+    assert_eq!(count(state), 0);
+    state[5] = 1.0;
+    assert_eq!(count(state), 20);
+    state[3] = 1.0;
+    assert_eq!(count(state), 64);
+    state[6] = 1.0;
+    assert_eq!(count(state), 80);
+    state[7] = 1.0;
+    assert_eq!(count(state), 144);
+}

@@ -9,12 +9,38 @@ type Station(at:[f32;3], first:usize, end:usize)
 const NEAR:usize = 8;
 const SHORT:usize = figure::BASE+2+2;
 const MAX:usize = NEAR*crate::body::LIMIT + (40-NEAR)*SHORT;
+#[derive(Clone,Copy,Default)]
+type Locks(id:usize, guide:figure::Groom, at:math::Vec3, speed:math::Vec3)
+
+impl Locks {
+    fn move_with(mut self, pose:figure::Pose, rig:Rig, motion:physics::platform::Frame, air:math::Vec3, dt:f64) -> figure::HairPose {
+        let root = rig.origin+rig.direction(pose.hair_root())*rig.size;
+        let mut accel = math::Vec3::ZERO;
+        if dt>0.00001 {
+            let v = (root-self.at)*(1.0/dt);
+            if (root-self.at).length()<0.24 {
+                let delta = (v-self.speed)*(1.0-math::exp(-22.0*dt));
+                self.speed = self.speed+delta;
+                accel = delta*(1.0/dt);
+            } else {
+                self.speed = math::Vec3::ZERO;
+            }
+            self.at = root;
+        }
+        let local = |v:math::Vec3| math::Vec3::new(v.dot(rig.front),v.dot(rig.left),v.dot(rig.up));
+        let gravity = math::Vec3::ZERO-motion.support(root,self.speed)-accel;
+        self.guide.advance(pose,local(gravity),local(air-self.speed),dt)
+    }
+}
+
 type Formation(stations:[Option<Station>;40], poses:[Pose;40], instances:[Limb;MAX], count:usize,
+    locks:[Locks;NEAR], air:math::Vec3,
     focus:usize, focus_at:Option<[f64;3]>, motion:physics::platform::Frame)
 
 impl Default for Formation {
     fn default() -> Self {
         Self { stations:[None;40], poses:[Pose::default();40], instances:[[0.0;16];MAX],
+            locks:[Locks::default();NEAR], air:math::Vec3::ZERO,
             count:0, focus:1, focus_at:None, motion:physics::platform::Frame::default() }
     }
 }
@@ -65,7 +91,21 @@ impl Formation {
             let mut rig = self.poses[i].footing.follow(hand,self.motion,dt,scale);
             rig.close = detail & (1u64<<i) != 0;
             self.poses[i].advance(hand,i,helm,dt,rig);
-            rig.draw(mut self.instances[first..],hand,self.poses[i].frame);
+            let pose = self.poses[i].frame;
+            let mut hair = figure::HairPose::default();
+            if rig.close {
+                // Index by sailor, never distance rank. A second view may
+                // reorder the same set or draw only the distant bodies.
+                let slot = self.locks.iter().position(|l| l.id==i+1)
+                    .or_else(||self.locks.iter().position(|l|l.id==0 || detail & (1u64<<(l.id-1))==0));
+                if let Some(lock) = slot.and_then(|j|self.locks.get_mut(j)) {
+                    if lock.id!=i+1 {
+                        *lock = Locks { id:i+1,at:rig.origin+rig.direction(pose.hair_root())*rig.size,..Locks::default() };
+                    }
+                    hair = lock.move_with(pose,rig,self.motion,self.air,dt);
+                }
+            }
+            rig.draw(mut self.instances[first..],hand,pose,hair);
             self.count += rig.count;
             let at = rig.origin.to_array().map(|v| v as f32);
             self.stations[i] = Some(Station { at, first, end:self.count });

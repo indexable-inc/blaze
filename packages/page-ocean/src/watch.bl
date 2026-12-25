@@ -1,4 +1,26 @@
+// Hold the warning as the last water drains away. A splash or a wave
+// passing the threshold twice shouldn't trigger repeated announcements.
+fn water_level(flood:[f64;4], previous:u32) -> u32 {
+    let [deck,_,hold,sunk] = flood;
+    if sunk>=1.0 { return 5; }
+    if sunk>0.0 { return 4; }
+    if hold>=0.6 || (previous>=3 && hold>=0.5) { return 3; }
+    if hold>=0.01 || (previous>=2 && hold>=0.002) { return 2; }
+    if deck>=0.3 || (previous>=1 && deck>=0.08) { return 1; }
+    0
+}
+
 impl crate::Voyage<'_> {
+    // Only transitions between named conditions invalidate the panel.
+    // Three low bits encode water level, two high bits encode fire response.
+    fn ship_status(self) -> u32 {
+        let water = water_level(self.flood.uniform(),self.status & 7);
+        if water>=4 { return water; }
+        let [_,_,_,flame,damage,_,repair,_] = self.fire.uniform();
+        let fire = if flame>0.0 { 1 } else if repair>0.0 { 2 } else if damage>0.0 { 3 } else { 0 };
+        water | (fire << 3)
+    }
+
     fn dress(mut self, control:u32) {
         use figure::{Hat,Hair,Beard};
         let Some(i) = self.deck.selected.checked_sub(1) else { return; };
@@ -36,6 +58,21 @@ impl crate::Voyage<'_> {
     fn panel(mut self, out: &mut impl core::fmt::Write, t: f64) -> core::fmt::Result {
         self.deck.dirty = false;
         self.deck.next = t+0.4;
+        self.status = self.ship_status();
+        let water = match self.status & 7 {
+            1 => "Water on deck", 2 => "Water in hold", 3 => "Hold flooding",
+            4 => "Ship sinking", 5 => "Ship sunk", _ => "",
+        };
+        let fire = match self.status >> 3 {
+            1 => "Fire aboard", 2 => "Repairs under way", 3 => "Fire damage", _ => "",
+        };
+        let join = if water.is_empty() || fire.is_empty() { "" } else { " · " };
+        let anchor = if self.mooring.down { "Weigh anchor" } else { "Drop anchor" };
+        let ports = if self.flood.ports_open { "Close ports" } else { "Open ports" };
+        let sinking = self.flood.sunk>0.0;
+        write!(out,r##"<template data-target="#ocean .ship-status">{fire}{join}{water}</template>"##)?;
+        write!(out,r##"<template data-target="#ocean [data-control='23']">{anchor}</template><template data-target="#ocean [data-control='31']">{ports}</template>"##)?;
+        write!(out,r##"<template data-target="#ocean [data-control='21']" data-attr="aria-disabled">{sinking}</template><template data-target="#ocean [data-control='29']" data-attr="aria-disabled">{sinking}</template>"##)?;
         let cursor = if self.deck.hover > 0 { "pointer" } else { "grab" };
         let walking = self.deck.walk.is_some();
         let button = if self.deck.selected > 0 || walking { "Whole ship" } else { "Go aboard" };
@@ -62,6 +99,35 @@ impl crate::Voyage<'_> {
         }
         out.write_str("</template>")
     }
+}
+
+#[test]
+fn ship_status_tracks_incidents_and_reset() {
+    let mut ship = crate::test_voyage();
+    let mut out = crate::std::string::String::new();
+    ship.flood.ports_open = true;
+    ship.mooring.down = true;
+    ship.flood.water.bilge = 10.0;
+    ship.fire.ignite([1.0,0.0,4.0],0.0);
+    ship.panel(mut out,1.0).unwrap();
+    assert!(out.contains(">Close ports</template>") && out.contains(">Weigh anchor</template>"));
+    assert!(out.contains(">Fire aboard · Water in hold</template>"));
+    ship.flood.water.bilge = 4.0;
+    assert_eq!(ship.status,ship.ship_status());
+    ship.flood.sunk = 0.1;
+    out.clear();
+    ship.panel(mut out,2.0).unwrap();
+    assert!(out.contains(">Ship sinking</template>") && !out.contains("Fire aboard"));
+    assert!(out.contains(r#"data-attr="aria-disabled">true</template>"#));
+    ship.flood.sunk = 1.0;
+    assert_ne!(ship.status,ship.ship_status());
+    ship.reset_incidents();
+    out.clear();
+    ship.panel(mut out,3.0).unwrap();
+    assert_eq!(ship.status,0);
+    assert!(out.contains(">Open ports</template>") && out.contains(">Weigh anchor</template>"));
+    assert!(out.contains(r##"data-target="#ocean .ship-status"></template>"##));
+    assert!(out.contains(r#"data-attr="aria-disabled">false</template>"#));
 }
 
 #[test]

@@ -240,6 +240,45 @@ test "rust.code copies and fills of every short length, at every distance, touch
     }
 }
 
+test "rust.code array repeats hold the encoded element across the fill loop" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = core ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+        \\#[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
+        \\#[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\struct Byte(u8); struct Pair(u16,u16); impl Copy for Byte {} impl Copy for Pair {}
+        \\pub fn check(x:i32)->i32 {
+        \\    let a=[Byte(x as u8);1027]; let b=[Pair(513,x as u16);1027];
+        \\    let mut i=0usize;
+        \\    while i<1027 {
+        \\        if a[i].0!=x as u8 || b[i].0!=513 || b[i].1!=x as u16 {return 1}
+        \\        i+=1;
+        \\    }
+        \\    0
+        \\}
+    ;
+    var out: @import("../../mono/mod.zig").Product = .{ .roots = &.{.{ .name = "check", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }} };
+    try @import("../../compile.zig").single(a, src, null, &out);
+    const f = out.module.functions.items[0];
+    // A fill never has to read the previous iteration's result.
+    var fills: usize = 0;
+    for (f.blocks.items, 0..) |block, id| {
+        const end = f.terminator(@intCast(id));
+        if (end.op != .branch or end.rhs != id) continue;
+        for (f.insts.items(.op)[block.inst_start..block.inst_end]) |op| {
+            try std.testing.expect(!op.isLoad());
+            if (op == .store8 or op == .store32) fills += 1;
+        }
+    }
+    try std.testing.expectEqual(2, fills);
+    var image = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
+    defer image.deinit();
+    const run = try image.getFn(*const fn (i32) callconv(.c) i32, 0);
+    for ([_]i32{ 0, -1, 0x1234, 0x81f7 }) |x| try std.testing.expectEqual(0, run(x));
+}
+
 test "rust.code an array repeats an element of several words, short and long" {
     const dispatch = @import("../programs.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -16,7 +16,7 @@ const YARDS: core::ops::Range<usize> = 2..13;
 type Sailor(
     body: figure::Body, clothing: figure::Clothing, time: f64, offset: [f64;2], hidden: bool, away: bool, activity: usize,
     path: deck::Path, course: Option<deck::Point>, slot: usize, spot: usize, tired: f64, hungry: f64, since: f64,
-    delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3],
+    delay: f64, start: f64, known: u32, taste: [f64;FREE], choices: [Option<npc::Choice>;3], responding: bool,
 )
 
 type Watch(
@@ -90,6 +90,7 @@ impl Watch {
     }
 
     fn worth(self, q: Sailor, j: usize) -> f64 {
+        if q.responding && j==q.slot { return 1.0; }
         match j {
             HELM => 0.97,
             // A short watch needs both free hands to work a yard.
@@ -114,16 +115,20 @@ impl Watch {
         }
     }
 
+    fn vacant(self,index:usize,job:usize,spot:usize) -> bool {
+        let p = deck::station(spot);
+        !self.hands.iter().enumerate().any(|(i,o)| {
+            if i == index || o.slot == FREE { return false; }
+            if o.slot == job { return o.spot == spot; }
+            o.slot != SLEEP && job != SLEEP && deck::distance(p,deck::station(o.spot)) < 0.63
+        })
+    }
+
     fn take(mut self, mut q: Sailor, index: usize, job: usize, jump: bool) {
         let draw = if job == LEAD || job == 15 || job == 17 { self.random() } else { 0.0 };
         let mut spots = deck::spots(job).filter(|s| {
             if job == LEAD && !jump && *s == q.spot { return false; }
-            let p = deck::station(*s);
-            !self.hands.iter().enumerate().any(|(i,o)| {
-                if i == index || o.slot == FREE { return false; }
-                if o.slot == job { return o.spot == *s; }
-                o.slot != SLEEP && job != SLEEP && deck::distance(p,deck::station(o.spot)) < 0.63
-            })
+            self.vacant(index,job,*s)
         });
         let pick = (draw*spots.clone().count() as f64) as usize;
         let Some(spot) = spots.nth(pick) else { return; };
@@ -160,7 +165,7 @@ impl Watch {
         }
         let hold = if q.slot == FREE { None } else { Some(q.slot) };
         q.choices = npc::Decision(current:hold,stay:0.10,ceiling:0.99).rank::<3>(actions);
-        if q.slot == HELM || YARDS.contains(&q.slot) { return; }
+        if q.responding || q.slot == HELM || YARDS.contains(&q.slot) { return; }
         if jump && index == 1 { self.take(mut q,index,HELM,true); return; }
         // A place belonging to a different job can block the last
         // remaining spot. Try the next ranked task instead of waiting.
@@ -171,8 +176,13 @@ impl Watch {
         }
     }
 
+    /// Occupied pumps, whether fighting a fire or draining the bilge.
+    pub fn pumps(self) -> f64 {
+        self.hands[..self.n].iter().filter(|q| q.slot==PUMP && q.path.left==0).count() as f64
+    }
+
     fn workers(self, task: usize) -> f64 {
-        self.hands[..self.n].iter().filter(|q| q.slot == task && q.path.left == 0).count() as f64
+        self.hands[..self.n].iter().filter(|q| q.slot == task && q.path.left == 0 && !q.responding).count() as f64
     }
 
     fn step(mut self, dt: f64, size: u32, wind: f64, gale: f64, turn: f64, flash: f64) {
@@ -216,6 +226,7 @@ impl Watch {
             if flash > 0.95 && q.start == 0.0 { q.start = 0.5+self.random()*0.6; }
             if i >= n {
                 if i < previous {
+                    q.responding = false;
                     q.slot = FREE;
                     q.activity = FREE;
                     q.choices = [None;3];
@@ -247,7 +258,7 @@ impl Watch {
             q.hungry = (q.hungry+dt*0.006).min(1.0);
             if q.path.left == 0 { q.since += dt; }
             let j = q.slot;
-            if j < FREE && j != HELM {
+            if j < FREE && j != HELM && !q.responding {
                 let time = deck::duration(j);
                 let done = !YARDS.contains(&j) && q.since > time*(0.7+(i%7) as f64*0.1);
                 let idle = self.worth(q,j) <= 0.0;
@@ -325,7 +336,9 @@ impl Watch {
             }
         }
         q.path.walk(dt,index,rush,pace);
-        if q.path.left == 0 && q.slot != FREE { q.path.target = deck::facing(q.spot); }
+        if q.path.left == 0 && q.slot != FREE && !(q.responding && q.slot==MEND) {
+            q.path.target = deck::facing(q.spot);
+        }
         let pi = core::f64::consts::PI;
         let delta = (q.path.target-q.path.facing+3.0*pi) % (2.0*pi)-pi;
         q.path.facing += delta*physics::response(9.0,dt);
