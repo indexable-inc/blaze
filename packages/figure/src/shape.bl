@@ -115,6 +115,14 @@ impl crate::HairPose {
 }
 
 impl Pose {
+    /// Test a solved palm in reference metres. A narrow handle needs
+    /// actual contact to close the fingers. A broad grip specifies
+    /// only the orientation of the hand.
+    pub fn holds(self, index:usize, palm:Vec3) -> bool {
+        if index>=2 || self.tangent[index]==Vec3::ZERO { return false; }
+        self.grip_radius[index]==0.0 || (palm-self.hands[index]).length()<1e-6
+    }
+
     fn axes(self) -> [Vec3;3] {
         let (s,c) = math::sin_cos(self.yaw);
         let (dip,rise) = math::sin_cos(self.lean*0.42);
@@ -329,7 +337,8 @@ impl<F:FnMut(Part)> Model<F> {
             let foot = z.feet[i]+UP*0.08;
             let (knee,ankle) = bend(hip,foot,0.425*p.legs,0.42*p.legs,Vec3::new(1.0,sign*0.12,0.15));
             let (elbow,palm) = crate::arm::solve(p,sh,front,sign,head,z.hands[i]);
-            let hand = Hand::new(palm,elbow,z.tangent[i],sign,z.grip_radius[i]);
+            let tangent = if z.holds(i,palm) { z.tangent[i] } else { Vec3::ZERO };
+            let hand = Hand::new(palm,elbow,tangent,sign,z.grip_radius[i]);
             let wrist = palm-hand.arm*0.043;
             let leg = seam(hip,knee,ankle,self.close,0.073,0.066,0.93);
             self.limb(hip,leg.a,0.103,leg.r,o.legs,leg.side,leg.flat,Material::Trousers);
@@ -456,6 +465,18 @@ fn reversing_a_handle_axis_keeps_both_thumbs_on_the_same_side() {
             assert!((a.normal.length()-1.0).abs()<1e-8);
         }
     }
+}
+
+test reaching_for_a_distant_handle_keeps_the_fingers_open {
+    let mut pose = Pose::default();
+    pose.hands[0] = Vec3::new(1.2,0.20,1.30);
+    pose.tangent[0] = UP;
+    pose.grip_radius[0] = 0.016;
+    let solved = parts(Body::default(),Clothing::default(),pose,true,|p| {
+        assert_ne!(p.kind,Material::Curl);
+    });
+    assert!(!pose.holds(0,solved.hands[0]));
+    assert!((solved.hands[0]-pose.hands[0]).length()>0.40);
 }
 
 #[test]
