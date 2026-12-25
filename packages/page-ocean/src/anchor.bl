@@ -1,0 +1,221 @@
+//! Port bower anchor in ship metres. The cathead and eye are the two ends
+//! of the original five-sided strop in page_ship::hull(). The eye is the
+//! point of contact with the last link, above the centre of the ring.
+#![forbid(unsafe_code)]
+
+pub const CATHEAD: [f64; 3] = [13.92412, 2.952907, 4.703872];
+pub const STOW: [f64; 3] = [13.72412, 2.7484, 3.25];
+
+// Axial position and radius of each shoulder. The stock is mirrored about
+// the shank. Each raised band is flanked by a pair of narrow bevels.
+const SHANK: [[f64; 2]; 11] = [
+    [0.25,0.04], [0.29,0.118], [0.36,0.118], [0.40,0.092],
+    [0.54,0.092], [0.56,0.119], [0.62,0.119], [0.65,0.085],
+    [2.27,0.105], [2.55,0.148], [2.66,0.085],
+];
+const STOCK: [[f64; 2]; 13] = [
+    [0.0,0.135], [0.13,0.135], [0.14,0.155], [0.21,0.155],
+    [0.22,0.133], [0.65,0.109], [0.66,0.126], [0.72,0.126],
+    [0.73,0.104], [1.00,0.084], [1.01,0.097], [1.06,0.097], [1.07,0.0],
+];
+
+const EYE: u32 = 16 * 8 * 6;
+const CROWN: u32 = EYE + (SHANK.len() as u32 - 1) * 10 * 6;
+const PALMS: u32 = CROWN + 2 * 8 * 8 * 6;
+const BEAM: u32 = PALMS + 2 * 8 * 3;
+pub const BODY: u32 = BEAM + 2 * (STOCK.len() as u32 - 1) * 8 * 6;
+pub const LINK: u32 = 10 * 5 * 6;
+
+fn profile(out: &mut impl core::fmt::Write, name: &str, rings: &[[f64; 2]]) -> core::fmt::Result {
+    write!(out, "const {name}=array<vec2f,{}>(", rings.len())?;
+    for [at,r] in rings.iter().copied() { write!(out, "vec2f({at},{r}),")?; }
+    out.write_str(");\n")
+}
+
+/// One triangle list, followed by one section for each paid-out link.
+/// The three views share the ship's depth, reflection and hull materials.
+pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let [x,y,z] = CATHEAD;
+    writeln!(out, "const cathead=vec3f({x},{y},{z});")?;
+    writeln!(out, "const shaftAt={EYE}u; const armsAt={CROWN}u; const palmsAt={PALMS}u;")?;
+    writeln!(out, "const stockAt={BEAM}u; const linksAt={BODY}u; const linkSize={LINK}u;")?;
+    profile(mut *out,"shaftRings",&SHANK)?;
+    profile(mut *out,"stockRings",&STOCK)?;
+    out.write_str(SOURCE)
+}
+
+const SOURCE: &str = r#"
+struct Forging { p: vec3f, n: vec3f, tint: vec3f }
+const iron = vec3f(.027,.031,.033);
+const worn = vec3f(.10,.108,.11);
+const bronze = vec3f(.62,.34,.095);
+const oak = vec3f(.30,.146,.058);
+
+// A six-vertex quad from two adjacent rings. Close the seam at exactly zero.
+fn smithGrid(i: u32, sides: u32) -> vec2u {
+    let k = i%6u;
+    let a = i/6u%sides + select(0u,1u,k==1u || k==4u || k==5u);
+    let b = i/(sides*6u) + select(0u,1u,k==2u || k==3u || k==5u);
+    return vec2u(a%sides,b);
+}
+
+fn smithCircle(i: u32, sides: u32) -> vec2f {
+    let a = 6.2831853*f32(i%sides)/f32(sides);
+    return vec2f(cos(a),sin(a));
+}
+
+// Sweep a round wire along an elliptical centre line. The normal to the
+// ellipse depends on both radii. The wire keeps a circular section at the ends.
+fn ironLoop(i: u32, sides: u32, steps: u32, radius: vec2f, wire: f32) -> Forging {
+    let grid = smithGrid(i,sides);
+    let ring = smithCircle(grid.y,steps);
+    let c = smithCircle(grid.x,sides);
+    let p = radius*ring;
+    let d = normalize(radius.yx*ring);
+    let n = vec3f(c.x*d.x,c.y,c.x*d.y);
+    return Forging(vec3f(p.x,0,p.y)+wire*n,n,mix(iron,worn,.23+.16*c.x));
+}
+
+fn turned(i: u32, stock: bool) -> Forging {
+    let sides = select(10u,8u,stock);
+    let pair = smithGrid(i,sides);
+    let j = i/(6u*sides);
+    var a: vec2f;
+    var b: vec2f;
+    var tint = iron;
+    if stock {
+        a = stockRings[j];
+        b = stockRings[j+1u];
+        tint = select(iron,oak,j==0u || j==4u || j==8u);
+        if j>=9u { tint=bronze; }
+    } else {
+        a = shaftRings[j];
+        b = shaftRings[j+1u];
+        if j==1u || j==5u { tint=bronze; }
+    }
+    let p = select(a,b,pair.y>j);
+    let s = smithCircle(pair.x,sides);
+    let v = normalize(b-a);
+    return Forging(vec3f(s*p.y,-p.x),vec3f(s*v.x,v.y),tint);
+}
+
+// Sweep a tapered arm round the crown. Its section turns with the tangent.
+fn anchorArm(i: u32) -> Forging {
+    let pair = smithGrid(i,8u);
+    let c = smithCircle(pair.x,8u);
+    let t = f32(pair.y)/8.;
+    let a = t*1.13;
+    let d = vec3f(sin(a),0,-cos(a));
+    let n = c.x*d+vec3f(0,c.y,0);
+    let radius = mix(.143,.071,t);
+    return Forging(vec3f(0,0,-1.49)+1.125*d+n*radius,n,iron);
+}
+
+// Two raised faces meet on the thin edge of each spade-shaped palm.
+fn anchorPalm(i: u32) -> Forging {
+    let edge = array<vec3f,4>(vec3f(.84,0,-2.24),vec3f(1.25,0,-2.10),
+        vec3f(1.17,0,-1.46),vec3f(.77,0,-1.91));
+    let j = i/3u%4u;
+    let a = edge[j];
+    let b = edge[(j+1u)%4u];
+    let side = select(-1.,1.,i<12u);
+    let c = vec3f(1.02,.104*side,-1.99);
+    let p = select(select(a,b,i%3u==1u),c,i%3u==2u);
+    let n = normalize(cross(b-a,c-a));
+    return Forging(p,select(n,-n,n.y*side<0.),mix(worn,iron,select(.24,.75,i%3u==2u)));
+}
+
+fn anchorBody(i: u32, release: f32) -> Forging {
+    if i<shaftAt {
+        var eye = ironLoop(i,8u,16u,vec2f(.16),.043);
+        eye.p.z -= .16;
+        return eye;
+    }
+    if i<armsAt { return turned(i-shaftAt,false); }
+    // Mirrored geometry alternates once per triangle.
+    let side = select(1.,-1.,i%6u>=3u);
+    let j = i/6u*3u+i%3u;
+    var part: Forging;
+    if i<palmsAt {
+        part = anchorArm(j-armsAt/2u);
+    } else if i<stockAt {
+        part = anchorPalm(j-palmsAt/2u);
+    } else {
+        part = turned(j-stockAt/2u,true);
+        // Stow flush with the planking. Swing the stock out across the
+        // flukes as soon as the anchor clears the side.
+        let a = 1.5707963*smoothstep(.04,.30,release);
+        let along = vec3f(cos(a),sin(a),0.);
+        let across = vec3f(-along.y,along.x,0.);
+        let turn = mat3x3f(across,vec3f(0,0,1),-side*along);
+        part.p = turn*part.p-vec3f(0,0,.455);
+        part.n = turn*part.n;
+        return part;
+    }
+    part.p.x *= side;
+    part.n.x *= side;
+    return part;
+}
+
+// The shank rests along the bow when stowed. Pitch and roll are measured
+// relative to gravity once the eye clears the cathead.
+fn anchorBasis(release: f32) -> mat3x3f {
+    let z = normalize(mix(vec3f(.095,0,.995),u.hull[2],smoothstep(0.,.24,release)));
+    let y = normalize(cross(z,vec3f(.93,-.37,0)));
+    let x = cross(y,z);
+    let a = u.cable.z;
+    let b = u.cable.w;
+    let up = z*cos(a)+x*sin(a);
+    return mat3x3f(x*cos(a)-z*sin(a),y*cos(b)-up*sin(b),up*cos(b)+y*sin(b));
+}
+
+fn cablePoint(f: f32) -> vec3f {
+    let up = u.hull[2];
+    let p = mix(cathead,u.scope.xyz,f)-up*(4.*u.scope.w*f*(1.-f));
+    return p+up*max(0.,-9.-(dot(p,up)+u.lift));
+}
+
+fn chainLink(i: u32) -> Forging {
+    let link = i/linkSize;
+    let count = max(1.,u.cable.x);
+    let a = cablePoint(f32(link)/count);
+    let b = cablePoint(f32(link+1u)/count);
+    let span = length(b-a);
+    let d = select(-u.hull[2],(b-a)/max(span,.0001),span>.0001);
+    // Neighbouring links lie at right angles. Use the same transverse
+    // direction along the sagging chain, including where it meets the bottom.
+    let normal = cross(u.hull[2],u.scope.xyz-cathead);
+    let referenceSide = select(vec3f(.93,-.37,0),normal,dot(normal,normal)>.0001);
+    let right = normalize(cross(d,referenceSide));
+    let wide = select(right,cross(right,d),(u32(count)-link)%2u==0u);
+    let turn = mat3x3f(wide,cross(d,wide),d);
+    var ring = ironLoop(i%linkSize,5u,10u,vec2f(.068,.5*span+.023),.022);
+    ring.p = .5*(a+b)+turn*ring.p;
+    ring.n = turn*ring.n;
+    return ring;
+}
+
+fn placeAnchor(i: u32) -> Model {
+    var part: Forging;
+    if i<linksAt {
+        let release = u.cable.y;
+        let basis = anchorBasis(release);
+        part = anchorBody(i,release);
+        part.p = u.scope.xyz+basis*part.p;
+        part.n = basis*part.n;
+    } else {
+        part = chainLink(i-linksAt);
+    }
+    var m: Model;
+    m.l = part.p;
+    m.w = u.body*part.p+vec3f(0,0,u.lift);
+    m.n = u.body*part.n;
+    m.tint = part.tint;
+    m.m = 7.;
+    return m;
+}
+
+@vertex fn lookAnchor(@builtin(vertex_index) i: u32) -> Model { return projectModel(placeAnchor(i),false,false); }
+@vertex fn downAnchor(@builtin(vertex_index) i: u32) -> Model { return projectModel(placeAnchor(i),true,true); }
+@vertex fn darkAnchor(@builtin(vertex_index) i: u32) -> Model { return castModel(placeAnchor(i)); }
+"#;
