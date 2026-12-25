@@ -367,6 +367,7 @@ fn action(s: &mut Browser, id: u32, n: u32) -> core::fmt::Result {
             s.mask ^= bit;
             write!(out, r##"<template data-target="[data-part][data-control='{id}']" data-attr="aria-checked">{}</template>"##,s.mask & bit == 0)?;
         },
+        24..=28 => s.voyage.dress(id),
         23 => {
             let down = !s.voyage.mooring.down;
             s.voyage.mooring.down = down;

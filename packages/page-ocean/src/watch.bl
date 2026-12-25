@@ -1,10 +1,45 @@
 impl crate::Voyage {
+    fn dress(mut self, control:u32) {
+        use figure::{Hat,Hair,Beard};
+        let Some(i) = self.deck.selected.checked_sub(1) else { return; };
+        let Some((mut body,mut clothes)) = self.watch.appearance(i) else { return; };
+        match control {
+            24 => clothes.hat = match clothes.hat {
+                Hat::None => Hat::Bandana, Hat::Bandana => Hat::Brim,
+                Hat::Brim => Hat::Tricorn, Hat::Tricorn => Hat::None,
+            },
+            25 => clothes.coat = !clothes.coat,
+            26 => {
+                let dye = [[0.02,0.145,0.18],[0.55,0.062,0.027],[0.72,0.36,0.05],
+                    [0.09,0.048,0.16],[0.74,0.69,0.58]];
+                let next = dye.iter().position(|c| *c==clothes.shirt).map_or(0,|j| (j+1)%dye.len());
+                clothes.shirt = dye.get(next).copied().unwrap_or(dye[0]);
+            }
+            27 => {
+                if clothes.hat==Hat::None {
+                    body.style = match body.style {
+                        Hair::Swept => Hair::Quiff, Hair::Quiff => Hair::Twists,
+                        Hair::Twists => Hair::Braid, Hair::Braid => Hair::Swept,
+                    };
+                }
+                clothes.hat = Hat::None;
+            }
+            28 => body.beard = match body.beard {
+                Beard::None => Beard::Short, Beard::Short => Beard::Pointed,
+                Beard::Pointed => Beard::Moustache, Beard::Moustache => Beard::None,
+            },
+            _ => return,
+        }
+        self.watch.dress(i,body,clothes);
+    }
+
     fn panel(mut self, out: &mut impl core::fmt::Write, t: f64) -> core::fmt::Result {
         self.deck.dirty = false;
         self.deck.next = t+0.4;
         let cursor = if self.deck.hover > 0 { "pointer" } else { "grab" };
         let button = if self.deck.selected > 0 { "View the whole ship" } else { "Go aboard" };
-        write!(out,r##"<template data-target="#ocean canvas" data-attr="style">cursor: {cursor}</template><template data-target="#ocean [data-do]">{button}</template><template data-target="#ocean .mind">"##)?;
+        let show = if self.deck.selected>0 { "flex" } else { "none" };
+        write!(out,r##"<template data-target="#ocean canvas" data-attr="style">cursor: {cursor}</template><template data-target="#ocean [data-do]">{button}</template><template data-target="#ocean .wardrobe" data-attr="style">display:{show}</template><template data-target="#ocean .mind">"##)?;
         if self.deck.selected > 0 {
             let index = self.deck.selected-1;
             let name = page_relations::NAMES.get(index).ok_or(core::fmt::Error)?;
@@ -22,6 +57,29 @@ impl crate::Voyage {
         }
         out.write_str("</template>")
     }
+}
+
+#[test]
+fn only_the_selected_sailor_changes() {
+    let mut ship = crate::Voyage::default();
+    ship.watch.step(0.0,24,18.0,0.6,0.0,0.0);
+    ship.deck.choose(2);
+    let captain = ship.watch.appearance(0).unwrap();
+    let (body,before) = ship.watch.appearance(1).unwrap();
+    for control in [24,25,26] { ship.dress(control); }
+    let (same,after) = ship.watch.appearance(1).unwrap();
+    assert_eq!(body,same);
+    assert_ne!(before.hat,after.hat);
+    assert_ne!(before.coat,after.coat);
+    assert_ne!(before.shirt,after.shirt);
+    ship.dress(27);
+    ship.dress(27);
+    ship.dress(28);
+    let (model,outfit) = ship.watch.appearance(1).unwrap();
+    assert_eq!(outfit.hat,figure::Hat::None);
+    assert_ne!(model.style,body.style);
+    assert_ne!(model.beard,body.beard);
+    assert_eq!(captain,ship.watch.appearance(0).unwrap());
 }
 
 #[test]

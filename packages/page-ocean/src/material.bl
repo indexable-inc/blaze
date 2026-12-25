@@ -370,7 +370,7 @@ fn coating(i: Model, pixel: Footprint, height: f32, reflected: vec3f, n: ptr<fun
         }
         return light;
     }
-    return dressed(i, pixel);
+    return dressed(i, pixel, n);
 }
 
 @group(0) @binding(16) var dark: texture_depth_2d;
@@ -477,6 +477,15 @@ fn shadeShip(i: Model, facing: bool, p: vec3f, pixel: Footprint, view: vec3f, vi
     let gleam = exp(-abs(reflect(-view, n).z - .1) * 9.);
     c += reflected * spec * (.09 * f.sheen + (.20 + .42 * gleam) * f.metal + .16 * rim);
     c += f.emission;
+    if i.m==10. {
+        // Cool fill from the sky, warm reflected light from the deck and
+        // a narrow edge light keep faces legible in the shadow of the sails.
+        let sky = smoothstep(-.35,.58,n.z);
+        let bounce = mix(vec3f(.23,.117,.071),vec3f(.22,.29,.39),sky);
+        let edgeLight = smoothstep(.15,.84,1.-abs(dot(n,view)));
+        let facingSky = max(0.,dot(n,normalize(u.S+vec3f(0,0,.75))));
+        c += f.albedo*bounce + (.035+.18*facingSky)*edgeLight*vec3f(1.,.73,.42);
+    }
     let flashFacing = max(dot(n, normalize(vec3f(-.3, -.6, .6))), 0.);
     c += f.albedo * vec3f(.65, .78, 1.) * u.flash * (.5 + .7 * flashFacing);
     let haze = 1. - exp(-pow(length(u.eye - i.w) / mix(2050., 810., u.gale), 1.32));

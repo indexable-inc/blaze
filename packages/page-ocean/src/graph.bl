@@ -123,7 +123,7 @@ const SETUP: &str = r#"
   "shadeship":["darkShip",null,[0],"solid",{"bias":3,"slope":2}],
   "shadeanchor":["darkAnchor",null,[0],"anchor",{"bias":3,"slope":2}],
   "mirroranchor":["downAnchor","glass",[0,16,17],"anchor",{"face":"cw"}],
-  "anchor":["lookAnchor","front",[0,16,17],"anchor"],
+  "anchor":["lookAnchor","front",[0,6,15,16,17],"anchor"],
   "shademan":["darkMan",null,[0],"crew",{"bias":3,"slope":2}],
   "mirrorroom":["downShip","glass",[0,16,17],"room",{"face":"cw"}],
   "mirrorship":["downShip","glass",[0,16,17],"solid",{"face":"cw","blend":["one","one-minus-src-alpha"]}],
@@ -181,6 +181,10 @@ fn deck_contacts_share_the_quarter_size_silhouette() {
     write(mut out).unwrap();
     assert!(out.contains(r#""soles":["capsule",0,"footprints"]"#));
     assert!(out.contains(r#"["draw","ghost",[["veil"],["soles"]]]"#));
+    // All uses of the same entry point must bind its full resource set.
+    for pass in out.lines().filter(|line| line.contains(r#","front","#)) {
+        assert!(pass.contains(r#""front",[0,6,15,16,17]"#));
+    }
     assert!(out.contains(r#""soles":["soleVertex","soleMask",[0],"soles",{"blend":["one","one"]}]"#));
     out.clear();
     resized(mut out,1340,742).unwrap();

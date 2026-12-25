@@ -360,6 +360,15 @@ fn placeMan(limb: LimbVertex) -> Model {
         // Local longitude turns with the head. The back seam lies under hair.
         let latitude = .72*axial+.25*(2.*c.w-1.);
         r.x = vec2f(atan2(c.y,c.x),kind+latitude);
+        if kind == -2. {
+            // A sloping forehead, a broad cheek plane and a projected chin.
+            let jaw = smoothstep(.17,.93,-latitude);
+            let cheek = (1.-abs(latitude))*(1.-abs(latitude));
+            let depth = .07*jaw+.18*jaw*jaw-.07*smoothstep(.23,.9,latitude);
+            r.l += radius*(s*depth+e*(c.y*radial)*(.073*cheek-.047*jaw));
+            r.w = u.body*r.l+vec3f(0,0,u.lift);
+            r.furl = c.x;
+        }
     }
     r.m = 10.;
     r.tint = limb.color.rgb*select(1.,1.5,highlighted);

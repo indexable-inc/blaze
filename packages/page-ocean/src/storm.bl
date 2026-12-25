@@ -143,10 +143,10 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let up = ramp(6.0,11.0,aim[2]);
     // Frame the subject in hull space so that a change of course cannot
     // put the camera behind the helm. Keep the horizon level in world space.
-    let angle = -1.03 + up*0.42 + pan*1.6;
+    let angle = -0.91 + up*0.42 + pan*1.1;
     let distance = if photo { 5.75 } else { 6.4 };
     let blend = |a: f64,b: f64| if print == Some(0) { a } else { a+(b-a)*close };
-    let tall = blend(tall,if photo { 0.20 } else { 0.225*(1.1/aspect).max(1.0) });
+    let tall = blend(tall,if photo { 0.155 } else { 0.19*(1.1/aspect).max(1.0) });
     let local = |x: f64,y: f64,z: f64| {
         let (a,b,c) = (aim[0]+x,aim[1]+y,aim[2]+z);
         [a*body[0]+b*body[3]+c*body[6],a*body[1]+b*body[4]+c*body[7],
@@ -157,7 +157,7 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage, t: f64, wind
     let arc = if photo { 0.0 } else { 19.0*close*(1.0-close) };
     let eye = [blend(side-88.0*sin(az),x)+arc,blend(-88.0*cos(az),y),
         blend((high*0.62+5.4).max(7.5)-tilt*3.0,z)];
-    let [x,y,z] = local(0.0,0.0,1.15);
+    let [x,y,z] = local(0.0,0.0,if photo { 1.30 } else { 1.13 });
     let to = [blend(side+sin(az)*10.0,x),blend(0.0,y),
         blend((if photo { 16.0 } else { 15.2 })+lift*0.45,z)];
     let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);

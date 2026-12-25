@@ -129,7 +129,7 @@ git-view,651,25,2,0
 git-view-store,386,12,1,0
 glob,1811,89,24,0
 glob-dir,206,7,2,0
-gpu,49130,1547,149,28
+gpu,49138,1548,149,28
 gpu-device,4457,233,11,0
 gpu-emit,45314,1072,79,0
 gpu-macros,4356,131,8,0
@@ -250,7 +250,7 @@ otp,1404,45,10,0
 output,1304,85,15,0
 own,50556,3506,327,1290
 ownership,616,48,2,0
-page,1227,30,15,0
+page,1233,30,15,0
 page-cad,687,28,10,0
 page-city,3643,147,22,0
 page-code,158,14,5,0
@@ -260,11 +260,11 @@ page-games,2307,104,28,0
 page-hill,647,35,7,14
 page-lessons,1313,68,17,0
 page-mixer,2199,118,29,0
-page-ocean,3729,79,27,0
+page-ocean,4013,88,32,0
 page-play,151,7,3,0
 page-relations,918,50,16,0
-page-ship,2354,118,29,0
-page-wasm,1305,115,4,105
+page-ship,2239,117,30,0
+page-wasm,1310,115,4,105
 parallel,1642,81,11,2
 parquet,325,19,3,0
 parser,30447,1404,323,24

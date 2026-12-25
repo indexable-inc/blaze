@@ -1,5 +1,40 @@
 //! Features are drawn in the sailor's head frame. Fade the smallest contours
 //! as they approach one pixel so distant faces read as one warm shape.
+// Longitude, latitude, inverse widths and relief in head radii. A negative
+// height hollows the socket. Reflecting the longitude pairs the features.
+const PLANES:[[f32;5];7] = [
+    [0.41,0.065,2.85,4.35,-0.056], [0.63,-0.16,2.0,3.9,0.045],
+    [1.17,0.12,2.0,2.7,-0.033], [0.40,0.245,2.0,5.6,0.031],
+    [0.0,0.02,4.6,2.9,0.037], [0.0,-0.67,2.0,4.1,0.039],
+    [0.0,-0.48,2.95,11.0,0.012],
+];
+
+fn relief(x:f32,y:f32) -> f32 {
+    let mut h = 0.0;
+    for [u,v,a,b,z] in PLANES {
+        h += z*gpu::coverage::mound((x.abs()-u)*a,(y-v)*b);
+    }
+    h
+}
+
+pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("fn relief(x:f32,y:f32) -> f32 { let d=abs(x); var h=0.;\n")?;
+    for [u,v,a,b,z] in PLANES {
+        writeln!(out,"h += {z} * mound((d - {u})*{a},(y - {v})*{b});")?;
+    }
+    out.write_str("return h; }\n")
+}
+
+#[test]
+fn cheeks_and_brows_stand_proud_of_the_sockets() {
+    for x in [-0.41,0.41] {
+        let eye = relief(x,0.065);
+        assert!(eye<0.0 && relief(x,0.23)>eye && relief(x,-0.16)>eye);
+        assert_eq!(relief(x,0.06),relief(-x,0.06));
+    }
+    assert_eq!(relief(2.0,0.0),0.0);
+}
+
 pub const SOURCE: &str = r#"
 fn softOval(p: vec2f, radius: vec2f, pixel: vec2f) -> f32 {
     let blur = clamp(.48*length(pixel/radius),.08,1.);
@@ -9,65 +44,77 @@ fn softOval(p: vec2f, radius: vec2f, pixel: vec2f) -> f32 {
 fn complexion(color: vec3f) -> Finish {
     var f = surface(color,.058);
     // Warm bounce from the deck still reaches the shaded side of the face.
-    f.scatter = .24;
-    f.emission = color*vec3f(.177,.147,.125);
+    f.scatter = .32;
+    f.emission = color*vec3f(.205,.16,.132);
     return f;
 }
 
-fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f) -> Finish {
+fn portrait(pos: vec2f, pixel: vec2f, skin: vec3f, tangent: vec3f, n: ptr<function,vec3f>) -> Finish {
     let p = vec2f(abs(pos.x),pos.y);
+    let detail = 1.-smoothstep(.09,.42,pixel.y);
+    let dx = relief(pos.x+.04,p.y)-relief(pos.x-.04,p.y);
+    let dy = relief(pos.x,p.y+.04)-relief(pos.x,p.y-.04);
+    let groove = tangent*dx+cross(*n,tangent)*dy;
+    *n = normalize(*n-11.0*detail*groove);
     let ink = vec3f(.021,.012,.009);
-    let eye = p-vec2f(.384,.073);
-    let angle = eye.y-.068*eye.x;
-    let detail = 1.-smoothstep(.060,.30,pixel.y);
+    let eye = p-vec2f(.418,.067);
+    let angle = eye.y-.082*eye.x;
     let socket = 1.-smoothstep(.12,1.,length(eye/vec2f(.46,.27)));
     let cheek = 1.-smoothstep(.08,1.,length((p-vec2f(.61,-.139))/vec2f(.54,.24)));
     let beard = (1.-smoothstep(-.64,-.24,p.y)) * (1.-smoothstep(.86,1.35,p.x));
     let ridge = 1.-smoothstep(.04,1.,length((p-vec2f(.34,.214))/vec2f(.40,.16)));
-    var color = skin*(1.-.41*socket-.25*beard+.20*ridge);
-    color *= mix(vec3f(1.),vec3f(1.14,.84,.77),cheek);
+    var color = skin*(1.-.46*socket-.21*beard+.23*ridge);
+    color *= mix(vec3f(1.),vec3f(1.23,.79,.68),cheek);
+    let glint = 1.-smoothstep(.01,1.,length((p-vec2f(.67,-.084))/vec2f(.21,.062)));
+    color += skin*vec3f(.29,.22,.15)*glint;
     // Tight upper lid, raised outer corner and a small catchlight on the
     // same side of each pupil. The iris stays clipped to the eye opening.
-    let lid = vec2f(eye.x,angle+.47*eye.x*eye.x);
-    let white = softOval(lid,vec2f(.155,.043),pixel);
-    let lash = softOval(lid-vec2f(0.,.016),vec2f(.18,.055),pixel);
-    let gaze = eye+vec2f(.011,-.007);
-    let iris = softOval(gaze,vec2f(.082,.066),pixel);
-    let pupil = softOval(gaze,vec2f(.043,.040),pixel);
+    let blink = smoothstep(.971,1.,cos(1.72*u.time+skin.r*17.));
+    let lid = vec2f(eye.x,angle+.42*eye.x*eye.x+.028*blink);
+    let white = softOval(lid,vec2f(.194,.063-.060*blink),pixel)*(1.-blink);
+    let lash = softOval(lid-vec2f(0.,.016),vec2f(.227,.078-.052*blink),pixel);
+    let gaze = eye+vec2f(.016-.015*sign(pos.x)*sin(u.time*1.1),-.009);
+    let iris = softOval(gaze,vec2f(.098,.088),pixel);
+    let pupil = softOval(gaze,vec2f(.055,.049),pixel);
     let lower = softOval(lid+vec2f(0.,.070),vec2f(.153,.016),pixel);
     color *= 1.+.26*lower;
     color = mix(color,ink,lash*.92);
-    let sclera = vec3f(.46,.415,.34)*(1.-.34*smoothstep(-.01,.05,angle));
-    let brown = mix(vec3f(.092,.042,.017),ink,pupil);
+    let sclera = vec3f(.63,.56,.45)*(1.-.47*smoothstep(-.012,.061,angle));
+    let brown = mix(vec3f(.14,.076,.029),ink,pupil);
     color = mix(color,mix(sclera,brown,iris),white*detail);
     let brow = eye.y-.138-.073*eye.x+.81*eye.x*eye.x+.009*sign(pos.x);
-    let hair = softOval(vec2f(eye.x,brow),vec2f(.236,.026),pixel);
-    color = mix(color,ink,hair*.94);
-    let lip = p.y+.415-.28*p.x*p.x-.038*pos.x;
-    let mouth = softOval(vec2f(p.x,lip),vec2f(.278,.016),pixel);
-    let lowerLip = softOval(vec2f(p.x,lip+.033),vec2f(.218,.030),pixel);
-    color = mix(color,skin*vec3f(1.04,.71,.68),lowerLip);
+    let hair = softOval(vec2f(eye.x,brow),vec2f(.282,.049),pixel);
+    color = mix(color,ink,hair*.62);
+    let lip = p.y+.422-.27*p.x*p.x-.054*pos.x;
+    let mouth = softOval(vec2f(p.x,lip),vec2f(.344,.023),pixel);
+    let lowerLip = softOval(vec2f(p.x,lip+.041),vec2f(.285,.049),pixel);
+    let upperLip = softOval(vec2f(p.x,lip-.027),vec2f(.316,.048),pixel);
+    color = mix(color,skin*vec3f(.72,.36,.31),upperLip);
+    color = mix(color,skin*vec3f(1.21,.74,.65),lowerLip);
     color = mix(color,vec3f(.052,.014,.010),mouth*.93);
     let chin = 1.-smoothstep(.0,1.,length(vec2f(p.x,lip+.109)/vec2f(.22,.062)));
     let nose = 1.-smoothstep(.0,1.,length((p-vec2f(.022,-.226))/vec2f(.174,.082)));
     color *= 1.-.32*nose-.20*chin;
     let light = softOval(gaze-vec2f(.027*sign(pos.x),.017),vec2f(.023,.016),pixel);
     var f = complexion(color);
-    f.emission += vec3f(.51)*light*white*detail;
+    f.emission += vec3f(.93,.82,.69)*light*white*detail;
     return f;
 }
 
-fn dressed(i: Model, pixel: Footprint) -> Finish {
+fn dressed(i: Model, pixel: Footprint, n:ptr<function,vec3f>) -> Finish {
     let kind = i.x.y;
     if kind < -1.02 && kind > -2.98 {
-        return portrait(i.x+vec2f(0.,2.),pixel.uv,i.tint);
+        if i.furl<0. { return complexion(i.tint); }
+        return portrait(i.x+vec2f(0.,2.),pixel.uv,i.tint,pixel.weft,n);
     }
     if abs(kind+3.)<.015 { return complexion(i.tint); }
     var f = surface(i.tint,.035);
     if abs(kind+5.)<.98 {
-        let lock = sin(i.x.x*23.+i.x.y*3.);
-        f.albedo *= .69+.118*lock;
-        f.sheen = .11;
+        let grain = i.x.x+.20*sin(3.*i.x.y);
+        let lock = sin(grain*6.);
+        let comb = sin(grain*23.)*(1.-smoothstep(.025,.18,pixel.uv.x));
+        f.albedo *= .84+.21*lock+.12*comb;
+        f.sheen = .17+.05*lock;
     } else if abs(kind+6.)<.015 {
         // Soft bunching around a bent knee and at the top of a boot.
         let d = i.x.x;
