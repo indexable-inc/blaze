@@ -268,7 +268,8 @@ impl Gait {
         for i in 0..2 {
             if closing[i]<=0.0 { continue; }
             let held = closing[i]*(missing/total).min(1.0);
-            result[i] -= left*(sign(i)*held);
+            // The positive side of each ankle points away from the other.
+            result[i] += left*(sign(i)*held);
             if let Some(goal) = self.planted[i].take() {
                 // Delay touchdown until there is room. Use only travel
                 // saved by the shorter swing to keep the sole in the air.
