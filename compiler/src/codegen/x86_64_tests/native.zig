@@ -168,12 +168,21 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     try expect(mem.allEqual(u8, c.asBytes()[thread.word_idx..][0..x_module.thread_site], 0x90));
     const ext = c.extern_patches.items[0];
     try expect(try global.global() == 24 and ext.sym_id == sym);
-    for ([_]u32{ global.word_idx, ext.word_idx }, [_][]const u8{
-        "\x48\x8d\x05\x00\x00\x00\x00",
-        "\x48\x8b\x05\x00\x00\x00\x00",
-    }) |at, site| {
-        try expect(at >= c.fn_byte_offsets.items[id] + 3);
-        try testing.expectEqualSlices(u8, site, c.asBytes()[at - 3 ..][0..7]);
+    for ([_]struct { at: u32, rd: u5, op: u8 }{
+        .{ .at = global.word_idx, .rd = global.rd, .op = 0x8d },
+        .{ .at = ext.word_idx, .rd = ext.rd, .op = 0x8b },
+    }) |site| {
+        try expect(site.at >= c.fn_byte_offsets.items[id] + 3);
+        const want = [7]u8{
+            if (site.rd >= 8) 0x4c else 0x48,
+            site.op,
+            @as(u8, @intCast(site.rd & 7)) << 3 | 0x05,
+            0,
+            0,
+            0,
+            0,
+        };
+        try testing.expectEqualSlices(u8, &want, c.asBytes()[site.at - 3 ..][0..7]);
     }
 }
 
@@ -226,23 +235,28 @@ test "x86 parallel layout preserves function order and fuses single-use comparis
     const loop_bytes = c.functionBytes(loop);
     const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = loop_bytes };
     const no_reg = @import("../regalloc_check.zig").NO;
-    var fused_cmp = false;
-    var saw_test = false;
+    var fused_cmps: usize = 0;
+    var flag_setters: usize = 0;
+    var back_conds: usize = 0;
+    var back_jmps: usize = 0;
     var pos: u32 = 0;
     while (pos < loop_bytes.len) {
         const step = decoder.decode(pos).?;
+        if (step.kind == .jump and step.target <= pos) back_jmps += 1;
+        if (step.kind == .cond and step.target <= pos) back_conds += 1;
         if (step.kind == .op and step.flags_out and step.rd == no_reg) {
-            // `test r, r` decodes with `order == .none` and `b != NO`; fused `cmp` has `.compare` or `b == NO`.
-            if (step.order == .none and step.b != no_reg) saw_test = true;
-            if ((step.order == .compare or step.b == no_reg) and step.next < loop_bytes.len) {
+            flag_setters += 1;
+            if (step.next < loop_bytes.len) {
                 const next = decoder.decode(step.next).?;
-                if (next.kind == .cond and next.flags_in) fused_cmp = true;
+                if (next.kind == .cond and next.flags_in) fused_cmps += 1;
             }
         }
         pos = step.next;
     }
-    try expect(fused_cmp and !saw_test);
-    // Direct ALU + rematerialized constants keep the whole loop well under the old rax/r10-staged size.
+    // Loop rotation duplicates the header check into an entry guard and bottom latch; peephole folds `cmp r, 0`
+    // into `test r, r`, fuses both with `jcc` (no 0/1 materialization), and removes the back-edge `jmp`.
+    try expect(flag_setters == 2 and fused_cmps == 2 and back_conds == 1 and back_jmps == 0);
+    // Direct ALU + rematerialized constants + peephole keep the rotated loop compact.
     try expect(loop_bytes.len <= 64);
 }
 

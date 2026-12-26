@@ -1094,26 +1094,40 @@ test "native x86_64 CPU feature paths (POPCNT, TZCNT, LZCNT, SSSE3, SSE4.1, AVX,
     for (configs) |cpu| {
         var image = try x86.compileModuleFor(a, &mod, mode, cpu);
         defer image.deinit(a);
+        const countDirect = struct {
+            fn f(bytes: []const u8, op: u8, wide: bool) usize {
+                const dec = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+                var found: usize = 0;
+                var pos: u32 = 0;
+                while (pos < bytes.len) {
+                    const s = dec.decode(pos).?;
+                    if (bytes[pos] == 0xf3) {
+                        var at: usize = pos + 1;
+                        var is_wide = false;
+                        if (at < s.next and bytes[at] & 0xf0 == 0x40) {
+                            is_wide = bytes[at] & 8 != 0;
+                            at += 1;
+                        }
+                        if (is_wide == wide and at + 1 < s.next and bytes[at] == 0x0f and bytes[at + 1] == op) {
+                            found += 1;
+                        }
+                    }
+                    pos = s.next;
+                }
+                return found;
+            }
+        }.f;
         if (cpu.popcnt) {
-            try testing.expectEqual(
-                @as(usize, 1),
-                mem.count(u8, image.functionBytes(popcnt_id), "\xf3\x48\x0f\xb8\xc0"),
-            );
-            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(popcnt32_id), "\xf3\x0f\xb8\xc0"));
+            try testing.expectEqual(@as(usize, 1), countDirect(image.functionBytes(popcnt_id), 0xb8, true));
+            try testing.expectEqual(@as(usize, 1), countDirect(image.functionBytes(popcnt32_id), 0xb8, false));
         }
         if (cpu.bmi1) {
-            try testing.expectEqual(
-                @as(usize, 1),
-                mem.count(u8, image.functionBytes(tzcnt_id), "\xf3\x48\x0f\xbc\xc0"),
-            );
-            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(tzcnt32_id), "\xf3\x0f\xbc\xc0"));
+            try testing.expectEqual(@as(usize, 1), countDirect(image.functionBytes(tzcnt_id), 0xbc, true));
+            try testing.expectEqual(@as(usize, 1), countDirect(image.functionBytes(tzcnt32_id), 0xbc, false));
         }
         if (cpu.lzcnt) {
-            try testing.expectEqual(
-                @as(usize, 1),
-                mem.count(u8, image.functionBytes(lzcnt_id), "\xf3\x48\x0f\xbd\xc0"),
-            );
-            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(lzcnt32_id), "\xf3\x0f\xbd\xc0"));
+            try testing.expectEqual(@as(usize, 1), countDirect(image.functionBytes(lzcnt_id), 0xbd, true));
+            try testing.expectEqual(@as(usize, 1), countDirect(image.functionBytes(lzcnt32_id), 0xbd, false));
         }
         if (cpu.ssse3 and !cpu.avx) {
             try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(op_ids[0]), "\x66\x0f\x38\x00"));

@@ -331,13 +331,36 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
                 break i;
             }
         } else return error.NoCall;
+        // Decode the prologue up to `call` and verify every DWARF save offset matches either `push r` or `mov
+        // [rbp+disp], r`.
+        const decode = @import("x86_64/regalloc_decode.zig");
+        const check = @import("regalloc_check.zig");
+        const dec = decode.Decoder{ .code = code };
+        var saved_below: [16]?u64 = @splat(null);
+        var sp_below_rbp: i64 = 0;
+        var has_rbp = false;
+        var pos: u32 = 0;
+        while (pos < call) {
+            const s = dec.decode(pos).?;
+            if (!has_rbp) {
+                if (s.kind == .move and s.rd == 5 and s.a == check.SP) has_rbp = true;
+            } else switch (s.kind) {
+                .push => {
+                    sp_below_rbp += 8;
+                    if (s.a < 16) saved_below[s.a] = @intCast(16 + sp_below_rbp);
+                },
+                .store => if (s.base == 5 and s.a < 16 and s.width == 8) {
+                    saved_below[s.a] = @intCast(16 - s.disp);
+                },
+                else => {},
+            }
+            pos = s.next;
+        }
         var kept: usize = 0;
-        for ([_]struct { u8, x86.Reg }{ .{ 3, .rbx }, .{ 12, .r12 }, .{ 13, .r13 }, .{ 14, .r14 } }) |r| {
+        for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 } }) |r| {
             const below = found.saved[r[0]] orelse continue;
-            var store: std.ArrayListUnmanaged(u8) = .empty;
-            try x86.enc.storeBase64(&store, a, r[1], .rbp, 16 - @as(i32, @intCast(below)));
-            const at = mem.indexOf(u8, code, store.items) orelse return error.NotKeptThere;
-            try t.expect(at < call);
+            const actual = saved_below[r[1]] orelse return error.NotKeptThere;
+            try t.expectEqual(below, actual);
             kept += 1;
         }
         try t.expect(kept >= 3);
@@ -347,4 +370,108 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
         try t.expectEqual(Answer.pass, try lookup(c.asBytes(), found.lsda.?, returns));
         _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0);
     }
+}
+
+test "rust.code unwind tables stay exact for shrink-wrapped x86-64 functions with landing pads" {
+    const ssa = @import("../ir/ssa/mod.zig");
+    const x86 = @import("x86_64.zig");
+    const decode = @import("x86_64/regalloc_decode.zig");
+    const check = @import("regalloc_check.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "guarded_caller", &.{ .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const fast = try b.createBlock();
+    const slow = try b.createBlock();
+    const normal = try b.createBlock();
+    const done = try b.createBlock();
+    const pad = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    try b.writeVar(0, entry, x);
+    try b.writeVar(1, entry, y);
+    try b.branch(try b.cmp(.cmp_eq, x, try b.constU64(0)), fast, slow);
+    try b.sealBlock(fast);
+    b.switchToBlock(fast);
+    try b.ret(y);
+    b.switchToBlock(slow);
+    const i = try b.readVar(0, slow);
+    const acc = try b.readVar(1, slow);
+    const z = try b.mul(i, acc);
+    const w = try b.add(z, x);
+    const got = try b.call(1, .u64, &.{ i, acc, z });
+    try b.unwind(normal, pad);
+    try b.sealBlock(normal);
+    b.switchToBlock(normal);
+    const next_acc = try b.add(try b.add(got, acc), try b.add(z, w));
+    const next_i = try b.sub(i, try b.constU64(1));
+    try b.writeVar(0, normal, next_i);
+    try b.writeVar(1, normal, next_acc);
+    try b.branch(try b.cmp(.cmp_ne, next_i, try b.constU64(0)), slow, done);
+    try b.sealBlock(slow);
+    try b.sealBlock(done);
+    b.switchToBlock(done);
+    try b.ret(next_acc);
+    try b.sealBlock(pad);
+    b.switchToBlock(pad);
+    const caught = try b.reinterpret(try b.caught(.cleanup), .u64);
+    try b.ret(try b.add(try b.add(caught, x), try b.add(y, w)));
+    _ = try m.addFunction(a, try b.finish());
+
+    var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64, .u64 }, .u64);
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.sealBlock(0);
+    try leaf.ret(try leaf.param(0));
+    m.personality = try m.addFunction(a, try leaf.finish());
+
+    const c = try x86.compileModule(a, &m, .native);
+    try t.expect(c.unwind.pads and c.unwind.entries[1].at == null);
+    const code = c.functionBytes(0);
+    // Shrink-wrapping defers `push rbp` (`0x55`) off the entry instruction!
+    if (code[0] == 0x55) return error.NotShrinkWrapped;
+
+    const found = try frame(c.asBytes(), .x86_64, c.unwind.frames + c.unwind.entries[0].at.?, 0, code.len);
+    try t.expectEqual(c.fn_byte_offsets.items[1], found.personality);
+    try t.expectEqual(16, found.size);
+    try t.expectEqual(16, found.saved[6]);
+    const call = for (0..code.len - 5) |idx| {
+        if (code[idx] == 0xe8 and
+            mem.readInt(i32, code[idx + 1 ..][0..4], .little) + @as(i64, @intCast(idx + 5)) == found.personality.?)
+        {
+            break idx;
+        }
+    } else return error.NoCall;
+    const dec = decode.Decoder{ .code = code };
+    var saved_below: [16]?u64 = @splat(null);
+    var sp_below_rbp: i64 = 0;
+    var has_rbp = false;
+    var pos: u32 = 0;
+    while (pos < call) {
+        const s = dec.decode(pos).?;
+        if (!has_rbp) {
+            if (s.kind == .move and s.rd == 5 and s.a == check.SP) has_rbp = true;
+        } else if (s.kind == .push) {
+            sp_below_rbp += 8;
+            if (s.a < 16) saved_below[s.a] = @intCast(16 + sp_below_rbp);
+        }
+        pos = s.next;
+    }
+    if (!has_rbp) return error.NoRbp;
+    var kept: usize = 0;
+    for ([_]struct { u8, u8 }{ .{ 3, 3 }, .{ 12, 12 }, .{ 13, 13 }, .{ 14, 14 } }) |r| {
+        const below = found.saved[r[0]] orelse continue;
+        const actual = saved_below[r[1]] orelse return error.NotKeptThere;
+        try t.expectEqual(below, actual);
+        kept += 1;
+    }
+    if (kept < 3) return error.TooFewKept;
+    const returns = call + 5;
+    try t.expect(try lookup(c.asBytes(), found.lsda.?, returns - 1) == .cleanup);
+    try t.expectEqual(Answer.pass, try lookup(c.asBytes(), found.lsda.?, returns));
+    _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0);
 }

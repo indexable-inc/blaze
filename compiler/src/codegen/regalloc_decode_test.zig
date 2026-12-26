@@ -117,22 +117,25 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                     },
                     x86_enc.Cond => args[k] = .ne,
                     x86_enc.Scale => args[k] = @fromBackingInt(@intCast(vector & 3)),
-                    // Shift counts and narrow displacements.
-                    u8, i8 => args[k] = 7,
+                    // Shift counts, bit positions, and narrow displacements.
+                    u6, u8, i8 => args[k] = 7,
                     u4 => args[k] = vector,
                     else => args[k] = @intCast(number),
                 };
                 try @call(.auto, @field(x86_enc, name), args);
                 const use: Use = comptime if (named(name, .{ "loadBase8", "loadRsp8" }))
                     "ur" // The upper bits stay.
-                else if (starts(name, .{ "mov", "load", "lea", "pop", "imulImm" }))
+                else if (starts(name, .{
+                    "mov",  "load",  "lea",   "pop", "imulImm", "shlx", "sarx", "shrx", "rorx",
+                    "andn", "tzcnt", "lzcnt", "bsf", "bsr",
+                }))
                     "wrr"
-                else if (starts(name, .{ "cmp", "test", "push", "store", "call", "jmp" }))
+                else if (starts(name, .{ "cmp", "test", "bt", "push", "store", "call", "jmp" }))
                     "rrr"
                 else if (starts(name, .{ "mulReg", "imulWide", "div", "idiv" }))
                     "r"
                 else
-                    "ur";
+                    "urr";
                 var extra = Seen{ .reads = 0, .writes = 0, .sp = mem.find(u8, name, "Rsp") != null };
                 if (comptime starts(name, .{ "mulReg", "imulWide" })) extra = .{ .reads = 1, .writes = 5, .sp = false };
                 if (comptime starts(name, .{ "div", "idiv" })) extra = .{ .reads = 5, .writes = 5, .sp = false };
@@ -574,6 +577,14 @@ fn neonOnly(op: ssa.VectorOp) bool {
     };
 }
 
+/// These require x86-64 AVX2 (256-bit YMM).
+fn avx2Only(op: ssa.VectorOp) bool {
+    return switch (op) {
+        .vpair256, .vlo128, .vhi128, .vpair512, .vlo256, .vhi256 => true,
+        else => false,
+    };
+}
+
 /// Both sides of every bound of an immediate field, and the shapes that have a shorter form.
 const constants = [_]u64{
     0,                     1,                     2,                     3,                     8,
@@ -610,6 +621,7 @@ const Sweep = struct {
                 answer catch |err| {
                     if (mode.isSfi() and err != error.WrongAllocation and err != error.WrongPeephole) continue;
                     if (vector) |lanes| {
+                        if (err == error.UnsupportedOp and avx2Only(lanes)) continue;
                         if (Mode == x86.CodegenMode and err == error.UnsupportedOp and neonOnly(lanes)) continue;
                     }
                     s.bad += 1;
@@ -846,6 +858,7 @@ test "the allocation check reads every instruction and the order of every lane o
             decode.witness = &planter.witness;
             defer decode.witness = null;
             compile(a, &m, isa) catch |err| {
+                if (err == error.UnsupportedOp and avx2Only(op)) continue;
                 if (err == error.UnsupportedOp and isa == 1 and neonOnly(op)) continue;
                 bad += 1;
                 debug.print("{t}: {t}\n", .{ op, err });

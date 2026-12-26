@@ -404,6 +404,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
     const neon = plan.op;
     const dst = self.locs[i];
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+    if (ssa.VectorOp.isWideAny(self.func.insts.items(.aux)[i])) return error.UnsupportedOp;
     const args = self.func.callArgsOf(i);
     if (neon == .cas128) {
         if (args.len != 2) return error.UnsupportedOp;
@@ -719,6 +720,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             if (shift == 0 or shift > 8) return error.UnsupportedOp;
             break :blk_shift 0x0f008400 | (@as(u32, n) << 5) | (@as(u32, @intCast(16 - shift)) << 16);
         },
+        .vpair256, .vlo128, .vhi128, .vpair512, .vlo256, .vhi256 => return error.UnsupportedOp,
     };
     if (inst) |word| try self.code.append(self.allocator, word);
     if (out_reg != 0) return;

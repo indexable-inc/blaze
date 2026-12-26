@@ -60,7 +60,7 @@ const Builder = struct {
 };
 
 /// `no ^ (mask & (yes ^ no))`: the bits of `yes` where the mask has ones, of `no` where it has zeros.
-const Pick = struct {
+pub const Pick = struct {
     mask: Id,
     yes: Id,
     no: Id,
@@ -72,7 +72,7 @@ const Pick = struct {
         return if (x.op == .v128 and x.aux == op.encode()) .{ x.lhs, x.rhs } else null;
     }
 
-    fn of(f: *const Function, uses: []const u32, id: Id) ?Pick {
+    pub fn of(f: *const Function, uses: []const u32, id: Id) ?Pick {
         const last = operands(f, id, .vxor128) orelse return null;
         for ([2][2]Id{ last, .{ last[1], last[0] } }) |outer| {
             const kept = operands(f, outer[1], .vand128) orelse continue;
@@ -116,7 +116,7 @@ const Pick = struct {
 };
 
 /// The object of the frame that a peek reads from, and how many bytes from its start on the peek reads.
-fn peeked(f: *const Function, i: usize) ?struct { object: Id, bytes: u32 } {
+pub fn peeked(f: *const Function, i: usize) ?struct { object: Id, bytes: u32 } {
     var at = f.insts.items(.lhs)[i];
     var bytes: u64 = @as(u64, f.insts.items(.rhs)[i]) + 16;
     while (true) {
@@ -558,7 +558,8 @@ fn survey(scratch: Allocator, f: *const Function, counts: []const u32) !?Survey 
             if (args.len != op.arity()) return null;
             for (args, 0..) |v, j| {
                 const how = access(op, j, args.len);
-                if (how == .none or ops[v] != .stack_alloc or f.insts.items(.lhs)[v] != 16) continue;
+                if (how == .none or ops[v] != .stack_alloc) continue;
+                if (f.insts.items(.lhs)[v] != op.slotBytes(aux[i], j)) continue;
                 if (index[v] == NONE) {
                     index[v] = @intCast(s.homes.items.len);
                     try s.homes.append(scratch, .{
@@ -1250,20 +1251,27 @@ const Splits = struct {
             to.inst_start = @intCast(out.insts.len);
             for (block.inst_start..block.inst_end) |i| {
                 if (i == body) {
-                    for (x.each, second) |e, *id| {
+                    for (x.each, second, 0..) |e, *id, k| {
                         if (e.how == .stays) continue;
                         id.* = @intCast(out.insts.len);
-                        try out.insts.append(a, Builder.slot);
+                        const slot_size = f.insts.items(.lhs)[homes[k].slot];
+                        try out.insts.append(a, .{ .op = .stack_alloc, .ty = .ptr, .lhs = slot_size, .rhs = 16 });
                     }
                 }
                 // The operands are names of values here. The ones of the moves come when all are known.
                 while (next < moves.items.len and moves.items[next].at == i) : (next += 1) {
+                    const slot_bytes = f.insts.items(.lhs)[homes[moves.items[next].home].slot];
+                    const move_aux = switch (slot_bytes) {
+                        64 => ssa.VectorOp.vload128.encodeWide512(),
+                        32 => ssa.VectorOp.vload128.encodeWide(),
+                        else => ssa.VectorOp.vload128.encode(),
+                    };
                     try out.insts.append(a, .{
                         .op = .vector,
                         .ty = .void,
                         .lhs = @intCast(f.call_args.items.len + 2 * next),
                         .rhs = 2,
-                        .aux = ssa.VectorOp.vload128.encode(),
+                        .aux = move_aux,
                     });
                 }
                 x.map[i] = @intCast(out.insts.len);

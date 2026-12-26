@@ -24,11 +24,13 @@ const math = std.math;
 pub const FP = 32;
 const FLAGS = 64;
 const SLOTS = 65;
+/// Scratch opmask registers `k0..k7` (`K0 + 0 .. K0 + 7`) used within a single instruction group.
+pub const K0: u8 = 244;
 pub const SP: u8 = 253;
 pub const ZERO: u8 = 254;
 pub const NO: u8 = 255;
 
-pub const Order = enum { none, arith, compare, choose };
+pub const Order = enum { none, arith, compare, choose, pick3 };
 pub const Step = struct {
     kind: enum {
         nop,
@@ -52,6 +54,8 @@ pub const Step = struct {
         ret,
         trap,
         syscall,
+        /// Clears bits 128..255 of all YMM registers while preserving the low 128 bits.
+        vzeroupper,
     },
     /// Successor position in code units (words or bytes).
     next: u32 = 0,
@@ -67,6 +71,12 @@ pub const Step = struct {
     signed: bool = false,
     /// `a` and `b` cannot be exchanged.
     order: Order = .none,
+    /// A memory-operand arithmetic/compare load: `.any` checks the memory address against the group's load,
+    /// `.ordered` additionally enforces `c` (LHS) before memory (RHS) for `sub`/`fsub`/`fdiv`,
+    /// `.cmp_reg_mem` enforces `.compare` with `c` (LHS) vs memory (RHS), and `.cmp_mem_reg` memory (LHS) vs `c` (RHS).
+    mem_arith: enum(u3) { none, any, ordered, cmp_reg_mem, cmp_mem_reg } = .none,
+    /// A direct immediate-to-memory store (`s.imm` holds the exact stored value for `s.width`).
+    store_imm: bool = false,
     /// The low words of `a` and `b` become the two words of vector register `rd`.
     joins: bool = false,
     /// The high word of vector register `a` moves to the low word of `rd`.
@@ -77,6 +87,8 @@ pub const Step = struct {
     shared: bool = false,
     flags_in: bool = false,
     flags_out: bool = false,
+    /// Overwrites or invalidates status flags without producing a reliable condition-code value.
+    flags_clobber: bool = false,
     disp: i64 = 0,
     imm: u64 = 0,
     /// insert, mask: bits of the old value that survive.
@@ -154,6 +166,32 @@ pub const Input = struct {
     body_end: u32,
     end: u32,
     sfi: bool = false,
+
+    /// When non-null, block 0 and `fast_block` run before the frame prologue (at `sp == entry_sp`),
+    /// and the prologue + parameter moves execute on the edge `0 -> slow_block`.
+    shrink_wrap: ?ShrinkWrap = null,
+    jump_tables: []const JumpTable = &.{},
+
+    pub const ShrinkWrap = struct {
+        fast_block: u32,
+        slow_block: u32,
+        prologue_pos: u32,
+    };
+
+    pub const JumpTable = struct {
+        head: u32,
+        scrutinee: u32,
+        min_val: u64,
+        norm_pos: u32,
+        cmp_pos: u32,
+        lea_pos: u32,
+        jmp_pos: u32,
+        table_pos: u32,
+        idx_reg: u8 = NO,
+        absorbed: []const u32,
+        targets: []const u32,
+        default_target: u32,
+    };
 
     fn choice(in: *const Input, c: ssa.convention.Choice) *const Abi {
         return if (in.named.len == 0) &in.abi else &in.named[@backingInt(c)];
@@ -361,7 +399,16 @@ const FROM_CALL: u28 = 1 << 27;
 
 const Need = struct { block: u32, loc: u32, next: u32, inst: u32, pos: u32 };
 const Slot = struct { loc: u32, cell: Cell };
-const Exit = struct { block: u32, target: u32, mask: u64, cells: u32, body: [2]u32, edge: [2]u32 };
+const Exit = struct {
+    block: u32,
+    target: u32,
+    mask: u64,
+    cells: u32,
+    body: [2]u32,
+    edge: [2]u32,
+    upper_lost: u32 = 0,
+    upper256_lost: u32 = 0,
+};
 const Regs = [65]Cell;
 const entry_regs = blk: {
     var r: Regs = undefined;
@@ -377,7 +424,24 @@ fn unknown(in: Input) State {
     return s;
 }
 
-const State = struct { regs: Regs, written: u64, sp: i64, guard: u28, live: bool };
+const State = struct {
+    regs: Regs,
+    kmask: [8]Cell = @splat(.junk),
+    /// Vector width in bytes (`16`, `32`, `64`) of the compare that produced each opmask register.
+    kmask_width: [8]u8 = @splat(0),
+    written: u64,
+    sp: i64,
+    guard: u28,
+    live: bool,
+    /// FP registers (`0..31`) whose last write in this block wrote a wide (`width >= 32`) value.
+    wide_fp: u32 = 0,
+    /// FP registers (`0..31`) whose last write in this block wrote a 512-bit (`width >= 64`) value.
+    wide512_fp: u32 = 0,
+    /// FP registers (`0..31`) whose upper 128 bits were cleared (`vzeroupper` or a `<32B` write) since block entry.
+    upper_lost: u32 = 0,
+    /// FP registers (`0..31`) whose upper 256 bits were cleared (`vzeroupper` or a `<64B` write) since block entry.
+    upper256_lost: u32 = 0,
+};
 
 /// Whether the machine code of a block's last instruction leaves for other blocks.
 fn closes(op: Op) bool {
@@ -426,10 +490,15 @@ pub fn For(comptime Isa: type) type {
         joined: List([2]Cell) = .empty,
         deferred: []bool,
         group_deps: []u28,
+        absorbed: []bool,
+        jt_by_head: []u32,
+        param_abi: []u32,
 
         // Current group.
         first: u32 = 0,
         last: u32 = 0,
+        fp_chain_pos: u32 = 0,
+        fp_chain_val: u32 = NONE,
         begin: u32 = 0,
         const_begin: u32 = 0,
         /// Registers written since this operation began.
@@ -444,12 +513,13 @@ pub fn For(comptime Isa: type) type {
         seen: u28 = 0,
         pairs: [8]struct { order: Order, l: u28, r: u28, either: bool } = undefined,
         n_pairs: usize = 0,
-        stores: [4]struct { l: u28, r: u28 } = undefined,
+        stores: [4]struct { l: u28, r: u28, width: u8 } = undefined,
         n_stores: usize = 0,
         /// The operand that a shared access goes through, if the operation has two addresses.
         shared: u28 = 0,
         /// The low and the high word of a pair, and where a target without vector registers puts them.
         words: ?struct { data: [2]u28, to: u32 } = null,
+        pick3: ?struct { mask: u28, yes: u28, no: u28 } = null,
         lane_scalar: ?u32 = null,
         stored: usize = 0,
         halves: u4 = 0,
@@ -462,7 +532,16 @@ pub fn For(comptime Isa: type) type {
         /// The bound that a byte fill reads although it is no operand.
         extra: u28 = 0,
         forks: List(struct { pos: u32, s: State }) = .empty,
-        loops: List(struct { head: u32, tail: u32, writes: u64, flags: bool }) = .empty,
+        loops: List(struct {
+            head: u32,
+            tail: u32,
+            writes: u64,
+            kmask_writes: u8,
+            kmask_min_width: [8]u8,
+            narrow_fp: u32,
+            narrow256_fp: u32,
+            flags: bool,
+        }) = .empty,
 
         exits: List(Exit) = .empty,
         cells: List(Cell) = .empty,
@@ -491,6 +570,13 @@ pub fn For(comptime Isa: type) type {
             @memset(heads, NONE);
             const deferred = try a.alloc(bool, n);
             @memset(deferred, false);
+            const nb = in.f.blocks.items.len;
+            const absorbed = try a.alloc(bool, nb);
+            @memset(absorbed, false);
+            const jt_by_head = try a.alloc(u32, nb);
+            @memset(jt_by_head, NONE);
+            const param_abi = try a.alloc(u32, in.f.param_count);
+            @memset(param_abi, NONE);
             var c = Self{
                 .a = a,
                 .in = in,
@@ -501,11 +587,19 @@ pub fn For(comptime Isa: type) type {
                 .aux = in.f.insts.items(.aux),
                 .deferred = deferred,
                 .group_deps = try a.alloc(u28, n),
+                .absorbed = absorbed,
+                .jt_by_head = jt_by_head,
+                .param_abi = param_abi,
                 .heads = heads,
             };
             errdefer fault.* = c.fault;
+            if (in.sfi and (in.shrink_wrap != null or in.jump_tables.len != 0)) {
+                return c.fail(.unsupported, NONE, NONE, .junk);
+            }
             try c.layout();
-            if (in.body_end != in.end) try c.trailer();
+            if (in.jump_tables.len != 0) try c.validateJumpTables();
+            if (in.shrink_wrap != null) try c.validateShrinkWrap();
+            if (in.body_end != in.end and in.jump_tables.len == 0) try c.trailer();
             try c.prologue();
             var mark: usize = 0;
             for (0..in.f.blocks.items.len) |b| try c.walkBlock(@intCast(b), &mark);
@@ -516,6 +610,178 @@ pub fn For(comptime Isa: type) type {
                 if (c.used[k] != @field(in.patches, name).len) return c.fail(.wrong_patch, NONE, NONE, .junk);
             }
             try c.settle();
+        }
+
+        fn inPrePrologue(c: *const Self) bool {
+            const sw = c.in.shrink_wrap orelse return false;
+            return (c.block == 0 and c.pos < sw.prologue_pos) or c.block == sw.fast_block;
+        }
+
+        fn activeJumpTable(c: *const Self) ?*const Input.JumpTable {
+            if (c.block == NONE or c.block >= c.jt_by_head.len) return null;
+            const idx = c.jt_by_head[c.block];
+            if (idx == NONE) return null;
+            if (c.last != c.in.f.blocks.items[c.block].inst_end) return null;
+            return &c.in.jump_tables[idx];
+        }
+
+        fn validateShrinkWrap(c: *Self) Error!void {
+            const sw = c.in.shrink_wrap.?;
+            const blocks = c.in.f.blocks.items;
+            if (blocks.len < 3 or
+                c.in.f.predsOf(0).len != 0 or
+                sw.fast_block == 0 or sw.slow_block == 0 or
+                sw.fast_block >= blocks.len or sw.slow_block >= blocks.len or
+                sw.fast_block == sw.slow_block or
+                c.in.starts[0] != 0)
+            {
+                return c.fail(.unsupported, NONE, NONE, .junk);
+            }
+            if (c.jt_by_head[0] != NONE or c.absorbed[sw.fast_block] or c.absorbed[sw.slow_block]) {
+                return c.fail(.unsupported, NONE, NONE, .junk);
+            }
+            const b0_term = blocks[0].inst_end - 1;
+            if (c.ops[b0_term] != .branch) return c.fail(.unsupported, NONE, b0_term, .junk);
+            const r0 = c.rhs[b0_term];
+            const a0 = c.aux[b0_term];
+            if (!((r0 == sw.fast_block and a0 == sw.slow_block) or (r0 == sw.slow_block and a0 == sw.fast_block))) {
+                return c.fail(.wrong_edge, NONE, b0_term, .junk);
+            }
+            const fast_preds = c.in.f.predsOf(sw.fast_block);
+            if (fast_preds.len != 1 or fast_preds[0] != 0) return c.fail(.wrong_edge, NONE, sw.fast_block, .junk);
+            const fast_blk = blocks[sw.fast_block];
+            if (fast_blk.inst_start + 1 < fast_blk.inst_end and c.ops[fast_blk.inst_start + 1] == .phi) {
+                return c.fail(.unsupported, NONE, sw.fast_block, .junk);
+            }
+            const fast_term = fast_blk.inst_end - 1;
+            if (c.ops[fast_term] != .ret or c.rhs[fast_term] == ssa.TAIL) {
+                return c.fail(.unsupported, NONE, fast_term, .junk);
+            }
+            var cursor = Cursor{ .abi = &c.in.abi };
+            for (c.in.f.param_types[0..c.in.f.param_count], 0..) |ty, i| {
+                if (ty == .u16 or ty == .quad_lo or ty == .quad_hi or ty == .pair_quad or ty.isVector()) {
+                    return c.fail(.unsupported, NONE, NONE, .junk);
+                }
+                switch (cursor.next(ty)) {
+                    .reg => |r| c.param_abi[i] = r,
+                    .high => return c.fail(.unsupported, NONE, NONE, .junk),
+                    .stack => |o| {
+                        const at_slot = c.slotOf(c.in.incoming + o) orelse
+                            return c.fail(.frame_overlap, o, NONE, .junk);
+                        c.param_abi[i] = SLOTS + at_slot;
+                    },
+                }
+            }
+        }
+
+        fn validateJumpTables(c: *Self) Error!void {
+            const blocks = c.in.f.blocks.items;
+            for (c.in.jump_tables, 0..) |jt, jt_idx| {
+                if (jt.head >= blocks.len or
+                    jt.default_target >= blocks.len or
+                    jt.scrutinee >= c.ops.len or
+                    jt.targets.len < 6 or
+                    jt.targets.len > 256 or
+                    jt.absorbed.len < 5 or
+                    c.jt_by_head[jt.head] != NONE or
+                    c.absorbed[jt.head])
+                {
+                    return c.fail(.unsupported, NONE, jt.head, .junk);
+                }
+                if (jt.table_pos < c.in.body_end or
+                    jt.table_pos > c.in.end or
+                    c.in.end - jt.table_pos < jt.targets.len * 4 or
+                    jt.idx_reg >= FP)
+                {
+                    return c.fail(.wrong_patch, NONE, jt.head, .junk);
+                }
+                var expected: [256]u32 = undefined;
+                var assigned: [256]bool = @splat(false);
+                @memset(expected[0..jt.targets.len], jt.default_target);
+                var hits: List(u32) = .empty;
+                var cur: u32 = jt.head;
+                var step_idx: usize = 0;
+                while (true) : (step_idx += 1) {
+                    const blk = blocks[cur];
+                    if (blk.inst_end < blk.inst_start + 3) return c.fail(.unsupported, NONE, cur, .junk);
+                    const br = blk.inst_end - 1;
+                    const cmp = blk.inst_end - 2;
+                    if (c.ops[br] != .branch or c.lhs[br] != cmp) return c.fail(.unsupported, NONE, br, .junk);
+                    const cmp_op = c.ops[cmp];
+                    if (cmp_op != .cmp_eq and cmp_op != .cmp_ne) return c.fail(.unsupported, NONE, cmp, .junk);
+                    const l = c.lhs[cmp];
+                    const r = c.rhs[cmp];
+                    const const_id = if (l == jt.scrutinee and c.ops[r] == .const_u64)
+                        r
+                    else if (r == jt.scrutinee and c.ops[l] == .const_u64)
+                        l
+                    else
+                        return c.fail(.unsupported, NONE, cmp, .junk);
+                    const hit = if (cmp_op == .cmp_eq) c.rhs[br] else c.aux[br];
+                    const next_blk = if (cmp_op == .cmp_eq) c.aux[br] else c.rhs[br];
+                    if (hit >= blocks.len or hit == jt.head or c.absorbed[hit]) {
+                        return c.fail(.wrong_edge, NONE, hit, .junk);
+                    }
+                    if (blocks[hit].inst_start + 1 < blocks[hit].inst_end and
+                        c.ops[blocks[hit].inst_start + 1] == .phi)
+                    {
+                        return c.fail(.unsupported, NONE, hit, .junk);
+                    }
+                    const off = c.in.f.constValueAt(const_id) -% jt.min_val;
+                    if (off >= jt.targets.len) return c.fail(.wrong_edge, NONE, cmp, .junk);
+                    const idx: usize = @intCast(off);
+                    if (!assigned[idx]) {
+                        assigned[idx] = true;
+                        expected[idx] = hit;
+                    }
+                    try hits.append(c.a, hit);
+                    if (step_idx == jt.absorbed.len) {
+                        if (next_blk != jt.default_target) return c.fail(.wrong_edge, NONE, next_blk, .junk);
+                        break;
+                    }
+                    const ab = jt.absorbed[step_idx];
+                    if (ab != next_blk or
+                        ab >= blocks.len or
+                        ab == jt.head or
+                        c.absorbed[ab] or
+                        c.jt_by_head[ab] != NONE)
+                    {
+                        return c.fail(.wrong_edge, NONE, ab, .junk);
+                    }
+                    const ab_preds = c.in.f.predsOf(ab);
+                    if (ab_preds.len != 1 or ab_preds[0] != cur) return c.fail(.wrong_edge, NONE, ab, .junk);
+                    const ab_blk = blocks[ab];
+                    for (ab_blk.inst_start..ab_blk.inst_end - 2) |k| {
+                        switch (c.ops[k]) {
+                            .block, .nop => {},
+                            .const_u64 => {
+                                const loc = c.in.locs[k];
+                                if (loc.tag != .remat and loc.tag != .none) {
+                                    return c.fail(.unsupported, NONE, @intCast(k), .junk);
+                                }
+                            },
+                            else => return c.fail(.unsupported, NONE, @intCast(k), .junk),
+                        }
+                    }
+                    c.absorbed[ab] = true;
+                    cur = ab;
+                }
+                if (jt.default_target == jt.head or c.absorbed[jt.default_target]) {
+                    return c.fail(.wrong_edge, NONE, jt.default_target, .junk);
+                }
+                if (blocks[jt.default_target].inst_start + 1 < blocks[jt.default_target].inst_end and
+                    c.ops[blocks[jt.default_target].inst_start + 1] == .phi)
+                {
+                    return c.fail(.unsupported, NONE, jt.default_target, .junk);
+                }
+                for (hits.items) |h| {
+                    if (c.absorbed[h]) return c.fail(.wrong_edge, NONE, h, .junk);
+                }
+                if (!std.mem.eql(u32, expected[0..jt.targets.len], jt.targets)) {
+                    return c.fail(.wrong_edge, NONE, jt.head, .junk);
+                }
+                c.jt_by_head[jt.head] = @intCast(jt_idx);
+            }
         }
 
         fn fail(c: *Self, kind: @FieldType(Fault, "kind"), loc: u32, want: u32, have: Cell) Error {
@@ -598,6 +864,10 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn home(c: *const Self, v: u32) ?u32 {
+            if (c.inPrePrologue() and c.ops[v] == .param) {
+                const abi_loc = c.param_abi[c.aux[v]];
+                return if (abi_loc != NONE and abi_loc < SLOTS) abi_loc else null;
+            }
             const loc = c.in.locs[v];
             return switch (loc.tag) {
                 .reg => loc.val,
@@ -612,6 +882,10 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn write(c: *Self, r: u8, cell: Cell) void {
+            if (r >= K0 and r < K0 + 8) {
+                c.s.kmask[r - K0] = cell;
+                return;
+            }
             if (r >= FLAGS) return;
             c.s.regs[r] = cell;
             c.s.written |= @as(u64, 1) << @intCast(r);
@@ -707,6 +981,7 @@ pub fn For(comptime Isa: type) type {
 
         fn raw(c: *Self, r: u8) Error!Cell {
             if (r == ZERO) return c.constant(0);
+            if (r >= K0 and r < K0 + 8) return c.s.kmask[r - K0];
             if (r == SP) {
                 return .{
                     .tag = .addr,
@@ -746,13 +1021,20 @@ pub fn For(comptime Isa: type) type {
             return if (same == null or c.holds(same.?, id(t.v)) == true) t.v else null;
         }
 
+        /// The inline `memchr` loop uses only its designated scratch vector registers
+        /// (`xmm0`/`xmm1` on x86-64, `v0..v7` on AArch64); unrelated vector reads must still fail.
+        fn isMemchrScratchVec(c: *const Self, r: u8) bool {
+            if (c.ops[c.first] != .memchr or r < FP or r >= FLAGS) return false;
+            return r < if (c.in.abi.x86) @as(u8, FP + 2) else @as(u8, FP + 8);
+        }
+
         /// An operation, address or branch reads a register.
         fn read(c: *Self, r: u8) Error!u28 {
             if (r == NO or r == ZERO) return 0;
             const cell = try c.settled(r);
             if (r < 64 and c.in.abi.pinned >> @intCast(r) & 1 != 0) return 0;
-            // The search kernel's vectors depend on the path; none is allocated.
-            if (r >= FP and r < FLAGS and c.ops[c.first] == .memchr) return 0;
+            // The search kernel's scratch vectors depend on the path; none is allocated.
+            if (c.isMemchrScratchVec(r)) return 0;
             const deps: u28 = switch (cell.tag) {
                 .id => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
                 .in, .low, .low32 => blk: {
@@ -762,6 +1044,18 @@ pub fn For(comptime Isa: type) type {
                         if (cell.tag == .low32 and !fitsIn32(c.in.f.insts.items(.ty)[v])) continue;
                         const from: ?u32 = if (promoted) FP + @as(u32, c.in.vectors[v]) else c.home(v);
                         if (from != cell.val) continue;
+                        if (promoted and r >= FP and r < FLAGS) {
+                            const bit: u32 = @as(u32, 1) << @intCast(r - FP);
+                            const lost_bits = if (c.lhs[v] > 32)
+                                (c.s.upper256_lost & bit) != 0
+                            else if (c.lhs[v] > 16)
+                                (c.s.upper_lost & bit) != 0
+                            else
+                                false;
+                            if (lost_bits) {
+                                return c.fail(.wrong_value, r, v, cell);
+                            }
+                        }
                         const want: Cell = if (promoted) .{ .tag = .object, .val = v } else id(v);
                         try c.need(c.block, cell.val, want);
                         c.s.regs[r] = want;
@@ -845,7 +1139,7 @@ pub fn For(comptime Isa: type) type {
                 .vshl_u8x16 => bits == 0xf0f0_f0f0 or bits == 0xfcfc_fcfc or bits == 0xfefe_fefe,
                 .vshr_u8x16 => bits == 0x0f0f_0f0f or bits == 0x3f3f_3f3f or bits == 0x7f7f_7f7f,
                 .vshl_u32x4, .vshr_u32x4, .vshr_i32x4 => bits == 31,
-                .vshl_u64x2, .vshr_u64x2 => bits == 63,
+                .vshl_u64x2, .vshr_u64x2, .vshr_i64x2 => bits == 63,
                 .tbl => bits == 0 or bits == 0x7070_7070 or (bits <= 0x0f0f_0f0f and bits % 0x0101_0101 == 0),
                 else => false,
             };
@@ -907,9 +1201,9 @@ pub fn For(comptime Isa: type) type {
             c.n_pairs += 1;
         }
 
-        fn addStore(c: *Self, l: u28, r: u28) Error!void {
+        fn addStore(c: *Self, l: u28, r: u28, width: u8) Error!void {
             if (c.n_stores == c.stores.len) return c.fail(.unsupported, NONE, NONE, .junk);
-            c.stores[c.n_stores] = .{ .l = l, .r = r };
+            c.stores[c.n_stores] = .{ .l = l, .r = r, .width = width };
             c.n_stores += 1;
         }
 
@@ -960,8 +1254,12 @@ pub fn For(comptime Isa: type) type {
                             // first.
                             if (v == .cas128) {
                                 c.shared = r;
+                            } else if (v == .vpick128) {
+                                const m = try c.operand(args[2]);
+                                c.pick3 = .{ .mask = m, .yes = l, .no = r };
+                                try c.pair(.arith, l | m, r);
                             } else {
-                                try c.pair(.arith, if (v == .vpick128) l | try c.operand(args[2]) else l, r);
+                                try c.pair(.arith, l, r);
                             }
                         }
                     }
@@ -1015,7 +1313,12 @@ pub fn For(comptime Isa: type) type {
                         try c.pair(.arith, l, r);
                     }
                 },
-                .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => try c.addStore(l, r),
+                .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64 => try c.addStore(
+                    l,
+                    r,
+                    @intCast(c.ops[i].accessWidth()),
+                ),
+                .atomic_store => try c.addStore(l, r, 0),
                 .atomic_rmw_add,
                 .atomic_rmw_sub,
                 .atomic_rmw_xchg,
@@ -1023,7 +1326,7 @@ pub fn For(comptime Isa: type) type {
                 .atomic_rmw_or,
                 .atomic_rmw_xor,
                 .atomic_cas,
-                => try c.addStore(l, l | r | x),
+                => try c.addStore(l, l | r | x, 0),
                 else => {},
             }
         }
@@ -1141,16 +1444,85 @@ pub fn For(comptime Isa: type) type {
             return null;
         }
 
+        /// Reject reading a vector or opmask register whose available width is narrower than the consumer requires.
+        fn checkVecWidth(c: *Self, r: u8, want: u8) Error!void {
+            if (r >= K0 and r < K0 + 8) {
+                if (want > 0 and c.s.kmask_width[r - K0] < want) {
+                    return c.fail(.wrong_value, r, c.first, c.s.kmask[r - K0]);
+                }
+                return;
+            }
+            if (r < FP or r >= FLAGS or want < 32) return;
+            const bit: u32 = @as(u32, 1) << @intCast(r - FP);
+            const cell = c.s.regs[r];
+            if (want >= 64) {
+                const ok = switch (cell.tag) {
+                    .temp => (c.s.wide512_fp & bit) != 0,
+                    .in, .object => (c.s.upper256_lost & bit) == 0,
+                    else => true,
+                };
+                if (!ok) return c.fail(.wrong_value, r, c.first, cell);
+            } else {
+                const ok = switch (cell.tag) {
+                    .temp => (c.s.wide_fp & bit) != 0,
+                    .in, .object => (c.s.upper_lost & bit) == 0,
+                    else => true,
+                };
+                if (!ok) return c.fail(.wrong_value, r, c.first, cell);
+            }
+        }
+
         fn step(c: *Self, s: Step) Error!void {
             if (s.rhs_lane_zero) {
                 const scalar = c.lane_scalar orelse return c.fail(.wrong_value, s.b, NONE, .junk);
                 try c.expect(s.b, id(scalar), .wrong_value);
                 c.lane_scalar = null;
             }
+            defer if (s.kind != .vzeroupper and s.rd >= K0 and s.rd < K0 + 8) {
+                c.s.kmask_width[s.rd - K0] = s.width;
+            } else if (s.kind != .vzeroupper and s.rd >= FP and s.rd < FLAGS) {
+                const bit: u32 = @as(u32, 1) << @intCast(s.rd - FP);
+                if (s.width >= 64) {
+                    c.s.wide_fp |= bit;
+                    c.s.wide512_fp |= bit;
+                    c.s.upper_lost &= ~bit;
+                    c.s.upper256_lost &= ~bit;
+                } else if (s.width >= 32) {
+                    c.s.wide_fp |= bit;
+                    c.s.wide512_fp &= ~bit;
+                    c.s.upper_lost &= ~bit;
+                    c.s.upper256_lost |= bit;
+                } else {
+                    c.s.wide_fp &= ~bit;
+                    c.s.wide512_fp &= ~bit;
+                    c.s.upper_lost |= bit;
+                    c.s.upper256_lost |= bit;
+                }
+            };
             switch (s.kind) {
                 .nop, .jump, .jump_reg, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
+                .vzeroupper => {
+                    for (0..16) |k| {
+                        const r: u8 = FP + @as(u8, @intCast(k));
+                        const bit: u32 = @as(u32, 1) << @intCast(k);
+                        const cell = c.s.regs[r];
+                        const wide_obj = cell.tag == .object and c.lhs[cell.val] > 16;
+                        const wide_tmp = cell.tag == .temp and (c.s.wide_fp & bit) != 0;
+                        if (wide_obj or wide_tmp) c.write(r, .junk);
+                    }
+                    c.s.wide_fp &= ~@as(u32, 0xffff);
+                    c.s.wide512_fp &= ~@as(u32, 0xffff);
+                    c.s.upper_lost |= 0xffff;
+                    c.s.upper256_lost |= 0xffff;
+                },
                 .move => {
-                    var val = if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr)
+                    if (s.a >= K0 and s.a < K0 + 8) {
+                        // `kmovq` (`width == 8`) reads 64 mask bits (from a 64B compare); `kmovd` (`width == 4`) reads 32.
+                        try c.checkVecWidth(s.a, s.width *| 8);
+                    } else if (s.width >= 32 and s.rd >= FP and s.rd < FLAGS and s.a >= FP and s.a < FLAGS) {
+                        try c.checkVecWidth(s.a, s.width);
+                    }
+                    var val = if (c.isMemchrScratchVec(s.a))
                         c.temp(0, 0)
                     else if (c.holdsSlot(s.a))
                         c.temp(try c.read(s.a), 0)
@@ -1160,8 +1532,11 @@ pub fn For(comptime Isa: type) type {
                         try c.settled(s.a);
                     // Narrow moves (e.g. 32-bit movd) preserve at most 32 bits; GPR->FP moves carry at most 64 bits.
                     if (s.width < 8) {
-                        const narrowing = c.block != NONE and c.ops[c.first] == .reinterpret and
-                            fitsIn32(c.in.f.insts.items(.ty)[c.first]);
+                        const is_reduction_const = val.tag == .constant and
+                            c.reductionConstant(s.rd, c.consts.items[val.val]);
+                        const narrowing = c.block != NONE and
+                            ((c.ops[c.first] == .reinterpret and fitsIn32(c.in.f.insts.items(.ty)[c.first])) or
+                                (c.inlineCall(c.first) and s.rd >= FP and s.a < FP and !is_reduction_const));
                         if (narrowing) {
                             val = c.temp(try c.read(s.a), 0);
                         } else switch (val.tag) {
@@ -1177,7 +1552,12 @@ pub fn For(comptime Isa: type) type {
                             },
                             .constant => val = try c.constant(c.consts.items[val.val] & 0xffff_ffff),
                             .in, .low => val = .{ .tag = .low32, .val = val.val },
-                            .low32, .temp, .mem, .junk, .undef => {},
+                            .temp => if (c.fp_chain_val != NONE and val.val == c.fp_chain_val and
+                                c.fp_chain_pos > c.first and c.in.f.insts.items(.ty)[c.fp_chain_pos - 1] != .f32)
+                            {
+                                val = .junk;
+                            },
+                            .low32, .mem, .junk, .undef => {},
                         }
                     } else if (s.rd >= FP and s.rd < FLAGS and s.a < FP) {
                         if (val.tag == .entry and c.in.abi.halves >> @intCast(val.val) & 1 == 0) {
@@ -1249,11 +1629,60 @@ pub fn For(comptime Isa: type) type {
                         ),
                         else => {},
                     };
-                    if (c.block == NONE) return c.convertArgument(s);
-                    const d0 = try c.read(s.a);
-                    const d1 = try c.read(s.b);
-                    try c.ordered(s.order, d0, d1, s.a == NO);
-                    var d = d0 | d1 | try c.read(s.c);
+                    if (c.block == NONE) return c.fail(.wrong_value, s.a, NONE, .junk);
+                    const a_val: u32 = if (s.a < FLAGS and c.s.regs[s.a].tag == .temp) c.s.regs[s.a].val else NONE;
+                    const b_val: u32 = if (s.b < FLAGS and c.s.regs[s.b].tag == .temp) c.s.regs[s.b].val else NONE;
+                    const b_const_bits: ?u64 = if (s.b < FLAGS and c.s.regs[s.b].tag == .constant)
+                        c.consts.items[c.s.regs[s.b].val]
+                    else
+                        null;
+                    const is_fneg_step = c.in.abi.x86 and s.rd >= FP and s.rd < FLAGS and
+                        c.fp_chain_pos < c.last and c.ops[c.fp_chain_pos] == .fneg;
+                    const is_vec_bcast_const = c.in.abi.x86 and s.a < FP and s.b == NO and s.c == NO and
+                        s.rd >= FP and s.rd < FLAGS and
+                        c.s.regs[s.a].tag == .constant and
+                        c.reductionConstant(s.rd, c.consts.items[c.s.regs[s.a].val]);
+                    const d0 = if (is_vec_bcast_const) @as(u28, 0) else try c.read(s.a);
+                    // An `fneg` sign-bit mask shares bits with `-0.0`; validate it via `b_const_bits`
+                    // in `checkFpChainStep` without attributing a `-0.0` literal leaf to `fneg`'s result.
+                    const d1 = if (is_fneg_step) @as(u28, 0) else try c.read(s.b);
+                    const d2 = try c.read(s.c);
+                    if (s.a >= K0 and s.a < K0 + 8 and s.rd < FP) {
+                        // `kmovq` (`width == 8`) reads 64 mask bits (from a 64B compare); `kmovd` (`width == 4`) reads 32.
+                        try c.checkVecWidth(s.a, s.width *| 8);
+                    } else if (s.width >= 16) {
+                        const vop = if (c.inlineCall(c.first)) c.vectorOp(c.first) else null;
+                        if (vop == .vpair512 and s.width == 64) {
+                            try c.checkVecWidth(s.a, 32);
+                            try c.checkVecWidth(s.b, 32);
+                        } else if ((vop == .vlo256 or vop == .vhi256) and s.width == 32) {
+                            try c.checkVecWidth(s.a, 64);
+                        } else if ((vop == .vlo128 or vop == .vhi128) and s.width == 16) {
+                            try c.checkVecWidth(s.a, 32);
+                        } else if (s.width >= 32) {
+                            const widens_narrow = vop == .vpair256 or
+                                vop == .vsplat32 or vop == .vsplat64 or vop == .splat or
+                                (s.b == NO and
+                                    s.c == NO and
+                                    s.a >= FP and
+                                    s.a < FLAGS and
+                                    c.s.regs[s.a].tag == .constant);
+                            if (!widens_narrow) {
+                                try c.checkVecWidth(s.a, s.width);
+                                try c.checkVecWidth(s.b, s.width);
+                                try c.checkVecWidth(s.c, s.width);
+                            }
+                        }
+                    }
+                    if (s.order == .pick3) {
+                        const p = c.pick3 orelse return c.fail(.unsupported, NONE, NONE, .junk);
+                        if (d0 & ~p.mask != 0 or d1 & ~p.no != 0 or d2 & ~p.yes != 0) {
+                            return c.fail(.operands_swapped, NONE, NONE, .junk);
+                        }
+                    } else {
+                        try c.ordered(s.order, d0, d1, s.a == NO);
+                    }
+                    var d = d0 | d1 | d2;
                     if (s.flags_in) {
                         const f = try c.read(FLAGS);
                         if (s.order == .choose and
@@ -1264,25 +1693,368 @@ pub fn For(comptime Isa: type) type {
                         }
                         d |= f;
                     }
+                    if (c.in.abi.x86 and s.rd >= FP and s.rd < FLAGS and c.fp_chain_pos < c.last and
+                        isFpChainOp(c.ops[c.fp_chain_pos]))
+                    {
+                        try c.checkFpChainStep(s, d0, d1, a_val, b_val, b_const_bits);
+                    }
                     if (s.rd != NO) c.write(s.rd, c.temp(d, 0));
                     if (s.rd2 != NO) c.write(s.rd2, c.temp(d, 1));
-                    if (s.flags_out) c.s.regs[FLAGS] = c.temp(d, 1);
+                    if (s.flags_out) {
+                        c.s.regs[FLAGS] = c.temp(d, 1);
+                    } else if (s.flags_clobber) {
+                        c.s.regs[FLAGS] = .junk;
+                    }
                 },
                 .load => try c.load(s),
                 .store => try c.store(s),
             }
         }
 
-        /// Entry code may only widen or narrow one argument in place.
+        /// Entry code may only narrow an argument in place to at least its parameter type width.
         fn convertArgument(c: *Self, s: Step) Error!void {
             const cell = try c.raw(s.a);
-            if (cell.tag != .arg or s.b != NO or s.c != NO) return c.fail(.wrong_value, s.a, NONE, cell);
+            if (s.signed or cell.tag != .arg or s.b != NO or s.c != NO) {
+                return c.fail(.wrong_value, s.a, NONE, cell);
+            }
+            const width = c.in.f.param_types[cell.val].byteWidth();
+            if (width == 0 or width >= 8) return c.fail(.wrong_value, s.a, NONE, cell);
+            const required: u64 = (@as(u64, 1) << @intCast(width * 8)) - 1;
+            if ((s.keep & required) != required) return c.fail(.wrong_value, s.a, NONE, cell);
             c.write(s.rd, cell);
         }
 
+        fn isFpChainOp(op: Op) bool {
+            return switch (op) {
+                .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => true,
+                else => false,
+            };
+        }
+
+        fn usesFpChainPrev(c: *const Self, u: u32) bool {
+            if (u <= c.first) return false;
+            const prev = u - 1;
+            return c.lhs[u] == prev or (c.ops[u].operands() == .pair and c.rhs[u] == prev);
+        }
+
+        /// Validates a register-only FP op in an x86-64 FP group: both the initial op's SSA operands
+        /// (when `fp_chain_val == NONE`) and subsequent forwarded steps' exact predecessor stamp and
+        /// companion operand before advancing `fp_chain_pos` and `fp_chain_val`.
+        fn checkFpChainStep(
+            c: *Self,
+            s: Step,
+            d0: u28,
+            d1: u28,
+            a_val: u32,
+            b_val: u32,
+            b_const_bits: ?u64,
+        ) Error!void {
+            const u = c.fp_chain_pos;
+            const is_pair = c.ops[u].operands() == .pair;
+            const want_w: u8 = if (c.in.f.insts.items(.ty)[u] == .f32) 4 else 8;
+            if (c.ops[u] != .fneg and s.width != want_w) return c.fail(.wrong_value, s.rd, u, .junk);
+            const mask_ok = if (c.ops[u] == .fneg) blk: {
+                const want: u64 = if (c.in.f.insts.items(.ty)[u] == .f32) 1 << 31 else 1 << 63;
+                break :blk b_val == NONE and b_const_bits == want;
+            } else true;
+            if (c.fp_chain_val != NONE) {
+                if (!c.usesFpChainPrev(u)) return c.fail(.wrong_value, s.a, u - 1, .junk);
+                const prev = u - 1;
+                const uses_l = c.lhs[u] == prev;
+                const uses_r = is_pair and c.rhs[u] == prev;
+                const ok = if (!is_pair)
+                    a_val == c.fp_chain_val and mask_ok
+                else if (uses_l and uses_r)
+                    a_val == c.fp_chain_val and b_val == c.fp_chain_val
+                else blk: {
+                    const other = if (uses_l) c.rhs[u] else c.lhs[u];
+                    const l_prev = a_val == c.fp_chain_val and b_val == NONE and
+                        c.depMatches(d1, other, false, NONE);
+                    const r_prev = b_val == c.fp_chain_val and a_val == NONE and
+                        c.depMatches(d0, other, false, NONE);
+                    break :blk if (c.ops[u] == .fsub or c.ops[u] == .fdiv)
+                        (if (uses_l) l_prev else r_prev)
+                    else
+                        l_prev or r_prev;
+                };
+                if (!ok) return c.fail(.wrong_value, s.a, prev, .junk);
+            } else {
+                const ok = if (!is_pair)
+                    a_val == NONE and c.depMatches(d0, c.lhs[u], false, NONE) and mask_ok
+                else blk: {
+                    const fwd = a_val == NONE and b_val == NONE and
+                        c.depMatches(d0, c.lhs[u], false, NONE) and c.depMatches(d1, c.rhs[u], false, NONE);
+                    const rev = a_val == NONE and b_val == NONE and
+                        c.depMatches(d0, c.rhs[u], false, NONE) and c.depMatches(d1, c.lhs[u], false, NONE);
+                    break :blk if (c.ops[u] == .fsub or c.ops[u] == .fdiv) fwd else fwd or rev;
+                };
+                if (!ok) return c.fail(.wrong_value, s.a, u, .junk);
+            }
+            c.fp_chain_pos = u + 1;
+            c.fp_chain_val = c.pos * 2;
+        }
+
+        fn spillTypeOk(ty: ssa.IrType, width: u8, fp_dest: bool) bool {
+            if (fp_dest) {
+                return ty == (if (width == 4) ssa.IrType.f32 else if (width == 8) ssa.IrType.f64 else return false);
+            }
+            return width == 8 and !ty.isFloat() and ty != .u16;
+        }
+
+        fn checkMemArith(c: *Self, s: Step, old: u28, old_temp_val: u32, where: u28) Error!void {
+            if (s.mem_arith == .none) return;
+            const tys = c.in.f.insts.items(.ty);
+            const is_cmp = s.mem_arith == .cmp_reg_mem or s.mem_arith == .cmp_mem_reg;
+            if (is_cmp) {
+                if (c.ops[c.first] != .load64 or s.rd != NO or !s.flags_out or s.width != 8) {
+                    return c.fail(.unsupported, s.base, NONE, .junk);
+                }
+            } else if (s.rd == NO or (c.ops[c.first] != .load32 and c.ops[c.first] != .load64)) {
+                return c.fail(.unsupported, s.base, NONE, .junk);
+            }
+            const want_addr = c.group_deps[c.first] & ~c.const_leaves;
+            const have_addr = where & ~c.const_leaves;
+            if (have_addr != want_addr) return c.fail(.operands_swapped, s.base, NONE, .junk);
+            const load_val: u32 = if (!is_cmp and c.first + 1 < c.last and c.ops[c.first + 1] == .reinterpret)
+                c.first + 1
+            else
+                c.first;
+            const user = load_val + 1;
+            if (user >= c.last or c.ops[user].operands() != .pair) {
+                return c.fail(.unsupported, s.c, NONE, .junk);
+            }
+            if (!is_cmp) {
+                const fp_dest = s.rd >= FP;
+                if (fp_dest) {
+                    const want_load: Op = if (s.width == 4) .load32 else if (s.width == 8) .load64 else {
+                        return c.fail(.unsupported, s.base, NONE, .junk);
+                    };
+                    const want_ty: ssa.IrType = if (s.width == 4) .f32 else .f64;
+                    if (load_val != c.first + 1 or c.ops[c.first] != want_load or
+                        tys[load_val] != want_ty or tys[user] != want_ty)
+                    {
+                        return c.fail(.unsupported, s.base, user, .junk);
+                    }
+                } else if (c.ops[c.first] != .load64 or load_val != c.first or s.width != 8 or
+                    tys[user].isFloat() or tys[user] == .u16)
+                {
+                    return c.fail(.unsupported, s.base, user, .junk);
+                }
+            }
+            const load_is_rhs = c.rhs[user] == load_val and c.lhs[user] != load_val;
+            const load_is_lhs = c.lhs[user] == load_val and c.rhs[user] != load_val;
+            if (!load_is_rhs and !load_is_lhs) return c.fail(.unsupported, s.c, user, .junk);
+            const other = if (load_is_rhs) c.lhs[user] else c.rhs[user];
+            if (!c.depMatches(old, other, false, old_temp_val)) return c.fail(.operands_swapped, s.c, other, .junk);
+            switch (s.mem_arith) {
+                .none, .any => {},
+                .ordered => try c.ordered(.arith, old, where, false),
+                .cmp_reg_mem, .cmp_mem_reg => {
+                    switch (c.ops[user]) {
+                        .cmp_eq, .cmp_ne => {},
+                        .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
+                            if ((s.mem_arith == .cmp_reg_mem) != load_is_rhs) {
+                                return c.fail(.operands_swapped, s.c, user, .junk);
+                            }
+                        },
+                        else => return c.fail(.unsupported, s.c, user, .junk),
+                    }
+                    if (s.mem_arith == .cmp_reg_mem) {
+                        try c.ordered(.compare, old, where, false);
+                    } else {
+                        try c.ordered(.compare, where, old, false);
+                    }
+                },
+            }
+            if (!is_cmp and s.rd >= FP) {
+                c.fp_chain_pos = user + 1;
+                c.fp_chain_val = c.pos * 2;
+            }
+        }
+
+        fn depMatches(c: *const Self, have: u28, v: u32, allow_fp_chain: bool, old_temp_val: u32) bool {
+            if (v >= c.first and v < c.last) {
+                if (!allow_fp_chain or old_temp_val == NONE or old_temp_val != c.fp_chain_val) return false;
+                if (v + 1 != c.fp_chain_pos or !isFpChainOp(c.ops[v])) return false;
+                return (have & ~c.const_leaves) == (c.group_deps[v] & ~c.const_leaves);
+            }
+            if (old_temp_val != NONE or c.deferred[v]) return false;
+            const bit = c.leaf(v) orelse return false;
+            return have == bit;
+        }
+
+        fn spillLeafMatches(c: *const Self, mem_dep: u28, v: u32) bool {
+            if ((v >= c.first and v < c.last) or c.deferred[v]) return false;
+            const bit = c.leaf(v) orelse return false;
+            return mem_dep == bit;
+        }
+
+        /// Reads an active spill slot holding an SSA operand of the current group.
+        fn readSpillSlot(c: *Self, at_slot: u32, cell: Cell, width: u8, fp_dest: bool) Error!u28 {
+            const loc = SLOTS + at_slot;
+            const tys = c.in.f.insts.items(.ty);
+            const dep: u28 = switch (cell.tag) {
+                .id => blk: {
+                    const v = cell.val;
+                    const bit = c.leaf(v) orelse return c.fail(.wrong_value, loc, NONE, cell);
+                    if (!spillTypeOk(tys[v], width, fp_dest)) return c.fail(.wrong_value, loc, v, cell);
+                    break :blk bit;
+                },
+                .in => blk: {
+                    for (c.ids[0..c.n], 0..) |v, k| {
+                        if (c.home(v) != cell.val or !spillTypeOk(tys[v], width, fp_dest)) continue;
+                        try c.need(c.block, cell.val, id(v));
+                        break :blk @as(u28, 1) << @intCast(k);
+                    }
+                    if (c.twin(cell.val)) |t| {
+                        if (spillTypeOk(tys[t.v], width, fp_dest)) {
+                            try c.need(c.block, cell.val, id(t.v));
+                            break :blk t.bit;
+                        }
+                    }
+                    return c.fail(.wrong_value, loc, NONE, cell);
+                },
+                .constant => blk: {
+                    for (c.ids[0..c.n], 0..) |v, k| {
+                        if (c.holds(cell, id(v)) == true and spillTypeOk(tys[v], width, fp_dest)) {
+                            break :blk @as(u28, 1) << @intCast(k);
+                        }
+                    }
+                    return c.fail(.wrong_value, loc, NONE, cell);
+                },
+                else => return c.fail(.wrong_value, loc, NONE, cell),
+            };
+            c.seen |= dep;
+            return dep;
+        }
+
+        fn checkSpillCmp(c: *Self, s: Step, old: u28, old_temp_val: u32, mem_dep: u28, slot_loc: u32) Error!void {
+            if (s.rd != NO or !s.flags_out or s.width != 8) return c.fail(.unsupported, slot_loc, NONE, .junk);
+            const u: u32 = switch (c.ops[c.first]) {
+                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => c.first,
+                .select => blk: {
+                    if (c.last != c.first + 1) return c.fail(.unsupported, slot_loc, NONE, .junk);
+                    const cmp_id = c.lhs[c.first];
+                    if (cmp_id >= c.ops.len or !c.deferred[cmp_id]) return c.fail(.unsupported, slot_loc, NONE, .junk);
+                    switch (c.ops[cmp_id]) {
+                        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => break :blk cmp_id,
+                        else => return c.fail(.unsupported, slot_loc, NONE, .junk),
+                    }
+                },
+                else => return c.fail(.unsupported, slot_loc, NONE, .junk),
+            };
+            if (c.in.f.insts.items(.ty)[c.lhs[u]] == .u16) return c.fail(.unsupported, slot_loc, u, .junk);
+            if (s.mem_arith == .cmp_reg_mem) {
+                if (!c.depMatches(old, c.lhs[u], false, old_temp_val) or !c.spillLeafMatches(mem_dep, c.rhs[u])) {
+                    return c.fail(.operands_swapped, s.c, u, .junk);
+                }
+                try c.ordered(.compare, old, mem_dep, false);
+            } else {
+                if (!c.spillLeafMatches(mem_dep, c.lhs[u]) or !c.depMatches(old, c.rhs[u], false, old_temp_val)) {
+                    return c.fail(.operands_swapped, s.c, u, .junk);
+                }
+                try c.ordered(.compare, mem_dep, old, false);
+            }
+        }
+
+        fn checkSpillArith(c: *Self, s: Step, old: u28, old_temp_val: u32, mem_dep: u28, slot_loc: u32) Error!void {
+            if (s.rd == NO) return c.fail(.unsupported, slot_loc, NONE, .junk);
+            const fp_dest = s.rd >= FP;
+            if (!fp_dest and (s.width != 8 or !s.flags_out or c.last != c.first + 1)) {
+                return c.fail(.unsupported, slot_loc, NONE, .junk);
+            }
+            if (fp_dest and (s.flags_out or c.fp_chain_pos >= c.last)) {
+                return c.fail(.unsupported, slot_loc, NONE, .junk);
+            }
+            const u: u32 = if (fp_dest) c.fp_chain_pos else c.first;
+            const op_ok = if (fp_dest) switch (c.ops[u]) {
+                .fadd, .fmul => s.mem_arith == .any,
+                .fsub, .fdiv => s.mem_arith == .ordered,
+                else => false,
+            } else switch (c.ops[u]) {
+                .add, .bit_and, .bit_or, .bit_xor => s.mem_arith == .any,
+                .sub => s.mem_arith == .ordered,
+                else => false,
+            };
+            if (!op_ok or !spillTypeOk(c.in.f.insts.items(.ty)[u], s.width, fp_dest)) {
+                return c.fail(.unsupported, slot_loc, u, .junk);
+            }
+            if (fp_dest and c.fp_chain_val != NONE and !c.usesFpChainPrev(u)) {
+                return c.fail(.wrong_value, slot_loc, u - 1, .junk);
+            }
+            const match_rhs = c.depMatches(old, c.lhs[u], fp_dest, old_temp_val) and
+                c.spillLeafMatches(mem_dep, c.rhs[u]);
+            const match_lhs = s.mem_arith == .any and
+                c.spillLeafMatches(mem_dep, c.lhs[u]) and
+                c.depMatches(old, c.rhs[u], fp_dest, old_temp_val);
+            if (!match_rhs and !match_lhs) return c.fail(.operands_swapped, slot_loc, u, .junk);
+            if (s.mem_arith == .ordered) try c.ordered(.arith, old, mem_dep, false);
+            if (fp_dest) {
+                c.fp_chain_pos = u + 1;
+                c.fp_chain_val = c.pos * 2;
+            }
+        }
+
+        /// Verifies a memory-operand ALU/CMP/FP instruction reading one of its own SSA operands directly
+        /// from that operand's spill slot (distinct from folded `.load64`/`.load32` checked by `checkMemArith`).
+        fn checkSpillMemArith(
+            c: *Self,
+            s: Step,
+            old: u28,
+            old_temp_val: u32,
+            mem_dep: u28,
+            slot_loc: u32,
+        ) Error!void {
+            switch (s.mem_arith) {
+                .none => unreachable,
+                .cmp_reg_mem, .cmp_mem_reg => try c.checkSpillCmp(s, old, old_temp_val, mem_dep, slot_loc),
+                .any, .ordered => try c.checkSpillArith(s, old, old_temp_val, mem_dep, slot_loc),
+            }
+        }
+
+        /// A sign-extending load is valid only when verifying a folded `asr(shl(load8/16/32, k), k)`
+        /// whose load width and shift count match `width`.
+        fn signedLoadOk(c: *const Self, width: u8) bool {
+            if (width != 1 and width != 2 and width != 4) return false;
+            if (c.block == NONE or c.ops[c.first] != .asr or c.last != c.first + 1) return false;
+            const tys = c.in.f.insts.items(.ty);
+            if (tys[c.first].byteWidth() != 8) return false;
+            const shl_id = c.lhs[c.first];
+            if (shl_id >= c.ops.len or !c.deferred[shl_id] or c.ops[shl_id] != .shl or tys[shl_id].byteWidth() != 8) {
+                return false;
+            }
+            const load_id = c.lhs[shl_id];
+            const want_load: Op = switch (width) {
+                1 => .load8,
+                2 => .load16,
+                4 => .load32,
+                else => unreachable,
+            };
+            if (load_id >= c.ops.len or !c.deferred[load_id] or c.ops[load_id] != want_load) return false;
+            if (tys[load_id] == .u16 and want_load == .load32) return false;
+            const shift_a = c.rhs[c.first];
+            const shift_s = c.rhs[shl_id];
+            if (c.ops[shift_a] != .const_u64 or c.ops[shift_s] != .const_u64) return false;
+            const want: u64 = 64 - @as(u64, width) * 8;
+            return (c.in.f.constValueAt(shift_a) & 63) == want and (c.in.f.constValueAt(shift_s) & 63) == want;
+        }
+
         fn load(c: *Self, s: Step) Error!void {
-            // Only the peephole makes these, and it comes later.
-            if (s.signed) return c.fail(.unsupported, NONE, NONE, .junk);
+            const jt_load = if (c.activeJumpTable()) |jt|
+                (c.pos > jt.lea_pos and c.pos < jt.jmp_pos and s.width == 4)
+            else
+                false;
+            if (s.signed and !jt_load and !c.signedLoadOk(s.width)) return c.fail(.unsupported, NONE, NONE, .junk);
+            // Unclassified flag-setting compare-with-memory (`0x38` byte compare) belongs exclusively to `memchr`.
+            if (s.rd == NO and s.flags_out and s.mem_arith == .none and c.ops[c.first] != .memchr) {
+                return c.fail(.unsupported, s.base, NONE, .junk);
+            }
+            const old_temp_val: u32 = if (s.c < FLAGS and
+                c.s.regs[s.c].tag == .temp and
+                c.s.regs[s.c].val >= c.begin * 2)
+                c.s.regs[s.c].val
+            else
+                NONE;
             const old = try c.read(s.c);
             defer if (s.flags_out) {
                 c.s.regs[FLAGS] = c.temp(c.seen, 1);
@@ -1291,6 +2063,7 @@ pub fn For(comptime Isa: type) type {
                 const d0 = try c.readBase(s);
                 const d1 = try c.read(s.index);
                 try c.ordered(s.order, d0, d1, false);
+                try c.checkMemArith(s, old, old_temp_val, d0 | d1);
                 try c.addressed(s, d0 | d1);
                 c.write(s.rd, c.temp(d0 | d1 | old, 0));
                 if (s.rd2 != NO) c.write(s.rd2, c.temp(d0 | d1, 1));
@@ -1305,6 +2078,15 @@ pub fn For(comptime Isa: type) type {
                     continue;
                 }
                 if (c.object(o, s.width)) |bit| {
+                    if (s.signed) {
+                        const load_id = c.lhs[c.lhs[c.first]];
+                        if (c.objectAt(c.lhs[load_id])) |base| {
+                            if (o != base + @as(i64, c.rhs[load_id])) {
+                                return c.fail(.wrong_value, @intCast(@max(o, 0)), load_id, .junk);
+                            }
+                        }
+                    }
+                    try c.checkMemArith(s, old, old_temp_val, bit);
                     try c.addressed(s, bit);
                     var cell = c.temp(bit | old, @intCast(k));
                     if (s.width == 8 and c.ops[c.last - 1] == .ret) {
@@ -1314,6 +2096,19 @@ pub fn For(comptime Isa: type) type {
                 } else {
                     const at_slot = c.slotOf(o) orelse return c.fail(.wrong_value, @intCast(@max(o, 0)), NONE, .junk);
                     const cell = c.slot(at_slot);
+                    if (s.mem_arith != .none) {
+                        if (s.signed or c.block == NONE or s.rd2 != NO or k != 0 or s.c == NO) {
+                            return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
+                        }
+                        const fp_dest = rd != NO and rd >= FP;
+                        const mem_dep = try c.readSpillSlot(at_slot, cell, s.width, fp_dest);
+                        try c.checkSpillMemArith(s, old, old_temp_val, mem_dep, SLOTS + at_slot);
+                        if (rd != NO) c.write(rd, c.temp(old | mem_dep, 0));
+                        continue;
+                    }
+                    if (s.signed or s.c != NO or s.flags_out) {
+                        return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
+                    }
                     var loaded = cell;
                     if (s.width == 16 and rd < 64 and c.in.abi.preserved >> @intCast(rd) & 1 != 0) {
                         const upper = c.slotOf(o + 8) orelse
@@ -1346,6 +2141,65 @@ pub fn For(comptime Isa: type) type {
 
         fn store(c: *Self, s: Step) Error!void {
             const offset = try c.frameAddress(s);
+            if (s.store_imm) {
+                if (s.a != NO or s.b != NO or s.c != NO or s.rd != NO or s.rd2 != NO or s.flags_out) {
+                    return c.fail(.unsupported, NONE, NONE, .junk);
+                }
+                var where: u28 = 0;
+                if (offset) |base| {
+                    where = c.object(base, s.width) orelse {
+                        const at_slot = c.slotOf(base) orelse
+                            return c.fail(.frame_overlap, @intCast(@max(base, 0)), NONE, .junk);
+                        if (s.width != 8) return c.fail(.unsupported, SLOTS + at_slot, NONE, .junk);
+                        try c.setSlot(at_slot, try c.constant(s.imm));
+                        return;
+                    };
+                    if (c.slotOf(base)) |at_slot| try c.setSlot(at_slot, .junk);
+                    if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
+                        return c.fail(.unsupported, NONE, NONE, .junk);
+                    }
+                } else {
+                    const d0 = try c.readBase(s);
+                    const d1 = try c.read(s.index);
+                    try c.ordered(s.order, d0, d1, false);
+                    where = d0 | d1;
+                }
+                try c.addressed(s, where);
+                const mask: u64 = switch (s.width) {
+                    1 => 0xff,
+                    2 => 0xffff,
+                    4 => 0xffff_ffff,
+                    8 => math.maxInt(u64),
+                    else => return c.fail(.unsupported, NONE, NONE, .junk),
+                };
+                var matched_const: u28 = 0;
+                for (c.ids[0..c.n], 0..) |v, k| {
+                    if (c.ops[v] == .const_u64 and (c.in.f.constValueAt(v) & mask) == s.imm) {
+                        matched_const |= @as(u28, 1) << @intCast(k);
+                    }
+                }
+                if (matched_const == 0) {
+                    return c.fail(.wrong_constant, NONE, NONE, try c.constant(s.imm));
+                }
+                if (c.n_stores == 0) return c.fail(.unsupported, NONE, NONE, .junk);
+                var matched_width = false;
+                for (c.stores[0..c.n_stores]) |m| {
+                    if (m.width != s.width) continue;
+                    matched_width = true;
+                    if (where & ~(m.l | c.extra) == 0 and (matched_const & m.r) != 0) break;
+                } else {
+                    return c.fail(
+                        if (matched_width) .operands_swapped else .unsupported,
+                        NONE,
+                        NONE,
+                        try c.constant(s.imm),
+                    );
+                }
+                c.seen |= matched_const;
+                c.stored += 1;
+                return;
+            }
+            if (s.a == NO and s.b == NO) return c.fail(.unsupported, NONE, NONE, .junk);
             var all = try c.read(s.c);
             for ([_]u8{ s.a, s.b }, 0..) |r, k| {
                 if (r == NO) continue;
@@ -1380,7 +2234,19 @@ pub fn For(comptime Isa: type) type {
                     where = d0 | d1;
                 }
                 try c.addressed(s, where);
+                if (s.width >= 32 and r >= FP and r < FLAGS) try c.checkVecWidth(r, s.width);
                 const data = try c.read(r);
+                if (c.block != NONE and c.inlineCall(c.first)) {
+                    const want_store_width: u8 = if (c.vectorOp(c.first)) |vop| blk: {
+                        const aux = c.aux[c.first];
+                        if (vop == .vstore128) break :blk @intCast(ssa.VectorOp.vectorBytes(aux));
+                        if (vop.vectorResult()) break :blk @intCast(vop.slotBytes(aux, vop.arity() - 1));
+                        break :blk 0;
+                    } else 0;
+                    if (want_store_width > 16 and s.width != want_store_width) {
+                        return c.fail(.wrong_value, r, c.first, if (r < 64) c.s.regs[r] else .junk);
+                    }
+                }
                 all |= where | data;
                 if (c.words) |w| {
                     if (s.width == 8) {
@@ -1508,8 +2374,17 @@ pub fn For(comptime Isa: type) type {
                     .low, .entry => cell,
                     else => .junk,
                 });
+                if (r >= FP and r < FLAGS) {
+                    const bit: u32 = @as(u32, 1) << @intCast(r - FP);
+                    c.s.wide_fp &= ~bit;
+                    c.s.wide512_fp &= ~bit;
+                    c.s.upper_lost |= bit;
+                    c.s.upper256_lost |= bit;
+                }
             }
             c.s.regs[FLAGS] = .junk;
+            c.s.kmask = @splat(.junk);
+            c.s.kmask_width = @splat(0);
         }
 
         fn storeHalf(c: *Self, offset: i64, r: u8) Error!void {
@@ -1633,6 +2508,24 @@ pub fn For(comptime Isa: type) type {
                     .{ .tag = .temp, .deps = l.? | m.? | guard, .val = c.pos * 2 };
                 if (r < 64) c.s.written |= @as(u64, 1) << @intCast(r);
             }
+            for (&c.s.kmask, other.kmask, &c.s.kmask_width, other.kmask_width) |*x, y, *xw, yw| {
+                xw.* = @min(xw.*, yw);
+                if (Cell.same(x.*, y)) {
+                    x.deps |= y.deps;
+                    continue;
+                }
+                const l = try c.known(x.*);
+                const m = try c.known(y);
+                x.* = if (l == null or m == null)
+                    .junk
+                else
+                    .{ .tag = .temp, .deps = l.? | m.? | guard, .val = c.pos * 2 };
+                if (x.tag == .junk) xw.* = 0;
+            }
+            c.s.wide_fp &= other.wide_fp;
+            c.s.wide512_fp &= other.wide512_fp;
+            c.s.upper_lost |= other.upper_lost;
+            c.s.upper256_lost |= other.upper256_lost;
             c.s.written |= other.written;
             c.s.guard = guard;
         }
@@ -1707,6 +2600,21 @@ pub fn For(comptime Isa: type) type {
                         else
                             .junk;
                     }
+                    var km = l.kmask_writes;
+                    while (km != 0) : (km &= km - 1) {
+                        const ki = @ctz(km);
+                        if (try c.known(c.s.kmask[ki])) |d| {
+                            c.s.kmask[ki] = .{ .tag = .temp, .deps = d, .val = c.pos * 2 };
+                            c.s.kmask_width[ki] = @min(c.s.kmask_width[ki], l.kmask_min_width[ki]);
+                        } else {
+                            c.s.kmask[ki] = .junk;
+                            c.s.kmask_width[ki] = 0;
+                        }
+                    }
+                    c.s.wide_fp &= ~l.narrow_fp;
+                    c.s.upper_lost |= l.narrow_fp;
+                    c.s.wide512_fp &= ~l.narrow256_fp;
+                    c.s.upper256_lost |= l.narrow256_fp;
                     if (l.flags) c.s.regs[FLAGS] = .junk;
                 }
             }
@@ -1726,6 +2634,10 @@ pub fn For(comptime Isa: type) type {
                         .head = @intCast(s.target),
                         .tail = c.pos,
                         .writes = 0,
+                        .kmask_writes = 0,
+                        .kmask_min_width = @splat(0xff),
+                        .narrow_fp = 0,
+                        .narrow256_fp = 0,
                         .flags = false,
                     });
                 c.pos = s.next;
@@ -1735,12 +2647,29 @@ pub fn For(comptime Isa: type) type {
                 const s = try c.next();
                 for (c.loops.items) |*l| {
                     if (c.pos >= l.head and c.pos <= l.tail) {
+                        if (s.kind == .vzeroupper) {
+                            l.narrow_fp |= 0xffff;
+                            l.narrow256_fp |= 0xffff;
+                        }
                         for ([_]u8{ s.rd, s.rd2 }) |r| {
                             if (r < 64) {
                                 l.writes |= @as(u64, 1) << @intCast(r);
+                                if (r >= FP) {
+                                    const bit: u32 = @as(u32, 1) << @intCast(r - FP);
+                                    if (s.width < 32) {
+                                        l.narrow_fp |= bit;
+                                        l.narrow256_fp |= bit;
+                                    } else if (s.width < 64) {
+                                        l.narrow256_fp |= bit;
+                                    }
+                                }
+                            } else if (r >= K0 and r < K0 + 8) {
+                                const ki = r - K0;
+                                l.kmask_writes |= @as(u8, 1) << @intCast(ki);
+                                l.kmask_min_width[ki] = @min(l.kmask_min_width[ki], s.width);
                             }
                         }
-                        l.flags = l.flags or s.flags_out;
+                        l.flags = l.flags or s.flags_out or s.flags_clobber;
                     }
                 }
                 c.pos = s.next;
@@ -1754,7 +2683,14 @@ pub fn For(comptime Isa: type) type {
             defer if (s.kind == .jump) {
                 c.s.live = false;
             };
-            if (s.target >= c.in.body_end and c.in.body_end != c.in.end) return c.trapExit();
+            if (c.activeJumpTable()) |jt| {
+                if (s.target > jt.norm_pos and s.target <= jt.jmp_pos) {
+                    return c.fail(.wrong_edge, NONE, NONE, .junk);
+                }
+            }
+            if (s.target >= c.in.body_end and c.in.body_end != c.in.end and c.in.jump_tables.len == 0) {
+                return c.trapExit();
+            }
             if (s.target > c.pos and s.target < stop) {
                 if (c.undo.items.len != 0) return c.fail(.unsupported, NONE, NONE, .junk);
                 return c.forks.append(c.a, .{ .pos = @intCast(s.target), .s = c.s });
@@ -1786,11 +2722,16 @@ pub fn For(comptime Isa: type) type {
 
         fn leave(c: *Self, target: u32) Error!void {
             const i = c.last - 1;
-            if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+            const fast_edge = if (c.in.shrink_wrap) |sw| c.block == 0 and target == sw.fast_block else false;
+            const want_sp = if (fast_edge) c.in.entry_sp else 0;
+            if (c.s.sp != want_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
             // Only the unwinder enters a landing pad.
-            const succ = c.aux[i] == target or (c.ops[i] == .branch and c.rhs[i] == target);
+            const succ = if (c.activeJumpTable()) |jt|
+                target == jt.default_target
+            else
+                c.aux[i] == target or (c.ops[i] == .branch and c.rhs[i] == target);
             if (!succ) return c.fail(.wrong_edge, NONE, target, .junk);
-            try c.framed();
+            if (!fast_edge) try c.framed();
             const blk = c.in.f.blocks.items[target];
             var p = blk.inst_start + 1;
             while (p < blk.inst_end and c.ops[p] == .phi) : (p += 1) {
@@ -1832,6 +2773,8 @@ pub fn For(comptime Isa: type) type {
                 .cells = start,
                 .body = c.body,
                 .edge = .{ edge, @intCast(c.finals.items.len) },
+                .upper_lost = c.s.upper_lost,
+                .upper256_lost = c.s.upper256_lost,
             });
         }
 
@@ -1875,6 +2818,29 @@ pub fn For(comptime Isa: type) type {
                         .{ .tag = .arg, .val = @intCast(i) },
                     ),
                 }
+            }
+            if (c.in.shrink_wrap != null) {
+                if (c.in.starts[0] != 0) return c.fail(.unsupported, NONE, NONE, .junk);
+                const param_inst = try c.a.alloc(u32, c.in.f.param_count);
+                @memset(param_inst, NONE);
+                for (c.ops, 0..) |op, i| {
+                    if (op != .param) continue;
+                    const idx = c.aux[i];
+                    if (idx >= param_inst.len or param_inst[idx] != NONE) {
+                        return c.fail(.unsupported, NONE, @intCast(i), .junk);
+                    }
+                    param_inst[idx] = @intCast(i);
+                }
+                for (param_inst, 0..) |p_id, k| {
+                    if (p_id == NONE) continue;
+                    const abi_loc = c.param_abi[k];
+                    if (abi_loc == NONE) return c.fail(.unsupported, NONE, p_id, .junk);
+                    try c.put(abi_loc, id(p_id));
+                }
+                try c.closeBody();
+                try c.record(0);
+                c.ever = 0;
+                return;
             }
             while (c.pos < c.in.starts[0]) {
                 const s = try c.next();
@@ -1933,11 +2899,21 @@ pub fn For(comptime Isa: type) type {
 
         fn walkBlock(c: *Self, b: u32, mark: *usize) Error!void {
             const blk = c.in.f.blocks.items[b];
+            const stop = if (b + 1 < c.in.starts.len) c.in.starts[b + 1] else c.in.body_end;
+            if (c.pos != c.in.starts[b]) return c.fail(.wrong_edge, NONE, b, .junk);
+            if (c.absorbed[b]) {
+                if (c.pos != stop) return c.fail(.unsupported, NONE, b, .junk);
+                return;
+            }
             c.block = b;
             c.fresh();
             c.s = unknown(c.in);
-            const stop = if (b + 1 < c.in.starts.len) c.in.starts[b + 1] else c.in.body_end;
-            if (c.pos != c.in.starts[b]) return c.fail(.wrong_edge, NONE, b, .junk);
+            if (c.in.shrink_wrap) |sw| {
+                if (b == 0 or b == sw.fast_block) {
+                    c.s.sp = c.in.entry_sp;
+                    if (c.in.abi.frame != NO) c.s.regs[c.in.abi.frame] = .{ .tag = .in, .val = c.in.abi.frame };
+                }
+            }
             var i = blk.inst_start + 1;
             while (i < blk.inst_end) {
                 if (mark.* == c.in.marks.len or c.in.marks[mark.*].inst != i or c.in.marks[mark.*].pos != c.pos) {
@@ -2007,6 +2983,8 @@ pub fn For(comptime Isa: type) type {
                 },
             };
             c.begin = c.pos;
+            c.fp_chain_pos = first;
+            c.fp_chain_val = NONE;
             c.const_begin = @intCast(c.consts.items.len);
             c.n = 0;
             c.n_twins = 0;
@@ -2018,6 +2996,7 @@ pub fn For(comptime Isa: type) type {
             c.n_stores = 0;
             c.shared = 0;
             c.words = null;
+            c.pick3 = null;
             c.stored = 0;
             c.halves = 0;
             c.returned = false;
@@ -2025,7 +3004,7 @@ pub fn For(comptime Isa: type) type {
             for (first..last) |i| try c.member(@intCast(i));
             c.extra = if (extra != NONE) try c.operand(extra) else 0;
             c.must |= c.extra;
-            c.own_consts = extra != NONE or switch (op) {
+            c.own_consts = extra != NONE or c.activeJumpTable() != null or switch (op) {
                 .gep, .memchr => true,
                 .sdiv,
                 .udiv,
@@ -2080,7 +3059,7 @@ pub fn For(comptime Isa: type) type {
                     const k = c.used[std.meta.fieldIndex(Patches, "thread_addr").?];
                     while (k < list.len and c.pos < @min(until, list[k].pos)) {
                         const s = try c.next();
-                        if (s.kind != .store) return c.fail(.unsupported, NONE, NONE, .junk);
+                        if (s.kind != .store and s.kind != .vzeroupper) return c.fail(.unsupported, NONE, NONE, .junk);
                         try c.step(s);
                         c.pos = s.next;
                     }
@@ -2090,9 +3069,16 @@ pub fn For(comptime Isa: type) type {
                 inline .str_ptr, .global_addr, .extern_addr => |tag| try c.patched(@tagName(tag), c.lhs[first]),
                 else => {},
             }
+            var jt_norm_checked = false;
             while (c.pos < until) {
                 if (c.forks.items.len != 0 or c.loops.items.len != 0) try c.arrive();
                 if (!c.s.live) return c.fail(.unsupported, NONE, NONE, .junk);
+                if (c.activeJumpTable()) |jt| {
+                    if (c.pos == jt.norm_pos) {
+                        try c.expect(jt.idx_reg, id(jt.scrutinee), .wrong_value);
+                        jt_norm_checked = true;
+                    }
+                }
                 const s = try c.next();
                 if (fixed) |regs| {
                     if (s.kind == .op or (atomic and (s.kind == .load or s.kind == .store) and s.base == regs[0])) {
@@ -2111,8 +3097,21 @@ pub fn For(comptime Isa: type) type {
                         c.s.live = false;
                     } else if (s.kind == .jump)
                         try c.branchTo(s, until)
-                    else
-                        return c.fail(.unsupported, NONE, NONE, .junk),
+                    else if (c.activeJumpTable()) |jt| blk: {
+                        if (c.pos != jt.jmp_pos or !jt_norm_checked) return c.fail(.wrong_edge, NONE, NONE, .junk);
+                        const d = try c.read(s.a);
+                        const scrut_bit = c.leaf(jt.scrutinee) orelse
+                            return c.fail(.wrong_value, s.a, jt.scrutinee, .junk);
+                        if (d & scrut_bit == 0) return c.fail(.wrong_value, s.a, jt.scrutinee, c.s.regs[s.a]);
+                        if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+                        try c.framed();
+                        for (jt.targets, 0..) |target, idx| {
+                            if (std.mem.findScalar(u32, jt.targets[0..idx], target) != null) continue;
+                            try c.record(target);
+                        }
+                        c.s.live = false;
+                        break :blk;
+                    } else return c.fail(.unsupported, NONE, NONE, .junk),
                     .cond => try c.branchTo(s, until),
                     .call, .call_reg, .syscall => if (tail_jump)
                         return c.fail(.unsupported, NONE, NONE, .junk)
@@ -2164,6 +3163,24 @@ pub fn For(comptime Isa: type) type {
                         try c.leave(rest);
                     }
                     if (c.ops[end] != .jump) {
+                        if (c.activeJumpTable()) |jt| {
+                            const start_k = blk: {
+                                var k = c.exits.items.len;
+                                while (k > 0 and c.exits.items[k - 1].block == c.block) : (k -= 1) {}
+                                break :blk k;
+                            };
+                            const block_exits = c.exits.items[start_k..];
+                            for (jt.targets) |target| {
+                                for (block_exits) |e| {
+                                    if (e.target == target) break;
+                                } else return c.fail(.wrong_edge, NONE, target, .junk);
+                            }
+                            for (block_exits) |e| {
+                                if (e.target == jt.default_target) break;
+                            } else return c.fail(.wrong_edge, NONE, jt.default_target, .junk);
+                            if (missing != 0) return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing)], .junk);
+                            return;
+                        }
                         // Every successor needs its own machine edge.
                         var left: [2]bool = .{ false, false };
                         var k = c.exits.items.len;
@@ -2180,7 +3197,8 @@ pub fn For(comptime Isa: type) type {
                 .trap => return,
                 else => {},
             }
-            if (!c.s.live or c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
+            const want_sp: i64 = if (c.inPrePrologue()) c.in.entry_sp else 0;
+            if (!c.s.live or c.s.sp != want_sp) return c.fail(.stack_pointer, SP, NONE, .junk);
             if (pair_call) {
                 return if (@popCount(c.halves) != c.in.f.insts.items(.ty)[c.first].parts())
                     c.fail(.result_not_in_home, NONE, c.first, .junk);
@@ -2198,11 +3216,26 @@ pub fn For(comptime Isa: type) type {
                     if (cell.tag != .temp or cell.val < c.begin * 2 or cell.deps & required != required) {
                         return c.fail(.result_not_in_home, r, v, cell);
                     }
+                    if (r < FLAGS) {
+                        const fp_bit: u32 = @as(u32, 1) << @intCast(r - FP);
+                        const narrow_write = if (c.lhs[v] > 32)
+                            (c.s.wide512_fp & fp_bit) == 0
+                        else if (c.lhs[v] > 16)
+                            (c.s.wide_fp & fp_bit) == 0
+                        else
+                            false;
+                        if (narrow_write) {
+                            return c.fail(.result_not_in_home, r, v, cell);
+                        }
+                    }
                     c.write(r, .{ .tag = .object, .val = v });
                     written |= bit;
                 }
             }
 
+            if (c.fp_chain_val != NONE and c.fp_chain_pos != c.last) {
+                return c.fail(.result_not_in_home, NONE, c.fp_chain_pos, .junk);
+            }
             const overflow = ssa.overflow.group(c.in.f, c.first, c.last - 1) != null;
             const flags = c.s.regs[FLAGS];
             const compared = c.answers(overflow);
@@ -2221,6 +3254,13 @@ pub fn For(comptime Isa: type) type {
                     if (!compared or cell.tag != .temp) continue;
                     const result = if (cell.val > flags.val) c.last - 1 else c.first;
                     if (i != result) continue;
+                }
+                // Forwarded FP chains never certify intermediate values: only the final result is committed.
+                if (i < c.last - 1 and c.fp_chain_val != NONE) continue;
+                if (i == c.last - 1 and c.fp_chain_val != NONE and
+                    (cell.tag != .temp or cell.val != c.fp_chain_val))
+                {
+                    return c.fail(.result_not_in_home, loc, i, cell);
                 }
                 if (try c.isResult(i, cell, loads)) {
                     try c.put(loc, id(i));
@@ -2353,6 +3393,7 @@ pub fn For(comptime Isa: type) type {
 
         fn isCopy(c: *Self, cell: Cell, v: u32) Error!bool {
             if (c.holds(cell, id(v))) |ok| return ok;
+            if (!c.entered(v)) return false;
             try c.need(c.block, cell.val, id(v));
             return true;
         }
@@ -2440,6 +3481,18 @@ pub fn For(comptime Isa: type) type {
                     }
                     for (into[first[b]..first[b + 1]]) |e| {
                         const exit = c.exits.items[e];
+                        if (want.tag == .object and loc >= FP and loc < FLAGS) {
+                            const bit: u32 = @as(u32, 1) << @intCast(loc - FP);
+                            const lost_bits = if (c.lhs[want.val] > 32)
+                                (exit.upper256_lost & bit) != 0
+                            else if (c.lhs[want.val] > 16)
+                                (exit.upper_lost & bit) != 0
+                            else
+                                false;
+                            if (lost_bits) {
+                                return c.fail(.value_lost_on_path, loc, want.val, .junk);
+                            }
+                        }
                         const cell = c.lookup(exit, loc) orelse {
                             try work.append(c.a, .{ exit.block, loc });
                             continue;

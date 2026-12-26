@@ -60,8 +60,12 @@ comptime {
     _ = @import("codegen/webs.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");
+    _ = @import("codegen/x86_64/avx2_pair.zig");
+    _ = @import("codegen/x86_64/enc_evex.zig");
+    _ = @import("codegen/x86_64/enc_sse.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
     _ = @import("codegen/x86_64/module.zig");
+    _ = @import("codegen/x86_64/peephole.zig");
     _ = @import("codegen/x86_64/processor.zig");
     _ = @import("codegen/x86_64/regalloc_decode.zig");
     _ = @import("codegen/x86_64/scalar.zig");
