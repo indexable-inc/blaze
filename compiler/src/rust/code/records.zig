@@ -694,7 +694,16 @@ test "rust.code C small records enter through registers and stack" {
                 const args = mem.findLast(u8, code, lea) orelse return error.MissingStackArguments;
                 // The return address and the saved frame pointer sit between the frame and the arguments.
                 try testing.expectEqual(code[sub + 3] + 16 + shadow, code[args + lea.len]);
-                try testing.expectEqualSlices(u8, &.{ 0x49, 0x8b, 0x42, 8 * word }, code[args + lea.len + 1 ..][0..4]);
+                // Direct-register lowering loads [r10 + 8*word] straight into the allocated GP register.
+                const decode = @import("../../codegen/x86_64/regalloc_decode.zig");
+                const maybe_load = (decode.Decoder{ .code = code }).decode(@intCast(args + lea.len + 1));
+                try testing.expect(maybe_load != null);
+                const load = maybe_load.?;
+                try testing.expectEqual(.load, load.kind);
+                try testing.expectEqual(@as(u8, 8), load.width);
+                try testing.expectEqual(@as(u8, 10), load.base);
+                try testing.expectEqual(@as(i64, 8 * word), load.disp);
+                try testing.expect(load.rd < 16);
             }
         }
         inline for (comptime calling.callable) |target| {
