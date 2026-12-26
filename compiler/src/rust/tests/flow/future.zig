@@ -4,6 +4,10 @@ const g = @import("../../flow/graph.zig");
 const ty = @import("../../types/ty.zig");
 const A = std.mem.Allocator;
 const testing = std.testing;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
 
 test "rust.flow coroutines are two machines over what they captured" {
     const rust = @import("../../mod.zig");
@@ -28,7 +32,7 @@ test "rust.flow coroutines are two machines over what they captured" {
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(rust.names.Symbols);
@@ -63,13 +67,13 @@ test "rust.flow coroutines are two machines over what they captured" {
         .{ "blocks", &.{ 5, 3, 3, 3 } },
     }) |row| {
         for (names.children(names.table.root)) |owner| {
-            if (!std.mem.eql(u8, symbols.get(q.name(owner)), row[0])) continue;
+            if (!mem.eql(u8, symbols.get(q.name(owner)), row[0])) continue;
             seen += 1;
             errdefer std.debug.print("{s}\n", .{row[0]});
             const h = try rust.body.lower(a, &names, owner, symbols);
             const t = try rust.body.check(a, ts, &q, &h);
             const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
-            var children: std.ArrayList(g.Body) = .empty;
+            var children: ArrayList(g.Body) = .empty;
             var cache: flow.Cache = .{};
             const parent = try flow.family(
                 a,
@@ -133,11 +137,11 @@ test "rust.flow what a raw pointer reaches is not known after a suspension" {
         }
     };
     for (rows) |row| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         errdefer std.debug.print("{s}\n", .{row[0]});
         const a = arena.allocator();
-        Source.text = try std.mem.concat(a, u8, &.{ row[0], tasks, @import("../flow.zig").markers });
+        Source.text = try mem.concat(a, u8, &.{ row[0], tasks, @import("../flow.zig").markers });
         const symbols = try a.create(rust.names.Symbols);
         try symbols.init(a);
         const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
@@ -163,13 +167,13 @@ test "rust.flow what a raw pointer reaches is not known after a suspension" {
         var q = db.worker(a, 0);
         try q.buildIndex();
         const owner = for (names.children(names.table.root)) |d| {
-            if (std.mem.eql(u8, symbols.get(q.name(d)), "f")) break d;
+            if (mem.eql(u8, symbols.get(q.name(d)), "f")) break d;
         } else unreachable;
         const h = try rust.body.lower(a, &names, owner, symbols);
         const t = try rust.body.check(a, ts, &q, &h);
         try testing.expectEqual(0, t.faults.len);
         const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
-        var children: std.ArrayList(g.Body) = .empty;
+        var children: ArrayList(g.Body) = .empty;
         var cache: flow.Cache = .{};
         const parent = try flow.family(
             a,
@@ -877,7 +881,7 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
     });
     // Exact gap errors for unproved erased opaque locals and depth-exhausted auto-trait wrappers.
     {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const markers = @import("../flow.zig").markers;
@@ -901,14 +905,218 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         const open = "(((((((((((((((((((((((((((((((((((((((((((((((((";
         const close =
             ",),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),)";
-        const deep = try @import("../flow.zig").single(
+        const wrapped = try @import("../flow.zig").single(
             a,
             "fn f(){send(" ++ open ++ "run()" ++ close ++
                 ")} async fn run(){let n=1u8; let b=Bs(&n); tick().await; use_(b)}" ++
                 bs ++ tasks ++ kinds ++ markers,
         );
+        try testing.expectError(error.GapOutlives, wrapped.out);
+        const limit = ty.nesting_limit;
+        var deep_src: ArrayList(u8) = .empty;
+        try deep_src.appendSlice(
+            a,
+            try fmt.allocPrint(
+                a,
+                "#![recursion_limit=\"{d}\"] fn f(){{send(wrap(run()))}} fn wrap<T>(_:T)->W0<T>{{loop{{}}}} async fn run(){{let n=1u8; let b=Bs(&n); tick().await; use_(b)}} ",
+                .{limit + 44},
+            ),
+        );
+        for (0..limit + 1) |i| {
+            if (i == limit) {
+                try deep_src.appendSlice(a, try fmt.allocPrint(a, "struct W{d}<T>(T); ", .{limit}));
+            } else {
+                try deep_src.appendSlice(a, try fmt.allocPrint(a, "struct W{d}<T>(W{d}<T>); ", .{ i, i + 1 }));
+            }
+        }
+        try deep_src.appendSlice(a, bs ++ tasks ++ kinds ++ markers);
+        const deep = try @import("../flow.zig").single(a, deep_src.items);
         try testing.expectError(error.GapRegionDepth, deep.out);
     }
+}
+
+test "rust.flow deep async chains, combinators, sequential awaits and recursive held ADTs" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bs = " struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{}";
+    const ph = " #[lang=\"phantom_data\"] struct Ph<T:?S>;";
+    var rows: ArrayList(struct { []const u8, u16 }) = .empty;
+
+    // 1. Large sequential multi-await async fn (100 awaits with locals, slices, closures, and Send checks).
+    {
+        var seq_ok: ArrayList(u8) = .empty;
+        try seq_ok.appendSlice(
+            a,
+            "enum Res<T,E>{Ok(T),Err(E)} struct Err; fn step(_:&[u8],_:u8)->impl Future<Output=Res<u8,Err>>{async{tick().await; Res::Ok(1)}} ",
+        );
+        try seq_ok.appendSlice(
+            a,
+            "async fn big<T>(xs:&[u8],b:T)->Res<(),Err>{let mut acc=0u8; let add=|x:u8,y:u8|x; ",
+        );
+        for (0..100) |i| {
+            try seq_ok.appendSlice(a, try fmt.allocPrint(
+                a,
+                "let v{d}=match step(xs,{d}).await{{Res::Ok(v)=>v,Res::Err(e)=>return Res::Err(e)}}; acc=add(acc,v{d}); ",
+                .{ i, i % 251, i },
+            ));
+        }
+        try seq_ok.appendSlice(a, "use_((acc,v0,v99,b)); Res::Ok(())} ");
+        const common = try mem.concat(a, u8, &.{ seq_ok.items, bs, tasks, kinds });
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ "fn f(xs:&'static [u8],x:&'static u8){send(big(xs,Bs(x)))} ", common }), 0 },
+        );
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ "fn f(xs:&'static [u8]){let n=1u8; send(big(xs,Bs(&n)))} ", common }), 597 },
+        );
+
+        var seq_nonsend: ArrayList(u8) = .empty;
+        try seq_nonsend.appendSlice(a, "fn f(n:N){send(async move{let mut acc=0u8; ");
+        for (0..80) |i| {
+            try seq_nonsend.appendSlice(
+                a,
+                try fmt.allocPrint(a, "tick().await; let l{d}=acc; acc=l{d}; ", .{ i, i }),
+            );
+        }
+        try seq_nonsend.appendSlice(a, "use_((acc,n));})} " ++ tasks ++ kinds);
+        try rows.append(a, .{ seq_nonsend.items, 277 });
+    }
+
+    // 2. Deep nested async fn chain (40 levels) with lifetime-dependent Send.
+    {
+        var chain: ArrayList(u8) = .empty;
+        try chain.appendSlice(a, "async fn a0<T>(x:T)->T{tick().await; x} ");
+        for (1..41) |i| {
+            try chain.appendSlice(
+                a,
+                try fmt.allocPrint(a, "async fn a{d}<T>(x:T)->T{{a{d}(x).await}} ", .{ i, i - 1 }),
+            );
+        }
+        const common = try mem.concat(a, u8, &.{ chain.items, bs, tasks, kinds });
+        try rows.append(a, .{ try mem.concat(a, u8, &.{ "fn f(x:&'static u8){send(a40(Bs(x)))} ", common }), 0 });
+        try rows.append(a, .{ try mem.concat(a, u8, &.{ "fn f(){let n=1u8; send(a40(Bs(&n)))} ", common }), 597 });
+    }
+
+    // 3. Deep nested combinator wrapper (60 levels) with lifetime-dependent Send.
+    {
+        var comb: ArrayList(u8) = .empty;
+        for (0..60) |i| {
+            if (i == 59) {
+                try comb.appendSlice(a, "struct C59<T>(T); ");
+            } else {
+                try comb.appendSlice(a, try fmt.allocPrint(a, "struct C{d}<T>(C{d}<T>); ", .{ i, i + 1 }));
+            }
+        }
+        try comb.appendSlice(a, "fn wrap<T>(_:T)->C0<T>{loop{}} ");
+        const common = try mem.concat(a, u8, &.{ comb.items, bs, tasks, kinds });
+        try rows.append(a, .{ try mem.concat(a, u8, &.{ "fn f(x:&'static u8){send(wrap(Bs(x)))} ", common }), 0 });
+        try rows.append(a, .{ try mem.concat(a, u8, &.{ "fn f(){let n=1u8; send(wrap(Bs(&n)))} ", common }), 597 });
+    }
+
+    // 4. Recursive ADT with mixed caller and erased local lifetimes held across await, including replay across calls.
+    {
+        const common =
+            "struct Rec<'b,T>(T,&'b u8,Ph<Rec<'b,T>>); async fn run<T>(x:T){let n=1u8; let r=Rec(x,&n,Ph); tick().await; use_(r)} " ++
+            ph ++ bs ++ tasks ++ kinds;
+        try rows.append(a, .{ "fn f(x:&'static u8){send(run(Bs(x)))} " ++ common, 0 });
+        try rows.append(a, .{ "fn f(x:&'static u8){send(run(Bs(x))); send(run(Bs(x)))} " ++ common, 0 });
+        try rows.append(a, .{ "fn f(){let m=1u8; send(run(Bs(&m)))} " ++ common, 597 });
+        try rows.append(a, .{ "fn f(x:&'static u8){send(run(Bs(x))); let m=1u8; send(run(Bs(&m)))} " ++ common, 597 });
+    }
+
+    // 5. Mutually recursive coinductive cycle must not cache a dependent type as lifetime-independent when its root
+    //    fails.
+    {
+        const order1 = "struct Ma<'a>(Ph<Mb<'a>>,Bs<'a>); struct Mb<'a>(Ph<Ma<'a>>,&'a u8); " ++
+            ph ++ bs ++ tasks ++ kinds;
+        const order2 = "struct Ma<'a>(Bs<'a>,Ph<Mb<'a>>); struct Mb<'a>(Ph<Ma<'a>>,&'a u8); " ++
+            ph ++ bs ++ tasks ++ kinds;
+        try rows.append(a, .{
+            "fn f<'a>(x:&'a u8) where 'a:'static {send(Ma(Ph,Bs(x))); send(Mb(Ph,x));} " ++ order1,
+            0,
+        });
+        try rows.append(
+            a,
+            .{
+                "fn f<'a>(x:&'a u8) where 'a:'static {send(Ma(Ph,Bs(x))); let n=1u8; send(Mb(Ph,&n));} " ++ order1,
+                597,
+            },
+        );
+        try rows.append(
+            a,
+            .{
+                "fn f<'a>(x:&'a u8) where 'a:'static {send(Ma(Bs(x),Ph)); let n=1u8; send(Mb(Ph,&n));} " ++ order2,
+                597,
+            },
+        );
+    }
+
+    // 6. Branching projection chain inside an ADT field forces `Plain.visit` and stays linear via memoization.
+    {
+        var proj: ArrayList(u8) = .empty;
+        try proj.appendSlice(
+            a,
+            "trait P{type O;} struct L0; impl P for L0{type O=u8;} struct Inner<'a,U>(&'a u8,U); struct Outer<'a,T:P>(Inner<'a,<T as P>::O>); ",
+        );
+        for (1..25) |i| {
+            try proj.appendSlice(
+                a,
+                try fmt.allocPrint(a, "struct L{d}; impl P for L{d}{{type O=(<L{d} as P>::O,<L{d} as P>::O);}} ", .{
+                    i, i, i - 1, i - 1,
+                }),
+            );
+        }
+        try proj.appendSlice(a, "fn mk<T>()->T{loop{}} ");
+        const common = try mem.concat(a, u8, &.{ proj.items, tasks, kinds });
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ "fn f<'a>(x:&'a u8){send(mk::<Outer<'a,L24>>())} ", common }), 0 },
+        );
+    }
+
+    // 7. Exact adjacent depth boundary around `ty.nesting_limit`: `limit - 2` wrappers pass/reject cleanly,
+    //    while `limit - 1` wrappers with the exact same construction exhaust `max_depth` with `GapRegionDepth`.
+    {
+        const limit = ty.nesting_limit;
+        const attr = try fmt.allocPrint(a, "#![recursion_limit=\"{d}\"] ", .{limit + 44});
+        var accept_defs: ArrayList(u8) = .empty;
+        for (0..limit - 2) |i| {
+            if (i == limit - 3) {
+                try accept_defs.appendSlice(a, try fmt.allocPrint(a, "struct D{d}<T>(T); ", .{limit - 3}));
+            } else {
+                try accept_defs.appendSlice(a, try fmt.allocPrint(a, "struct D{d}<T>(D{d}<T>); ", .{ i, i + 1 }));
+            }
+        }
+        try accept_defs.appendSlice(a, "fn wrap<T>(_:T)->Ph<D0<T>>{Ph} ");
+        const accept_common = try mem.concat(a, u8, &.{ accept_defs.items, ph, bs, tasks, kinds });
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ attr, "fn f(x:&'static u8){send(wrap(Bs(x)))} ", accept_common }), 0 },
+        );
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ attr, "fn f(){let n=1u8; send(wrap(Bs(&n)))} ", accept_common }), 597 },
+        );
+
+        const markers = @import("../flow.zig").markers;
+        var exceed_defs: ArrayList(u8) = .empty;
+        try exceed_defs.appendSlice(a, attr);
+        try exceed_defs.appendSlice(a, "fn f(x:&'static u8){send(wrap(Bs(x)))} fn wrap<T>(_:T)->Ph<E0<T>>{Ph} ");
+        for (0..limit - 1) |i| {
+            if (i == limit - 2) {
+                try exceed_defs.appendSlice(a, try fmt.allocPrint(a, "struct E{d}<T>(T); ", .{limit - 2}));
+            } else {
+                try exceed_defs.appendSlice(a, try fmt.allocPrint(a, "struct E{d}<T>(E{d}<T>); ", .{ i, i + 1 }));
+            }
+        }
+        try exceed_defs.appendSlice(a, ph ++ bs ++ tasks ++ kinds ++ markers);
+        const exceeded = try @import("../flow.zig").single(a, exceed_defs.items);
+        try testing.expectError(error.GapRegionDepth, exceeded.out);
+    }
+
+    try @import("../flow.zig").sources(false, rows.items);
 }
 
 const calls =

@@ -11,6 +11,7 @@ const solve = @import("../../types/solve/root.zig");
 const bounds = @import("../../types/solve/bounds.zig");
 const infer = @import("../../types/infer.zig");
 const T = ty.Term;
+const max_depth = ty.nesting_limit;
 
 pub fn Auto(comptime Q: type) type {
     return struct {
@@ -29,6 +30,16 @@ pub fn Auto(comptime Q: type) type {
         /// Below an opaque type. The body that made it proved its type well formed for the lifetimes
         /// that the type has, which are erased here, so a projection in it has a value.
         formed: bool = false,
+        active: ?*const Active = null,
+        /// Shallowest active ancestor depth relied on by a provisional `true` in the current proof subtree.
+        cycle_depth: ?*usize = null,
+
+        const Active = struct { goal: T, formed: bool, depth: usize, up: ?*const Active };
+
+        fn spend(s: S) !void {
+            if (s.budget.* == 0) return error.GapRegionGoals;
+            s.budget.* -= 1;
+        }
 
         /// Whether `t`, an erased type, has the trait whatever its lifetimes are. The solver proved it for some.
         pub fn holds(s: S, tr: Def, t: T, depth: usize) anyerror!bool {
@@ -37,17 +48,34 @@ pub fn Auto(comptime Q: type) type {
 
         /// The same for any trait and its arguments. One that is not auto needs an impl or a bound.
         fn anyway(s: S, tr: Def, list: T, depth: usize) anyerror!bool {
-            if (depth == 64) return false;
+            if (depth >= max_depth) return false;
             const goal = try s.ts.traitGoal(tr, list);
-            const slot = try s.known[@intFromBool(s.formed)].getOrPut(s.a, goal);
-            // A cycle holds when the rest does.
-            if (slot.found_existing) return slot.value_ptr.*;
-            slot.value_ptr.* = true;
-            if (s.budget.* == 0) return error.GapRegionGoals;
-            s.budget.* -= 1;
-            const answer = try s.regardless(tr, goal, list, depth + 1);
-            try s.known[@intFromBool(s.formed)].put(s.a, goal, answer);
-            return answer;
+            if (s.known[@intFromBool(s.formed)].get(goal)) |cached| return cached;
+            var cur = s.active;
+            while (cur) |node| : (cur = node.up) {
+                if (node.goal == goal and node.formed == s.formed) {
+                    // A cycle holds provisionally until its enclosing ancestor finishes.
+                    if (s.cycle_depth) |hit| hit.* = @min(hit.*, node.depth);
+                    return true;
+                }
+            }
+            try s.spend();
+            var child_cycle: usize = std.math.maxInt(usize);
+            const frame: Active = .{ .goal = goal, .formed = s.formed, .depth = depth, .up = s.active };
+            var next = s;
+            next.active = &frame;
+            next.cycle_depth = &child_cycle;
+            const answer = try next.regardless(tr, goal, list, depth + 1);
+            if (!answer) {
+                try s.known[@intFromBool(s.formed)].put(s.a, goal, false);
+                return false;
+            }
+            if (child_cycle < depth) {
+                if (s.cycle_depth) |hit| hit.* = @min(hit.*, child_cycle);
+                return true;
+            }
+            try s.known[@intFromBool(s.formed)].put(s.a, goal, true);
+            return true;
         }
 
         fn regardless(s: S, tr: Def, written: T, given: T, depth: usize) !bool {
@@ -432,11 +460,12 @@ pub fn Auto(comptime Q: type) type {
             for (args, 0..) |*arg, i| {
                 const k = s.ts.get(try fold.erase(s.ts, arg.term()));
                 if (k != .alias or k.alias.kind != .projection) continue;
-                if (depth == 64) return null;
+                if (depth >= max_depth) return null;
                 // A bound in scope can be about the projection itself.
                 var x = try s.value(k.alias, depth + 1) orelse if (i == 0) return null else continue;
                 // The item can stand for one of another type.
-                for (depth + 1..64) |below| {
+                for (depth + 1..max_depth) |below| {
+                    try s.spend();
                     const next = s.ts.get(x);
                     if (next != .alias or next.alias.kind != .projection) break;
                     const y = try s.value(next.alias, below) orelse break;
@@ -453,19 +482,28 @@ pub fn Auto(comptime Q: type) type {
             depth: usize,
             /// What some projection stands for depends on lifetimes.
             lost: bool = false,
+            seen: IdMap(T, T) = .empty,
 
             pub fn visit(w: *Plain, t: T) anyerror!T {
                 const ts = w.s.ts;
                 if (w.lost or !ts.flags(t).has_alias) return t;
+                if (w.seen.get(t)) |known| return known;
+                try w.s.spend();
                 const k = ts.get(t);
-                if (k != .alias or k.alias.kind != .projection) return fold.mapChildren(ts, t, w);
-                if (w.depth < 64) {
+                if (k != .alias or k.alias.kind != .projection) {
+                    const out = try fold.mapChildren(ts, t, w);
+                    if (!w.lost) try w.seen.put(w.s.a, t, out);
+                    return out;
+                }
+                if (w.depth < max_depth) {
                     if (try w.s.value(k.alias, w.depth + 1)) |x| {
                         if (x != t) {
                             // The item can stand for one of another type.
                             w.depth += 1;
                             defer w.depth -= 1;
-                            return w.visit(x);
+                            const out = try w.visit(x);
+                            if (!w.lost) try w.seen.put(w.s.a, t, out);
+                            return out;
                         }
                     }
                 }
@@ -477,6 +515,7 @@ pub fn Auto(comptime Q: type) type {
                     self = ts.items(item.args)[0].term();
                 }
                 w.lost = ts.tag(self) != .param and outlives.mentions(ts, t) and !try w.s.rigid(item);
+                if (!w.lost) try w.seen.put(w.s.a, t, t);
                 return t;
             }
         };

@@ -110,6 +110,9 @@ const Part = struct { t: T, variant: u32, index: u32 };
 const Demand = struct { def: Def, args: T, thorough: u32 };
 /// `thorough` asks more of the same goal.
 const Goal = struct { pred: T, thorough: u32 };
+/// A suspended local auto-trait goal, keyed by `(proved, thorough)` so recursive ADTs and repeated locals settle once.
+const HeldMode = packed struct(u32) { proved: bool, thorough: bool, _: u30 = 0 };
+const HeldGoal = struct { pred: T, mode: u32 };
 const Position = struct { node: Node, way: Way };
 /// What names one function in a call: its type without lifetimes, and what else decides the constraints of naming it.
 /// Everything that only the body decides, such as its bounds, is the same for all calls in it.
@@ -123,7 +126,7 @@ const compares = @import("builtin").is_test or @hasDecl(@import("root"), "compar
 /// A region of the value behind an opaque type. It has to be one of the lifetimes that
 /// the type captures, or `'static`: the caller sees no others.
 pub const Choice = struct { node: Node, from: []const Node };
-const max_depth = 48;
+const max_depth = ty.nesting_limit;
 
 pub fn Constraints(comptime Q: type) type {
     return struct {
@@ -197,6 +200,7 @@ pub fn Constraints(comptime Q: type) type {
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(Goal, void) = .empty,
+        held_autos: IdMap(HeldGoal, void) = .empty,
         /// What `demand` has proved. A call names its function twice: as an operand, and for its signature.
         demanded: IdMap(Demand, void) = .empty,
         /// See `general`.
@@ -488,7 +492,7 @@ pub fn Constraints(comptime Q: type) type {
             pub fn visit(w: *Fill, t: T) anyerror!T {
                 const s = w.s;
                 if (try s.quiet(t)) return t;
-                if (w.depth == 128) return error.GapRegionDepth;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
                 switch (s.ts.get(t)) {
@@ -538,7 +542,7 @@ pub fn Constraints(comptime Q: type) type {
                 if (named and s.ts.tag(t) == .ct_unevaluated) {
                     return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
                 }
-                if (w.depth == 128) return error.GapRegionDepth;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
                 const interim = s.interim;
@@ -670,7 +674,7 @@ pub fn Constraints(comptime Q: type) type {
                 const s = w.s;
                 const f = s.ts.flags(t);
                 if (!f.has_infer and !f.has_region) return t;
-                if (w.depth == 128) return error.GapRegionDepth;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
                 return switch (s.ts.tag(t)) {
@@ -695,7 +699,7 @@ pub fn Constraints(comptime Q: type) type {
         /// Every free node of a type, and which way it may move.
         fn positions(s: *S, t: T, w: Way, list: *ArrayList(Position), above: usize) anyerror!void {
             if (w == .unused or try s.quiet(t)) return;
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             const depth = above + 1;
             switch (s.ts.get(t)) {
                 .re_infer, .re_static, .re_erased => try list.append(s.a, .{ .node = try s.free(t), .way = w }),
@@ -883,7 +887,7 @@ pub fn Constraints(comptime Q: type) type {
 
         fn relate(s: *S, x: T, y: T, w: Way, above: usize) anyerror!void {
             if (x == y or w == .unused) return;
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             if (try s.quiet(x) and try s.quiet(y)) return;
             const depth = above + 1;
             const p = s.ts.get(x);
@@ -1036,7 +1040,7 @@ pub fn Constraints(comptime Q: type) type {
             pub fn visit(w: *Choose, t: T) anyerror!T {
                 const s = w.s;
                 if (try s.quiet(t)) return t;
-                if (w.depth == 128) return error.GapRegionDepth;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
                 switch (s.ts.get(t)) {
@@ -1165,7 +1169,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// Everything that `t` may hold outlives `r`.
         fn outlive(s: *S, t: T, r: Node, above: usize) anyerror!void {
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             const depth = above + 1;
             const f = s.ts.flags(t);
             if (!f.has_param and try s.quiet(t)) return;
@@ -1277,7 +1281,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// What a type owes for being written: its bounds, and `T: 'r` in `&'r T`.
         fn formed(s: *S, t: T, above: usize) anyerror!void {
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             // A parameter can stand for a type with lifetimes, and a debt can ask about it.
             const generic = s.paid != null and (s.ts.flags(t).has_param or s.ts.flags(t).has_alias);
             if (!generic and !s.thorough and try s.quiet(t)) return;
@@ -1656,7 +1660,11 @@ pub fn Constraints(comptime Q: type) type {
 
             fn pair(w: *Fit, pattern: T, value_: T, above: usize) anyerror!void {
                 const s = w.s;
-                if (w.missing == 0 or above == 128 or !s.ts.flags(pattern).has_param or s.ts.flags(value_).outer != 0) {
+                if (w.missing == 0 or
+                    above >= max_depth or
+                    !s.ts.flags(pattern).has_param or
+                    s.ts.flags(value_).outer != 0)
+                {
                     return;
                 }
                 const p = s.ts.get(pattern);
@@ -1969,7 +1977,7 @@ pub fn Constraints(comptime Q: type) type {
         fn sized(s: *S, t: T, depth: usize) anyerror!void {
             // The last field of a type without a projection can have one, by an impl that answers for a debt.
             if (!s.thorough and (!s.ts.flags(t).has_alias or try s.quiet(t))) return;
-            if (depth == max_depth) return s.lose(&.{t});
+            if (depth >= max_depth) return s.lose(&.{t});
             switch (s.ts.get(t)) {
                 .alias => {
                     const tr = s.q.lang(.sized) orelse return;
@@ -2071,7 +2079,7 @@ pub fn Constraints(comptime Q: type) type {
                 .coroutine => {
                     const captures = try s.captured(self);
                     try s.each(tr, captures, depth);
-                    try s.heldAuto(tr, self, s.ts.items(captures).len, depth, proved);
+                    try s.heldAuto(tr, self, s.ts.items(captures).len, depth + 1, proved);
                 },
                 .closure, .coroutine_closure => try s.each(tr, try s.captured(self), depth),
                 .tuple => |v| try s.each(tr, v.elems, depth),
@@ -2155,7 +2163,7 @@ pub fn Constraints(comptime Q: type) type {
             level: usize,
             nest: usize,
         ) anyerror!void {
-            if (nest == 128) return error.GapRegionDepth;
+            if (nest >= max_depth) return error.GapRegionDepth;
             if (!s.ts.flags(shape).has_alias) return;
             const val = try s.projectTop(value_);
             if (s.ts.tag(shape) == .alias) {
@@ -2212,7 +2220,7 @@ pub fn Constraints(comptime Q: type) type {
             depth: usize = 0,
 
             pub fn visit(r: *ReplaceOpaque, t: T) anyerror!T {
-                if (r.depth == 128) return error.GapRegionDepth;
+                if (r.depth >= max_depth) return error.GapRegionDepth;
                 const ts = r.s.ts;
                 if (!ts.flags(t).has_alias) return t;
                 if (ts.tag(t) == .alias) {
@@ -2278,7 +2286,7 @@ pub fn Constraints(comptime Q: type) type {
             var cur = t;
             var steps: usize = 0;
             while (s.ts.tag(cur) == .alias and s.ts.get(cur).alias.kind == .projection) : (steps += 1) {
-                if (steps == max_depth) return error.GapRegionDepth;
+                if (steps >= max_depth) return error.GapRegionDepth;
                 const next = try s.project(cur);
                 if (next == cur) break;
                 cur = next;
@@ -2294,7 +2302,7 @@ pub fn Constraints(comptime Q: type) type {
 
             fn pair(w: *BindLate, pattern: T, value_: T, above: usize) anyerror!void {
                 const s = w.s;
-                if (above == 128) return error.GapRegionDepth;
+                if (above >= max_depth) return error.GapRegionDepth;
                 if (s.ts.flags(pattern).outer == 0 or s.ts.flags(value_).outer != 0) return;
                 const p = s.ts.get(pattern);
                 if (p == .re_bound) {
@@ -2352,7 +2360,7 @@ pub fn Constraints(comptime Q: type) type {
                 if (w.found) return t;
                 const f = s.ts.flags(t);
                 if (!f.has_region and !f.has_hidden) return t;
-                if (w.depth == 128) return error.GapRegionDepth;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
                 const k = s.ts.get(t);
@@ -2382,13 +2390,16 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn heldAutoTerm(s: *S, tr: Def, t: T, depth: usize, proved: bool) anyerror!void {
+            const pred = try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
+            const mode: u32 = @bitCast(HeldMode{ .proved = proved, .thorough = s.thorough });
+            if ((try s.held_autos.getOrPut(s.a, .{ .pred = pred, .mode = mode })).found_existing) return;
             if (depth >= max_depth) return error.GapRegionDepth;
             try s.spend();
             if (!try s.hasErased(t)) {
-                return s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})), depth + 1);
+                return s.prove(pred, depth);
             }
             if (proved or try s.auto().holds(tr, try s.eraseVague(t), 0)) {
-                if (s.thorough) try s.proveHiddenAuto(tr, t, depth + 1);
+                if (s.thorough) try s.proveHiddenAuto(tr, t, depth);
                 return;
             }
             if (try s.hasAutoImpl(tr, t)) return error.GapOutlives;
@@ -3224,7 +3235,7 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn unsize(s: *S, x: T, y: T, depth: usize) anyerror!void {
-            if (depth == max_depth) return s.lose(&.{ x, y });
+            if (depth >= max_depth) return s.lose(&.{ x, y });
             // The impls of these traits say no more than the steps below.
             if (s.paid != null) {
                 inline for (.{ .unsize, .coerce_unsized, .dispatch_from_dyn }) |item| {
@@ -3624,7 +3635,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// The caller proved that `t` outlives `r`, so each part of it does.
         fn promise(s: *S, t: T, r: Node, above: usize) anyerror!void {
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             switch (s.ts.get(t)) {
                 .re_infer, .re_static => try s.known.append(s.a, .{ .at = s.at, .from = try s.free(t), .to = r }),
                 .param => try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r }),
@@ -3670,7 +3681,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// A type in the signature is well formed, which proves its own bounds.
         fn implied(s: *S, t: T, above: usize) anyerror!void {
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             const depth = above + 1;
             // The language asks nothing about a type that names a binder.
             const bound = s.ts.flags(t).outer != 0;
@@ -3727,7 +3738,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// The traits that `def` asks for hold, so what their impls ask of a lifetime does too.
         fn presumed(s: *S, def: Def, args: T, above: usize) anyerror!void {
-            if (above == 64) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             for (try s.q.predicates(def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, args))) {
                 .is_trait => |x| if (x.regions == 0 and
                     x.polarity == .positive and
