@@ -362,6 +362,45 @@ pub const Decoder = struct {
         s.next = r.at;
         return s;
     }
+
+    /// The x86-64 128-bit SSE instruction `code` with any XMM0..15 registers, or null if the bytes do not match.
+    pub fn given(self: Decoder, pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
+        if (words) return null;
+        const x86 = ssa.Encoded.X86.decode(code) orelse return null;
+        const want_sources: u8 = if (x86.kind == .op_0f38_xmm0) 2 else 1;
+        if (sources != want_sources) return null;
+        var r = Reader{ .code = self.code, .at = pos };
+        switch (x86.kind) {
+            .op_66_0f38, .op_66_0f => if (r.byte() != 0x66) return null,
+            .op_0f38, .op_0f38_xmm0 => {},
+        }
+        var b = r.byte();
+        if ((b & 0xf0) == 0x40) {
+            if ((b & 0x0a) != 0) return null;
+            r.rex = b;
+            b = r.byte();
+        }
+        if (b != 0x0f) return null;
+        switch (x86.kind) {
+            .op_0f38, .op_0f38_xmm0, .op_66_0f38 => if (r.byte() != 0x38) return null,
+            .op_66_0f => {},
+        }
+        if (r.byte() != x86.opcode) return null;
+        const modrm_byte = r.byte();
+        if (r.short or (modrm_byte & 0xc0) != 0xc0 or r.at - pos > 15) return null;
+        const rd = vec(((modrm_byte >> 3) & 7) | r.bit(2));
+        const rm = vec((modrm_byte & 7) | r.bit(0));
+        var s: Step = .{ .kind = .op, .next = r.at, .rd = rd, .a = rm, .width = 16 };
+        if (x86.kind == .op_0f38_xmm0) {
+            s.b = vec(0);
+            s.c = rd;
+            s.order = .pick3;
+        } else if (x86.onto) {
+            s.b = rd;
+            s.order = .arith;
+        }
+        return s;
+    }
 };
 
 /// Decodes every GPR written by `code`, matching each direct `call rel32` against `refs` (in code order).

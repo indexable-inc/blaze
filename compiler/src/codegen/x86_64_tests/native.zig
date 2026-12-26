@@ -917,3 +917,341 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         try testing.expectEqual(case == .leaf_plain, writes_r15);
     }
 }
+
+test "x86 encoded 128-bit SSE ops lower, verify under baseline/AVX2/AVX-512/spills, and execute" {
+    const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+    const x86_decode = @import("../x86_64/regalloc_decode.zig");
+    const regalloc_check = @import("../regalloc_check.zig");
+    const builtin = @import("builtin");
+
+    const sha256rnds2 = (ssa.Encoded.X86{ .kind = .op_0f38_xmm0, .opcode = 0xcb, .onto = true }).encode();
+    const sha256msg1 = (ssa.Encoded.X86{ .kind = .op_0f38, .opcode = 0xcc, .onto = true }).encode();
+    const sha256msg2 = (ssa.Encoded.X86{ .kind = .op_0f38, .opcode = 0xcd, .onto = true }).encode();
+    const aesenc = (ssa.Encoded.X86{ .kind = .op_66_0f38, .opcode = 0xdc, .onto = true }).encode();
+    const aesimc = (ssa.Encoded.X86{ .kind = .op_66_0f38, .opcode = 0xdb, .onto = false }).encode();
+    const pshufb = (ssa.Encoded.X86{ .kind = .op_66_0f38, .opcode = 0x00, .onto = true }).encode();
+    const packssdw = (ssa.Encoded.X86{ .kind = .op_66_0f, .opcode = 0x6b, .onto = true }).encode();
+    const pavgb = (ssa.Encoded.X86{ .kind = .op_66_0f, .opcode = 0xe0, .onto = true }).encode();
+
+    // 1. Encoded.X86 validation + Decoder.given unit checks (exact match + negative controls).
+    {
+        const bad_words = [_]u32{
+            1 | (@as(u32, 1) << 21) | (@as(u32, 0xcb) << 24), // op_0f38 + sha256rnds2 (missing implicit xmm0)
+            1 | (@as(u32, 2) << 21) | (@as(u32, 0xcc) << 24), // op_0f38_xmm0 + sha256msg1
+            1 | (@as(u32, 4) << 21) | (@as(u32, 0x79) << 24), // extrq (partial result)
+            0 | (@as(u32, 4) << 21) | (@as(u32, 0x5b) << 24), // cvtps2dq (MXCSR-dependent)
+            0 | (@as(u32, 3) << 21) | (@as(u32, 0xdc) << 24), // aesenc with onto=false
+            0xce80_0000, // ARM64 XAR base word
+        };
+        for (bad_words) |raw| {
+            try testing.expectEqual(@as(?ssa.Encoded.X86, null), ssa.Encoded.X86.decode(@bitCast(raw)));
+        }
+
+        // `sha256rnds2 xmm4, xmm5` (`0F 38 CB E5`): reads rm (xmm5), implicit xmm0, and tied rd (xmm4) with .pick3.
+        const s_rnds = (x86_decode.Decoder{ .code = &.{ 0x0f, 0x38, 0xcb, 0xe5 } }).given(0, sha256rnds2, 2, false).?;
+        try testing.expectEqual(regalloc_check.FP + 4, s_rnds.rd);
+        try testing.expectEqual(regalloc_check.FP + 5, s_rnds.a);
+        try testing.expectEqual(regalloc_check.FP + 0, s_rnds.b);
+        try testing.expectEqual(regalloc_check.FP + 4, s_rnds.c);
+        try testing.expectEqual(regalloc_check.Order.pick3, s_rnds.order);
+        // `aesenc xmm8, xmm9` (`66 45 0F 38 DC C1`) with REX.R + REX.B and .arith role ordering.
+        const s_aes = (x86_decode.Decoder{ .code = &.{ 0x66, 0x45, 0x0f, 0x38, 0xdc, 0xc1 } }).given(
+            0,
+            aesenc,
+            1,
+            false,
+        ).?;
+        try testing.expectEqual(regalloc_check.FP + 8, s_aes.rd);
+        try testing.expectEqual(regalloc_check.FP + 9, s_aes.a);
+        try testing.expectEqual(regalloc_check.FP + 8, s_aes.b);
+        try testing.expectEqual(regalloc_check.NO, s_aes.c);
+        try testing.expectEqual(regalloc_check.Order.arith, s_aes.order);
+        // `aesimc xmm4, xmm9` (`66 41 0F 38 DB E1`) non-tied (`onto == false`).
+        const s_imc = (x86_decode.Decoder{ .code = &.{ 0x66, 0x41, 0x0f, 0x38, 0xdb, 0xe1 } }).given(
+            0,
+            aesimc,
+            1,
+            false,
+        ).?;
+        try testing.expectEqual(regalloc_check.FP + 4, s_imc.rd);
+        try testing.expectEqual(regalloc_check.FP + 9, s_imc.a);
+        try testing.expectEqual(regalloc_check.NO, s_imc.b);
+        try testing.expectEqual(regalloc_check.NO, s_imc.c);
+        // Reject wrong opcode, missing 0x66, memory ModRM, REX.W=1, wrong source count, words=true, and ARM64 word.
+        try testing.expectEqual(
+            @as(?regalloc_check.Step, null),
+            (x86_decode.Decoder{ .code = &.{ 0x0f, 0x38, 0xcc, 0xe5 } }).given(0, sha256rnds2, 2, false),
+        );
+        try testing.expectEqual(
+            @as(?regalloc_check.Step, null),
+            (x86_decode.Decoder{ .code = &.{ 0x0f, 0x38, 0xdc, 0xe5 } }).given(0, aesenc, 1, false),
+        );
+        try testing.expectEqual(
+            @as(?regalloc_check.Step, null),
+            (x86_decode.Decoder{ .code = &.{ 0x0f, 0x38, 0xcb, 0x05 } }).given(0, sha256rnds2, 2, false),
+        );
+        try testing.expectEqual(
+            @as(?regalloc_check.Step, null),
+            (x86_decode.Decoder{ .code = &.{ 0x48, 0x0f, 0x38, 0xcb, 0xe5 } }).given(0, sha256rnds2, 2, false),
+        );
+        try testing.expectEqual(
+            @as(?regalloc_check.Step, null),
+            (x86_decode.Decoder{ .code = &.{ 0x0f, 0x38, 0xcb, 0xe5 } }).given(0, sha256rnds2, 1, false),
+        );
+        try testing.expectEqual(
+            @as(?regalloc_check.Step, null),
+            (x86_decode.Decoder{ .code = &.{ 0x0f, 0x38, 0xcb, 0xe5 } }).given(0, sha256rnds2, 2, true),
+        );
+        try testing.expectEqual(
+            @as(?regalloc_check.Step, null),
+            (x86_decode.Decoder{ .code = &.{ 0x0f, 0x38, 0xcb, 0xe5 } }).given(
+                0,
+                @bitCast(@as(u32, 0x5e004001)),
+                2,
+                false,
+            ),
+        );
+    }
+
+    // 2. Mutation test: swapping tied operands on `.vonto1` (`packssdw`) or `.vonto2` (`sha256rnds2`) is caught by
+    //    `regalloc_check` with `error.WrongAllocation`.
+    {
+        const SwapKind = enum { onto1_ab, onto2_ab, onto2_ac, onto2_bc };
+        const SwapWitness = struct {
+            w: x86_decode.Witness = .{ .see = see },
+            swap_kind: SwapKind,
+            caught: bool = false,
+
+            fn see(w: *x86_decode.Witness, in: regalloc_check.Input, isa: x86_decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("w", w);
+                const Mut = struct {
+                    base: x86_decode.Decoder,
+                    swap_kind: SwapKind,
+
+                    pub fn decode(d: @This(), pos: u32) ?regalloc_check.Step {
+                        return d.base.decode(pos);
+                    }
+
+                    pub fn given(
+                        d: @This(),
+                        pos: u32,
+                        code: ssa.Encoded,
+                        sources: u8,
+                        words: bool,
+                    ) ?regalloc_check.Step {
+                        var s = d.base.given(pos, code, sources, words) orelse return null;
+                        switch (d.swap_kind) {
+                            .onto1_ab => if (s.order == .arith) mem.swap(u8, &s.a, &s.b),
+                            .onto2_ab => if (s.order == .pick3) mem.swap(u8, &s.a, &s.b),
+                            .onto2_ac => if (s.order == .pick3) mem.swap(u8, &s.a, &s.c),
+                            .onto2_bc => if (s.order == .pick3) mem.swap(u8, &s.b, &s.c),
+                        }
+                        return s;
+                    }
+                };
+                var arena = std.heap.ArenaAllocator.init(a);
+                defer arena.deinit();
+                const res = regalloc_check.For(Mut).prove(
+                    arena.allocator(),
+                    in,
+                    .{ .base = isa, .swap_kind = self.swap_kind },
+                );
+                if (res == error.WrongAllocation) self.caught = true;
+            }
+        };
+        for ([_]SwapKind{ .onto1_ab, .onto2_ab, .onto2_ac, .onto2_bc }) |sk| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            var b = try Builder.init(a, "swap_check", &.{ .ptr, .ptr }, .void);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const sp = try b.param(0);
+            const dp = try b.param(1);
+            const v0 = try b.load128(.u8x16, sp, 0);
+            const v1 = try b.load128(.u8x16, sp, 16);
+            const v2 = try b.load128(.u8x16, sp, 32);
+            const out = if (sk == .onto1_ab)
+                try b.encoded(packssdw, .u8x16, &.{ v0, v1 })
+            else
+                try b.encoded(sha256rnds2, .u8x16, &.{ v0, v1, v2 });
+            try b.store128(dp, out, 0);
+            try b.ret(null);
+            _ = try m.addFunction(a, try b.finish());
+
+            var sw: SwapWitness = .{ .swap_kind = sk };
+            x86_decode.witness = &sw.w;
+            defer x86_decode.witness = null;
+            var compiled = try x.compileModule(a, &m, .native);
+            compiled.deinit(a);
+            try expect(sw.caught);
+        }
+    }
+
+    // 3. Compile & formally verify (`regalloc_check`) under baseline SSE2, AVX2, AVX-512 (32 regs -> xmm16..31
+    //    staging), aliased operands, and spilled memory homes (live across a call) on both SysV and Win64.
+    const cpus = [_]CpuFeatures{
+        .{},
+        .{ .ssse3 = true, .sse4_1 = true, .avx = true, .avx2 = true },
+        .{
+            .ssse3 = true,
+            .sse4_1 = true,
+            .avx = true,
+            .avx2 = true,
+            .avx512f = true,
+            .avx512bw = true,
+            .avx512dq = true,
+            .avx512vl = true,
+        },
+    };
+    const modes = [_]x.CodegenMode{ .native, .native_windows };
+    for (cpus) |cpu| {
+        for (modes) |mode| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            var nop_fn = try Builder.init(a, "clobber", &.{}, .void);
+            defer nop_fn.deinit();
+            nop_fn.switchToBlock(try nop_fn.createBlock());
+            try nop_fn.ret(null);
+            const clobber_id = try m.addFunction(a, try nop_fn.finish());
+
+            // High-pressure leaf function with 18 live vectors across encoded ops so AVX-512 MUST allocate
+            // `xmm16..xmm21` for encoded operands and emit EVEX staging moves to/from `xmm0..xmm2`.
+            var b = try Builder.init(a, "sse_all", &.{ .ptr, .ptr }, .void);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const src_p = try b.param(0);
+            const dst_p = try b.param(1);
+            var vs: [18]ssa.ValueId = undefined;
+            for (&vs, 0..) |*v, idx| v.* = try b.load128(.u8x16, src_p, @intCast(idx * 16));
+            var acc = try b.encoded(sha256msg1, .u8x16, &.{ vs[0], vs[1] });
+            acc = try b.encoded(sha256msg2, .u8x16, &.{ acc, vs[2] });
+            acc = try b.encoded(sha256rnds2, .u8x16, &.{ acc, vs[3], vs[4] });
+            // Aliased operands (`dst == src0 == src1`).
+            acc = try b.encoded(sha256rnds2, .u8x16, &.{ acc, acc, acc });
+            const a1 = try b.encoded(aesimc, .u8x16, &.{vs[5]});
+            acc = try b.encoded(aesenc, .u8x16, &.{ acc, a1 });
+            acc = try b.encoded(pshufb, .u8x16, &.{ acc, vs[6] });
+            acc = try b.encoded(packssdw, .u8x16, &.{ acc, vs[7] });
+            acc = try b.encoded(pavgb, .u8x16, &.{ acc, vs[8] });
+            // Consume every remaining live vector in encoded ops so at least 6 encoded operands live in xmm16..31.
+            for (9..18) |idx| acc = try b.encoded(sha256rnds2, .u8x16, &.{ vs[idx], acc, vs[idx - 9] });
+            try b.store128(dst_p, acc, 0);
+            try b.ret(null);
+            const fn_id = try m.addFunction(a, try b.finish());
+
+            // Separate spill-across-call function to force memory-homed operands for `aesimc` and `sha256rnds2`.
+            var sb = try Builder.init(a, "sse_spill", &.{ .ptr, .ptr }, .void);
+            defer sb.deinit();
+            sb.switchToBlock(try sb.createBlock());
+            const ssp = try sb.param(0);
+            const sdp = try sb.param(1);
+            const sv0 = try sb.load128(.u8x16, ssp, 0);
+            const sv1 = try sb.load128(.u8x16, ssp, 16);
+            const sv2 = try sb.load128(.u8x16, ssp, 32);
+            _ = try sb.call(clobber_id, .void, &.{});
+            const sp1 = try sb.encoded(aesimc, .u8x16, &.{sv2});
+            const sp2 = try sb.encoded(sha256rnds2, .u8x16, &.{ sv0, sv1, sp1 });
+            try sb.store128(sdp, sp2, 0);
+            try sb.ret(null);
+            const spill_id = try m.addFunction(a, try sb.finish());
+
+            var compiled = try x.compileModuleFor(a, &m, mode, cpu);
+            defer compiled.deinit(a);
+            const bytes = compiled.functionBytes(fn_id);
+            const spill_bytes = compiled.functionBytes(spill_id);
+            try expect(has(bytes, &.{ 0x0f, 0x38, 0xcb }));
+            try expect(has(bytes, &.{ 0x0f, 0x38, 0xcc }));
+            try expect(has(bytes, &.{ 0x0f, 0x38, 0xcd }));
+            try expect(has(bytes, &.{ 0x0f, 0x38, 0xdc }));
+            try expect(has(bytes, &.{ 0x0f, 0x38, 0xdb }));
+            try expect(has(bytes, &.{ 0x0f, 0x38, 0x00 }));
+            try expect(has(bytes, &.{ 0x0f, 0x6b }));
+            try expect(has(bytes, &.{ 0x0f, 0xe0 }));
+            try expect(has(spill_bytes, &.{ 0x0f, 0x38, 0xdb }));
+            try expect(has(spill_bytes, &.{ 0x0f, 0x38, 0xcb }));
+            // Confirm AVX-512 actually allocates xmm16..31 and emits decoded EVEX staging moves to/from xmm0..2.
+            if (cpu.avx512vl) {
+                const dec = x86_decode.Decoder{ .code = bytes };
+                var saw_evex_stage = false;
+                for (0..bytes.len) |off| {
+                    if (bytes[off] != 0x62) continue;
+                    const step = dec.decode(@intCast(off)) orelse continue;
+                    if (step.kind != .move) continue;
+                    const hi_to_lo = step.a >= regalloc_check.FP + 16 and step.rd >= regalloc_check.FP and
+                        step.rd <= regalloc_check.FP + 2;
+                    const lo_to_hi = step.rd >= regalloc_check.FP + 16 and step.a >= regalloc_check.FP and
+                        step.a <= regalloc_check.FP + 2;
+                    if (hi_to_lo or lo_to_hi) {
+                        saw_evex_stage = true;
+                        break;
+                    }
+                }
+                try expect(saw_evex_stage);
+            }
+        }
+    }
+
+    // 4. Live host JIT execution of baseline SSE2 (`packssdw`, `pavgb`, aliased `packssdw(x, x)`) and SSSE3 (`pshufb`).
+    if (comptime builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        const host = CpuFeatures.native();
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "exec_sse", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const po = try b.param(2);
+        const va = try b.load128(.u8x16, pa, 0);
+        const vb = try b.load128(.u8x16, pb, 0);
+        try b.store128(po, try b.encoded(packssdw, .u8x16, &.{ va, vb }), 0);
+        try b.store128(
+            po,
+            try b.encoded(pavgb, .u8x16, &.{ try b.load128(.u8x16, pa, 16), try b.load128(.u8x16, pb, 16) }),
+            16,
+        );
+        try b.store128(po, try b.encoded(packssdw, .u8x16, &.{ va, va }), 32);
+        if (host.ssse3) {
+            try b.store128(
+                po,
+                try b.encoded(pshufb, .u8x16, &.{ try b.load128(.u8x16, pa, 32), try b.load128(.u8x16, pb, 32) }),
+                48,
+            );
+        }
+        try b.ret(null);
+        const exec_id = try m.addFunction(a, try b.finish());
+
+        var compiled = try x.compileModuleFor(a, &m, .native, host);
+        defer compiled.deinit(a);
+        var arena = try JitArena.load(a, &compiled);
+        defer arena.deinit();
+        const run = try arena.getFn(*const fn ([*]const u8, [*]const u8, [*]u8) callconv(.c) void, exec_id);
+
+        var in_a: [48]u8 align(16) = @splat(0);
+        var in_b: [48]u8 align(16) = @splat(0);
+        var out_buf: [64]u8 align(16) = @splat(0);
+        const i32_a = [_]i32{ 10, -20, 40000, -40000 };
+        const i32_b = [_]i32{ 1, 2, 3, 4 };
+        @memcpy(in_a[0..16], mem.asBytes(&i32_a));
+        @memcpy(in_b[0..16], mem.asBytes(&i32_b));
+        @memset(in_a[16..32], 10);
+        @memset(in_b[16..32], 20);
+        for (0..16) |idx| {
+            in_a[32 + idx] = @intCast(idx);
+            in_b[32 + idx] = @intCast(15 - idx);
+        }
+        run(&in_a, &in_b, &out_buf);
+        const want_pack = [_]i16{ 10, -20, 32767, -32768, 1, 2, 3, 4 };
+        try testing.expectEqualSlices(u8, mem.asBytes(&want_pack), out_buf[0..16]);
+        try testing.expectEqualSlices(u8, &@as([16]u8, @splat(15)), out_buf[16..32]);
+        const want_alias = [_]i16{ 10, -20, 32767, -32768, 10, -20, 32767, -32768 };
+        try testing.expectEqualSlices(u8, mem.asBytes(&want_alias), out_buf[32..48]);
+        if (host.ssse3) {
+            try testing.expectEqualSlices(
+                u8,
+                &[_]u8{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 },
+                out_buf[48..64],
+            );
+        }
+    }
+}

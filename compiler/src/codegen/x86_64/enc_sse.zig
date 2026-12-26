@@ -698,6 +698,20 @@ fn xmmRR38(c: anytype, opcode: u8, dst: u4, src: u4) !void {
     try c.b.appendSlice(c.a, &.{ 0x0f, 0x38, opcode, 0xc0 | (@as(u8, dst & 7) << 3) | (src & 7) });
 }
 
+fn emitEncodedSse(c: anytype, kind: ssa.Encoded.X86.Kind, opcode: u8, dst: u4, src: u4) !void {
+    switch (kind) {
+        .op_66_0f38, .op_66_0f => try c.b.append(c.a, 0x66),
+        .op_0f38, .op_0f38_xmm0 => {},
+    }
+    try rexXmm(c, false, dst, src);
+    try c.b.append(c.a, 0x0f);
+    switch (kind) {
+        .op_0f38, .op_0f38_xmm0, .op_66_0f38 => try c.b.append(c.a, 0x38),
+        .op_66_0f => {},
+    }
+    try c.b.appendSlice(c.a, &.{ opcode, modrmReg(dst, src) });
+}
+
 pub fn vzeroupper(b: anytype, a: Allocator) !void {
     try b.appendSlice(a, "\xc5\xf8\x77");
 }
@@ -2494,6 +2508,46 @@ pub fn vector(
                 try readXmm(c, args[1], 1);
                 try lookupTable(c);
             }
+        },
+        .vcode1, .vonto1, .vonto2 => {
+            const n_src = op.sources().?;
+            const word_id = args[n_src];
+            if (c.f.insts.items(.op)[word_id] != .const_u64) return error.UnsupportedOp;
+            const raw = std.math.cast(u32, c.f.constValueAt(word_id)) orelse return error.UnsupportedOp;
+            const x86 = ssa.Encoded.X86.decode(@bitCast(raw)) orelse return error.UnsupportedOp;
+            const want_sources: u8 = if (x86.kind == .op_0f38_xmm0) 2 else 1;
+            if (x86.onto != op.updates() or n_src != want_sources) return error.UnsupportedOp;
+            const dst_id = args[n_src + 1];
+            // Legacy SSE only encodes xmm0..xmm15; stage xmm0 for implicit k and xmm1/xmm2 for dst/src >= 16 or spills.
+            if (x86.kind == .op_0f38_xmm0) try readXmm(c, args[1], 0);
+            const s_lo: u4 = if (c.vecReg(args[0])) |sr| blk: {
+                if (sr >= 16) {
+                    try xmmMov(c, 2, sr);
+                    break :blk 2;
+                }
+                break :blk @intCast(sr);
+            } else blk: {
+                try readXmm(c, args[0], 2);
+                break :blk 2;
+            };
+            const dst_home = c.vecReg(dst_id);
+            const d_lo: u4 = if (dst_home) |dr| blk: {
+                if (dr >= 16) {
+                    if (x86.onto) try xmmMov(c, 1, dr);
+                    break :blk 1;
+                }
+                break :blk @intCast(dr);
+            } else blk: {
+                if (x86.onto) try readXmm(c, dst_id, 1);
+                break :blk 1;
+            };
+            try emitEncodedSse(c, x86.kind, x86.opcode, d_lo, s_lo);
+            if (dst_home) |dr| {
+                if (dr >= 16) try xmmMov(c, dr, d_lo);
+            } else {
+                try storeXmm(c, dst_id, d_lo);
+            }
+            return;
         },
         else => return error.UnsupportedOp,
     }
