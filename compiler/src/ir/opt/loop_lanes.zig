@@ -835,6 +835,11 @@ pub const Draft = struct {
     fn stays(d: *Draft, e: loop_form.Exit) Error!?Id {
         if (!d.form.has(d.r.store.home[e.cond])) return keep(.exit);
         const x = d.f.insts.get(e.cond);
+        // Check the opcode before reading operands: `onlyCount()` also accepts unary/constant conditions.
+        switch (x.op) {
+            .cmp_ult, .cmp_lt, .cmp_ule, .cmp_le, .cmp_ne, .cmp_eq => {},
+            else => return keep(.exit),
+        }
         var l = d.sumOf(x.lhs);
         var r = d.sumOf(x.rhs);
         if (!d.form.regular(d.r, l) or !d.form.regular(d.r, r)) return keep(.exit);
@@ -844,7 +849,7 @@ pub const Draft = struct {
             .cmp_ule, .cmp_le => !e.stays,
             .cmp_ne => if (e.stays) return try d.differs(l, r) else return keep(.exit),
             .cmp_eq => if (!e.stays) return try d.differs(l, r) else return keep(.exit),
-            else => return keep(.exit),
+            else => unreachable,
         };
         if (!e.stays) std.mem.swap(Sum, &l, &r);
         if (x.op == .cmp_lt or x.op == .cmp_le) {
@@ -1234,7 +1239,7 @@ pub const Draft = struct {
 
     // The end
 
-    fn commit(d: *const Draft, a: A, f: *F) !void {
+    pub fn commit(d: *const Draft, a: A, f: *F) !void {
         const last: Block = @intCast(f.blocks.items.len);
         // Others may have come before, so their numbers move.
         const moved = last - d.start_block;
