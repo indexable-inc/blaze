@@ -14,6 +14,8 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
+const fs = std.fs;
+const testing = std.testing;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
 
@@ -59,6 +61,8 @@ pub const Job = struct {
     copied: u64 = 0,
     /// The pinned C compiler rather than a guest that called for it.
     tool: bool = false,
+    /// Optional file inside the tool cache opened read-only as standard input.
+    stdin: ?Z = null,
     /// Where requests to the driver lie, which works for the guest meanwhile.
     ask: ?Z = null,
     start: union(enum) {
@@ -140,10 +144,17 @@ fn parse(a: A, args: []const Z) !Job {
     if (rest.len > 2 and is(rest[0], "+tool")) {
         job.tool = true;
         job.forks = true;
+        const store = rest[1];
         job.cwd = rest[2];
-        try known.appendSlice(a, &.{ rest[1], image });
-        try grants.append(a, .{ .path = rest[1], .rights = own, .required = true });
+        try known.appendSlice(a, &.{ store, image });
+        try grants.append(a, .{ .path = store, .rights = own, .required = true });
         rest = rest[3..];
+        if (rest.len > 0 and is(rest[0], "+stdin")) {
+            if (rest.len < 2 or !insideStore(store, rest[1])) return error.HostArguments;
+            job.stdin = rest[1];
+            rest = rest[2..];
+        }
+        if (rest.len > 0 and rest[0].len > 0 and rest[0][0] == '+') return error.HostArguments;
     } else if (rest.len > 0 and is(rest[0], "+exec")) {
         rest = rest[1..];
         if (rest.len > 1 and is(rest[0], "+library")) {
@@ -189,7 +200,7 @@ fn parse(a: A, args: []const Z) !Job {
     if (try real(a, loader)) |path| {
         try grants.append(a, .{ .path = path, .rights = .{ .read_file = true, .execute = true } });
         try grants.append(a, .{ .path = "/etc/ld.so.cache", .rights = .{ .read_file = true } });
-        const beside = std.fs.path.dirname(path).?;
+        const beside = fs.path.dirname(path).?;
         const places = [_]S{
             beside,
             "/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu",
@@ -200,7 +211,7 @@ fn parse(a: A, args: []const Z) !Job {
         };
         for (libraries) |name| {
             for (places) |place| {
-                if (try real(a, try std.fs.path.joinZ(a, &.{ place, name }))) |file| {
+                if (try real(a, try fs.path.joinZ(a, &.{ place, name }))) |file| {
                     try grants.append(a, .{ .path = file, .rights = .{ .read_file = true } });
                 }
             }
@@ -233,6 +244,18 @@ fn parse(a: A, args: []const Z) !Job {
 
 fn is(word: S, option: S) bool {
     return mem.eql(u8, word, option);
+}
+
+fn insideStore(store: S, path: S) bool {
+    if (store.len == 0 or !mem.startsWith(u8, path, store) or path.len <= store.len or path[store.len] != '/') {
+        return false;
+    }
+    // Reject path traversal components so `+stdin` stays strictly inside the tool cache.
+    var parts = mem.splitScalar(u8, path[store.len + 1 ..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or mem.eql(u8, part, ".") or mem.eql(u8, part, "..")) return false;
+    }
+    return true;
 }
 
 /// The last value of a name counts.
@@ -386,8 +409,13 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
     }, [_]u64{ 0, job.limits.cpu + 1, job.limits.file, files }) |kind, most| {
         if (!ok(linux.setrlimit(kind, &.{ .cur = most, .max = most }))) fail(ends.tell, .preparation);
     }
-    const nothing = linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
-    if (!ok(nothing) or !ok(linux.dup2(@intCast(nothing), 0))) fail(ends.tell, .preparation);
+    const input = linux.open(job.stdin orelse "/dev/null", .{ .CLOEXEC = true, .NOFOLLOW = job.stdin != null }, 0);
+    if (!ok(input)) fail(ends.tell, .preparation);
+    if (input != 0) {
+        if (!ok(linux.dup2(@intCast(input), 0))) fail(ends.tell, .preparation);
+    } else if (!ok(linux.fcntl(0, linux.F.SETFD, 0))) {
+        fail(ends.tell, .preparation);
+    }
     // The program itself gets none of the driver's files.
     if (!ok(linux.close_range(3, std.math.maxInt(Fd), .{ .UNSHARE = false, .CLOEXEC = true }))) {
         fail(ends.tell, .preparation);
@@ -498,7 +526,7 @@ test {
 
 test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
     if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
-    var arena = heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const job = try parse(
         arena.allocator(),
@@ -509,4 +537,137 @@ test "rust.host a script on Linux sees the directories above what it may read, a
             if (mem.eql(u8, known, path)) break;
         } else return error.TestExpectedEqual;
     }
+}
+
+test "rust.host linux worker accepts +stdin inside tool cache and rejects paths outside it" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const job = try parse(
+        a,
+        &.{
+            "worker", "1,1,1,1,1",      "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/x/cache/stdin", "/x/lib", "--",    "cc",     "-E",    "-",
+        },
+    );
+    try testing.expectEqualStrings("/x/cache/stdin", job.stdin.?);
+    for ([_][]const Z{
+        &.{ "worker", "1,1,1,1,1", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "+stdin" },
+        &.{
+            "worker", "1,1,1,1,1",   "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/etc/passwd", "--",     "cc",    "-E",     "-",
+        },
+        &.{
+            "worker", "1,1,1,1,1",          "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/x/cache/../secret", "--",     "cc",    "-E",     "-",
+        },
+        &.{
+            "worker", "1,1,1,1,1",            "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/x/cache_other/stdin", "--",     "cc",    "-E",     "-",
+        },
+        &.{
+            "worker", "1,1,1,1,1",      "/x/zig", "/ws/a",          "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/x/cache/stdin", "+stdin", "/x/cache/stdin", "--",     "cc",    "-E",       "-",
+        },
+        &.{
+            "worker", "1,1,1,1,1", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+exec",  "--",        "cc",     "-E",    "-",
+        },
+    }) |bad| {
+        try testing.expectError(error.HostArguments, parse(a, bad));
+    }
+}
+
+test "rust.host linux worker feeds staged stdin file to confined tool" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const cache_dir = try fs.path.joinZ(a, &.{ root, "cache" });
+    try tmp.dir.createDirPath(t.io, "cache");
+    const stdin_file = try fs.path.joinZ(a, &.{ root, "cache", "stdin" });
+    const expected = "hello from confined stdin\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cache/stdin", .data = expected });
+    const out_file = try fs.path.joinZ(a, &.{ root, "out.txt" });
+    const Ctx = struct { out: Z, want: S };
+    const ctx: Ctx = .{ .out = out_file, .want = expected };
+    const status = try run(a, .{
+        .limits = .{
+            .cpu = 5,
+            .file = 1 << 20,
+            .wall = 5 * std.time.ns_per_s,
+            .all = 10 * std.time.ns_per_s,
+            .memory = 256 << 20,
+        },
+        .grants = &.{
+            .{ .path = root, .rights = rules.Rights.own, .required = true },
+            .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } },
+        },
+        .known = &.{ root, cache_dir },
+        .cwd = try a.dupeSentinel(u8, root, 0),
+        .forks = false,
+        .copied = try resident(),
+        .tool = true,
+        .stdin = stdin_file,
+        .start = .{
+            .call = .{
+                .context = &ctx,
+                .run = struct {
+                    fn go(raw: *const anyopaque) noreturn {
+                        const c: *const Ctx = @ptrCast(@alignCast(raw));
+                        var buf: [64]u8 = undefined;
+                        const n = linux.read(0, &buf, buf.len);
+                        if (linux.errno(n) != .SUCCESS or !mem.eql(u8, buf[0..n], c.want)) linux.exit_group(1);
+                        const fd = linux.open(c.out, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+                        if (linux.errno(fd) != .SUCCESS) linux.exit_group(2);
+                        const w = linux.write(@intCast(fd), buf[0..n].ptr, n);
+                        if (linux.errno(w) != .SUCCESS or w != n) linux.exit_group(3);
+                        linux.exit_group(0);
+                    }
+                }.go,
+            },
+        },
+    });
+    try t.expectEqual(Status.done, status);
+    try t.expectEqualStrings(expected, try tmp.dir.readFileAlloc(t.io, "out.txt", a, .limited(64)));
+
+    // A symlink at the staged stdin path is refused via O_NOFOLLOW.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target.txt", .data = "secret" });
+    const symlink_path = try fs.path.joinZ(a, &.{ root, "cache", "link" });
+    try tmp.dir.symLink(t.io, try fs.path.join(a, &.{ root, "target.txt" }), "cache/link", .{});
+    const refused = try run(a, .{
+        .limits = .{
+            .cpu = 5,
+            .file = 1 << 20,
+            .wall = 5 * std.time.ns_per_s,
+            .all = 10 * std.time.ns_per_s,
+            .memory = 256 << 20,
+        },
+        .grants = &.{
+            .{ .path = root, .rights = rules.Rights.own, .required = true },
+            .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } },
+        },
+        .known = &.{ root, cache_dir },
+        .cwd = try a.dupeSentinel(u8, root, 0),
+        .forks = false,
+        .copied = try resident(),
+        .tool = true,
+        .stdin = symlink_path,
+        .start = .{
+            .call = .{
+                .context = &ctx,
+                .run = struct {
+                    fn go(_: *const anyopaque) noreturn {
+                        linux.exit_group(0);
+                    }
+                }.go,
+            },
+        },
+    });
+    try t.expectEqual(Status.preparation, refused);
 }

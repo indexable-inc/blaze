@@ -1,12 +1,13 @@
 //! What a confined build script starts. As `sh`, `make`, `sed` and the other names of `base/names.zig` it is that
 //! program (`base/`). As `rustc`, `cc`, `c++`, `ar` or `ranlib` it
 //! compiles nothing: it hands its command line, and the sources that a `rustc`
-//! command names, to the driver, waits for the
+//! command names (or standard input for a C/C++ compiler `-` operand), to the driver, waits for the
 //! answer and repeats it. See src/rust/host/tool_broker.zig.
 const std = @import("std");
 const Io = std.Io;
 const S = []const u8;
-const Request = @import("rust/host/native_tool.zig").Request;
+const native_tool = @import("rust/host/native_tool.zig");
+const Request = native_tool.Request;
 const File = @import("rust/host/probes.zig").File;
 const programs = @import("base/programs.zig");
 const shell = @import("base/sh.zig");
@@ -50,27 +51,44 @@ fn ask(init: process.Init) !void {
     const root = init.environ_map.get("BLAZE_TOOLS") orelse while (true) try Io.sleep(io, .fromSeconds(60), .awake);
     const cwd = Io.Dir.cwd();
     const program = std.fs.path.basename(args[0]);
+    const raw_args: []const S = @ptrCast(args[1..]);
     var files: std.ArrayList(File) = .empty;
+    var stdin_b64: ?S = null;
+    var stdin_too_large = false;
     if (std.mem.eql(u8, program, "rustc")) {
-        for (args[1..]) |arg| {
+        for (raw_args) |arg| {
             if (std.mem.eql(u8, arg, "-")) {
-                var buffer: [4096]u8 = undefined;
-                var in = Io.File.stdin().readerStreaming(io, &buffer);
-                try files.append(a, .{ .name = arg, .text = try in.interface.allocRemaining(a, .limited(1 << 20)) });
+                try files.append(a, .{ .name = arg, .text = try readStdin(a, io) });
             } else if (arg.len != 0 and arg[0] != '-') {
                 // A name that is no file is no source: the driver says so if it needed one.
                 const info = cwd.statFile(io, arg, .{}) catch continue;
                 if (info.kind == .file) {
-                    try files.append(a, .{ .name = arg, .text = try cwd.readFileAlloc(io, arg, a, .limited(1 << 20)) });
+                    try files.append(
+                        a,
+                        .{
+                            .name = arg,
+                            .text = try cwd.readFileAlloc(io, arg, a, .limited(native_tool.stdin_limit_bytes)),
+                        },
+                    );
                 }
             }
+        }
+    } else if (native_tool.readsStdin(program, raw_args)) {
+        if (readStdin(a, io)) |raw| {
+            const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+            stdin_b64 = std.base64.standard.Encoder.encode(encoded, raw);
+        } else |err| switch (err) {
+            error.StreamTooLong => stdin_too_large = true,
+            else => return err,
         }
     }
     const request: Request = .{
         .files = files.items,
+        .stdin_b64 = stdin_b64,
+        .stdin_too_large = stdin_too_large,
         .program = program,
         .cwd = try cwd.realPathFileAlloc(io, ".", a),
-        .args = @ptrCast(args[1..]),
+        .args = raw_args,
     };
     const name = try fmt.allocPrint(a, "{d}-{d}", .{ std.c.getpid(), Io.Clock.awake.now(io).nanoseconds });
     const part = try fmt.allocPrint(a, "{s}/ask/{s}.part", .{ root, name });
@@ -108,4 +126,10 @@ fn ask(init: process.Init) !void {
         try to.writeStreamingAll(io, text);
     }
     process.exit(try fmt.parseInt(u8, status, 10));
+}
+
+fn readStdin(a: std.mem.Allocator, io: Io) !S {
+    var buffer: [4096]u8 = undefined;
+    var in = Io.File.stdin().readerStreaming(io, &buffer);
+    return in.interface.allocRemaining(a, .limited(native_tool.stdin_limit_bytes));
 }
