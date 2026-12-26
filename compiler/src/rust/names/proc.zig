@@ -810,8 +810,98 @@ test "rust.names procedural macros run in batches, and see their input after cfg
             &.{
                 "=> struct A ;",
                 "=> # [ inline ] pub ( crate ) struct B { b : u8 }",
-                "# [ bind ( ) ] # [ inline ] pub ( crate ) struct B { b : u8 }",
                 "# [ bind ( ) ] struct A ;",
+                "# [ bind ( ) ] # [ inline ] pub ( crate ) struct B { b : u8 }",
+            },
+            &.{},
+        },
+        // Imported attributes and function-like calls stay in source order beside qualified attributes in one batch.
+        .{
+            "mod a { use m::wrap; #[wrap(first)] pub struct A; } mod b { #[m::wrap(second)] pub struct B; }",
+            1,
+            &.{ "first => pub struct A ;", "second => pub struct B ;" },
+            &.{},
+        },
+        .{
+            "m::build!{ struct A; } #[m::wrap(second)] struct B;",
+            1,
+            &.{ "struct A ;", "second => struct B ;" },
+            &.{},
+        },
+        .{
+            "use m::wrap; #[wrap(first)] struct A; m::build!{ struct B; }",
+            1,
+            &.{ "first => struct A ;", "struct B ;" },
+            &.{},
+        },
+        // Deferred declarative macro output keeps its call site's position before later qualified attributes.
+        .{
+            \\mod a { use crate::emit; emit!(); }
+            \\mod b { #[m::wrap(second)] pub struct B; }
+            \\#[macro_export] macro_rules! emit { () => { #[m::wrap(first)] pub struct A; }; }
+            ,
+            1,
+            &.{ "first => pub struct A ;", "second => pub struct B ;" },
+            &.{},
+        },
+        // Ordinary and replaced derives sort together by item source order, keeping multiple derives in order.
+        .{
+            \\#[derive(m::Show, m::Call)] #[m::wrap(first)] struct A;
+            \\#[derive(m::Show)] struct B;
+            \\type Check = (derived2::Out, derived4::Out);
+            ,
+            2,
+            &.{
+                "first => struct A ;",
+                "# [ m :: wrap ( first ) ] struct A ;",
+                "# [ m :: wrap ( first ) ] struct A ;",
+                "struct B ;",
+            },
+            &.{},
+        },
+        // A directly guarded module keeps its source position before later siblings in the same batch.
+        .{
+            \\#[rustc_builtin_macro(cfg_accessible)] pub macro exists($t:tt) {}
+            \\#[crate::exists(crate::Target)] mod a { #[m::wrap(first)] pub struct A; }
+            \\mod b { #[m::wrap(second)] pub struct B; }
+            \\pub struct Target;
+            ,
+            1,
+            &.{ "first => pub struct A ;", "second => pub struct B ;" },
+            &.{},
+        },
+        // Repeated guards on one item (waking across two guard rounds) keep its original source position.
+        .{
+            \\#[rustc_builtin_macro(cfg_accessible)] pub macro exists($t:tt) {}
+            \\mod a {
+            \\    #[crate::exists(crate::Target)]
+            \\    #[crate::exists(crate::inner::Second)]
+            \\    #[m::wrap(first)]
+            \\    pub struct A;
+            \\}
+            \\mod b { #[m::wrap(second)] pub struct B; }
+            \\#[crate::exists(crate::Target)] mod inner { pub struct Second; }
+            \\pub struct Target;
+            ,
+            1,
+            &.{
+                "first => # [ crate :: exists ( crate :: Target ) ] " ++
+                    "# [ crate :: exists ( crate :: inner :: Second ) ] pub struct A ;",
+                "second => pub struct B ;",
+            },
+            &.{},
+        },
+        // Derive-before-attribute pairs keep source order for both attributes and derives across modules.
+        .{
+            \\mod a { use m::wrap; #[derive(m::Show)] #[wrap(first)] pub struct A; }
+            \\mod b { #[derive(m::Show)] #[m::wrap(second)] pub struct B; }
+            ,
+            2,
+            &.{
+                "first => pub struct A ;",
+                "second => pub struct B ;",
+                "# [ wrap ( first ) ] pub struct A ;",
+                "# [ m :: wrap ( second ) ] pub struct B ;",
             },
             &.{},
         },

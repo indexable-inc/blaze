@@ -17,19 +17,42 @@ const Vis = defs.Visibility;
 const imports = @import("imports.zig");
 const recursion = @import("../recursion.zig");
 const mem = std.mem;
+const assert = std.debug.assert;
 const Context = struct {
     parent: Def,
     scope: Def,
     dir: Dir,
     depth: u32 = 0,
     macro_depth: u32 = 0,
+    /// Parent node in `Walk.orders` (`0` at the crate root), so deferred expansions keep source order.
+    order: u32 = 0,
 };
+const OrderNode = struct { parent: u32, index: u32, depth: u32 };
+
+fn orderLess(orders: []const OrderNode, a_in: u32, b_in: u32) bool {
+    assert(a_in != 0);
+    assert(a_in <= orders.len);
+    assert(b_in != 0);
+    assert(b_in <= orders.len);
+    if (a_in == b_in) return false;
+    var a = a_in;
+    var b = b_in;
+    while (orders[a - 1].depth > orders[b - 1].depth) a = orders[a - 1].parent;
+    while (orders[b - 1].depth > orders[a - 1].depth) b = orders[b - 1].parent;
+    if (a == b) return orders[a_in - 1].depth < orders[b_in - 1].depth;
+    while (orders[a - 1].parent != orders[b - 1].parent) {
+        a = orders[a - 1].parent;
+        b = orders[b - 1].parent;
+    }
+    return orders[a - 1].index < orders[b - 1].index;
+}
+
 const Snapshot = Crate.Snapshot;
 const builtin_attrs = @import("builtin/attributes.zig");
 const Gate = builtin_attrs.Gate;
 const Verdict = builtin_attrs.Verdict;
 /// An item whose attributes do not say yet what it becomes.
-const Guarded = struct { snapshot: Snapshot, ctx: Context, place: Place, gate: Gate };
+const Guarded = struct { snapshot: Snapshot, ctx: Context, place: Place, gate: Gate, order: u32 };
 const Pending = struct {
     snapshot: Snapshot,
     ctx: Context,
@@ -40,11 +63,14 @@ const Pending = struct {
     /// another call is still to declare, as `global_asm!(m!())` does, or the walk is `deep`.
     target: ?Def = null,
     eager_discovery: bool = false,
+    order: u32,
 };
 /// A chain of calls this long goes on from the queue, so that the crate's limit bounds it and not the stack.
 const deep = 256;
 /// A call that waits for its batch, and where its answer goes.
-const Queued = struct { snapshot: Snapshot, ctx: Context, call: proc.Call };
+const Queued = struct { snapshot: Snapshot, ctx: Context, call: proc.Call, order: u32 };
+/// An item with derives in front of the attribute macro that replaced it, in source order.
+const Replaced = struct { item: replaced.Item, order: u32 };
 /// An import of one word.
 const Reexport = struct { snapshot: Snapshot, scope: Def, name: Symbol, use: u32, textual: ?Def };
 const Shadow = struct { name: Symbol, previous: ?Def };
@@ -76,7 +102,22 @@ fn settle(w: *Walk) anyerror!void {
             w.replaced = .empty;
             // The crate has a list of these.
             if (items.len != 0 and c.splice != null) return error.NotSpliced;
-            for (items) |x| try replaced.run(c, w, x);
+            if (items.len > 1) {
+                mem.sort(Replaced, items, w.orders.items, struct {
+                    fn less(orders: []const OrderNode, a: Replaced, b: Replaced) bool {
+                        return orderLess(orders, a.order, b.order);
+                    }
+                }.less);
+                for (items[1..], items[0 .. items.len - 1]) |cur, prev| {
+                    assert(orderLess(w.orders.items, prev.order, cur.order));
+                }
+            }
+            for (items) |x| {
+                const prev_derive_order = w.derive_order;
+                w.derive_order = x.order;
+                defer w.derive_order = prev_derive_order;
+                try replaced.run(c, w, x.item);
+            }
         }
         if (w.calls.items.len == 0) {
             if (c.options.edition == .blaze2027 and try discover(w, &discovered)) continue;
@@ -209,7 +250,7 @@ fn solve(w: *Walk) anyerror!void {
             const saved = c.current.parent;
             defer c.current.parent = saved;
             try c.reopen(g.snapshot);
-            try w.itemIn(g.ctx, g.place, false);
+            try w.itemIn(g.ctx, g.place, false, g.order);
             progress = true;
         }
         if (!progress) break;
@@ -306,12 +347,27 @@ const Walk = struct {
     pending: List(?Pending) = .empty,
     calls: List(Queued) = .empty,
     /// Items with derives in front of the macro that replaced them.
-    replaced: List(replaced.Item) = .empty,
+    replaced: List(Replaced) = .empty,
     changes: List(Shadow) = .empty,
     /// A call before them can still give the macro that they name.
     reexports: List(Reexport) = .empty,
     /// How many macros calls had given when `reexports` was last looked up.
     seen: u32 = 0,
+    /// Hierarchical encounter order of deferred items and macro calls, so batches expand in source order.
+    orders: List(OrderNode) = .empty,
+    /// Encounter order of each derivable item, so ordinary and replaced derives sort together.
+    item_orders: @import("../map.zig").Map(Def, u32) = .empty,
+    /// Active replaced-item order while its derives are queued in `replaced.run`.
+    derive_order: u32 = 0,
+
+    fn childOrder(w: *Walk, parent: u32) !u32 {
+        if (w.orders.items.len >= std.math.maxInt(u32)) return error.TooManyMacroCalls;
+        assert(parent <= w.orders.items.len);
+        const index: u32 = @intCast(w.orders.items.len);
+        const depth: u32 = if (parent == 0) 0 else w.orders.items[parent - 1].depth + 1;
+        try w.orders.append(w.c.work, .{ .parent = parent, .index = index, .depth = depth });
+        return index + 1;
+    }
 
     fn lookup(w: *Walk, name: Symbol) ?Def {
         return w.c.atSite(w.boundary, name, w.c.current);
@@ -426,16 +482,16 @@ const Walk = struct {
             const saved = c.current.parent;
             defer c.current.parent = saved;
             try c.reopen(g.snapshot);
-            try w.itemIn(g.ctx, g.place, true);
+            try w.itemIn(g.ctx, g.place, true, g.order);
         }
         return any;
     }
 
     fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
-        return w.itemIn(ctx, p, false);
+        return w.itemIn(ctx, p, false, null);
     }
 
-    fn itemIn(walk: *Walk, ctx: Context, item_place: Place, last: bool) anyerror!void {
+    fn itemIn(walk: *Walk, ctx: Context, item_place: Place, last: bool, order: ?u32) anyerror!void {
         const c = walk.c;
         if (ctx.depth >= 512) return c.fault(item_place, .recursion_limit, "module or expansion");
         const node = c.ast(item_place.buffer).get(item_place.node);
@@ -468,7 +524,13 @@ const Walk = struct {
                 return c.inactive.put(c.work, item_place, {});
             },
             .wait => |g| {
-                try walk.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = item_place, .gate = g });
+                try walk.guarded.append(c.work, .{
+                    .snapshot = c.current,
+                    .ctx = ctx,
+                    .place = item_place,
+                    .gate = g,
+                    .order = order orelse try walk.childOrder(ctx.order),
+                });
                 c.current.end += 1;
                 return;
             },
@@ -476,13 +538,19 @@ const Walk = struct {
                 // Whoever walks the syntax passes the item by. Its replacement is in another buffer.
                 try c.inactive.put(c.work, item_place, {});
                 const x = found orelse return;
+                const item_order = order orelse try walk.childOrder(ctx.order);
                 if (x.derives) |places| {
+                    // Reserve a child slot before the attribute expands so its derives precede any generated items.
+                    const derive_order = try walk.childOrder(item_order);
                     try walk.replaced.append(c.work, .{
-                        .snapshot = c.current,
-                        .scope = ctx.scope,
-                        .place = item_place,
-                        .places = places,
-                        .by = x.call.at,
+                        .item = .{
+                            .snapshot = c.current,
+                            .scope = ctx.scope,
+                            .place = item_place,
+                            .places = places,
+                            .by = x.call.at,
+                        },
+                        .order = derive_order,
                     });
                 }
                 if (x.call.args == null) {
@@ -495,9 +563,16 @@ const Walk = struct {
                         input.last,
                         x.call.at,
                     ) catch |err| return rejected(c, x.call.macro, x.call.at, err);
-                    return walk.output(ctx, x.call.at, tokens);
+                    var out_ctx = ctx;
+                    out_ctx.order = item_order;
+                    return walk.output(out_ctx, x.call.at, tokens);
                 }
-                try walk.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
+                try walk.calls.append(c.work, .{
+                    .snapshot = c.current,
+                    .ctx = ctx,
+                    .call = x.call,
+                    .order = item_order,
+                });
                 c.current.end += 1;
                 return;
             },
@@ -571,6 +646,7 @@ const Walk = struct {
                     .place = item_place,
                     .segments = seg,
                     .start = c.start(.{ .buffer = item_place.buffer, .node = x.path }),
+                    .order = order orelse try walk.childOrder(ctx.order),
                 };
                 if (seg.len == 1 and call.start == .scope and !isOpaque(c, item_place, x.path)) {
                     call.target = walk.lookup(seg[0]) orelse
@@ -589,6 +665,7 @@ const Walk = struct {
             else => return c.fault(item_place, .gap, @tagName(node)),
         };
         var sub = ctx;
+        if (order) |own| sub.order = own;
         var module_buf = item_place.buffer;
         var module_items: tree.List = .{};
         var module_root: ?Place = null;
@@ -634,6 +711,9 @@ const Walk = struct {
             .{ .kind = kind, .name = name, .parent = ctx.parent, .place = item_place, .vis = vis },
             item_attrs,
         );
+        if (kind == .struct_ or kind == .enum_ or kind == .union_) {
+            try walk.item_orders.put(c.work, item_def, order orelse try walk.childOrder(ctx.order));
+        }
         // Also the root of its file, as for the crate itself.
         if (module_root) |file| try c.owners.put(c.work, file, c.ast(file.buffer).len(), item_def);
         sub.parent = item_def;
@@ -970,6 +1050,7 @@ const Walk = struct {
                 .snapshot = call.snapshot,
                 .ctx = call.ctx,
                 .call = try proc.function(c, d, p, x.args),
+                .order = call.order,
             });
             return true;
         }
@@ -984,7 +1065,9 @@ const Walk = struct {
             };
         };
         if (call.eager_discovery and w.boundary == Def.none) c.invalidateFound();
-        try w.output(call.ctx, p, tokens);
+        var out_ctx = call.ctx;
+        out_ctx.order = call.order;
+        try w.output(out_ctx, p, tokens);
         return true;
     }
 
@@ -1014,6 +1097,7 @@ const Walk = struct {
         };
         const scope = c.scope(d);
         const from = written(c, at.buffer);
+        const parent = if (w.derive_order != 0) w.derive_order else w.item_orders.get(d) orelse 0;
         try w.calls.append(c.work, .{
             .snapshot = c.sites.items[d.index],
             .ctx = .{ .parent = scope, .scope = scope, .dir = Dir.root(from.file), .macro_depth = from.depth },
@@ -1025,6 +1109,7 @@ const Walk = struct {
                 .context = try proc.mark(c, macro),
                 .input = input,
             },
+            .order = try w.childOrder(parent),
         });
     }
 
@@ -1032,7 +1117,17 @@ const Walk = struct {
         const c = w.c;
         const x = c.unkeyed.expander.?;
         const queued = w.calls.items;
+        assert(queued.len != 0);
         w.calls = .empty;
+        // Restore AST encounter order when imported or function-like calls resolved after immediate attributes.
+        mem.sort(Queued, queued, w.orders.items, struct {
+            fn less(orders: []const OrderNode, a: Queued, b: Queued) bool {
+                return orderLess(orders, a.order, b.order);
+            }
+        }.less);
+        for (queued[1..], queued[0 .. queued.len - 1]) |cur, prev| {
+            assert(orderLess(w.orders.items, prev.order, cur.order));
+        }
         const calls = try c.work.alloc(proc.Call, queued.len);
         for (calls, queued) |*call, q| call.* = q.call;
         const answers = try c.work.alloc(proc.Answer, queued.len);
@@ -1042,7 +1137,9 @@ const Walk = struct {
             const saved = c.current.parent;
             defer c.current.parent = saved;
             try c.reopen(q.snapshot);
-            try w.output(q.ctx, q.call.at, tokens);
+            var out_ctx = q.ctx;
+            out_ctx.order = q.order;
+            try w.output(out_ctx, q.call.at, tokens);
         }
     }
 };
