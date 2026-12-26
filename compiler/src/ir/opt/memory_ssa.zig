@@ -25,6 +25,7 @@ pub const Place = struct {
     pub fn of(f: *const ssa.Function, ptr: Id, through: bool) Place {
         var p: Place = .{ .from = ptr };
         for (0..hops) |_| {
+            if (p.from >= f.insts.len) return p;
             const x = f.insts.get(p.from);
             if (!isWord(f, p.from)) return p;
             switch (x.op) {
@@ -68,6 +69,7 @@ pub const Place = struct {
     }
 
     fn isWord(f: *const ssa.Function, id: Id) bool {
+        if (id >= f.insts.len) return false;
         const ty = f.insts.items(.ty)[id];
         return ty == .u64 or ty == .ptr;
     }
@@ -87,6 +89,7 @@ pub const Place = struct {
     }
 
     fn isScaledIndex(f: *const ssa.Function, v: Id) bool {
+        if (v >= f.insts.len) return false;
         const x = f.insts.get(v);
         return switch (x.op) {
             .shl => if (constant(f, x.rhs)) |n| (n & 63) != 0 and !mayCarryAddress(f, x.lhs) else false,
@@ -97,6 +100,7 @@ pub const Place = struct {
     }
 
     fn isProvenanceBase(f: *const ssa.Function, v: Id) bool {
+        if (v >= f.insts.len) return false;
         // Only guaranteed non-null bases qualify for ambiguous `add(a, b)`; nullable `malloc` does not.
         return switch (f.insts.items(.op)[v]) {
             .stack_alloc, .global_addr, .str_ptr => true,
@@ -106,6 +110,7 @@ pub const Place = struct {
 
     /// True if `v` might itself be a derived pointer (e.g. `add.u64 s, 8`) or a pointer-typed/u64 parameter.
     fn mayCarryAddress(f: *const ssa.Function, v: Id) bool {
+        if (v >= f.insts.len) return true;
         if (f.insts.items(.ty)[v] == .ptr or isProvenanceBase(f, v)) return true;
         return switch (f.insts.items(.op)[v]) {
             .param, .add, .sub, .gep, .copy, .reinterpret, .select, .shl, .mul, .lsr => true,
@@ -114,6 +119,7 @@ pub const Place = struct {
     }
 
     fn constant(f: *const ssa.Function, id: Id) ?u64 {
+        if (id >= f.insts.len) return null;
         const x = f.insts.get(id);
         return if (x.op == .const_u64) x.constVal() else null;
     }
@@ -142,7 +148,7 @@ pub const Access = struct {
         origin.at +%= near.at +% offset;
         origin.known = origin.known and near.known;
         const at = near.at +% offset;
-        const base: Base = switch (f.insts.items(.op)[near.from]) {
+        const base: Base = if (near.from >= f.insts.len) .unknown else switch (f.insts.items(.op)[near.from]) {
             .stack_alloc => if (!near.known or @as(u128, at) + width <= f.insts.items(.lhs)[near.from])
                 .slot
             else
