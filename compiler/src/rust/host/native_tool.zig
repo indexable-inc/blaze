@@ -92,7 +92,7 @@ fn isToldFlag(arg: S) bool {
 }
 
 fn takesValue(arg: S) bool {
-    return equals(arg, &.{ target_flag, "--target", "-arch", "-o", "--param" }) or equals(arg, paired);
+    return equals(arg, &.{ target_flag, "--target", "-arch", "-o", "--param", "-z", "-Wl,-z" }) or equals(arg, paired);
 }
 
 /// Whether a C/C++ compiler invocation reads standard input via a single standalone `-` input operand.
@@ -141,7 +141,9 @@ pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
         for (args) |arg| if (mem.startsWith(u8, arg, "@")) return .{ "ar: No such file or directory", arg };
         return null;
     }
-    var links = mem.find(u8, call.host, apple) != null;
+    var target = for (installed) |tool| {
+        if (mem.eql(u8, tool.name, program)) break tool.target orelse call.host;
+    } else call.host;
     var foreign: ?S = null;
     var compiles = false;
     // Blaze links a program at a fixed address, with no relative relocations to pack. A script that asks whether the
@@ -153,33 +155,32 @@ pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
         if (equals(arg, unknown_clang_options)) {
             return .{ "error: unknown clang option", arg };
         }
-        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM" })) {
-            links = false;
-            compiles = true;
-        }
+        if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM" })) compiles = true;
         if (mem.eql(u8, arg, "-Wl,-z,pack-relative-relocs")) packs = packs orelse arg;
         // A command that names its target may be for another linker.
         if (equals(arg, &.{ target_flag, "--target" })) {
             if (i + 1 < args.len) {
                 i += 1;
-                if (mem.find(u8, args[i], apple) == null) links = false;
+                target = args[i];
             }
+            continue;
+        }
+        if (equals(arg, &.{ "-Wl,-z", "-z" })) {
+            foreign = foreign orelse arg;
+            if (i + 1 < args.len) i += 1;
             continue;
         }
         if (takesValue(arg)) {
             if (i + 1 < args.len) i += 1;
             continue;
         }
-        if (starts(arg, &.{"--target="})) |prefix| {
-            if (mem.find(u8, arg[prefix.len..], apple) == null) links = false;
-        }
+        if (starts(arg, &.{"--target="})) |prefix| target = arg[prefix.len..];
         // The words of GNU's linker and of Windows. Apple's own have one dash.
-        if (equals(arg, &.{ "-Wl,-z", "-z" }) or
-            starts(arg, &.{ "-Wl,-z,", "-Wl,-soname,", "-Wl,-M", "-Wl,--" }) != null)
-        {
+        if (starts(arg, &.{ "-Wl,-z,", "-Wl,-soname,", "-Wl,-M", "-Wl,--" }) != null) {
             foreign = foreign orelse arg;
         }
     }
+    const links = !compiles and mem.find(u8, target, apple) != null;
     if (links and foreign != null) return .{ "ld: unknown options", foreign.? };
     return if (packs != null and !compiles) .{ "ld.lld: error: unknown -z value", packs.? } else null;
 }
@@ -215,6 +216,24 @@ const paired = &[_]S{
     "-I",  "-isystem", "-iquote", "-idirafter", "-include", "--include", "-imacros", "-x", "-MF",
     "-MT", "-MQ",      "-D",      "-U",         "-L",
 };
+
+const safe_z_keywords = &[_]S{ "relro", "now", "noexecstack" };
+
+/// Whether `arg` is a `-Wl,` sequence of safe ELF `-z,<keyword>` hardening options
+/// (for example `-Wl,-z,relro` or `-Wl,-z,relro,-z,now`).
+fn isSafeWlZ(arg: S) bool {
+    const prefix = "-Wl,";
+    if (!mem.startsWith(u8, arg, prefix)) return false;
+    const rest = arg[prefix.len..];
+    if (rest.len == 0) return false;
+    var it = mem.splitScalar(u8, rest, ',');
+    while (it.next()) |flag| {
+        if (!mem.eql(u8, flag, "-z")) return false;
+        const keyword = it.next() orelse return false;
+        if (!equals(keyword, safe_z_keywords)) return false;
+    }
+    return true;
+}
 
 fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S {
     const mode: S = @tagName(tool.mode);
@@ -327,6 +346,22 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             try out.appendSlice(a, &.{ "-MMD", "-MF", file });
         } else if (mem.eql(u8, arg, "-Wl,-r")) {
             try out.append(a, "-r");
+        } else if (isSafeWlZ(arg)) {
+            try out.append(a, arg);
+        } else if (mem.eql(u8, arg, "-Wl,-z")) {
+            i += 1;
+            if (i == r.args.len) return error.InvalidNativeArgument;
+            why.* = r.args[i];
+            const prefix = starts(r.args[i], &.{"-Wl,"}) orelse return error.UnsupportedNativeFlag;
+            const keyword = r.args[i][prefix.len..];
+            if (!equals(keyword, safe_z_keywords)) return error.UnsupportedNativeFlag;
+            try out.append(a, try mem.concat(a, u8, &.{ "-Wl,-z,", keyword }));
+        } else if (mem.eql(u8, arg, "-z")) {
+            i += 1;
+            if (i == r.args.len) return error.InvalidNativeArgument;
+            why.* = r.args[i];
+            if (!equals(r.args[i], safe_z_keywords)) return error.UnsupportedNativeFlag;
+            try out.append(a, try mem.concat(a, u8, &.{ "-Wl,-z,", r.args[i] }));
         } else if (mem.eql(u8, arg, "-Wl,-single_module")) {
             // Apple's linker does so always, and only still knows the word.
         } else if (mem.eql(u8, arg, "-Wl,-no_fixup_chains")) {
@@ -586,6 +621,11 @@ test "rust.host native tool lets a link fail for flags of another system's linke
     const Row = struct { Call, []const S, ?S };
     for ([_]Row{
         .{ mac, &.{ "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-Wl,-z,now", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-Wl,-z,noexecstack", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-Wl,-z,relro,-z,now", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-Wl,-z", "-Wl,relro", "a.c" }, "ld: unknown options" },
+        .{ mac, &.{ "-z", "relro", "a.c" }, "ld: unknown options" },
         .{ mac, &.{ "a.c", "-Wl,--as-needed" }, "ld: unknown options" },
         .{ mac, &.{ "-V", "a.c" }, "error: unknown clang option" },
         .{ mac, &.{ "-I", "-V", "-E", "-" }, null },
@@ -596,8 +636,12 @@ test "rust.host native tool lets a link fail for flags of another system's linke
         .{ mac, &.{ "-Wl,-dead_strip", "a.c" }, null },
         .{ mac, &.{ "--target=aarch64-linux-gnu", "-Wl,-z,relro", "a.c" }, null },
         .{ mac, &.{ "--target=arm64-apple-macosx", "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
+        .{ linux, &.{ "--target=arm64-apple-macosx", "-Wl,-z,relro", "a.c" }, "ld: unknown options" },
         .{ mac, &.{ "-shared", "-Wl,-soname,x", "a.c" }, "ld: unknown options" },
         .{ linux, &.{ "-Wl,-z,relro", "a.c" }, null },
+        .{ linux, &.{ "-Wl,-z,now", "a.c" }, null },
+        .{ linux, &.{ "-Wl,-z,noexecstack", "a.c" }, null },
+        .{ linux, &.{ "-Wl,-z,relro,-z,now", "a.c" }, null },
         .{
             linux,
             &.{ "-fPIE", "-pie", "-Wl,-z,pack-relative-relocs", "-o", "x", "a.c" },
@@ -612,8 +656,11 @@ test "rust.host native tool lets a link fail for flags of another system's linke
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     try t.expectEqualStrings("ld\n", (try told(arena.allocator(), &.{"-print-prog-name=ld"})).?);
+    try t.expectEqual(null, unknown(mac, "x86_64-linux-gnu-gcc", &.{ "-Wl,-z,relro", "a.c" }));
     try t.expectEqual(null, try told(arena.allocator(), &.{ "-I", "-print-search-dirs", "-E", "-" }));
     try t.expectEqual(null, try told(arena.allocator(), &.{ "--include", "-print-search-dirs", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "-z", "-print-search-dirs", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "-Wl,-z", "-print-search-dirs", "-E", "-" }));
     try t.expectEqual(null, try told(arena.allocator(), &.{ "-I", "-print-prog-name=ld", "-E", "-" }));
     try t.expectEqual(null, try told(arena.allocator(), &.{ "--include", "-print-prog-name=ld", "-E", "-" }));
     try t.expectEqual(null, try told(arena.allocator(), &.{ "-c", "a.c" }));
@@ -717,6 +764,21 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
             "-Wl,-exported_symbols_list,l a.c",
             "cc -target aarch64-macos " ++ head ++ " -Wl,-exported_symbols_list,l a.c",
         },
+        .{
+            "x86_64-linux-gnu-gcc",
+            "-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack a.c -o /o/a",
+            "cc -target x86_64-linux-gnu " ++ head ++ " -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack a.c -o /o/a",
+        },
+        .{
+            "x86_64-linux-gnu-gcc",
+            "-Wl,-z,relro,-z,now a.c -o /o/a",
+            "cc -target x86_64-linux-gnu " ++ head ++ " -Wl,-z,relro,-z,now a.c -o /o/a",
+        },
+        .{
+            "x86_64-linux-gnu-gcc",
+            "-Wl,-z -Wl,relro -z now -z noexecstack a.c -o /o/a",
+            "cc -target x86_64-linux-gnu " ++ head ++ " -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack a.c -o /o/a",
+        },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "cc", "-E -", "cc -target aarch64-macos " ++ head ++ " -E -" },
         .{ "cc", "-x c -E -", "cc -target aarch64-macos " ++ head ++ " -x c -E -" },
@@ -760,6 +822,11 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-c a.c --param", error.InvalidNativeArgument },
         .{ "cc", "-shared -Wl,-exported_symbols_list,l a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-Wl,-force_load,a,-x a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-Wl,-z", error.InvalidNativeArgument },
+        .{ "cc", "-Wl,-z relro a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-Wl,-z -Wl,origin a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-z", error.InvalidNativeArgument },
+        .{ "cc", "-z origin a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-E - -", error.InvalidNativeArgument },
         .{ "cc", "-x c -c - - -o /o/a.o", error.InvalidNativeArgument },
         .{ "cc", "-E - -o", error.InvalidNativeArgument },
@@ -797,9 +864,18 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         );
     }
     for ([_]S{
-        "-fplugin=x.so", "-Xclang",        "-B/bin",             "--sysroot=/", "-Wl,-x",
-        "-Wp,-MD,a,-DX", "-mllvm",         "-fuse-ld=/bin/sh",   "-specs=x",    "--config=x",
-        "-march=native", "-march=armv7-a", "-march=armv8-a+new", "--include=",  "--include=-",
+        "-fplugin=x.so",    "-Xclang",
+        "-B/bin",           "--sysroot=/",
+        "-Wl,-x",           "-Wl,-z,origin",
+        "-Wl,-z,execstack", "-Wl,-z,relro,-z,origin",
+        "-Wl,-z,relro,now", "-Wl,-z,relro,",
+        "-Wl,-z,",          "-Wl,-z,relro,-rpath,/tmp",
+        "-Wl,-rpath,/tmp",  "-Wl,--script=foo.ld",
+        "-Wp,-MD,a,-DX",    "-mllvm",
+        "-fuse-ld=/bin/sh", "-specs=x",
+        "--config=x",       "-march=native",
+        "-march=armv7-a",   "-march=armv8-a+new",
+        "--include=",       "--include=-",
     }) |flag| {
         try t.expectError(
             error.UnsupportedNativeFlag,
@@ -907,10 +983,14 @@ test "rust.host native tool detects standalone dash standard input only for C an
         .{ "x86_64-linux-gnu-gcc", "-dM -E -", true },
         .{ "cc", "-I --version -E -", true },
         .{ "cc", "--include --version -E -", true },
+        .{ "cc", "-z relro -E -", true },
+        .{ "cc", "-Wl,-z -Wl,relro -E -", true },
         .{ "cc", "-E -o - a.c", false },
         .{ "cc", "-I - -c a.c", false },
         .{ "cc", "--include - -c a.c", false },
         .{ "cc", "-E - --include", false },
+        .{ "cc", "-z - -c a.c", false },
+        .{ "cc", "-Wl,-z - -c a.c", false },
         .{ "cc", "-D - -c a.c", false },
         .{ "cc", "-E - -", false },
         .{ "cc", "--version -", false },
