@@ -486,8 +486,8 @@ test "rust.package a package for the host and the program is one crate where bot
         },
     };
     for ([_][]const S{ &.{}, &.{"more"} }, [_]bool{ true, false }) |features, same| {
-        // Scripts unwind, and a program for this machine may not.
-        const one = same and try cfg.panic(m.machine, .target) == .unwind;
+        // Scripts unwind where the image writer has unwind tables; elsewhere host and target both abort.
+        const one = same and try cfg.panic(m.machine, .target) == try cfg.panic(m.machine, .host);
         const nodes = [_]m.Node{
             .{
                 .pkg = app,
