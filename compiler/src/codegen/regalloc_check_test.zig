@@ -607,7 +607,7 @@ fn callForms(a: Allocator, callee: ssa.FnId) !void {
                 try testing.expectEqual(@intFromBool(form != .plain), caller.landings);
                 if (form != .plain) try testing.expectEqual(caller.volatiles, caller.lost);
             }
-            if (isa == 0 and callee == 1) try testing.expect(seen[0].lost & 0xffff != seen[0].volatiles & 0xffff);
+            if (callee == 1) try testing.expect(seen[0].lost & 0xffff != seen[0].volatiles & 0xffff);
             try testing.expect(seen[0].code.len != 0);
             if (callee == 0) try testing.expect(mem.startsWith(u8, seen[1].code, seen[0].code));
         }

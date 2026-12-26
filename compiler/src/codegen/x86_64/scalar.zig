@@ -226,14 +226,22 @@ pub fn arguments(
     if (variadic and row.variadic == .vector_count) try enc.movImm32(c.b, c.a, .rax, cursor.fp);
 }
 
-/// Whether one of `args` goes on the stack, where `arguments` would put it.
-pub fn stacked(c: anytype, args: []const u32, row: *const ssa.convention.Convention) bool {
+/// End byte offset from SP written by `arguments` (including callee shadow space).
+pub fn outgoingEnd(c: anytype, args: []const u32, row: *const ssa.convention.Convention) !u32 {
     var cursor = Cursor{ .row = row, .stack = row.shadow };
-    for (args) |v| switch (cursor.next(c.f.insts.items(.ty)[v])) {
-        .loc => |dst| if (dst.tag == .spill) return true,
-        .xmm, .high => {},
-    };
-    return false;
+    for (args) |v| {
+        const ty = c.f.insts.items(.ty)[v];
+        if (((c.strict or row.positional) and isQuad(ty)) or (ty == .quad_hi and cursor.fp == 0)) {
+            return error.UnsupportedOp;
+        }
+        _ = cursor.next(ty);
+    }
+    return cursor.stack;
+}
+
+/// Whether one of `args` goes on the stack, where `arguments` would put it.
+pub fn stacked(c: anytype, args: []const u32, row: *const ssa.convention.Convention) !bool {
+    return (try outgoingEnd(c, args, row)) > row.shadow;
 }
 
 pub fn narrow(c: anytype) !void {

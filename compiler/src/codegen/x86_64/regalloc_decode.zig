@@ -80,6 +80,16 @@ fn convention(kind: Convention) check.Abi {
     return abi;
 }
 
+/// Whether a native function can safely allocate r15 as a callee-saved register.
+/// Restrict to leaf functions without SFI accesses so callers never overwrite a callee's sandbox base.
+pub fn canUseR15(f: *const ssa.Function) bool {
+    for (f.insts.items(.op)) |op| switch (op) {
+        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64, .call, .call_indirect => return false,
+        else => {},
+    };
+    return true;
+}
+
 /// Refuses the function when a register or slot does not hold what its
 /// reader expects.
 pub fn verify(
@@ -87,13 +97,14 @@ pub fn verify(
     f: *const ssa.Function,
     kind: Convention,
     locs: []const common.Loc,
+    masks: ?[]const u32,
     refs: anytype,
     e: Emitted,
     trace: ?*@import("../../ir/explain.zig").Trace,
 ) check.Error!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const in = try input(arena.allocator(), f, kind, locs, refs, e);
+    const in = try input(arena.allocator(), f, kind, locs, masks, refs, e);
     const isa = Decoder{ .code = e.code };
     if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
     try check.For(Decoder).prove(arena.allocator(), in, isa);
@@ -105,11 +116,13 @@ pub fn input(
     f: *const ssa.Function,
     kind: Convention,
     locs: []const common.Loc,
+    masks: ?[]const u32,
     refs: anytype,
     e: Emitted,
 ) error{OutOfMemory}!check.Input {
     const named = [_]check.Abi{ convention(kind), convention(.sysv), convention(.win64) };
-    const abi = named[@backingInt(f.convention)];
+    var abi = named[@backingInt(f.convention)];
+    if (kind != .strict and canUseR15(f)) abi.pinned = 0;
     const starts = try a.alloc(u32, e.starts.len);
     for (starts, e.starts) |*to, from| to.* = @intCast(from);
     var jumps: std.ArrayListUnmanaged(check.Jump) = .empty;
@@ -146,6 +159,7 @@ pub fn input(
         .starts = starts,
         .jumps = jumps.items,
         .landings = e.landings,
+        .masks = masks,
         .patches = .{
             .call = calls.items,
             .fn_ptr = functions.items,
@@ -181,6 +195,40 @@ pub const Decoder = struct {
         return s;
     }
 };
+
+/// Decodes every GPR written by `code`, matching each direct `call rel32` against `refs` (in code order).
+/// Indirect calls/jumps, syscalls, unmatched calls, or undecodable bytes saturate to `full_mask`.
+pub fn clobberMask(code: []const u8, refs: anytype, full_mask: u32) u32 {
+    if (code.len == 0) return full_mask;
+    const decoder = Decoder{ .code = code };
+    var mask: u32 = 0;
+    var returns = false;
+    var ref_idx: usize = 0;
+    var pos: u32 = 0;
+    while (pos < code.len) {
+        const s = decoder.decode(pos) orelse return full_mask;
+        std.debug.assert(s.next > pos);
+        switch (s.kind) {
+            .call_reg, .jump_reg, .syscall => return full_mask,
+            .call => {
+                const disp = pos + 1;
+                while (ref_idx < refs.len and (refs[ref_idx] != .call or refs[ref_idx].call.word_idx < disp)) {
+                    ref_idx += 1;
+                }
+                if (ref_idx >= refs.len or refs[ref_idx].call.word_idx != disp) return full_mask;
+                ref_idx += 1;
+            },
+            .ret => returns = true,
+            else => {},
+        }
+        if (s.rd < 16) mask |= @as(u32, 1) << @intCast(s.rd);
+        if (s.rd2 < 16) mask |= @as(u32, 1) << @intCast(s.rd2);
+        pos = s.next;
+    }
+    // A caller takes its result from rax (and rdx on SysV), even from a function that never returns.
+    if (!returns) mask |= (1 << RAX) | (1 << RDX);
+    return mask & full_mask;
+}
 
 const Reader = struct {
     code: []const u8,

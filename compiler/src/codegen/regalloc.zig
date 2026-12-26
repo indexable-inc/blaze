@@ -287,6 +287,29 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, ops: []const ssa.O
 /// Registers that no value gets, by bit. Tests take some away, so that small programs have too few.
 pub threadlocal var withheld: u32 = 0;
 
+/// Around instruction `at`: what `register` holds goes to `place` before it, and comes back behind it.
+pub const Save = struct {
+    at: u32,
+    register: u5,
+    place: Loc,
+    store: bool = true,
+    load: bool,
+
+    fn before(_: void, x: Save, y: Save) bool {
+        return if (x.at != y.at) x.at < y.at else x.register < y.register;
+    }
+
+    pub fn atInst(saves: []const Save, at: u32) []const Save {
+        if (saves.len == 0) return &.{};
+        const range = std.sort.equalRange(Save, saves, at, struct {
+            fn order(want: u32, s: Save) math.Order {
+                return math.order(want, s.at);
+            }
+        }.order);
+        return saves[range[0]..range[1]];
+    }
+};
+
 pub fn For(comptime Config: type) type {
     return struct {
         pub const MAX_REGS = Config.MAX_REGS;
@@ -295,24 +318,17 @@ pub fn For(comptime Config: type) type {
         const CodegenError = Config.CodegenError;
         const arg_regs: []const u5 = Config.ARG_REGS;
         const max_params = Config.MAX_PARAMS;
+        const result_scalar: u16 = @as(u16, 1) << @intCast(Config.RESULT_REGS[0]);
+        const result_pair: u16 = blk: {
+            var mask: u16 = 0;
+            for (Config.RESULT_REGS) |r| mask |= @as(u16, 1) << @intCast(r);
+            break :blk mask;
+        };
 
         const argument_masks = blk: {
             var masks: [arg_regs.len + 1]u16 = @splat(0);
             for (arg_regs, 0..) |r, i| masks[i + 1] = masks[i] | (@as(u16, 1) << @intCast(r));
             break :blk masks;
-        };
-
-        /// Around instruction `at`: what `register` holds goes to `place` before it, and comes back behind it.
-        pub const Save = struct {
-            at: u32,
-            register: u5,
-            place: Loc,
-            store: bool = true,
-            load: bool,
-
-            fn before(_: void, x: Save, y: Save) bool {
-                return if (x.at != y.at) x.at < y.at else x.register < y.register;
-            }
         };
 
         pub const Allocation = struct {
@@ -341,13 +357,7 @@ pub fn For(comptime Config: type) type {
             }
 
             pub fn savesAt(a: *const @This(), at: u32) []const Save {
-                if (a.saves.len == 0) return &.{};
-                const range = std.sort.equalRange(Save, a.saves, at, struct {
-                    fn order(want: u32, s: Save) math.Order {
-                        return math.order(want, s.at);
-                    }
-                }.order);
-                return a.saves[range[0]..range[1]];
+                return Save.atInst(a.saves, at);
             }
 
             /// How far above the outgoing arguments the halves in `saved_vectors` lie.
@@ -917,12 +927,7 @@ pub fn For(comptime Config: type) type {
                 const n = func.insts.len;
                 const chunks = alive_.chunksOf(func);
                 // Guard exits bypass the normal epilogue and cannot use callee saves.
-                const kept: []const u5 = if (Config.guardedFrame(mode))
-                    &.{}
-                else if (mode.isSfi())
-                    Config.CALLEE_REGS_SFI
-                else
-                    Config.CALLEE_REGS_NATIVE;
+                const kept: []const u5 = Config.calleeRegs(func, mode);
                 var self: Placing = .{
                     .a = a,
                     .func = func,
@@ -1335,7 +1340,7 @@ pub fn For(comptime Config: type) type {
             if (func.insts.items(.op)[pos] != .call or target >= masks.len or func.unwinds(pos)) return 0xffff;
             // A callee that never returns may not write its result register, but the caller still reads it.
             const ty = func.insts.items(.ty)[pos];
-            const result: u16 = if (ty == .void or ty.isFloat()) 0 else if (ty.isPair()) 3 else 1;
+            const result: u16 = if (ty == .void or ty.isFloat()) 0 else if (ty.isPair()) result_pair else result_scalar;
             return @as(u16, @truncate(masks[target])) | argument_masks[@min(arg_regs.len, argc)] | result;
         }
 
