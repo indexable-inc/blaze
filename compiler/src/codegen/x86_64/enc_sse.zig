@@ -83,6 +83,63 @@ pub fn storeXmmMem(b: anytype, a: Allocator, src: u4, base: enc.Reg, d: i32, sin
     try xmmMem(b, a, single, 0x11, src, base, d);
 }
 
+fn xmmMemIndexed(
+    b: anytype,
+    a: Allocator,
+    single: bool,
+    op: u8,
+    r: u4,
+    base: enc.Reg,
+    index: enc.Reg,
+    scale: enc.Scale,
+    d: i32,
+) !void {
+    assert(index != .rsp);
+    const bm: u4 = @backingInt(base);
+    const xm: u4 = @backingInt(index);
+    const low_base: u8 = bm & 7;
+    const fits8 = d >= -128 and d <= 127;
+    const mode: u8 = if (d == 0 and low_base != 5) 0 else if (fits8) 1 else 2;
+    try b.append(a, if (single) 0xf3 else 0xf2);
+    const rex: u8 = 0x40 | (@as(u8, r >> 3) << 2) | (@as(u8, xm >> 3) << 1) | (bm >> 3);
+    if (rex != 0x40) try b.append(a, rex);
+    const sib: u8 = (@as(u8, @backingInt(scale)) << 6) | (@as(u8, xm & 7) << 3) | low_base;
+    try b.appendSlice(a, &.{ 0x0f, op, (mode << 6) | (@as(u8, r & 7) << 3) | 4, sib });
+    if (mode == 1) {
+        try b.append(a, @bitCast(@as(i8, @intCast(d))));
+    } else if (mode == 2) {
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(i32, &bytes, d, .little);
+        try b.appendSlice(a, &bytes);
+    }
+}
+
+pub fn loadXmmMemIndexed(
+    b: anytype,
+    a: Allocator,
+    dst: u4,
+    base: enc.Reg,
+    index: enc.Reg,
+    scale: enc.Scale,
+    d: i32,
+    single: bool,
+) !void {
+    try xmmMemIndexed(b, a, single, 0x10, dst, base, index, scale, d);
+}
+
+pub fn storeXmmMemIndexed(
+    b: anytype,
+    a: Allocator,
+    src: u4,
+    base: enc.Reg,
+    index: enc.Reg,
+    scale: enc.Scale,
+    d: i32,
+    single: bool,
+) !void {
+    try xmmMemIndexed(b, a, single, 0x11, src, base, index, scale, d);
+}
+
 fn fpOp(b: anytype, a: Allocator, single: bool, opcode: u8, dst: u4, src: u4) !void {
     try b.append(a, if (single) 0xf3 else 0xf2);
     try sseRex(b, a, false, dst, src);

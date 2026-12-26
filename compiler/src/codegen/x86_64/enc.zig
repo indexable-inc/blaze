@@ -37,6 +37,7 @@ pub const Cond = enum(u4) {
     le = 0xE,
     g = 0xF,
 };
+pub const Scale = enum(u2) { x1 = 0, x2 = 1, x4 = 2, x8 = 3 };
 const Buf = *std.ArrayListUnmanaged(u8);
 
 fn num(r: Reg) u8 {
@@ -92,6 +93,19 @@ fn mem(b: Buf, a: Allocator, width: u8, op: u8, r: Reg, base: Reg, d: i32) !void
     if (op == 0xb6 or op == 0xb7) try b.append(a, 0x0f);
     try b.appendSlice(a, &.{ op, (mode << 6) | (low(r) << 3) | low(base) });
     if (low(base) == 4) try b.append(a, 0x24);
+    if (mode == 1) try imm(b, a, @as(i8, @intCast(d)));
+    if (mode == 2) try imm(b, a, d);
+}
+
+// `rsp` encodes "no index" in SIB; `rbp`/`r13` with mod=00 has no base.
+fn memIndexed(b: Buf, a: Allocator, width: u8, op: u8, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    assert(index != .rsp);
+    const mode: u8 = if (d == 0 and low(base) != 5) 0 else if (fits8(d)) 1 else 2;
+    if (width == 16) try b.append(a, 0x66);
+    try rex(b, a, width == 64, num(r), num(index), num(base), width == 8 and num(r) >= 4);
+    if (op == 0xb6 or op == 0xb7) try b.append(a, 0x0f);
+    const sib: u8 = (@as(u8, @backingInt(scale)) << 6) | (low(index) << 3) | low(base);
+    try b.appendSlice(a, &.{ op, (mode << 6) | (low(r) << 3) | 4, sib });
     if (mode == 1) try imm(b, a, @as(i8, @intCast(d)));
     if (mode == 2) try imm(b, a, d);
 }
@@ -175,6 +189,21 @@ pub fn testReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
 
 pub fn imulReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0xaf, num(dst), src);
+}
+
+pub fn imulImm64(b: Buf, a: Allocator, dst: Reg, src: Reg, v: i32) !void {
+    if (fits8(v)) {
+        try rr(b, a, true, 0x6b, num(dst), src);
+        try imm(b, a, @as(i8, @intCast(v)));
+    } else {
+        try rr(b, a, true, 0x69, num(dst), src);
+        try imm(b, a, v);
+    }
+}
+
+pub fn cmovReg64(b: Buf, a: Allocator, cc: Cond, dst: Reg, src: Reg) !void {
+    try rex(b, a, true, num(dst), 0, num(src), false);
+    try b.appendSlice(a, &.{ 0x0f, 0x40 | @as(u8, @backingInt(cc)), 0xc0 | (low(dst) << 3) | low(src) });
 }
 
 pub fn movImm32(b: Buf, a: Allocator, dst: Reg, v: u32) !void {
@@ -329,8 +358,28 @@ pub fn leaBase64(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 64, 0x8d, dst, base, d);
 }
 
+pub fn leaIndexed64(b: Buf, a: Allocator, dst: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 64, 0x8d, dst, base, index, scale, d);
+}
+
 pub fn loadBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 64, 0x8b, r, base, d);
+}
+
+pub fn loadIndexed64(b: Buf, a: Allocator, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 64, 0x8b, r, base, index, scale, d);
+}
+
+pub fn loadIndexed32(b: Buf, a: Allocator, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 32, 0x8b, r, base, index, scale, d);
+}
+
+pub fn loadIndexed16(b: Buf, a: Allocator, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 32, 0xb7, r, base, index, scale, d);
+}
+
+pub fn loadIndexed8Z(b: Buf, a: Allocator, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 32, 0xb6, r, base, index, scale, d);
 }
 
 pub fn loadRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {
@@ -373,6 +422,22 @@ pub fn sfiLoad8(b: Buf, a: Allocator, r: Reg, idx: Reg) !void {
 
 pub fn storeBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 64, 0x89, r, base, d);
+}
+
+pub fn storeIndexed64(b: Buf, a: Allocator, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 64, 0x89, r, base, index, scale, d);
+}
+
+pub fn storeIndexed32(b: Buf, a: Allocator, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 32, 0x89, r, base, index, scale, d);
+}
+
+pub fn storeIndexed16(b: Buf, a: Allocator, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 16, 0x89, r, base, index, scale, d);
+}
+
+pub fn storeIndexed8(b: Buf, a: Allocator, r: Reg, base: Reg, index: Reg, scale: Scale, d: i32) !void {
+    try memIndexed(b, a, 8, 0x88, r, base, index, scale, d);
 }
 
 pub fn storeRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {

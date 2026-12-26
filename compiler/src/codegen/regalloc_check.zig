@@ -1060,8 +1060,8 @@ pub fn For(comptime Isa: type) type {
             }
         }
 
-        fn ordered(c: *Self, order: Order, d0: u28, d1: u28) Error!void {
-            if (order == .none or d0 == 0 or d1 == 0) return;
+        fn ordered(c: *Self, order: Order, d0: u28, d1: u28, unary_rhs: bool) Error!void {
+            if (order == .none or d1 == 0 or (d0 == 0 and !unary_rhs)) return;
             var any = false;
             for (c.pairs[0..c.n_pairs]) |p| {
                 if (p.order != order) continue;
@@ -1252,9 +1252,18 @@ pub fn For(comptime Isa: type) type {
                     if (c.block == NONE) return c.convertArgument(s);
                     const d0 = try c.read(s.a);
                     const d1 = try c.read(s.b);
-                    try c.ordered(s.order, d0, d1);
+                    try c.ordered(s.order, d0, d1, s.a == NO);
                     var d = d0 | d1 | try c.read(s.c);
-                    if (s.flags_in) d |= try c.read(FLAGS);
+                    if (s.flags_in) {
+                        const f = try c.read(FLAGS);
+                        if (s.order == .choose and
+                            c.ops[c.last - 1] == .select and
+                            f & ~c.const_leaves != c.asked & ~c.const_leaves)
+                        {
+                            return c.fail(.wrong_value, FLAGS, NONE, c.s.regs[FLAGS]);
+                        }
+                        d |= f;
+                    }
                     if (s.rd != NO) c.write(s.rd, c.temp(d, 0));
                     if (s.rd2 != NO) c.write(s.rd2, c.temp(d, 1));
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(d, 1);
@@ -1281,7 +1290,7 @@ pub fn For(comptime Isa: type) type {
             const offset = try c.frameAddress(s) orelse {
                 const d0 = try c.readBase(s);
                 const d1 = try c.read(s.index);
-                try c.ordered(s.order, d0, d1);
+                try c.ordered(s.order, d0, d1, false);
                 try c.addressed(s, d0 | d1);
                 c.write(s.rd, c.temp(d0 | d1 | old, 0));
                 if (s.rd2 != NO) c.write(s.rd2, c.temp(d0 | d1, 1));
@@ -1367,7 +1376,7 @@ pub fn For(comptime Isa: type) type {
                 } else {
                     const d0 = try c.readBase(s);
                     const d1 = try c.read(s.index);
-                    try c.ordered(s.order, d0, d1);
+                    try c.ordered(s.order, d0, d1, false);
                     where = d0 | d1;
                 }
                 try c.addressed(s, where);
