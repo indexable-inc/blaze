@@ -1541,3 +1541,40 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
     // ten to twenty times the instructions of a release, where it is 40,000, and the most beside other work.
     try t.expect(spent[2][0] -| spent[0][0] <= 180 * 1_000_000);
 }
+
+test "rust.reuse a check reads the package again after collection and reuses the next image" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    for (0.., [_]?usize{ null, null, 1, null, 1 }) |i, edited| {
+        if (i == 3) {
+            const gc = @import("../store/gc.zig");
+            // Leave the check record and the cached bodies in place.
+            const path = "home/" ++ @import("image_room.zig").place;
+            const isolated = comptime "isolated/" ++ fs.path.basename(path);
+            try tmp.dir.createDirPath(t.io, "isolated");
+            try tmp.dir.renamePreserve(path, tmp.dir, isolated, t.io);
+            const store = try fs.path.join(a, &.{ rig.root, "isolated" });
+            const cfg: gc.Config = .{ .max_bytes = 0, .min_age_secs = 0, .reserve_free = 0 };
+            try t.expectEqual(1, (try gc.run(a, t.io, store, cfg, .live)).reclaimed_entries);
+            try tmp.dir.renamePreserve(isolated, tmp.dir, path, t.io);
+        }
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "pub fn f()->i32 {{{d}}}", .{i}),
+        });
+        const fresh = try rig.check(a, false);
+        const saved = try rig.check(a, true);
+        try t.expect(!fresh.faults);
+        try t.expectEqualStrings(fresh.text, saved.text);
+        try t.expectEqual(null, saved.refused);
+        try t.expectEqual(edited, saved.edited);
+    }
+}

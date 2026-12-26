@@ -172,6 +172,50 @@ test "store gc: slices revalidate a late lease, replacement and manifest" {
     try root.access(io, "cache/blob", .{});
 }
 
+test "store gc: cold program images make room without disturbing a reader or its library" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.createDirPathOpen(io, "images-1", .{});
+    defer dir.close(io);
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const program = key ++ ".program";
+    const files = [_][]const u8{ program, program ++ ".used", program ++ ".seal" };
+    const other = [_][]const u8{ key ++ ".library", "notes.program", "nested/" ++ program };
+    try dir.createDirPath(io, "nested");
+    for (files ++ other) |name| try dir.writeFile(io, .{ .sub_path = name, .data = "data" });
+    const cfg: gc.Config = .{ .max_bytes = 0, .reserve_free = 0, .min_age_secs = 0 };
+    var sweep = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .live);
+    {
+        const reader = try dir.openFile(io, program, .{ .lock = .shared });
+        defer reader.close(io);
+        try t.expect(try sweep.step(null));
+        try t.expectEqual(0, sweep.report.reclaimed_bytes);
+        const held = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .dry_run);
+        try t.expectEqual(0, held.report.reclaimed_bytes);
+    }
+    for (files) |name| try dir.access(io, name, .{});
+    sweep = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .live);
+    try dir.writeFile(io, .{ .sub_path = program ++ ".used", .data = "again" });
+    try t.expect(try sweep.step(null));
+    try t.expectEqual(0, sweep.report.reclaimed_bytes);
+    const preview = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .dry_run);
+    try t.expectEqual(1, preview.report.reclaimed_entries);
+    try t.expectEqual(13, preview.report.reclaimed_bytes);
+    try t.expectEqual(12, preview.report.pinned_bytes);
+    for (files) |name| try dir.access(io, name, .{});
+    sweep = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .live);
+    try t.expect(try sweep.step(null));
+    try t.expectEqual(preview.report.reclaimed_bytes, sweep.report.reclaimed_bytes);
+    for (files) |name| try t.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    for (other) |name| try dir.access(io, name, .{});
+}
+
 const env_index = @import("../env_index.zig");
 const fn_delta = @import("../fn_delta.zig");
 

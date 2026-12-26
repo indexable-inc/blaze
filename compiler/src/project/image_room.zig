@@ -2,6 +2,7 @@
 //! other sources writes images of its own, so a rule that counts images lets checkouts that take turns remove each
 //! other's. Here `Kept.Turn` says who gives way first, and what a process has open stays.
 const std = @import("std");
+const images = @import("../store/image_files.zig");
 const gc = @import("../store/gc.zig");
 const dense = @import("../store/dense.zig");
 const sources = @import("sources");
@@ -13,7 +14,7 @@ const mem = std.mem;
 const time = std.time;
 
 /// Below the home. The next name is for files that older compilers must not remove or read.
-pub const place = ".blaze/store/images-1";
+pub const place = ".blaze/store/" ++ images.directory;
 /// For all images together, and never more than a quarter of what the disk has for them.
 const usual = 16 << 30;
 /// Beside the images: which one was removed, when, and for whom. The end keeps older compilers from taking it for an
@@ -203,7 +204,7 @@ fn noteRemoval(io: Io, dir: Io.Dir, line: S) !void {
 
 /// Removes an image unless a process has it open.
 fn unused(io: Io, dir: Io.Dir, name: S) !bool {
-    const file = dir.openFile(io, name, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+    const file = images.exclusive(io, dir, name) catch |err| switch (err) {
         error.FileNotFound => return true,
         error.WouldBlock => return false,
         else => return err,
