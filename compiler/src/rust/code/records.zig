@@ -689,14 +689,31 @@ test "rust.code C small records enter through registers and stack" {
                     if (target == .win64) .native_windows else .native,
                 );
                 const code = image.functionBytes(id);
-                const sub = mem.find(u8, code, "\x48\x83\xec") orelse return error.MissingFrame;
                 const lea = "\x4c\x8d\x54\x24"; // lea r10, [rsp + disp8]
                 const args = mem.findLast(u8, code, lea) orelse return error.MissingStackArguments;
-                // The return address and the saved frame pointer sit between the frame and the arguments.
-                try testing.expectEqual(code[sub + 3] + 16 + shadow, code[args + lea.len]);
-                // Direct-register lowering loads [r10 + 8*word] straight into the allocated GP register.
+                // Walk prologue stack adjustments (`push` and `sub rsp, imm`) before `lea r10, [rsp + disp8]`:
+                // incoming stack arguments start at `entry_rsp + 8 + shadow`.
                 const decode = @import("../../codegen/x86_64/regalloc_decode.zig");
-                const maybe_load = (decode.Decoder{ .code = code }).decode(@intCast(args + lea.len + 1));
+                const check = @import("../../codegen/regalloc_check.zig");
+                const dec = decode.Decoder{ .code = code };
+                var sp_below_entry: i64 = 0;
+                var pos: u32 = 0;
+                while (pos < args) {
+                    const step = dec.decode(pos) orelse return error.MissingFrame;
+                    switch (step.kind) {
+                        .push => sp_below_entry += 8,
+                        .pop => sp_below_entry -= 8,
+                        .sp_set => if (step.a == check.SP) {
+                            sp_below_entry -= step.disp;
+                        },
+                        else => {},
+                    }
+                    pos = step.next;
+                }
+                try testing.expect(sp_below_entry > 0);
+                try testing.expectEqual(@as(i64, @intCast(code[args + lea.len])), sp_below_entry + 8 + shadow);
+                // Direct-register lowering loads [r10 + 8*word] straight into the allocated GP register.
+                const maybe_load = dec.decode(@intCast(args + lea.len + 1));
                 try testing.expect(maybe_load != null);
                 const load = maybe_load.?;
                 try testing.expectEqual(.load, load.kind);

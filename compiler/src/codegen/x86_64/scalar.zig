@@ -3,6 +3,7 @@
 const std = @import("std");
 const common = @import("../common.zig");
 const enc = @import("enc.zig");
+const floats = @import("enc_sse.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const FP = @import("../regalloc_check.zig").FP;
 const Loc = common.Loc;
@@ -42,27 +43,23 @@ const Cursor = struct {
 const rax: Loc = .{ .tag = .reg, .val = 0 };
 
 pub fn fromXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
-    try c.b.append(c.a, 0x66);
-    if (ty != .f32) try c.b.append(c.a, 0x48);
-    try c.b.appendSlice(c.a, &.{ 0x0f, 0x7e, 0xc0 | index << 3 });
+    try floats.movXmmToGpr(c, .rax, @intCast(index), ty == .f32);
 }
 
 pub fn toXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
-    try c.b.append(c.a, 0x66);
-    if (ty != .f32) try c.b.append(c.a, 0x48);
-    try c.b.appendSlice(c.a, &.{ 0x0f, 0x6e, 0xc0 | index << 3 });
+    try floats.movGprToXmm(c, @intCast(index), .rax, ty == .f32);
 }
 
 /// Through xmm8, which holds no argument and which SysV calls may change. Win64 has no
 /// 128-bit float in a register.
 pub fn fromHigh(c: anytype, index: u8) !void {
-    try c.b.appendSlice(c.a, &.{ 0x66, 0x44, 0x0f, 0x70, 0xc0 | index, 0xee }); // pshufd xmm8, xmmN, 0xee
-    try c.b.appendSlice(c.a, "\x66\x4c\x0f\x7e\xc0"); // movq rax, xmm8
+    try floats.pshufd(c, 8, @intCast(index), 0xee);
+    try floats.movXmmToGpr(c, .rax, 8, false);
 }
 
 pub fn toHigh(c: anytype, index: u8) !void {
-    try c.b.appendSlice(c.a, "\x66\x4c\x0f\x6e\xc0"); // movq xmm8, rax
-    try c.b.appendSlice(c.a, &.{ 0x66, 0x41, 0x0f, 0x6c, 0xc0 | index << 3 }); // punpcklqdq xmmN, xmm8
+    try floats.movGprToXmm(c, 8, .rax, false);
+    try floats.punpcklqdq(c, @intCast(index), 8);
 }
 
 fn isQuad(ty: ssa.IrType) bool {

@@ -164,9 +164,18 @@ test "compute has integer multiply and add in both modes" {
             const stats = try inspect(bytes, c.fn_frame_sizes.items[0]);
             try expect(stats.multiplies == 1 and stats.adds == 1);
         } else {
-            // Zero-frame native leaf omits push rbp and uses 3-operand imul imm8.
+            // Zero-frame native leaf omits push rbp and strength-reduces `* 3` into scaled LEA `[r + r*2]`.
             try expect(!mem.startsWith(u8, bytes, "\x55\x48\x89\xe5"));
-            try expect(has(bytes, "\x6b"));
+            const dec = @import("x86_64/regalloc_decode.zig").Decoder{ .code = bytes };
+            var scaled_lea: usize = 0;
+            var pos: u32 = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                const at = if (bytes[pos] & 0xf0 == 0x40) pos + 1 else pos;
+                if (bytes[at] == 0x8d and s.kind == .op and s.a == s.b and s.order == .arith) scaled_lea += 1;
+                pos = s.next;
+            }
+            try expect(scaled_lea == 1);
         }
     }
 }
@@ -278,7 +287,8 @@ test "native call, indirect call, integer division, stack accesses and Linux wri
     try b.store64(p, q, 8);
     const d = try b.constU64(3);
     const t = try b.load64(p, 8);
-    const div = try b.add(try b.udiv(t, d), try b.sdiv(t, d));
+    const cdiv = try b.add(try b.udiv(t, d), try b.sdiv(t, d));
+    const div = try b.add(cdiv, try b.sdiv(t, n));
     const result = try b.callIndirect(try b.fnPtr(callee), .u64, &.{try b.urem(div, d)});
     const msg = try b.strPtr(try m.addRodata(a, "ok"), 2);
     _ = try b.syscall(1, &.{ try b.constU64(1), msg, try b.constU64(2) });

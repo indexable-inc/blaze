@@ -50,7 +50,11 @@ fn Faulty(comptime Isa: type) type {
 
         fn changed(self: Self, pos: u32, step: Step) Step {
             var s = step;
-            if (mem.findScalar(u32, self.dropped, pos) != null) return .{ .kind = .nop, .next = s.next };
+            if (mem.findScalar(u32, self.dropped, pos) != null) {
+                if (s.kind == .push) return .{ .kind = .sp_set, .a = check.SP, .disp = -8, .next = s.next };
+                if (s.kind == .pop) return .{ .kind = .sp_set, .a = check.SP, .disp = 8, .next = s.next };
+                return .{ .kind = .nop, .next = s.next };
+            }
             if (self.exchanged == pos) mem.swap(u8, &s.a, &s.b);
             if (self.crossed) |pair| {
                 if (pos == pair[0] or pos == pair[1]) {
@@ -233,9 +237,11 @@ fn Planter(comptime decode: type) type {
                     }
                     last = .{ pos, s };
                 } else last = null;
-                if (s.kind == .store and pos < in.starts[0]) {
+                if ((s.kind == .store or s.kind == .push) and pos < in.starts[0]) {
                     for ([_]u8{ s.a, s.b }) |r| {
-                        if (r < 64 and in.abi.preserved >> @intCast(r) & 1 != 0) try saves.put(a, r, {});
+                        if (r < 64 and r != in.abi.frame and in.abi.preserved >> @intCast(r) & 1 != 0) {
+                            try saves.put(a, r, {});
+                        }
                     }
                 }
                 pos = s.next;
@@ -245,7 +251,8 @@ fn Planter(comptime decode: type) type {
                 pos = 0;
                 while (pos < in.end) {
                     const s = isa.decode(pos).?;
-                    if (framed(in, s) and
+                    const is_save_op = framed(in, s) or s.kind == .push or s.kind == .pop;
+                    if (is_save_op and
                         (if (pos < in.starts[0]) s.a == r or s.b == r else s.rd == r or s.rd2 == r) and
                         (pos < in.starts[0] or pos >= in.marks[in.marks.len - 1].pos)) try dropped.append(a, pos);
                     pos = s.next;

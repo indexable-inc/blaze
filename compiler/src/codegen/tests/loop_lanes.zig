@@ -26,20 +26,26 @@ test "machine code does in lanes what random loops do turn by turn" {
         made += 1;
         // Half of them as the emitter wrote them, and half as the other passes leave them.
         if (seed % 2 == 0) _ = try @import("../../ir/opt.zig").optimizeModule(a, &m);
-        var code = if (x86)
-            try @import("../x86_64.zig").compileModule(a, &m, .native)
-        else
-            try @import("../aarch64.zig").compileModule(a, &m, .native, .native());
-        defer code.deinit(a);
-        var image = try JitArena.load(a, &code);
-        defer image.deinit();
-        const entry = try image.getFn(*const fn (*anyopaque, u64, u64, u64, u64) callconv(.c) u64, 0);
-        for (inputs, want) |input, o| {
-            const w = o orelse continue;
-            errdefer std.debug.print("with {any}\n", .{input});
-            var object: [loops.bytes]u8 align(16) = input.memory();
-            try std.testing.expectEqual(w.returned, entry(&object, input.p, input.q, input.n, input.x));
-            try std.testing.expectEqualSlices(u8, &w.mem, &object);
+        const x86_mod = @import("../x86_64.zig");
+        const arm_mod = @import("../aarch64.zig");
+        const x86_cpus = [_]x86_mod.CpuFeatures{ .{}, .native() };
+        const rounds: usize = if (x86) x86_cpus.len else 1;
+        for (0..rounds) |round| {
+            var code = if (x86)
+                try x86_mod.compileModuleFor(a, &m, .native, x86_cpus[round])
+            else
+                try arm_mod.compileModule(a, &m, .native, .native());
+            defer code.deinit(a);
+            var image = try JitArena.load(a, &code);
+            defer image.deinit();
+            const entry = try image.getFn(*const fn (*anyopaque, u64, u64, u64, u64) callconv(.c) u64, 0);
+            for (inputs, want) |input, o| {
+                const w = o orelse continue;
+                errdefer std.debug.print("with {any} (round {d})\n", .{ input, round });
+                var object: [loops.bytes]u8 align(16) = input.memory();
+                try std.testing.expectEqual(w.returned, entry(&object, input.p, input.q, input.n, input.x));
+                try std.testing.expectEqualSlices(u8, &w.mem, &object);
+            }
         }
     }
     try std.testing.expect(made > number / 6);

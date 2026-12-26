@@ -437,6 +437,18 @@ pub const VectorOp = enum(u8) {
     vwindow,
     /// Add double lanes zero and one in that order.
     vsum_f64x2,
+    /// Pack two 128-bit vectors into a 256-bit vector (`(lo, hi, dst256)`).
+    vpair256,
+    /// Extract low 128-bit lane from a 256-bit vector (`(src256, dst128)`).
+    vlo128,
+    /// Extract high 128-bit lane from a 256-bit vector (`(src256, dst128)`).
+    vhi128,
+    /// Pack two 256-bit vectors into a 512-bit vector (`(lo256, hi256, dst512)`).
+    vpair512,
+    /// Extract low 256-bit lane from a 512-bit vector (`(src512, dst256)`).
+    vlo256,
+    /// Extract high 256-bit lane from a 512-bit vector (`(src512, dst256)`).
+    vhi256,
 
     /// For the instruction with this number of operands.
     pub fn encoded(onto: bool, operands: usize) VectorOp {
@@ -472,6 +484,14 @@ pub const VectorOp = enum(u8) {
             std.debug.assert(op.immediate() and self.by != 0 and self.by < self.width);
             return op.encode() | @as(u32, self.width + self.by) << 8;
         }
+
+        pub fn encodeWide(self: Turn, op: VectorOp) u32 {
+            return self.encode(op) | wide_flag;
+        }
+
+        pub fn encodeWide512(self: Turn, op: VectorOp) u32 {
+            return self.encode(op) | wide512_flag;
+        }
     };
 
     /// Whether `Turn` belongs to it. `encode` alone is not an operation then.
@@ -483,7 +503,126 @@ pub const VectorOp = enum(u8) {
     }
 
     pub fn turn(aux: u32) ?Turn {
-        return .of(@truncate(aux >> 8));
+        return .of(@truncate((aux >> 8) & 0x7f));
+    }
+
+    /// Bit 15 marks a 256-bit wide vector instruction operating on 32-byte homes / YMM registers.
+    pub const wide_flag: u32 = 0x8000;
+    /// Bit 31 marks a 512-bit wide vector instruction operating on 64-byte homes / ZMM registers.
+    pub const wide512_flag: u32 = 0x8000_0000;
+
+    pub fn isWide(aux: u32) bool {
+        return (aux & wide_flag) != 0;
+    }
+
+    pub fn isWide512(aux: u32) bool {
+        return (aux & wide512_flag) != 0;
+    }
+
+    pub fn isWideAny(aux: u32) bool {
+        return (aux & (wide_flag | wide512_flag)) != 0;
+    }
+
+    pub fn vectorBytes(aux: u32) u32 {
+        return if (isWide512(aux)) 64 else if (isWide(aux)) 32 else 16;
+    }
+
+    pub fn encodeWide(self: VectorOp) u32 {
+        return self.encode() | wide_flag;
+    }
+
+    pub fn encodeWide512(self: VectorOp) u32 {
+        return self.encode() | wide512_flag;
+    }
+
+    /// Whether this operation accepts `wide_flag` for 256-bit execution.
+    pub fn supportsWide(self: VectorOp) bool {
+        return switch (self) {
+            .load,
+            .vload128,
+            .vstore128,
+            .splat,
+            .vsplat64,
+            .vsplat32,
+            .vand128,
+            .vor128,
+            .vxor128,
+            .vpick128,
+            .vadd_u8x16,
+            .vadd_u16x8,
+            .vadd_u32x4,
+            .vadd_u64x2,
+            .vsub_u8x16,
+            .vsub_u16x8,
+            .vsub_u32x4,
+            .vsub_u64x2,
+            .vmul_u8x16,
+            .vmul_u16x8,
+            .vmul_u32x4,
+            .vmul_u64x2,
+            .vmla_u32x4,
+            .vmla_f64x2,
+            .veq_u8x16,
+            .veq_u16x8,
+            .veq_u32x4,
+            .vgt_i8x16,
+            .vgt_i16x8,
+            .vgt_i32x4,
+            .vqadd_u8x16,
+            .vqadd_u16x8,
+            .vqadd_i8x16,
+            .vqadd_i16x8,
+            .vqsub_u8x16,
+            .vqsub_u16x8,
+            .vqsub_i8x16,
+            .vqsub_i16x8,
+            .vadd_f32x4,
+            .vadd_f64x2,
+            .vsub_f32x4,
+            .vsub_f64x2,
+            .vmul_f32x4,
+            .vmul_f64x2,
+            .vdiv_f32x4,
+            .vdiv_f64x2,
+            .vlow_u8x16,
+            .vlow_u16x8,
+            .vlow_u32x4,
+            .vlow_u64x2,
+            .vhigh_u8x16,
+            .vhigh_u16x8,
+            .vhigh_u32x4,
+            .vhigh_u64x2,
+            .vshl_u32x4,
+            .vshr_u32x4,
+            .vshr_i32x4,
+            .vshl_u64x2,
+            .vshr_u64x2,
+            .vshr_i64x2,
+            .vshli,
+            .vshri,
+            .vsari,
+            .vroli,
+            => true,
+            else => false,
+        };
+    }
+
+    /// Required byte width of operand `arg_index` when it denotes a vector home (`0` for scalar/non-home operands).
+    pub fn slotBytes(self: VectorOp, aux_val: u32, arg_index: usize) u32 {
+        if (self == .cas128) return 0;
+        const argc = self.arity();
+        if (arg_index >= argc) return 0;
+        const is_slot = (self.vectorResult() and arg_index + 1 == argc) or
+            (self == .vstore128 and arg_index == 1) or
+            !self.scalarInput(arg_index);
+        if (!is_slot) return 0;
+        return switch (self) {
+            .vpair256 => if (arg_index == 2) 32 else 16,
+            .vlo128, .vhi128 => if (arg_index == 0) 32 else 16,
+            .vpair512 => if (arg_index == 2) 64 else 32,
+            .vlo256, .vhi256 => if (arg_index == 0) 64 else 32,
+            else => vectorBytes(aux_val),
+        };
     }
 
     /// The bytes of a lane of an operation that shifts by lane.
@@ -549,6 +688,12 @@ pub const VectorOp = enum(u8) {
             .vcode3,
             .vonto1,
             .vonto2,
+            .vpair256,
+            .vlo128,
+            .vhi128,
+            .vpair512,
+            .vlo256,
+            .vhi256,
             => false,
             else => true,
         };
@@ -669,6 +814,12 @@ pub const VectorOp = enum(u8) {
             .vcode3,
             .vonto1,
             .vonto2,
+            .vpair256,
+            .vlo128,
+            .vhi128,
+            .vpair512,
+            .vlo256,
+            .vhi256,
             => null,
         };
     }
@@ -688,6 +839,8 @@ pub const VectorOp = enum(u8) {
             .vwindow,
             .vwords,
             .vpick128,
+            .vpair256,
+            .vpair512,
             .vsub_u8x16,
             .vsub_u16x8,
             .vsub_u32x4,
@@ -763,6 +916,10 @@ pub const VectorOp = enum(u8) {
             .vcnt128,
             .vword0,
             .vword1,
+            .vlo128,
+            .vhi128,
+            .vlo256,
+            .vhi256,
             => false,
             .vadd_u64x2,
             .vmul_u64x2,
@@ -795,10 +952,12 @@ pub const VectorOp = enum(u8) {
     const base: u32 = 0x4e450000;
 
     pub fn decode(aux: u32) ?VectorOp {
-        const at = aux & 0xff;
-        if (aux & ~@as(u32, 0xffff) != base or at >= @typeInfo(VectorOp).@"enum".field_names.len) return null;
+        if (isWide(aux) and isWide512(aux)) return null;
+        const raw = aux & ~wide512_flag;
+        const at = raw & 0xff;
+        if (raw & ~@as(u32, 0xffff) != base or at >= @typeInfo(VectorOp).@"enum".field_names.len) return null;
         const op: VectorOp = @fromBackingInt(@intCast(at));
-        return if (op.immediate() == (turn(aux) != null) and (op.immediate() or aux >> 8 & 0xff == 0)) op else null;
+        return if (op.immediate() == (turn(raw) != null) and (op.immediate() or (raw >> 8) & 0x7f == 0)) op else null;
     }
 
     pub fn arity(self: VectorOp) u32 {
@@ -835,6 +994,8 @@ pub const VectorOp = enum(u8) {
             .vand128,
             .vxor128,
             .vpick128,
+            .vpair256,
+            .vpair512,
             .veven_u8x16,
             .veven_u16x8,
             .veven_u32x4,
@@ -867,6 +1028,10 @@ pub const VectorOp = enum(u8) {
             .vcnt128,
             .vword0,
             .vword1,
+            .vlo128,
+            .vhi128,
+            .vlo256,
+            .vhi256,
             => false,
             else => unreachable,
         };
@@ -916,6 +1081,12 @@ pub const VectorOp = enum(u8) {
             .vcnt128,
             .vwords,
             .vpick128,
+            .vpair256,
+            .vlo128,
+            .vhi128,
+            .vpair512,
+            .vlo256,
+            .vhi256,
             .veven_u8x16,
             .veven_u16x8,
             .veven_u32x4,
@@ -1169,6 +1340,14 @@ pub const Op = enum(u8) {
     /// A plain one. Reading twice is no more than reading once.
     pub fn isLoad(self: Op) bool {
         return self.accessWidth() != 0 and !self.isStore();
+    }
+
+    /// True for any instruction that reads memory (plain loads, SFI loads, `peek128`, `memchr`).
+    pub fn readsMemory(self: Op) bool {
+        return self.isLoad() or switch (self) {
+            .peek128, .memchr, .sfi_load8, .sfi_load64 => true,
+            else => false,
+        };
     }
 
     pub fn isStore(self: Op) bool {

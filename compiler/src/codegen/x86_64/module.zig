@@ -179,17 +179,17 @@ const CompileFn = *const fn (
     Allocator,
     *const ssa.Function,
     CodegenMode,
-    ?[]const u32,
     CpuFeatures,
+    ?[]const u32,
     *FunctionCode,
     ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32;
 const Batch = struct {
     module: *const ssa.Module,
     mode: CodegenMode,
+    cpu: CpuFeatures,
     full_abi: u32,
     masks: ?[]const u32,
-    cpu: CpuFeatures,
     results: []FunctionCode,
     order: []usize,
     lower: CompileFn,
@@ -232,8 +232,8 @@ const Batch = struct {
             a,
             f,
             self.mode,
-            self.masks,
             self.cpu,
+            self.masks,
             result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
         );
@@ -346,7 +346,7 @@ const Batch = struct {
     }
 };
 
-/// Makes the references to what the module itself defines direct: `mov rax, [rip + slot]` becomes a `lea`, and
+/// Makes the references to what the module itself defines direct: `mov rd, [rip + slot]` becomes a `lea`, and
 /// `call [rip + slot]` a call with a prefix that means nothing to it.
 fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenError!void {
     var kept: usize = 0;
@@ -363,7 +363,7 @@ fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenEr
         const called = before[1] == 0xFF and before[2] == 0x15;
         if (called and place == .code) {
             before[1..3].* = .{ 0x67, 0xE8 };
-        } else if (!called and mem.eql(u8, before, "\x48\x8b\x05")) {
+        } else if (!called and (before[0] & 0xfb) == 0x48 and before[1] == 0x8b and (before[2] & 0xc7) == 0x05) {
             before[1] = 0x8D;
         } else return error.UnsupportedOp;
         switch (place) {
@@ -372,7 +372,7 @@ fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenEr
             .global => |at| try out.global_patches.append(a, .{
                 .word_idx = p.word_idx,
                 .target = .{ .global = at },
-                .rd = 0,
+                .rd = p.rd,
             }),
         }
     }
@@ -451,9 +451,9 @@ fn compileImpl(
         .store = store,
         .module = m,
         .mode = mode,
+        .cpu = cpu,
         .full_abi = full_abi,
         .masks = masks,
-        .cpu = cpu,
         .results = results,
         .order = &.{},
         .lower = lower,
@@ -475,6 +475,8 @@ fn compileImpl(
         out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
         if (f.machine) |x| {
             total = math.cast(u32, mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
+        } else if (!mode.isSfi() and result.bytes.items.len != 0) {
+            total = math.cast(u32, mem.alignForward(u64, total, 16)) orelse return error.BranchOutOfRange;
         }
         out.fn_byte_offsets.appendAssumeCapacity(total);
         const len = math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
