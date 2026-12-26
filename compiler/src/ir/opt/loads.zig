@@ -9,8 +9,10 @@ const ssa = @import("../ssa/mod.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Plan = @import("rewrite.zig");
 const EscapeScan = @import("store_forward.zig").EscapeScan;
-const Access = @import("memory_ssa.zig").Access;
-const Place = @import("memory_ssa.zig").Place;
+const Access = memory_ssa.Access;
+const Place = memory_ssa.Place;
+const Private = memory_ssa.Private;
+const zeroExtended = memory_ssa.zeroExtended;
 const Address = @import("address.zig");
 const runs = @import("../passes.zig").runs;
 const A = std.mem.Allocator;
@@ -20,6 +22,8 @@ const Block = ssa.BlockId;
 const NONE = ssa.NONE;
 const heap = std.heap;
 const mem = std.mem;
+const memory_ssa = @import("memory_ssa.zig");
+const enums = std.enums;
 
 /// Which memory there is: the last write, or the block where different ones meet.
 const Version = u32;
@@ -34,9 +38,8 @@ const Memory = struct {
     before: []Version,
     out: []Version,
     owner: []Block,
-    /// Exclusive inputs whose address nobody keeps: only loads and stores of this function use it, and calls that
-    /// borrow it. No other call can reach their bytes, and no access to an address that was not made from them.
-    unshared: u32 = 0,
+    /// Private objects whose address never escapes: exclusive inputs, local stack slots, and fresh heap allocations.
+    private: Private = .{},
     /// The blocks that one search went through.
     seen: []u32,
     epoch: u32 = 0,
@@ -112,66 +115,8 @@ const Memory = struct {
             }
             m.out[b] = version;
         }
-        m.unshared = m.unsharedInputs();
+        m.private = try Private.init(scratch, f, callees);
         return m;
-    }
-
-    fn unsharedInputs(m: *const Memory) u32 {
-        const f = m.f;
-        var exclusive = f.param_noalias_mask;
-        if (exclusive == 0) return 0;
-        for (0..f.insts.len) |i| {
-            const x = f.insts.get(i);
-            var inputs = f.operands(i);
-            while (inputs.next()) |use| {
-                if (use.value >= f.insts.len) continue;
-                const from = f.insts.get(Place.of(f, use.value, true).from);
-                if (from.op != .param or from.aux >= ssa.MAX_PARAMS) continue;
-                switch (x.op) {
-                    // The address of an access, and an address made from it, which has the same origin.
-                    .load8, .load16, .load32, .load64, .load128 => continue,
-                    .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
-                    .copy, .reinterpret, .add, .gep => if (Place.of(
-                        f,
-                        @intCast(i),
-                        true,
-                    ).from == Place.of(f, use.value, true).from) continue,
-                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
-                    .call => if (m.borrows(i, use.value)) continue,
-                    else => {},
-                }
-                exclusive &= ~(@as(u32, 1) << @intCast(from.aux));
-            }
-        }
-        return exclusive;
-    }
-
-    /// Whether the callee of call `i` forgets the address `v` when it is done, wherever the call passes it.
-    fn borrows(m: *const Memory, i: usize, v: Id) bool {
-        for (m.f.callArgsOf(i), 0..) |arg, k| {
-            if (arg == v and !ssa.Attributes.takes(m.callees, .lent, m.f, i, k)) return false;
-        }
-        return true;
-    }
-
-    /// Whether the callee of call `i` may write by way of an address that was made from what `load` reads.
-    fn passes(m: *const Memory, i: Id, load: Access) bool {
-        for (m.f.callArgsOf(i), 0..) |arg, k| {
-            if (Place.of(m.f, arg, true).from == load.origin.from and
-                !ssa.Attributes.takes(m.callees, .unwritten, m.f, i, k))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// Whether the address is made from an input that nobody outside this function has while no call borrows it.
-    fn alone(m: *const Memory, access: Access) bool {
-        const from = m.f.insts.get(access.origin.from);
-        return from.op == .param and
-            from.aux < ssa.MAX_PARAMS and
-            m.unshared & (@as(u32, 1) << @intCast(from.aux)) != 0;
     }
 
     /// Whether write `i` may change what `load` reads. Both belong to one activation, and the address of the load
@@ -180,14 +125,17 @@ const Memory = struct {
         const x = m.f.insts.get(i);
         if (x.op.isStore() and x.op.accessWidth() != 0) {
             const store = Access.init(m.f, x.lhs, x.aux, x.op.accessWidth());
-            // Every address made from such an input leads back to it, so any other one is that of something else.
-            if (store.origin.from != load.origin.from and (m.alone(store) or m.alone(load))) return false;
-            return store.overlaps(load, m.f);
+            // Every address made from a private object leads back to it, so any other one is that of something else.
+            if (!Private.sameRoot(m.f, store.origin.from, load.origin.from) and
+                (m.private.alone(m.f, store) or m.private.alone(m.f, load))) return false;
+            return store.overlapsExact(load, m.f);
         }
         if (x.op != .call and x.op != .call_indirect) return true;
-        if (m.alone(load) and (x.op != .call or !m.passes(i, load))) return false;
+        if (m.private.alone(m.f, load) and (x.op != .call or !Private.clobberedByCall(m.f, m.callees, i, load))) {
+            return false;
+        }
         const written = Access.ofCall(m.f, i, m.callees) orelse return true;
-        return written.overlaps(load, m.f);
+        return written.overlapsExact(load, m.f);
     }
 
     /// The last version before `start`, or itself, in which the bytes of `load` may be new.
@@ -195,7 +143,10 @@ const Memory = struct {
         if (!runs(.disjoint)) return start;
         if (marked.frozen(m.f)) return always;
         var load = marked;
-        var made = m.owner[load.ptr];
+        var made: Block = if ((load.base == .global or load.base == .literal) and load.origin.known)
+            0
+        else
+            m.owner[load.ptr];
         var version = start;
         while (m.fuel != 0) {
             m.fuel -= 1;
@@ -203,9 +154,6 @@ const Memory = struct {
                 if (m.touches(version, load)) return version;
                 version = m.before[version];
             } else version = m.above(@intCast(version - m.f.insts.len), load, made) orelse {
-                // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it
-                // promised.
-                const offset = std.math.cast(u32, load.origin.at) orelse return version;
                 // The address of an element is what its parts are, and they may be older than their sum.
                 if (Address.of(m.f, load.ptr)) |parts| {
                     const older = m.later(parts);
@@ -215,9 +163,15 @@ const Memory = struct {
                     load.root = load.origin.from;
                     continue;
                 }
+                // An inlined call marks its borrow anew. Above that the bytes are the same ones, without what it
+                // promised.
+                const offset = std.math.cast(u32, load.origin.at) orelse return version;
                 if (!load.origin.known or load.origin.from == load.ptr) return version;
                 load = .init(m.f, load.origin.from, offset, load.width);
-                made = m.owner[load.ptr];
+                made = if ((load.base == .global or load.base == .literal) and load.origin.known)
+                    0
+                else
+                    m.owner[load.ptr];
                 continue;
             };
         }
@@ -312,11 +266,27 @@ const Key = struct {
                 .version = version,
             };
         if (access.origin.known) {
+            if (access.base == .global or access.base == .literal) {
+                const seg_base: u64 = f.insts.items(.lhs)[access.origin.from];
+                const tag: Id = if (access.base == .global) NONE else NONE - 1;
+                return .{ .op = op, .ty = ty, .from = tag, .at = seg_base +% access.origin.at, .version = version };
+            }
             return .{ .op = op, .ty = ty, .from = access.origin.from, .at = access.origin.at, .version = version };
         }
         return .{ .op = op, .ty = ty, .from = access.ptr, .at = access.offset, .version = version };
     }
 };
+
+fn loadForStore(op: ssa.Op) ?ssa.Op {
+    return switch (op) {
+        .store8 => .load8,
+        .store16 => .load16,
+        .store32 => .load32,
+        .store64 => .load64,
+        .store128 => .load128,
+        else => null,
+    };
+}
 
 /// Whether the store starts at base + index + at. A constant index can already be part of its displacement.
 fn startsAt(f: *const F, store: ssa.Inst, base: Id, index: Id, at: u64) bool {
@@ -382,17 +352,21 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
     defer arena.deinit();
     const a = arena.allocator();
     var loads: usize = 0;
+    var has_store = false;
     var first: usize = 0;
     for (f.insts.items(.op), 0..) |op, i| {
-        if (op.isLoad()) {
+        if (op.isStore()) {
+            has_store = true;
+            if (loads >= 2) break;
+        } else if (op.isLoad()) {
             loads += 1;
-            if (loads == 2) break;
-            first = i;
+            if (loads == 1) first = i;
+            if (loads == 2 and has_store) break;
         }
     }
     if (loads == 0) return false;
     var changed = if (module) |all| try constants(gpa, f, all, a) else false;
-    if (loads == 1) {
+    if (loads == 1 and !has_store) {
         if (changed or f.phi_incomings.items.len < 2) return changed;
         const sum = Address.of(f, f.insts.items(.lhs)[first]) orelse return false;
         const ops = f.insts.items(.op);
@@ -402,7 +376,8 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
     var m = try Memory.of(f, &tree, callees, a) orelse return changed;
     const order = try a.alloc(Block, tree.rpo_order.len);
     for (tree.rpo_order) |b| order[tree.tin[b]] = b;
-    var held: std.AutoHashMapUnmanaged(Key, struct { value: Id, block: Block }) = .empty;
+    const Held = struct { value: Id, block: Block, mask: u64 = 0 };
+    var held: std.AutoHashMapUnmanaged(Key, Held) = .empty;
     var plan: Plan = .{ .a = a, .base = f.insts.len };
     defer plan.deinit();
     const incoming = f.phi_incomings.items.len;
@@ -414,17 +389,25 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
             const x = f.insts.get(i);
             if (m.writes(i)) {
                 version = @intCast(i);
-                if (x.op != .store64 and x.op != .store128) continue;
+                const load_op = loadForStore(x.op) orelse continue;
+                const width = load_op.accessWidth();
                 const ty = f.insts.items(.ty)[x.rhs];
-                const op: ssa.Op = if (x.op == .store128) .load128 else .load64;
-                if (x.op == .store128 or ty == .u64 or ty == .ptr) {
-                    try held.put(a, .of(
-                        f,
-                        op,
-                        ty,
-                        .init(f, x.lhs, x.aux, op.accessWidth()),
-                        version,
-                    ), .{ .value = x.rhs, .block = b });
+                const stored = f.insts.get(x.rhs);
+                var entry: ?Held = null;
+                if (x.op == .store128 or (x.op == .store64 and (ty == .u64 or ty == .ptr or ty == .f64))) {
+                    entry = .{ .value = x.rhs, .block = b };
+                } else if (x.op == .store32 and ty == .f32) {
+                    entry = .{ .value = x.rhs, .block = b };
+                } else if (width < 8 and ty == .u64) {
+                    if (zeroExtended(f, x.rhs, width)) {
+                        entry = .{ .value = x.rhs, .block = b };
+                    } else if (stored.op == .const_u64) {
+                        const mask = (@as(u64, 1) << @intCast(width * 8)) - 1;
+                        entry = .{ .value = x.rhs, .block = b, .mask = mask };
+                    }
+                }
+                if (entry) |e| {
+                    try held.put(a, .of(f, load_op, ty, .init(f, x.lhs, x.aux, width), version), e);
                 }
                 continue;
             }
@@ -434,7 +417,12 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
             const slot = try held.getOrPut(a, .of(f, x.op, x.ty, access, m.last(access, version)));
             // Blocks come in the order of the tree, so whoever does not dominate this one dominates none that follows.
             if (slot.found_existing and tree.dominates(slot.value_ptr.block, b)) {
-                f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = slot.value_ptr.value });
+                if (slot.value_ptr.mask != 0) {
+                    const bits = f.constValueAt(slot.value_ptr.value) & slot.value_ptr.mask;
+                    f.insts.set(i, ssa.Inst.makeConst(x.ty, bits));
+                } else {
+                    f.insts.set(i, .{ .op = .copy, .ty = x.ty, .lhs = slot.value_ptr.value });
+                }
                 changed = true;
             } else {
                 slot.value_ptr.* = .{ .value = @intCast(i), .block = b };
@@ -563,7 +551,7 @@ test "a load indexed by a phi reads the low bytes of the last store on every inc
         fence,
         short,
     };
-    for (std.enums.values(Case)) |case| {
+    for (enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
         var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -714,7 +702,7 @@ test "a load is reused under another name of its address, and not at another add
 test "a load of an element is reused under another name of the slice or the index, and not at another index or after a write" {
     const t = std.testing;
     const Case = enum { same, swapped, scaled, moved, next, wider, stored };
-    for (std.enums.values(Case)) |case| {
+    for (enums.values(Case)) |case| {
         for ([_]bool{ false, true }) |turns| {
             var arena = heap.ArenaAllocator.init(t.allocator);
             defer arena.deinit();
@@ -850,7 +838,7 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
         lent_written,
         marked,
     };
-    for (std.enums.values(Case)) |case| {
+    for (enums.values(Case)) |case| {
         var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -968,4 +956,274 @@ test "an address made in a loop is another one in each turn" {
     try b.ret(try b.load64(at, 0));
     var f = try b.finish();
     try t.expect(!try run(a, &f, &.{}, null, a));
+}
+
+test "loads separates globals, indexed fields, private stack/heap, and forwards narrow/f64 stores" {
+    const t = std.testing;
+    const Case = enum {
+        global_disjoint,
+        global_overlap,
+        indexed_disjoint,
+        indexed_overlap,
+        private_stack_derived,
+        escaped_stack_derived,
+        fresh_heap_disjoint,
+        narrow_const_cross_block,
+        narrow_masked_forward,
+        f64_forward,
+    };
+    for (enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        try m.globals.appendNTimes(a, 0, ssa.Module.runtime_globals_size);
+        const g0 = try m.addGlobal(a, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, 8);
+        const malloc_sym = try m.internExternSym(a, "malloc");
+        var b = try ssa.SsaBuilder.init(
+            a,
+            "loads_ext",
+            &.{ .ptr, .ptr, .u64 },
+            if (case == .f64_forward) .f64 else .u64,
+        );
+        const entry = try b.createBlock();
+        const next = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const idx = try b.param(2);
+        const eight = try b.constU64(8);
+        const four = try b.constU64(4);
+        switch (case) {
+            .global_disjoint, .global_overlap => {
+                const a0 = try b.globalAddr(g0);
+                const a8 = try b.globalAddr(g0 + 8);
+                const first = try b.load64(a0, if (case == .global_disjoint) 0 else 4);
+                try b.store32(a8, idx, 0);
+                try b.jump(next);
+                b.switchToBlock(next);
+                const again = try b.load64(
+                    try b.globalAddr(g0),
+                    if (case == .global_disjoint) 0 else 4,
+                );
+                try b.ret(try b.add(first, again));
+            },
+            .indexed_disjoint, .indexed_overlap => {
+                const elem = try b.gep(p, idx, 16);
+                const first = try b.load64(elem, 0);
+                const other = try b.add(elem, if (case == .indexed_disjoint) eight else four);
+                try b.store32(other, idx, 0);
+                try b.jump(next);
+                b.switchToBlock(next);
+                try b.ret(try b.add(first, try b.load64(elem, 0)));
+            },
+            .private_stack_derived, .escaped_stack_derived => {
+                const slot = try b.stackAlloc(16, 8);
+                try b.store64(slot, idx, 8);
+                if (case == .escaped_stack_derived) try b.store64(q, slot, 0);
+                const field = try b.add(slot, eight);
+                const first = try b.load64(field, 0);
+                try b.store64(try b.load64(q, 0), idx, 0);
+                try b.jump(next);
+                b.switchToBlock(next);
+                try b.ret(try b.add(first, try b.load64(field, 0)));
+            },
+            .fresh_heap_disjoint => {
+                const alloc = try b.externAddr(malloc_sym);
+                const h = try b.callIndirect(alloc, .ptr, &.{try b.constU64(64)});
+                try b.store64(h, idx, 0);
+                try b.store64(p, idx, 0);
+                try b.jump(next);
+                b.switchToBlock(next);
+                try b.ret(try b.load64(h, 0));
+            },
+            .narrow_const_cross_block => {
+                try b.store32(p, try b.constU64(0x1_deadbeef), 0);
+                try b.store32(p, idx, 4);
+                try b.jump(next);
+                b.switchToBlock(next);
+                try b.ret(try b.load32(p, 0));
+            },
+            .narrow_masked_forward => {
+                const masked = try b.bitAnd(idx, try b.constU64(0xffff));
+                try b.store16(p, masked, 0);
+                try b.store16(p, idx, 2);
+                try b.jump(next);
+                b.switchToBlock(next);
+                try b.ret(try b.load16(p, 0));
+            },
+            .f64_forward => {
+                const fv = try b.convertFloat(idx, .f64, false);
+                try b.store64(p, fv, 0);
+                try b.store64(p, idx, 8);
+                try b.jump(next);
+                b.switchToBlock(next);
+                try b.ret(try b.load64(p, 0));
+                b.insts.items(.ty)[b.insts.len - 2] = .f64;
+            },
+        }
+        var f = try b.finish();
+        if (case == .fresh_heap_disjoint) {
+            for (0..f.insts.len) |k| {
+                var x = f.insts.get(k);
+                @import("cfg.zig").heapOrigin(&m, .allocate, (&x)[0..1]);
+                f.insts.set(k, x);
+            }
+        }
+        const should_opt = switch (case) {
+            .global_disjoint,
+            .indexed_disjoint,
+            .private_stack_derived,
+            .fresh_heap_disjoint,
+            .narrow_const_cross_block,
+            .narrow_masked_forward,
+            .f64_forward,
+            => true,
+            .global_overlap, .indexed_overlap, .escaped_stack_derived => false,
+        };
+        var orig = try f.clone(a);
+        const changed = try run(a, &f, &.{}, null, a);
+        try ssa.validateFunc(a, &f, null);
+        // For escaped_stack_derived, `first` validly forwards from the preceding store to `slot`,
+        // while the second load in `next` must NOT cross `store64(load64(q, 0), ...)`.
+        if (case == .private_stack_derived or case == .escaped_stack_derived) {
+            const nxt = f.blocks.items[next];
+            const rem = mem.countScalar(ssa.Op, f.insts.items(.op)[nxt.inst_start..nxt.inst_end], .load64);
+            try t.expectEqual(@as(usize, if (should_opt) 0 else 1), rem);
+        } else {
+            try t.expectEqual(should_opt, changed);
+        }
+        // Differential interpreter check for cases without external malloc call.
+        if (case != .fresh_heap_disjoint) {
+            var interp0 = ssa.Interp.init(a, &m, .{});
+            var interp1 = ssa.Interp.init(a, &m, .{});
+            try interp0.give();
+            try interp1.give();
+            const buf0 = try interp0.allocate(64, 8);
+            const buf1 = try interp1.allocate(64, 8);
+            for (0..8) |k| {
+                try interp0.store(.{ .slot = buf0 }, @intCast(k * 8), 8, .{ .word = 0x100 + k * 13 });
+                try interp1.store(.{ .slot = buf1 }, @intCast(k * 8), 8, .{ .word = 0x100 + k * 13 });
+            }
+            const ptr0 = try interp0.allocate(16, 8);
+            const ptr1 = try interp1.allocate(16, 8);
+            try interp0.store(.{ .slot = ptr0 }, 0, 8, .{ .slot = buf0 });
+            try interp1.store(.{ .slot = ptr1 }, 0, 8, .{ .slot = buf1 });
+            const arg2: u64 = if (case == .indexed_disjoint or case == .indexed_overlap) 1 else 0x123456;
+            const r0 = try (try interp0.run(
+                &orig,
+                &.{ .{ .slot = buf0 }, .{ .slot = ptr0 }, .{ .word = arg2 } },
+            )).bits();
+            const r1 = try (try interp1.run(
+                &f,
+                &.{ .{ .slot = buf1 }, .{ .slot = ptr1 }, .{ .word = arg2 } },
+            )).bits();
+            try t.expectEqual(r0, r1);
+            if (case == .narrow_const_cross_block) try t.expectEqual(@as(u64, 0xdeadbeef), r1);
+        }
+    }
+}
+
+test "loads rejects oversized lsr shifts, pointer-typed zero additions, and f32 reinterpretations" {
+    const t = std.testing;
+    // 1. Oversized lsr shift counts wrap modulo 64 across all narrow widths (1, 2, 4).
+    for ([_]u32{ 1, 2, 4 }) |width| {
+        const min_shift: u64 = 64 - width * 8;
+        for ([_]u64{ 63, 64, 65, 127, 128 }) |shift| {
+            var arena = heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var b = try ssa.SsaBuilder.init(a, "lsr_wrap", &.{ .ptr, .u64 }, .u64);
+            b.switchToBlock(try b.createBlock());
+            const p = try b.param(0);
+            const x = try b.param(1);
+            const shifted = try b.lsr(x, try b.constU64(shift));
+            switch (width) {
+                1 => {
+                    try b.store8(p, shifted, 0);
+                    try b.ret(try b.load8(p, 0));
+                },
+                2 => {
+                    try b.store16(p, shifted, 0);
+                    try b.ret(try b.load16(p, 0));
+                },
+                else => {
+                    try b.store32(p, shifted, 0);
+                    try b.ret(try b.load32(p, 0));
+                },
+            }
+            var f = try b.finish();
+            const eff = shift & 63;
+            try t.expectEqual(eff >= min_shift, try run(a, &f, &.{}, null, a));
+            try ssa.validateFunc(a, &f, null);
+        }
+    }
+
+    // 2. Pointer-typed zero added to a derived stack address (directly or via shl 0) must NOT separate from the slot.
+    for ([_]bool{ false, true }) |via_shl| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "ptr_zero_add", &.{.ptr}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const z = try b.param(0);
+        const s = try b.stackAlloc(16, 8);
+        const derived = try b.add(s, try b.constU64(8));
+        const rhs = if (via_shl) try b.shl(derived, try b.constU64(0)) else derived;
+        const q = try b.add(z, rhs);
+        try b.store64(s, try b.constU64(11), 8);
+        try b.store64(q, try b.constU64(22), 0);
+        try b.ret(try b.load64(s, 8));
+        var f = try b.finish();
+        try t.expect(!try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+    }
+
+    // 3. Reinterpreting a pointer through f32 truncates upper bits and must NOT equate addresses.
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "f32_reint", &.{.ptr}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const as_f32 = try b.reinterpret(p, .f32);
+        const q = try b.reinterpret(as_f32, .u64);
+        try b.store64(p, try b.constU64(11), 0);
+        try b.ret(try b.load64(q, 0));
+        var f = try b.finish();
+        try t.expect(!try run(a, &f, &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+    }
+
+    // 4. Nullable `malloc` result combined dynamically (`add`, `gep`, or unknown-range `writes_only_arg0` call)
+    //    with a `.u64` param must NOT claim heap provenance (`0 + p == p`).
+    for ([_]enum { add_dyn, gep_dyn, call_unknown_range }{ .add_dyn, .gep_dyn, .call_unknown_range }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        const malloc_sym = try m.internExternSym(a, "malloc");
+        var b = try ssa.SsaBuilder.init(a, "nullable_heap_dyn", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const h = try b.callIndirect(try b.externAddr(malloc_sym), .ptr, &.{try b.constU64(64)});
+        const first = try b.load64(p, 0);
+        switch (case) {
+            .add_dyn => try b.store64(try b.add(h, p), try b.constU64(99), 0),
+            .gep_dyn => try b.store64(try b.gep(h, p, 1), try b.constU64(99), 0),
+            .call_unknown_range => _ = try b.call(0, .void, &.{ h, p }),
+        }
+        try b.ret(try b.add(first, try b.load64(p, 0)));
+        var f = try b.finish();
+        for (0..f.insts.len) |k| {
+            var x = f.insts.get(k);
+            @import("cfg.zig").heapOrigin(&m, .allocate, (&x)[0..1]);
+            f.insts.set(k, x);
+        }
+        const facts = [_]ssa.Attributes{.{ .writes_only_arg0 = true, .lent = 1 }};
+        try t.expect(!try run(a, &f, if (case == .call_unknown_range) &facts else &.{}, null, a));
+        try ssa.validateFunc(a, &f, null);
+    }
 }

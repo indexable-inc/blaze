@@ -69,6 +69,16 @@ fn guardedCall(f: *const Function, b: BlockId) bool {
     return false;
 }
 
+fn callsRareCallee(func: *const Function, blk_id: BlockId, callees: ssa.CalleeFacts) bool {
+    const blk = func.blocks.items[blk_id];
+    const ops = func.insts.items(.op);
+    const auxs = func.insts.items(.aux);
+    for (blk.inst_start..blk.inst_end) |i| {
+        if (ops[i] == .call and auxs[i] < callees.len and callees[auxs[i]].rare()) return true;
+    }
+    return false;
+}
+
 fn coldBlocks(
     scratch: Allocator,
     func: *const Function,
@@ -92,6 +102,7 @@ fn coldBlocks(
             (term.op == .trap or
                 (sink_returns and term.op == .ret) or
                 func.isColdBlock(b, callees) or
+                callsRareCallee(func, b, callees) or
                 (depth[b] != 0 and guardedCall(func, b))))
         {
             cold.set(b);
@@ -227,7 +238,7 @@ fn computeHotColdBlockOrder(
             break;
         }
     }
-    if (has_loop) {
+    if (has_loop or cold.popCount() != 0) {
         const loop_rpo = try scratch.alloc(BlockId, n);
         const loop_nums = try scratch.alloc(u32, n);
         const len = try computeLoopRpo(scratch, func, cold, loop_depth, loop_rpo, loop_nums);
@@ -799,4 +810,66 @@ test "of loads that nobody reads and that take the same bytes one is left" {
     defer f.deinit(a);
     _ = try @import("pipeline.zig").optimizeFunc(a, &f);
     try t.expectEqual(1, mem.countScalar(ssa.Op, f.insts.items(.op), .load32));
+}
+
+test "layout sinks noreturn callee blocks and keeps checked loop hot blocks contiguous" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    // Callee marked `noreturn_` only (not `.cold`), simulating a panic/overflow abort handler.
+    const abort_id = try m.addFunction(a, .{
+        .name = "abort_overflow",
+        .param_count = 1,
+        .param_types = blk: {
+            var pt: [ssa.MAX_PARAMS]ssa.IrType = undefined;
+            pt[0] = .u64;
+            break :blk pt;
+        },
+        .attrs = .{ .noreturn_ = true },
+    });
+    var b = try ssa.SsaBuilder.init(a, "checked_sum", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const check = try b.createBlock();
+    const panic_blk = try b.createBlock();
+    const step = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const sum = try b.readVar(1, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), check, exit);
+    b.switchToBlock(check);
+    const next_sum = try b.add(sum, i);
+    try b.branch(try b.cmp(.cmp_ult, next_sum, sum), panic_blk, step);
+    b.switchToBlock(panic_blk);
+    _ = try b.call(abort_id, .u64, &.{i});
+    try b.ret(try b.constU64(0));
+    b.switchToBlock(step);
+    try b.writeVar(0, step, try b.add(i, try b.constU64(1)));
+    try b.writeVar(1, step, next_sum);
+    try b.jump(head);
+    b.switchToBlock(exit);
+    try b.ret(sum);
+    var f = try b.finish();
+    defer f.deinit(a);
+
+    const facts = [_]ssa.Attributes{.{ .noreturn_ = true }};
+    try t.expect(try orderHotColdBlocks(a, &f, &facts));
+    try ssa.validateFunc(a, &f, &m);
+    // Hot order: 0 (entry), 1 (head), 2 (check), 3 (step), 4 (exit), 5 (panic_blk at tail).
+    try t.expectEqual(@as(BlockId, 2), f.terminator(1).rhs);
+    try t.expectEqual(@as(BlockId, 4), f.terminator(1).aux);
+    try t.expectEqual(@as(BlockId, 5), f.terminator(2).rhs);
+    try t.expectEqual(@as(BlockId, 3), f.terminator(2).aux);
+    try t.expectEqual(@as(BlockId, 1), f.terminator(3).aux);
+    try t.expectEqual(ssa.Op.ret, f.terminator(4).op);
+    try t.expect(callsRareCallee(&f, 5, &facts));
+    try t.expect(!try orderHotColdBlocks(a, &f, &facts));
 }

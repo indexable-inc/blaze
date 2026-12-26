@@ -2,6 +2,7 @@
 //! class. A block entry is an implicit memory phi over predecessor exits.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
+const Address = @import("address.zig");
 const Bits = @import("../../fast/bitset.zig").Bitset;
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
@@ -24,22 +25,40 @@ pub const Place = struct {
     pub fn of(f: *const ssa.Function, ptr: Id, through: bool) Place {
         var p: Place = .{ .from = ptr };
         for (0..hops) |_| {
+            if (p.from >= f.insts.len) return p;
             const x = f.insts.get(p.from);
+            if (!isWord(f, p.from)) return p;
             switch (x.op) {
-                .reinterpret => p.from = x.lhs,
-                .copy => {
-                    if (!through and ssa.Borrow.decode(x) != null) return p;
+                .reinterpret => {
+                    if (!isWord(f, x.lhs)) return p;
                     p.from = x.lhs;
                 },
-                .add => if (constant(f, x.rhs)) |n|
-                    p.move(x.lhs, n)
-                else if (constant(f, x.lhs)) |n|
-                    p.move(x.rhs, n)
-                else {
-                    p.from = pointer(f, x.lhs, x.rhs) orelse return p;
+                .copy => {
+                    if (!through and ssa.Borrow.decode(x) != null) return p;
+                    if (!isWord(f, x.lhs)) return p;
+                    p.from = x.lhs;
+                },
+                .add => if (constant(f, x.rhs)) |n| {
+                    if (!isWord(f, x.lhs)) return p;
+                    p.move(x.lhs, n);
+                } else if (constant(f, x.lhs)) |n| {
+                    if (!isWord(f, x.rhs)) return p;
+                    p.move(x.rhs, n);
+                } else {
+                    const next = pointer(f, x.lhs, x.rhs) orelse return p;
+                    if (!isWord(f, next)) return p;
+                    p.from = next;
                     p.known = false;
                 },
-                .gep => if (constant(f, x.rhs)) |n| p.move(x.lhs, n *% x.aux) else {
+                .sub => if (constant(f, x.rhs)) |n| {
+                    if (!isWord(f, x.lhs)) return p;
+                    p.move(x.lhs, 0 -% n);
+                } else return p,
+                .gep => if (constant(f, x.rhs)) |n| {
+                    if (!isWord(f, x.lhs)) return p;
+                    p.move(x.lhs, n *% x.aux);
+                } else {
+                    if (!isWord(f, x.lhs)) return p;
                     p.from = x.lhs;
                     p.known = false;
                 },
@@ -49,26 +68,58 @@ pub const Place = struct {
         return .{ .from = ptr, .known = false };
     }
 
+    fn isWord(f: *const ssa.Function, id: Id) bool {
+        if (id >= f.insts.len) return false;
+        const ty = f.insts.items(.ty)[id];
+        return ty == .u64 or ty == .ptr;
+    }
+
     fn move(p: *Place, from: Id, by: u64) void {
         p.from = from;
         p.at +%= by;
     }
 
-    /// Which operand of a sum is the pointer: the other one is an index times a size, or this one is known to be one.
-    /// The caller must still ask whether the value it arrives at is a pointer, since integers are added as well.
+    /// Which operand of a sum is the pointer: one side must be a guaranteed non-null provenance base while the other
+    /// is either a real scaled index (`shl`/`mul` by a non-trivial constant) or cannot carry an address derivation.
     fn pointer(f: *const ssa.Function, a: Id, b: Id) ?Id {
-        const ops = f.insts.items(.op);
-        const sizes = [2]bool{ ops[a] == .mul or ops[a] == .shl, ops[b] == .mul or ops[b] == .shl };
-        if (sizes[0] != sizes[1]) return if (sizes[0]) b else a;
-        const known = [2]bool{
-            ops[a] == .stack_alloc or f.borrow(a) != null,
-            ops[b] == .stack_alloc or f.borrow(b) != null,
-        };
-        if (known[0] != known[1]) return if (known[0]) a else b;
+        const base = [2]bool{ isProvenanceBase(f, a), isProvenanceBase(f, b) };
+        if (base[0] and (!mayCarryAddress(f, b) or isScaledIndex(f, b))) return a;
+        if (base[1] and (!mayCarryAddress(f, a) or isScaledIndex(f, a))) return b;
         return null;
     }
 
+    fn isScaledIndex(f: *const ssa.Function, v: Id) bool {
+        if (v >= f.insts.len) return false;
+        const x = f.insts.get(v);
+        return switch (x.op) {
+            .shl => if (constant(f, x.rhs)) |n| (n & 63) != 0 and !mayCarryAddress(f, x.lhs) else false,
+            .mul => (if (constant(f, x.rhs)) |n| n >= 2 and !mayCarryAddress(f, x.lhs) else false) or
+                (if (constant(f, x.lhs)) |n| n >= 2 and !mayCarryAddress(f, x.rhs) else false),
+            else => false,
+        };
+    }
+
+    fn isProvenanceBase(f: *const ssa.Function, v: Id) bool {
+        if (v >= f.insts.len) return false;
+        // Only guaranteed non-null bases qualify for ambiguous `add(a, b)`; nullable `malloc` does not.
+        return switch (f.insts.items(.op)[v]) {
+            .stack_alloc, .global_addr, .str_ptr => true,
+            else => f.borrow(v) != null,
+        };
+    }
+
+    /// True if `v` might itself be a derived pointer (e.g. `add.u64 s, 8`) or a pointer-typed/u64 parameter.
+    fn mayCarryAddress(f: *const ssa.Function, v: Id) bool {
+        if (v >= f.insts.len) return true;
+        if (f.insts.items(.ty)[v] == .ptr or isProvenanceBase(f, v)) return true;
+        return switch (f.insts.items(.op)[v]) {
+            .param, .add, .sub, .gep, .copy, .reinterpret, .select, .shl, .mul, .lsr => true,
+            else => false,
+        };
+    }
+
     fn constant(f: *const ssa.Function, id: Id) ?u64 {
+        if (id >= f.insts.len) return null;
         const x = f.insts.get(id);
         return if (x.op == .const_u64) x.constVal() else null;
     }
@@ -79,7 +130,7 @@ pub const Place = struct {
     }
 };
 
-const Base = enum { slot, parameter, scoped, unknown };
+const Base = enum { slot, parameter, scoped, global, literal, heap, unknown };
 
 pub const Access = struct {
     /// NONE for all that a call may write through a pointer.
@@ -97,7 +148,7 @@ pub const Access = struct {
         origin.at +%= near.at +% offset;
         origin.known = origin.known and near.known;
         const at = near.at +% offset;
-        const base: Base = switch (f.insts.items(.op)[near.from]) {
+        const base: Base = if (near.from >= f.insts.len) .unknown else switch (f.insts.items(.op)[near.from]) {
             .stack_alloc => if (!near.known or @as(u128, at) + width <= f.insts.items(.lhs)[near.from])
                 .slot
             else
@@ -105,6 +156,17 @@ pub const Access = struct {
             // At an unknown distance this may be an integer that was added to the pointer, unless its type says no.
             .param => if (near.known or isPointer(f, near.from)) .parameter else .unknown,
             .copy => if (f.borrow(near.from) != null) .scoped else .unknown,
+            .global_addr => .global,
+            .str_ptr => if (!near.known or @as(u128, at) + width <= f.insts.items(.rhs)[near.from])
+                .literal
+            else
+                .unknown,
+            .call_indirect => if (near.known and
+                @as(u128, at) + width <= ssa.smallest_page and
+                isFreshHeap(f, near.from))
+                .heap
+            else
+                .unknown,
             else => .unknown,
         };
         return .{ .ptr = ptr, .offset = offset, .width = width, .base = base, .root = near.from, .origin = origin };
@@ -113,6 +175,21 @@ pub const Access = struct {
     /// Whether the type of an input says that it is an address, and not a number that was added to one.
     pub fn isPointer(f: *const ssa.Function, input: Id) bool {
         return f.insts.items(.ty)[input] == .ptr or f.borrow(input) != null;
+    }
+
+    /// Whether `id` is a direct default-allocator heap allocation (`malloc`).
+    pub fn isFreshHeap(f: *const ssa.Function, id: Id) bool {
+        if (id >= f.insts.len) return false;
+        const x = f.insts.get(id);
+        if (x.op != .call_indirect or x.rhs != 1 or x.aux >= f.insts.len) return false;
+        const to = f.insts.get(x.aux);
+        return to.op == .extern_addr and to.rhs == @backingInt(ssa.SystemHeap.allocate);
+    }
+
+    fn isExclusiveParam(f: *const ssa.Function, id: Id) bool {
+        const x = f.insts.get(id);
+        return x.op == .param and x.aux < ssa.MAX_PARAMS and
+            f.param_noalias_mask & (@as(u32, 1) << @intCast(x.aux)) != 0;
     }
 
     /// What call `i` writes when its callee writes only through the first argument. Null: anything.
@@ -133,11 +210,36 @@ pub const Access = struct {
         if (some) return access;
         access.ptr = NONE;
         access.origin.known = false;
+        // Unknown-range writes behind a nullable heap pointer may reach outside the null guard page.
+        if (access.base == .heap) access.base = .unknown;
         return access;
     }
 
     fn end(self: Access) u64 {
         return @as(u64, self.offset) + self.width;
+    }
+
+    /// Wrapping byte distance `self - base` when both share a known linear address expression.
+    pub fn offsetFrom(self: Access, base: Access, f: *const ssa.Function) ?u64 {
+        if (self.ptr == NONE or base.ptr == NONE) return null;
+        if (self.ptr == base.ptr) return @as(u64, self.offset) -% @as(u64, base.offset);
+        if (self.origin.known and base.origin.known and Private.sameRoot(f, self.origin.from, base.origin.from)) {
+            return self.origin.at -% base.origin.at;
+        }
+        if ((self.base == .global and base.base == .global or self.base == .literal and base.base == .literal) and
+            self.origin.known and base.origin.known)
+        {
+            const lhs = f.insts.items(.lhs);
+            return (@as(u64, lhs[self.root]) +% self.origin.at) -% (@as(u64, lhs[base.root]) +% base.origin.at);
+        }
+        if (Address.of(f, self.ptr)) |sa| {
+            if (Address.of(f, base.ptr)) |sb| {
+                if (sa.parts[0] == sb.parts[0] and sa.parts[1] == sb.parts[1] and sa.scale == sb.scale) {
+                    return (sa.at +% self.offset) -% (sb.at +% base.offset);
+                }
+            }
+        }
+        return null;
     }
 
     /// The writes and reads of one activation of `f`. An address made inside a loop is another one in each turn, so
@@ -146,15 +248,32 @@ pub const Access = struct {
         if (a.ptr == b.ptr and a.ptr != NONE) return a.offset < b.end() and b.offset < a.end();
         if (a.origin.from == b.origin.from and a.origin.known and b.origin.known)
             return Place.meet(a.origin.at, a.width, b.origin.at, b.width);
+        // Rodata cannot be written through any non-literal pointer.
+        if (a.base == .literal or b.base == .literal) return a.base == .literal and b.base == .literal;
         if (a.base == .unknown or b.base == .unknown) return true;
         if (a.root == b.root) return true;
         // An incoming pointer cannot denote storage in this activation. The borrow of an inlined call can.
         if (a.base == .slot or b.base == .slot) return a.base == .scoped or b.base == .scoped;
+        // A fresh heap allocation cannot alias any live parameter, global, or other fresh allocation.
+        if (a.base == .heap or b.base == .heap) return a.base == .scoped or b.base == .scoped;
+        // Two globals share one segment and may lie in one array; an exclusive input cannot alias a global.
+        if (a.base == .global or b.base == .global) {
+            if (a.base == .parameter) return !isExclusiveParam(f, a.root);
+            if (b.base == .parameter) return !isExclusiveParam(f, b.root);
+            return true;
+        }
         return !f.separate(a.root, b.root);
     }
 
-    pub fn covers(a: Access, b: Access) bool {
-        return a.ptr == b.ptr and a.ptr != NONE and a.offset <= b.offset and a.end() >= b.end();
+    /// Byte-exact overlap for fixed-width accesses in the same activation (not for whole-object separation).
+    pub fn overlapsExact(a: Access, b: Access, f: *const ssa.Function) bool {
+        if (a.offsetFrom(b, f)) |delta| return Place.meet(delta, a.width, 0, b.width);
+        return a.overlaps(b, f);
+    }
+
+    pub fn covers(a: Access, b: Access, f: *const ssa.Function) bool {
+        const delta = b.offsetFrom(a, f) orelse return false;
+        return delta <= a.width and b.width <= a.width - delta;
     }
 
     /// An input `&T` without a cell inside promises that nobody writes the bytes of that T while the function runs,
@@ -176,6 +295,145 @@ pub const Access = struct {
             self.origin.known and
             self.origin.at <= x.rhs and
             self.width <= x.rhs - self.origin.at;
+    }
+
+    /// Whether reading these bytes cannot trap or race with another thread, even on a path that did not reach the load.
+    pub fn safe(self: Access, f: *const ssa.Function) bool {
+        if (self.literal(f)) return true;
+        if (!self.origin.known) return false;
+        const from = self.origin.from;
+        const x = f.insts.get(from);
+        if (x.op == .stack_alloc) return self.origin.at <= x.lhs and self.width <= x.lhs - self.origin.at;
+        if (x.op != .param) return false;
+        const proof = f.borrow(from) orelse return false;
+        return (proof.frozen or proof.exclusive) and
+            proof.alignment != 0 and
+            self.origin.at <= proof.whole() and
+            self.width <= proof.whole() - self.origin.at;
+    }
+};
+
+/// Whether `id` is already proven zero-extended to `width` bytes (1, 2, or 4) on a 64-bit word.
+/// SSA shift counts wrap modulo 64, so `lsr` must test the effective 6-bit shift count.
+pub fn zeroExtended(f: *const ssa.Function, id: Id, width: u32) bool {
+    std.debug.assert(width == 1 or width == 2 or width == 4 or width == 8);
+    if (width >= 8) return true;
+    const x = f.insts.get(id);
+    const mask = (@as(u64, 1) << @intCast(width * 8)) - 1;
+    return switch (x.op) {
+        .const_u64 => x.constVal() <= mask,
+        .load8, .load16, .load32 => x.op.accessWidth() <= width,
+        .bit_and => (f.insts.items(.op)[x.lhs] == .const_u64 and f.constValueAt(x.lhs) <= mask) or
+            (f.insts.items(.op)[x.rhs] == .const_u64 and f.constValueAt(x.rhs) <= mask),
+        .lsr => blk: {
+            if (x.ty != .u64 or f.insts.items(.op)[x.rhs] != .const_u64) break :blk false;
+            const by: u6 = @truncate(f.constValueAt(x.rhs));
+            break :blk by >= 64 - width * 8;
+        },
+        else => false,
+    };
+}
+
+/// Objects whose address never escapes beyond direct loads/stores, address arithmetic, comparisons, and `.lent` calls:
+/// exclusive input parameters (`params`) plus local stack slots and fresh heap allocations (`locals`).
+pub const Private = struct {
+    params: u32 = 0,
+    locals: Bits = .{ .words = &.{}, .bit_len = 0 },
+
+    pub fn init(a: Allocator, f: *const ssa.Function, callees: ssa.CalleeFacts) !Private {
+        const n = f.insts.len;
+        var params = f.param_noalias_mask;
+        var locals = try Bits.init(a, n);
+        var any_local = false;
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op == .stack_alloc or (op == .call_indirect and Access.isFreshHeap(f, @intCast(i)))) {
+                locals.set(i);
+                any_local = true;
+            }
+        }
+        if (params != 0 or any_local) scanEscapes(f, callees, &params, if (any_local) locals else null);
+        return .{ .params = params, .locals = locals };
+    }
+
+    /// Zero-allocation parameter-only slice of `Private.init`.
+    pub fn unsharedParams(f: *const ssa.Function, callees: ssa.CalleeFacts) u32 {
+        var params = f.param_noalias_mask;
+        if (params != 0) scanEscapes(f, callees, &params, null);
+        return params;
+    }
+
+    fn scanEscapes(f: *const ssa.Function, callees: ssa.CalleeFacts, params: *u32, locals: ?Bits) void {
+        const n = f.insts.len;
+        for (0..n) |i| {
+            const x = f.insts.get(i);
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (use.value >= n) continue;
+                const origin = Place.of(f, use.value, true).from;
+                const from = f.insts.get(origin);
+                const is_param = from.op == .param and from.aux < ssa.MAX_PARAMS and
+                    (params.* & (@as(u32, 1) << @intCast(from.aux)) != 0);
+                const is_local = if (locals) |bits| bits.get(origin) else false;
+                if (!is_param and !is_local) continue;
+                switch (x.op) {
+                    .load8, .load16, .load32, .load64, .load128 => continue,
+                    .store8, .store16, .store32, .store64, .store128 => if (use.kind == .lhs) continue,
+                    .copy, .reinterpret, .add, .sub, .gep => {
+                        const next = Place.of(f, @intCast(i), true);
+                        if (next.from == origin and
+                            (from.op != .call_indirect or (next.known and next.at < ssa.smallest_page)))
+                        {
+                            continue;
+                        }
+                    },
+                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => continue,
+                    .call => if (callBorrows(f, callees, i, use.value)) continue,
+                    else => {},
+                }
+                if (is_param) params.* &= ~(@as(u32, 1) << @intCast(from.aux));
+                if (locals) |bits| if (is_local) bits.clear(origin);
+            }
+        }
+    }
+
+    /// Whether the address belongs to a private object that nobody outside this function has while no call borrows it.
+    pub fn alone(p: *const Private, f: *const ssa.Function, access: Access) bool {
+        const id = access.origin.from;
+        if (id >= f.insts.len) return false;
+        const from = f.insts.get(id);
+        if (id < p.locals.bit_len and p.locals.get(id)) {
+            return from.op != .call_indirect or access.base == .heap;
+        }
+        return from.op == .param and
+            from.aux < ssa.MAX_PARAMS and
+            p.params & (@as(u32, 1) << @intCast(from.aux)) != 0;
+    }
+
+    /// Whether call `i` forgets address `v` when it returns, at every argument slot where `v` is passed.
+    pub fn callBorrows(f: *const ssa.Function, callees: ssa.CalleeFacts, i: usize, v: Id) bool {
+        for (f.callArgsOf(i), 0..) |arg, k| {
+            if (arg == v and !ssa.Attributes.takes(callees, .lent, f, i, k)) return false;
+        }
+        return true;
+    }
+
+    /// Whether two origin ValueIds denote the same root object (accounting for duplicate `.param` instructions).
+    pub fn sameRoot(f: *const ssa.Function, a: Id, b: Id) bool {
+        if (a == b) return true;
+        const ops = f.insts.items(.op);
+        return ops[a] == .param and ops[b] == .param and f.insts.items(.aux)[a] == f.insts.items(.aux)[b];
+    }
+
+    /// Whether call `i` may write through an address derived from `access.origin.from`.
+    pub fn clobberedByCall(f: *const ssa.Function, callees: ssa.CalleeFacts, i: Id, access: Access) bool {
+        for (f.callArgsOf(i), 0..) |arg, k| {
+            if (sameRoot(f, Place.of(f, arg, true).from, access.origin.from) and
+                !ssa.Attributes.takes(callees, .unwritten, f, i, k))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -344,8 +602,19 @@ pub fn sweep(f: *ssa.Function, tracked: Bits, live: ?Bits) bool {
 /// reach it with a new definition. Union all store ranges, including
 /// conditional writes. Opaque effects or a full window lose the proof.
 pub const LoopWrites = struct {
-    defs: [8]Access = undefined,
+    pub const max_defs = 32;
+    pub const max_calls = 16;
+
+    defs: [max_defs]Access = undefined,
     len: usize = 0,
+    calls: [max_calls]Id = undefined,
+    call_len: usize = 0,
+    opaque_writes: bool = false,
+    barrier: bool = false,
+
+    pub fn isReadOnly(writes: *const LoopWrites) bool {
+        return writes.len == 0 and writes.call_len == 0 and !writes.opaque_writes and !writes.barrier;
+    }
 
     pub fn collect(f: *const ssa.Function, members: []const u32, callees: ssa.CalleeFacts) ?LoopWrites {
         var writes = LoopWrites{};
@@ -361,34 +630,72 @@ pub const LoopWrites = struct {
                 if (op == .call) {
                     const target = auxs[i];
                     if (target < callees.len and (callees[target].readonly or callees[target].noreturn_)) continue;
-                } else if (!op.isStore()) return null;
-                const store = f.insts.get(i);
-                const addr = if (op == .call)
-                    Access.ofCall(f, i, callees) orelse return null
-                else
-                    Access.init(f, store.lhs, store.aux, op.accessWidth());
-                if (addr.base == .unknown) return null;
-                for (writes.defs[0..writes.len]) |*old| {
-                    if (old.covers(addr)) break;
-                    if (addr.covers(old.*)) {
-                        old.* = addr;
-                        break;
+                    if (Access.ofCall(f, i, callees)) |addr| {
+                        writes.addDef(f, addr);
+                    } else {
+                        writes.opaque_writes = true;
+                        if (writes.call_len < max_calls) {
+                            writes.calls[writes.call_len] = @intCast(i);
+                            writes.call_len += 1;
+                        } else {
+                            writes.barrier = true;
+                        }
                     }
-                } else {
-                    if (writes.len == writes.defs.len) return null;
-                    writes.defs[writes.len] = addr;
-                    writes.len += 1;
+                    continue;
                 }
+                if (op == .call_indirect) {
+                    // Private objects never escape to indirect calls, so they survive opaque indirect calls.
+                    writes.opaque_writes = true;
+                    continue;
+                }
+                if (!op.isStore()) return null;
+                const store = f.insts.get(i);
+                writes.addDef(f, Access.init(f, store.lhs, store.aux, op.accessWidth()));
             }
         }
         return writes;
     }
 
-    pub fn unchanged(writes: *const LoopWrites, f: *const ssa.Function, load: ssa.Inst) bool {
-        if (writes.len == 0) return true;
+    fn addDef(writes: *LoopWrites, f: *const ssa.Function, addr: Access) void {
+        if (writes.barrier) return;
+        for (writes.defs[0..writes.len]) |*old| {
+            if (old.covers(addr, f)) return;
+            if (addr.covers(old.*, f)) {
+                old.* = addr;
+                return;
+            }
+        }
+        if (writes.len == writes.defs.len) {
+            writes.opaque_writes = true;
+            writes.barrier = true;
+            return;
+        }
+        writes.defs[writes.len] = addr;
+        writes.len += 1;
+    }
+
+    pub fn unchanged(
+        writes: *const LoopWrites,
+        f: *const ssa.Function,
+        callees: ssa.CalleeFacts,
+        private: *const Private,
+        load: ssa.Inst,
+    ) bool {
+        if (writes.isReadOnly()) return true;
+        if (writes.barrier) return false;
         const addr = Access.init(f, load.lhs, load.rhs, load.op.accessWidth());
-        if (addr.base == .unknown) return false;
-        for (writes.defs[0..writes.len]) |def| if (def.overlaps(addr, f)) return false;
+        const is_alone = private.alone(f, addr);
+        if (writes.opaque_writes) {
+            if (!is_alone) return false;
+            for (writes.calls[0..writes.call_len]) |call| {
+                if (Private.clobberedByCall(f, callees, call, addr)) return false;
+            }
+        }
+        for (writes.defs[0..writes.len]) |def| {
+            if (!Private.sameRoot(f, def.origin.from, addr.origin.from) and
+                (is_alone or private.alone(f, def))) continue;
+            if (def.overlapsExact(addr, f)) return false;
+        }
         return true;
     }
 };
