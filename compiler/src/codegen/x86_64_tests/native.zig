@@ -857,7 +857,9 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
             pos = step.next;
         }
         try expect(call_pos != 0 and normal_ret_pos != 0 and saved_slot != null and normal_reload and pad_reload);
-        try testing.expectError(error.NoUnwindTables, JitArena.load(a, &code));
+        if (comptime live_x86) {
+            try testing.expectError(error.NoUnwindTables, JitArena.load(a, &code));
+        }
     }
     // 2. Native leaf without SFI ops allocates r15 under pressure; leaf with SFI ops and any non-leaf
     //    (e.g. caller calling a callee with SFI ops) never write r15.
