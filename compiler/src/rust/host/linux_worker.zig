@@ -2,6 +2,7 @@
 //! those of worker.c, which does this on macOS. It is alone in its process and calls the system without a libc.
 const std = @import("std");
 const builtin = @import("builtin");
+const elf = std.elf;
 const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const answers = @import("linux_answers.zig");
@@ -11,11 +12,13 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const linux_tree = @import("linux_tree.zig");
 const ArrayList = std.ArrayList;
+const assert = std.debug.assert;
 const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 const fs = std.fs;
 const testing = std.testing;
+const math = std.math;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
 
@@ -89,7 +92,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             error.HostArguments => Status.arguments,
             error.HostVariable => .variable,
             error.HostLibrary => .entry,
-            error.GapLandlock => .confinement,
+            error.HostLibraryLimit, error.GapLandlock => .confinement,
             error.OutOfMemory => .preparation,
         });
     };
@@ -107,6 +110,26 @@ const loader = if (builtin.cpu.arch == .x86_64) "/lib64/ld-linux-x86-64.so.2" el
 /// Those that our programs name, and what they need. Everything else beside them stays closed, because the loader would
 /// also run a file that the guest may only read.
 const libraries = [_]S{ "libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.so.0", "libdl.so.2", "librt.so.1" };
+const max_phdr_count: usize = 128;
+const max_dynamic_bytes: usize = 64 * 1024;
+const max_library_count: usize = 64;
+const max_lookup_count: usize = 256;
+const max_name_bytes: usize = 255;
+
+comptime {
+    assert(max_phdr_count > 0);
+    assert(max_dynamic_bytes >= 16);
+    assert(max_dynamic_bytes % 16 == 0);
+    assert(max_library_count > 0);
+    assert(max_library_count <= max_lookup_count);
+    assert(max_name_bytes == 255);
+}
+
+const host_machine: u16 = switch (builtin.cpu.arch) {
+    .x86_64 => @backingInt(elf.EM.X86_64),
+    .aarch64 => @backingInt(elf.EM.AARCH64),
+    else => @compileError("no programs are built here"),
+};
 
 pub fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
@@ -150,6 +173,7 @@ pub fn parse(a: A, args: []const Z) !Job {
     );
     var tools: ?Z = null;
     var shims: ?Z = null;
+    var library: ?Z = null;
     if (rest.len > 2 and is(rest[0], "+tool")) {
         job.tool = true;
         job.forks = true;
@@ -167,6 +191,7 @@ pub fn parse(a: A, args: []const Z) !Job {
     } else if (rest.len > 0 and is(rest[0], "+exec")) {
         rest = rest[1..];
         if (rest.len > 1 and is(rest[0], "+library")) {
+            library = rest[1];
             try grants.append(a, .{ .path = rest[1], .rights = .{ .read_file = true }, .required = true });
             rest = rest[2..];
             if (rest.len > 0 and is(rest[0], "+tools")) return error.HostArguments;
@@ -226,18 +251,23 @@ pub fn parse(a: A, args: []const Z) !Job {
         const places = [_]S{
             beside,
             "/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu",
+            "/usr/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu",
             "/lib64",
             "/usr/lib64",
             "/lib",
             "/usr/lib",
         };
-        for (libraries) |name| {
-            for (places) |place| {
-                if (try real(a, try fs.path.joinZ(a, &.{ place, name }))) |file| {
-                    try grants.append(a, .{ .path = file, .rights = .{ .read_file = true } });
-                }
+        var roots_buf: [2]Z = undefined;
+        var roots_len: usize = 0;
+        if (!job.tool) {
+            roots_buf[0] = image;
+            roots_len = 1;
+            if (library) |lib| {
+                roots_buf[1] = lib;
+                roots_len = 2;
             }
         }
+        try grantLibraries(a, &grants, path, &places, roots_buf[0..roots_len]);
     }
     while (rest.len != 0 and !(job.tool and is(rest[0], "--"))) : (rest = rest[1..]) try set(a, &env, rest[0]);
     if (!job.tool) {
@@ -300,15 +330,332 @@ fn real(a: A, path: Z) error{OutOfMemory}!?Z {
     const opened = linux.open(path, .{ .PATH = true, .CLOEXEC = true }, 0);
     if (linux.errno(opened) != .SUCCESS) return null;
     defer _ = linux.close(@intCast(opened));
+    return fdPath(a, @intCast(opened));
+}
+
+fn fdPath(a: A, fd: Fd) error{OutOfMemory}!?Z {
+    assert(fd >= 0);
     var link: [32]u8 = undefined;
     var buffer: [4096]u8 = undefined;
     const n = linux.readlink(
-        fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{opened}, 0) catch unreachable,
+        fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable,
         &buffer,
         buffer.len,
     );
     if (linux.errno(n) != .SUCCESS or n == buffer.len) return null;
     return try a.dupeSentinel(u8, buffer[0..n], 0);
+}
+
+/// Accepts only plain shared-library filenames (no path separators or traversal) so an ELF binary cannot name
+/// arbitrary files, directories or helper executables inside system library search paths.
+fn isLibraryName(name: S) bool {
+    if (name.len <= 3 or name.len > max_name_bytes) return false;
+    if (name[0] == '.' or mem.findAny(u8, name, "/\x00") != null) return false;
+    if (mem.endsWith(u8, name, ".so")) return true;
+    const tag = mem.find(u8, name, ".so.") orelse return false;
+    return tag > 0 and tag + 4 < name.len;
+}
+
+fn readInt(comptime T: type, bytes: S, at: usize) T {
+    assert(at + @sizeOf(T) <= bytes.len);
+    return mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
+}
+
+fn isRegularFile(fd: Fd) bool {
+    assert(fd >= 0);
+    var words: answers.Stat align(8) = undefined;
+    const got = linux.syscall4(.newfstatat, @intCast(fd), @intFromPtr(""), @intFromPtr(&words), linux.AT.EMPTY_PATH);
+    return linux.errno(got) == .SUCCESS and
+        mem.readInt(u32, words[answers.mode_at..][0..4], .native) & 0o170000 == 0o100000;
+}
+
+/// Reads up to `buf.len` bytes from `fd` at `offset`, returning the byte count read before EOF or error.
+fn preadAll(fd: Fd, buf: []u8, offset: u64) usize {
+    assert(fd >= 0);
+    var read_bytes: usize = 0;
+    var intr_count: usize = 0;
+    // Ends because every successful non-EOF iteration advances `read_bytes`, and `EINTR` retries are capped.
+    while (read_bytes < buf.len) {
+        const at_u64 = math.add(u64, offset, read_bytes) catch break;
+        const at = math.cast(linux.off_t, at_u64) orelse break;
+        const n = linux.pread(fd, buf[read_bytes..].ptr, buf.len - read_bytes, at);
+        const err = linux.errno(n);
+        if (err == .INTR) {
+            intr_count += 1;
+            if (intr_count >= 16) break;
+            continue;
+        }
+        if (err != .SUCCESS or n == 0) break;
+        read_bytes += n;
+    }
+    assert(read_bytes <= buf.len);
+    return read_bytes;
+}
+
+const MappedRange = struct { file_off: u64, remaining: u64 };
+const LibraryError = error{ OutOfMemory, HostLibraryLimit };
+
+fn mapVaddrToFile(phdrs: S, phnum: usize, vaddr: u64) ?MappedRange {
+    assert(phdrs.len == phnum * 56);
+    assert(phnum <= max_phdr_count);
+    for (0..phnum) |i| {
+        const p = i * 56;
+        if (readInt(u32, phdrs, p) != @backingInt(elf.PT.LOAD)) continue;
+        const seg_vaddr = readInt(u64, phdrs, p + 16);
+        const seg_filesz = readInt(u64, phdrs, p + 32);
+        const seg_memsz = readInt(u64, phdrs, p + 40);
+        if (seg_filesz > seg_memsz or vaddr < seg_vaddr) continue;
+        const delta = vaddr - seg_vaddr;
+        if (delta >= seg_filesz) continue;
+        const seg_off = readInt(u64, phdrs, p + 8);
+        const file_off = math.add(u64, seg_off, delta) catch return null;
+        return .{ .file_off = file_off, .remaining = seg_filesz - delta };
+    }
+    return null;
+}
+
+/// Parses ELF64 `PT_DYNAMIC` `DT_NEEDED` names from an open regular file descriptor.
+/// Returns `true` when `fd` is a valid little-endian host-architecture ELF64 shared object (or executable when
+/// `allow_exec` is true), appending validated library names to `out`.
+fn readNeededFromFd(a: A, fd: Fd, allow_exec: bool, out: *ArrayList(S)) LibraryError!bool {
+    assert(fd >= 0);
+    var head: [64]u8 = undefined;
+    if (preadAll(fd, &head, 0) != head.len) return false;
+    // ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1).
+    if (!mem.eql(u8, head[0..4], "\x7fELF") or head[4] != 2 or head[5] != 1 or head[6] != 1) return false;
+    const kind = readInt(u16, &head, 16);
+    const valid_kind = kind == @backingInt(elf.ET.DYN) or (allow_exec and kind == @backingInt(elf.ET.EXEC));
+    if (!valid_kind or readInt(u16, &head, 18) != host_machine or readInt(u32, &head, 20) != 1) return false;
+    if (readInt(u16, &head, 52) != 64 or readInt(u16, &head, 54) != 56) return false;
+    const phnum: usize = readInt(u16, &head, 56);
+    if (phnum == 0 or phnum > max_phdr_count) return false;
+    var phdrs_buf: [max_phdr_count * 56]u8 = undefined;
+    const phdrs = phdrs_buf[0 .. phnum * 56];
+    if (preadAll(fd, phdrs, readInt(u64, &head, 32)) != phdrs.len) return false;
+    var dyn_off: u64 = 0;
+    var dyn_size: u64 = 0;
+    var has_dyn = false;
+    for (0..phnum) |i| {
+        const p = i * 56;
+        const kind_ph = readInt(u32, phdrs, p);
+        const filesz = readInt(u64, phdrs, p + 32);
+        const memsz = readInt(u64, phdrs, p + 40);
+        if (kind_ph == @backingInt(elf.PT.LOAD)) {
+            if (filesz > memsz) return false;
+        } else if (kind_ph == @backingInt(elf.PT.DYNAMIC)) {
+            if (filesz > memsz) return false;
+            if (!has_dyn) {
+                dyn_off = readInt(u64, phdrs, p + 8);
+                dyn_size = filesz;
+                has_dyn = true;
+            }
+        }
+    }
+    // Static executable roots have no PT_DYNAMIC; shared objects must carry a valid dynamic table.
+    if (!has_dyn) return allow_exec;
+    if (dyn_size < 16 or dyn_size % 16 != 0) return false;
+    if (dyn_size > max_dynamic_bytes) return error.HostLibraryLimit;
+    const read_len: usize = @intCast(dyn_size);
+    assert(read_len <= max_dynamic_bytes);
+    const dyn = try a.alloc(u8, read_len);
+    defer a.free(dyn);
+    if (preadAll(fd, dyn, dyn_off) != dyn.len) return false;
+    return extractNeededNames(a, fd, phdrs, phnum, dyn, out);
+}
+
+fn extractNeededNames(
+    a: A,
+    fd: Fd,
+    phdrs: S,
+    phnum: usize,
+    dyn: S,
+    out: *ArrayList(S),
+) LibraryError!bool {
+    assert(fd >= 0);
+    assert(dyn.len >= 16);
+    assert(dyn.len % 16 == 0);
+    var strtab_vaddr: ?u64 = null;
+    var strsz: ?u64 = null;
+    var saw_null = false;
+    var needed_offsets: [max_lookup_count]u64 = undefined;
+    var needed_count: usize = 0;
+    var at: usize = 0;
+    while (at + 16 <= dyn.len) : (at += 16) {
+        const tag = readInt(u64, dyn, at);
+        const val = readInt(u64, dyn, at + 8);
+        if (tag == elf.DT_NULL) {
+            saw_null = true;
+            break;
+        }
+        if (tag == elf.DT_STRTAB) {
+            strtab_vaddr = val;
+        } else if (tag == elf.DT_STRSZ) {
+            strsz = val;
+        } else if (tag == elf.DT_NEEDED) {
+            if (needed_count >= needed_offsets.len) return error.HostLibraryLimit;
+            needed_offsets[needed_count] = val;
+            needed_count += 1;
+        }
+    }
+    if (!saw_null) return false;
+    const mapped = mapVaddrToFile(phdrs, phnum, strtab_vaddr orelse return false) orelse return false;
+    const table_len = strsz orelse return false;
+    if (table_len > mapped.remaining) return false;
+    if (needed_count == 0) return true;
+    for (needed_offsets[0..needed_count]) |name_off| {
+        if (name_off >= table_len) continue;
+        const file_off = math.add(u64, mapped.file_off, name_off) catch continue;
+        const avail: usize = @intCast(@min(@as(u64, max_name_bytes + 1), table_len - name_off));
+        var text: [max_name_bytes + 1]u8 = undefined;
+        const n = preadAll(fd, text[0..avail], file_off);
+        const nul = mem.findScalar(u8, text[0..n], 0) orelse continue;
+        const name = text[0..nul];
+        if (!isLibraryName(name)) continue;
+        try out.append(a, try a.dupe(u8, name));
+    }
+    return true;
+}
+
+const SeenSet = std.StringHashMapUnmanaged(void);
+
+fn grantLibraries(
+    a: A,
+    grants: *ArrayList(rules.Grant),
+    loader_path: Z,
+    places: []const S,
+    roots: []const Z,
+) LibraryError!void {
+    assert(loader_path.len > 0);
+    assert(places.len > 0);
+    var granted_paths: SeenSet = .empty;
+    defer granted_paths.deinit(a);
+    var scanned_paths: SeenSet = .empty;
+    defer scanned_paths.deinit(a);
+    try granted_paths.put(a, loader_path, {});
+    try scanned_paths.put(a, loader_path, {});
+    for (libraries) |name| {
+        for (places) |place| {
+            const candidate = try fs.path.joinZ(a, &.{ place, name });
+            defer a.free(candidate);
+            const file = try real(a, candidate) orelse continue;
+            const gop = try granted_paths.getOrPut(a, file);
+            if (!gop.found_existing) {
+                try grants.append(a, .{ .path = file, .rights = .{ .read_file = true } });
+            }
+        }
+    }
+    if (roots.len != 0) try collectNeededLibraries(a, grants, &granted_paths, &scanned_paths, places, roots);
+}
+
+fn collectNeededLibraries(
+    a: A,
+    grants: *ArrayList(rules.Grant),
+    granted_paths: *SeenSet,
+    scanned_paths: *SeenSet,
+    places: []const S,
+    roots: []const Z,
+) LibraryError!void {
+    assert(places.len > 0);
+    assert(roots.len > 0);
+    var seen_names: SeenSet = .empty;
+    defer seen_names.deinit(a);
+    var queue: ArrayList(S) = .empty;
+    defer queue.deinit(a);
+    for (roots) |root| {
+        try enqueueNeededFromPath(a, root, &queue, &seen_names);
+    }
+    var discovered: usize = 0;
+    var head: usize = 0;
+    // Ends because `head` advances by 1 each iteration and `queue.items.len <= max_lookup_count`.
+    while (head < queue.items.len) : (head += 1) {
+        assert(queue.items.len <= max_lookup_count);
+        assert(discovered <= max_library_count);
+        const name = queue.items[head];
+        assert(isLibraryName(name));
+        for (places) |place| {
+            try resolveAndGrantLibrary(
+                a,
+                grants,
+                granted_paths,
+                scanned_paths,
+                &queue,
+                &seen_names,
+                &discovered,
+                place,
+                name,
+            );
+        }
+    }
+}
+
+fn enqueueNeededNames(
+    a: A,
+    names: []const S,
+    queue: *ArrayList(S),
+    seen_names: *SeenSet,
+) LibraryError!void {
+    assert(queue.items.len <= max_lookup_count);
+    for (names) |name| {
+        assert(isLibraryName(name));
+        if (seen_names.contains(name)) continue;
+        if (queue.items.len >= max_lookup_count) return error.HostLibraryLimit;
+        try seen_names.put(a, name, {});
+        try queue.append(a, name);
+    }
+}
+
+fn enqueueNeededFromPath(
+    a: A,
+    path: Z,
+    queue: *ArrayList(S),
+    seen_names: *SeenSet,
+) LibraryError!void {
+    assert(queue.items.len <= max_lookup_count);
+    const opened = linux.open(path, .{ .CLOEXEC = true, .NONBLOCK = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return;
+    const fd: Fd = @intCast(opened);
+    defer _ = linux.close(fd);
+    if (!isRegularFile(fd)) return;
+    var needed: ArrayList(S) = .empty;
+    defer needed.deinit(a);
+    if (!try readNeededFromFd(a, fd, true, &needed)) return;
+    try enqueueNeededNames(a, needed.items, queue, seen_names);
+}
+
+fn resolveAndGrantLibrary(
+    a: A,
+    grants: *ArrayList(rules.Grant),
+    granted_paths: *SeenSet,
+    scanned_paths: *SeenSet,
+    queue: *ArrayList(S),
+    seen_names: *SeenSet,
+    discovered: *usize,
+    place: S,
+    name: S,
+) LibraryError!void {
+    assert(isLibraryName(name));
+    assert(queue.items.len <= max_lookup_count);
+    assert(discovered.* <= max_library_count);
+    const candidate = try fs.path.joinZ(a, &.{ place, name });
+    defer a.free(candidate);
+    const opened = linux.open(candidate, .{ .CLOEXEC = true, .NONBLOCK = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return;
+    const fd: Fd = @intCast(opened);
+    defer _ = linux.close(fd);
+    if (!isRegularFile(fd)) return;
+    const file = try fdPath(a, fd) orelse return;
+    if (scanned_paths.contains(file)) return;
+    var extra: ArrayList(S) = .empty;
+    defer extra.deinit(a);
+    if (!try readNeededFromFd(a, fd, false, &extra)) return;
+    try scanned_paths.put(a, file, {});
+    if (!granted_paths.contains(file)) {
+        if (discovered.* >= max_library_count) return error.HostLibraryLimit;
+        try granted_paths.put(a, file, {});
+        try grants.append(a, .{ .path = file, .rights = .{ .read_file = true } });
+        discovered.* += 1;
+    }
+    try enqueueNeededNames(a, extra.items, queue, seen_names);
 }
 
 var stopped: std.atomic.Value(bool) = .init(false);
@@ -319,8 +666,8 @@ fn stop(_: linux.SIG) callconv(.c) void {
 
 /// Nothing of the run is left when this returns.
 pub fn run(a: A, job: Job) !Status {
-    std.debug.assert(job.limits.processes > 0);
-    std.debug.assert(job.limits.processes <= linux_tree.max);
+    assert(job.limits.processes > 0);
+    assert(job.limits.processes <= linux_tree.max);
     const parent = linux.getppid();
     try room(job.limits.memory);
     const subreaper = 36;
@@ -441,7 +788,7 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
         fail(ends.tell, .preparation);
     }
     // The program itself gets none of the driver's files.
-    if (!ok(linux.close_range(3, std.math.maxInt(Fd), .{ .UNSHARE = false, .CLOEXEC = true }))) {
+    if (!ok(linux.close_range(3, math.maxInt(Fd), .{ .UNSHARE = false, .CLOEXEC = true }))) {
         fail(ends.tell, .preparation);
     }
     if (!ok(linux.chdir(job.cwd))) fail(ends.tell, .directory);
@@ -467,7 +814,7 @@ fn now() u64 {
 /// Until the first process ended, or a limit is met. Never relies on what the guest controls.
 fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
     const l = job.limits;
-    std.debug.assert(s.tree.?.most == l.processes);
+    assert(s.tree.?.most == l.processes);
     const ended = linux.pidfd_open(pid, 0);
     if (linux.errno(ended) != .SUCCESS) return error.HostSupervisor;
     defer _ = linux.close(@intCast(ended));
@@ -775,4 +1122,502 @@ test "rust.host linux worker grants read+execute only to +exec-read under +tools
         },
     };
     for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
+}
+
+const TestElfOpts = struct {
+    kind: elf.ET = .DYN,
+    machine: u16 = host_machine,
+    version: u32 = 1,
+    ehsize: u16 = 64,
+    base_vaddr: u64 = 0,
+    load_offset: u64 = 0,
+    omit_dynamic: bool = false,
+    omit_dt_null: bool = false,
+    omit_strsz: bool = false,
+    bad_memsz: bool = false,
+    bad_dyn_memsz: bool = false,
+    dyn_pad_bytes: usize = 0,
+    dyn_filesz_override: ?u64 = null,
+    load_offset_override: ?u64 = null,
+    needed: []const S = &.{},
+    bad_strtab_vaddr: ?u64 = null,
+    extra_oob_needed: bool = false,
+};
+
+fn writeTestElf(a: A, dir: std.Io.Dir, io: std.Io, sub_path: S, opts: TestElfOpts) !void {
+    const ehdr_len: usize = 64;
+    const phdr_len: usize = 56;
+    const phnum: usize = if (opts.omit_dynamic) 1 else 2;
+    const load_off: usize = @intCast(opts.load_offset);
+    var strtab: ArrayList(u8) = .empty;
+    try strtab.append(a, 0);
+    var offsets = try a.alloc(u64, opts.needed.len);
+    for (opts.needed, 0..) |name, i| {
+        offsets[i] = strtab.items.len;
+        try strtab.appendSlice(a, name);
+        try strtab.append(a, 0);
+    }
+    const strtab_off: usize = @max(ehdr_len + phnum * phdr_len, load_off);
+    const dyn_off: usize = (strtab_off + strtab.items.len + 7) & ~@as(usize, 7);
+    const dyn_entries: usize = opts.needed.len +
+        (if (opts.extra_oob_needed) @as(usize, 1) else 0) +
+        (if (opts.omit_strsz) @as(usize, 1) else 2) +
+        (if (opts.omit_dt_null) @as(usize, 0) else 1);
+    const dyn_len: usize = if (opts.omit_dynamic) 0 else @max(1, dyn_entries) * 16 + opts.dyn_pad_bytes;
+    const total_len: usize = dyn_off + dyn_len;
+    const buf = try a.alloc(u8, total_len);
+    @memset(buf, 0);
+    @memcpy(buf[0..4], "\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    mem.writeInt(u16, buf[16..18], @backingInt(opts.kind), .little);
+    mem.writeInt(u16, buf[18..20], opts.machine, .little);
+    mem.writeInt(u32, buf[20..24], opts.version, .little);
+    mem.writeInt(u64, buf[32..40], ehdr_len, .little);
+    mem.writeInt(u16, buf[52..54], opts.ehsize, .little);
+    mem.writeInt(u16, buf[54..56], phdr_len, .little);
+    mem.writeInt(u16, buf[56..58], @intCast(phnum), .little);
+    // PT_LOAD covering [load_off, total_len) at opts.base_vaddr.
+    const load_ph = buf[ehdr_len..][0..phdr_len];
+    const seg_filesz = total_len - load_off;
+    mem.writeInt(u32, load_ph[0..4], @backingInt(elf.PT.LOAD), .little);
+    mem.writeInt(u32, load_ph[4..8], 5, .little);
+    mem.writeInt(u64, load_ph[8..16], opts.load_offset_override orelse load_off, .little);
+    mem.writeInt(u64, load_ph[16..24], opts.base_vaddr, .little);
+    mem.writeInt(u64, load_ph[24..32], opts.base_vaddr, .little);
+    mem.writeInt(u64, load_ph[32..40], seg_filesz, .little);
+    mem.writeInt(u64, load_ph[40..48], if (opts.bad_memsz) seg_filesz - 1 else seg_filesz, .little);
+    mem.writeInt(u64, load_ph[48..56], 0x1000, .little);
+    @memcpy(buf[strtab_off..][0..strtab.items.len], strtab.items);
+    if (!opts.omit_dynamic) {
+        const dyn_ph = buf[ehdr_len + phdr_len ..][0..phdr_len];
+        const dyn_vaddr = opts.base_vaddr + (dyn_off - load_off);
+        const dyn_filesz = opts.dyn_filesz_override orelse dyn_len;
+        mem.writeInt(u32, dyn_ph[0..4], @backingInt(elf.PT.DYNAMIC), .little);
+        mem.writeInt(u32, dyn_ph[4..8], 6, .little);
+        mem.writeInt(u64, dyn_ph[8..16], dyn_off, .little);
+        mem.writeInt(u64, dyn_ph[16..24], dyn_vaddr, .little);
+        mem.writeInt(u64, dyn_ph[24..32], dyn_vaddr, .little);
+        mem.writeInt(u64, dyn_ph[32..40], dyn_filesz, .little);
+        mem.writeInt(u64, dyn_ph[40..48], if (opts.bad_dyn_memsz) dyn_filesz - 1 else dyn_filesz, .little);
+        mem.writeInt(u64, dyn_ph[48..56], 8, .little);
+        var pos: usize = dyn_off;
+        for (offsets) |off| {
+            mem.writeInt(u64, buf[pos..][0..8], elf.DT_NEEDED, .little);
+            mem.writeInt(u64, buf[pos + 8 ..][0..8], off, .little);
+            pos += 16;
+        }
+        if (opts.extra_oob_needed) {
+            mem.writeInt(u64, buf[pos..][0..8], elf.DT_NEEDED, .little);
+            mem.writeInt(u64, buf[pos + 8 ..][0..8], strtab.items.len + 64, .little);
+            pos += 16;
+        }
+        const strtab_vaddr = opts.bad_strtab_vaddr orelse (opts.base_vaddr + (strtab_off - load_off));
+        mem.writeInt(u64, buf[pos..][0..8], elf.DT_STRTAB, .little);
+        mem.writeInt(u64, buf[pos + 8 ..][0..8], strtab_vaddr, .little);
+        pos += 16;
+        if (!opts.omit_strsz) {
+            mem.writeInt(u64, buf[pos..][0..8], elf.DT_STRSZ, .little);
+            mem.writeInt(u64, buf[pos + 8 ..][0..8], strtab.items.len, .little);
+        }
+    }
+    try dir.writeFile(io, .{ .sub_path = sub_path, .data = buf, .flags = .{ .permissions = .fromMode(0o755) } });
+}
+
+test "rust.host linux worker ELF DT_NEEDED parser validates names, resolves transitively, and enforces bounds" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = testing;
+    for ([_]S{ "libc.so.6", "libssl.so.3", "libfoo.so", "ld-linux-x86-64.so.2", "libfoo.so.1.2.3" }) |good| {
+        try t.expect(isLibraryName(good));
+    }
+    const long_name = @as([253]u8, @splat('a')) ++ ".so";
+    for ([_]S{
+        "",
+        ".",
+        "..",
+        ".so",
+        ".so.1",
+        ".hidden.so",
+        "libfoo.so.",
+        "../libssl.so.3",
+        "/usr/lib/libssl.so.3",
+        "sub/libfoo.so",
+        "libfoo.so\x00x",
+        "dconf-service",
+        "os-release",
+        "systemd",
+        long_name,
+    }) |bad| {
+        try t.expect(!isLibraryName(bad));
+    }
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "libs");
+    try tmp.dir.createDirPath(t.io, "libs/dir.so");
+    try tmp.dir.createDirPath(t.io, "outside");
+    const root_dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const lib_dir = try fs.path.join(a, &.{ root_dir, "libs" });
+
+    // Transitive chain (ET_EXEC with non-zero base_vaddr + load_offset) -> symlinked libalpha -> libbeta,
+    // plus cycle (libcyc1 <-> libcyc2), baseline library with an extra dependency, and malformed/crafted entries.
+    try writeTestElf(a, tmp.dir, t.io, "outside/escape.so", .{ .kind = .DYN });
+    try writeTestElf(a, tmp.dir, t.io, "libs/libalpha.so.1.0", .{
+        .kind = .DYN,
+        .base_vaddr = 0x2000,
+        .load_offset = 0x100,
+        .needed = &.{"libbeta.so.2"},
+    });
+    try tmp.dir.symLink(t.io, "libalpha.so.1.0", "libs/libalpha.so.1", .{});
+    try writeTestElf(a, tmp.dir, t.io, "libs/libbeta.so.2", .{ .kind = .DYN, .needed = &.{"libcyc1.so"} });
+    try writeTestElf(a, tmp.dir, t.io, "libs/libcyc1.so", .{
+        .kind = .DYN,
+        .needed = &.{ "libcyc2.so", "libcyc1.so" },
+    });
+    try writeTestElf(a, tmp.dir, t.io, "libs/libcyc2.so", .{ .kind = .DYN, .needed = &.{"libcyc1.so"} });
+    try writeTestElf(a, tmp.dir, t.io, "libs/libbase.so.1", .{ .kind = .DYN, .needed = &.{"libbase_dep.so.1"} });
+    try writeTestElf(a, tmp.dir, t.io, "libs/libbase_dep.so.1", .{ .kind = .DYN });
+    try writeTestElf(a, tmp.dir, t.io, "libs/helper-bin", .{ .kind = .DYN });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "libs/text.so", .data = "GROUP ( /usr/lib/libc.so.6 )\n" });
+    try writeTestElf(a, tmp.dir, t.io, "libs/exec.so", .{ .kind = .EXEC, .base_vaddr = 0x400000 });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "libs/trunc.so", .data = "\x7fELF\x02\x01\x01\x00truncated" });
+    try writeTestElf(a, tmp.dir, t.io, "libs/no_dyn.so", .{ .kind = .DYN, .omit_dynamic = true });
+    try writeTestElf(a, tmp.dir, t.io, "libs/no_null.so", .{
+        .kind = .DYN,
+        .needed = &.{"libalpha.so.1"},
+        .omit_dt_null = true,
+    });
+    try writeTestElf(a, tmp.dir, t.io, "libs/no_strsz.so", .{
+        .kind = .DYN,
+        .needed = &.{"libalpha.so.1"},
+        .omit_strsz = true,
+    });
+    try writeTestElf(a, tmp.dir, t.io, "libs/bad_memsz.so", .{
+        .kind = .DYN,
+        .needed = &.{"libalpha.so.1"},
+        .bad_memsz = true,
+    });
+    try writeTestElf(a, tmp.dir, t.io, "libs/bad_dyn_memsz.so", .{ .kind = .DYN, .bad_dyn_memsz = true });
+    try writeTestElf(a, tmp.dir, t.io, "libs/no_strsz_zero.so", .{ .kind = .DYN, .omit_strsz = true });
+    try writeTestElf(a, tmp.dir, t.io, "libs/bad_strtab_zero.so", .{ .kind = .DYN, .bad_strtab_vaddr = 0x999999 });
+    try writeTestElf(a, tmp.dir, t.io, "libs/bad_memsz_zero.so", .{ .kind = .DYN, .bad_memsz = true });
+    try writeTestElf(a, tmp.dir, t.io, "libs/trunc_dyn.so", .{
+        .kind = .DYN,
+        .needed = &.{"libalpha.so.1"},
+        .dyn_filesz_override = 1024,
+    });
+    try writeTestElf(a, tmp.dir, t.io, "libs/bad_ver.so", .{ .kind = .DYN, .version = 2 });
+    try writeTestElf(a, tmp.dir, t.io, "libs/bad_ehsize.so", .{ .kind = .DYN, .ehsize = 32 });
+    try writeTestElf(a, tmp.dir, t.io, "libs/overflow_off.so", .{
+        .kind = .DYN,
+        .needed = &.{"libalpha.so.1"},
+        .load_offset_override = math.maxInt(u64) - 8,
+    });
+    try writeTestElf(a, tmp.dir, t.io, "libs/bad_strtab.so", .{
+        .kind = .DYN,
+        .needed = &.{"libalpha.so.1"},
+        .bad_strtab_vaddr = 0x999999,
+    });
+    try writeTestElf(a, tmp.dir, t.io, "libs/wrong_arch.so", .{
+        .kind = .DYN,
+        .machine = if (builtin.cpu.arch == .x86_64) @backingInt(elf.EM.AARCH64) else @backingInt(elf.EM.X86_64),
+    });
+    try writeTestElf(a, tmp.dir, t.io, "libs/libgood.so.1", .{ .kind = .DYN, .extra_oob_needed = true });
+    try writeTestElf(a, tmp.dir, t.io, "root_exec", .{
+        .kind = .EXEC,
+        .base_vaddr = 0x400000,
+        .load_offset = 0x100,
+        .needed = &.{
+            "../outside/escape.so",
+            "/etc/passwd",
+            "sub/libx.so",
+            "helper-bin",
+            "dir.so",
+            "text.so",
+            "exec.so",
+            "trunc.so",
+            "no_dyn.so",
+            "no_null.so",
+            "no_strsz.so",
+            "bad_memsz.so",
+            "bad_dyn_memsz.so",
+            "no_strsz_zero.so",
+            "bad_strtab_zero.so",
+            "bad_memsz_zero.so",
+            "trunc_dyn.so",
+            "bad_ver.so",
+            "bad_ehsize.so",
+            "overflow_off.so",
+            "bad_strtab.so",
+            "wrong_arch.so",
+            "libbase.so.1",
+            "libalpha.so.1",
+            "libgood.so.1",
+        },
+        .extra_oob_needed = true,
+    });
+
+    const root_exec = try fs.path.joinZ(a, &.{ root_dir, "root_exec" });
+    const base_path = try fs.path.joinZ(a, &.{ root_dir, "libs", "libbase.so.1" });
+    var grants: ArrayList(rules.Grant) = .empty;
+    var granted: SeenSet = .empty;
+    var scanned: SeenSet = .empty;
+    // Simulate a baseline library already present in `granted` but not yet scanned for transitive deps.
+    try granted.put(a, base_path, {});
+    try collectNeededLibraries(a, &grants, &granted, &scanned, &.{lib_dir}, &.{root_exec});
+    const want_rights: rules.Rights = .{ .read_file = true };
+    try t.expectEqual(@as(usize, 6), grants.items.len);
+    for ([_]S{
+        "libs/libbase_dep.so.1",
+        "libs/libalpha.so.1.0",
+        "libs/libbeta.so.2",
+        "libs/libcyc1.so",
+        "libs/libcyc2.so",
+        "libs/libgood.so.1",
+    }) |rel| {
+        const expected = try fs.path.join(a, &.{ root_dir, rel });
+        var found = false;
+        for (grants.items) |g| {
+            if (mem.eql(u8, mem.span(g.path), expected)) {
+                try t.expectEqual(want_rights, g.rights);
+                found = true;
+            }
+        }
+        try t.expect(found);
+    }
+
+    // Exact max_library_count succeeds; one more fails explicitly with HostLibraryLimit.
+    try tmp.dir.createDirPath(t.io, "chain");
+    const chain_dir = try fs.path.join(a, &.{ root_dir, "chain" });
+    for (0..max_library_count) |i| {
+        const sub = try fmt.allocPrint(a, "chain/libcap{d}.so", .{i});
+        if (i + 1 < max_library_count) {
+            const next = try fmt.allocPrint(a, "libcap{d}.so", .{i + 1});
+            try writeTestElf(a, tmp.dir, t.io, sub, .{ .kind = .DYN, .needed = &.{next} });
+        } else {
+            try writeTestElf(a, tmp.dir, t.io, sub, .{ .kind = .DYN });
+        }
+    }
+    try writeTestElf(a, tmp.dir, t.io, "chain_root", .{
+        .kind = .EXEC,
+        .base_vaddr = 0x400000,
+        .needed = &.{"libcap0.so"},
+    });
+    const chain_root = try fs.path.joinZ(a, &.{ root_dir, "chain_root" });
+    var exact_grants: ArrayList(rules.Grant) = .empty;
+    var exact_granted: SeenSet = .empty;
+    var exact_scanned: SeenSet = .empty;
+    try collectNeededLibraries(a, &exact_grants, &exact_granted, &exact_scanned, &.{chain_dir}, &.{chain_root});
+    try t.expectEqual(max_library_count, exact_grants.items.len);
+
+    // Adding one more library in the chain crosses max_library_count.
+    const last_sub = try fmt.allocPrint(a, "chain/libcap{d}.so", .{max_library_count - 1});
+    const over_name = try fmt.allocPrint(a, "libcap{d}.so", .{max_library_count});
+    const over_sub = try fmt.allocPrint(a, "chain/libcap{d}.so", .{max_library_count});
+    try writeTestElf(a, tmp.dir, t.io, last_sub, .{ .kind = .DYN, .needed = &.{over_name} });
+    try writeTestElf(a, tmp.dir, t.io, over_sub, .{ .kind = .DYN });
+    var over_grants: ArrayList(rules.Grant) = .empty;
+    var over_granted: SeenSet = .empty;
+    var over_scanned: SeenSet = .empty;
+    try t.expectError(
+        error.HostLibraryLimit,
+        collectNeededLibraries(a, &over_grants, &over_granted, &over_scanned, &.{chain_dir}, &.{chain_root}),
+    );
+
+    // Exact max_dynamic_bytes succeeds; one extra entry fails explicitly with HostLibraryLimit.
+    try writeTestElf(a, tmp.dir, t.io, "exact_dyn", .{
+        .kind = .EXEC,
+        .base_vaddr = 0x400000,
+        .needed = &.{"libgood.so.1"},
+        .dyn_pad_bytes = max_dynamic_bytes - 4 * 16,
+    });
+    var exact_dyn_grants: ArrayList(rules.Grant) = .empty;
+    var exact_dyn_granted: SeenSet = .empty;
+    var exact_dyn_scanned: SeenSet = .empty;
+    try collectNeededLibraries(
+        a,
+        &exact_dyn_grants,
+        &exact_dyn_granted,
+        &exact_dyn_scanned,
+        &.{lib_dir},
+        &.{try fs.path.joinZ(a, &.{ root_dir, "exact_dyn" })},
+    );
+    try t.expectEqual(@as(usize, 1), exact_dyn_grants.items.len);
+
+    try writeTestElf(a, tmp.dir, t.io, "huge_dyn", .{
+        .kind = .EXEC,
+        .base_vaddr = 0x400000,
+        .dyn_filesz_override = max_dynamic_bytes + 16,
+    });
+    var huge_grants: ArrayList(rules.Grant) = .empty;
+    var huge_granted: SeenSet = .empty;
+    var huge_scanned: SeenSet = .empty;
+    try t.expectError(
+        error.HostLibraryLimit,
+        collectNeededLibraries(
+            a,
+            &huge_grants,
+            &huge_granted,
+            &huge_scanned,
+            &.{lib_dir},
+            &.{try fs.path.joinZ(a, &.{ root_dir, "huge_dyn" })},
+        ),
+    );
+
+    // Exact max_lookup_count distinct DT_NEEDED names succeeds; per-file and multi-file aggregate overflows fail.
+    const exact_many = try a.alloc(S, max_lookup_count);
+    for (exact_many, 0..) |*slot, i| slot.* = try fmt.allocPrint(a, "libmissing{d}.so", .{i});
+    try writeTestElf(a, tmp.dir, t.io, "exact_many", .{
+        .kind = .EXEC,
+        .base_vaddr = 0x400000,
+        .needed = exact_many,
+    });
+    var exact_many_grants: ArrayList(rules.Grant) = .empty;
+    var exact_many_granted: SeenSet = .empty;
+    var exact_many_scanned: SeenSet = .empty;
+    try collectNeededLibraries(
+        a,
+        &exact_many_grants,
+        &exact_many_granted,
+        &exact_many_scanned,
+        &.{lib_dir},
+        &.{try fs.path.joinZ(a, &.{ root_dir, "exact_many" })},
+    );
+    try t.expectEqual(@as(usize, 0), exact_many_grants.items.len);
+
+    const many = try a.alloc(S, max_lookup_count + 1);
+    for (many, 0..) |*slot, i| slot.* = try fmt.allocPrint(a, "libmissing{d}.so", .{i});
+    try writeTestElf(a, tmp.dir, t.io, "many_needed", .{ .kind = .EXEC, .base_vaddr = 0x400000, .needed = many });
+    var many_grants: ArrayList(rules.Grant) = .empty;
+    var many_granted: SeenSet = .empty;
+    var many_scanned: SeenSet = .empty;
+    try t.expectError(
+        error.HostLibraryLimit,
+        collectNeededLibraries(
+            a,
+            &many_grants,
+            &many_granted,
+            &many_scanned,
+            &.{lib_dir},
+            &.{try fs.path.joinZ(a, &.{ root_dir, "many_needed" })},
+        ),
+    );
+
+    // Multi-file aggregate queue overflow: each file stays below max_lookup_count, combined names exceed it.
+    try tmp.dir.createDirPath(t.io, "fan");
+    const fan_dir = try fs.path.join(a, &.{ root_dir, "fan" });
+    const half = max_lookup_count / 2 + 2;
+    const fan_a = try a.alloc(S, half);
+    const fan_b = try a.alloc(S, half);
+    for (0..half) |i| {
+        fan_a[i] = try fmt.allocPrint(a, "libfana{d}.so", .{i});
+        fan_b[i] = try fmt.allocPrint(a, "libfanb{d}.so", .{i});
+    }
+    try writeTestElf(a, tmp.dir, t.io, "fan/libfan1.so", .{ .kind = .DYN, .needed = fan_a });
+    try writeTestElf(a, tmp.dir, t.io, "fan/libfan2.so", .{ .kind = .DYN, .needed = fan_b });
+    try writeTestElf(a, tmp.dir, t.io, "fan_root", .{
+        .kind = .EXEC,
+        .base_vaddr = 0x400000,
+        .needed = &.{ "libfan1.so", "libfan2.so" },
+    });
+    var fan_grants: ArrayList(rules.Grant) = .empty;
+    var fan_granted: SeenSet = .empty;
+    var fan_scanned: SeenSet = .empty;
+    try t.expectError(
+        error.HostLibraryLimit,
+        collectNeededLibraries(
+            a,
+            &fan_grants,
+            &fan_granted,
+            &fan_scanned,
+            &.{fan_dir},
+            &.{try fs.path.joinZ(a, &.{ root_dir, "fan_root" })},
+        ),
+    );
+}
+
+test "rust.host linux worker parse grants transitive system DT_NEEDED for +exec and +library but not +tool" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loader_real = try real(a, loader) orelse return error.SkipZigTest;
+    const places = [_]S{
+        fs.path.dirname(loader_real).?,
+        "/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu",
+        "/usr/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu",
+        "/lib64",
+        "/usr/lib64",
+        "/lib",
+        "/usr/lib",
+    };
+    const ssl_path: Z = blk: {
+        for (places) |place| {
+            if (try real(a, try fs.path.joinZ(a, &.{ place, "libssl.so.3" }))) |found| break :blk found;
+        }
+        return error.SkipZigTest;
+    };
+    const crypto_path: Z = blk: {
+        for (places) |place| {
+            if (try real(a, try fs.path.joinZ(a, &.{ place, "libcrypto.so.3" }))) |found| break :blk found;
+        }
+        return error.SkipZigTest;
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try writeTestElf(a, tmp.dir, t.io, "img", .{ .kind = .EXEC, .base_vaddr = 0x400000, .needed = &.{"libssl.so.3"} });
+    const img = try fs.path.joinZ(a, &.{ root_dir, "img" });
+    const want_read_only: rules.Rights = .{ .read_file = true };
+
+    const exec_job = try parse(a, &.{ "worker", "1,1,1,1,1,16", img, "/ws/a", "/x/out", "+exec" });
+    var saw_ssl = false;
+    var saw_crypto = false;
+    var seen_lib_paths: SeenSet = .empty;
+    for (exec_job.grants) |g| {
+        const p = mem.span(g.path);
+        if (mem.eql(u8, p, ssl_path)) {
+            try t.expectEqual(want_read_only, g.rights);
+            saw_ssl = true;
+        } else if (mem.eql(u8, p, crypto_path)) {
+            try t.expectEqual(want_read_only, g.rights);
+            saw_crypto = true;
+        }
+        if (g.rights == want_read_only) {
+            const gop = try seen_lib_paths.getOrPut(a, p);
+            try t.expect(!gop.found_existing);
+        }
+    }
+    try t.expect(saw_ssl);
+    try t.expect(saw_crypto);
+
+    // +library root is also traced for transitive dependencies.
+    const lib_job = try parse(
+        a,
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+library", ssl_path },
+    );
+    var saw_crypto_from_lib = false;
+    for (lib_job.grants) |g| {
+        if (mem.eql(u8, mem.span(g.path), crypto_path)) {
+            try t.expectEqual(want_read_only, g.rights);
+            saw_crypto_from_lib = true;
+        }
+    }
+    try t.expect(saw_crypto_from_lib);
+
+    // +tool does not trace DT_NEEDED from image.
+    const tool_job = try parse(
+        a,
+        &.{ "worker", "1,1,1,1,1,16", img, "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
+    );
+    for (tool_job.grants) |g| {
+        try t.expect(!mem.eql(u8, mem.span(g.path), ssl_path));
+        try t.expect(!mem.eql(u8, mem.span(g.path), crypto_path));
+    }
 }
