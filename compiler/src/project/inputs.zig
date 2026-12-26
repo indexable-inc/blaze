@@ -12,10 +12,12 @@ const S = []const u8;
 const path = std.fs.path;
 const compress = std.compress;
 const heap = std.heap;
+const mem = std.mem;
+const zip = std.zip;
 
 /// Null where blaze does not run build scripts yet.
 pub const zig: ?pins.Input = for (pins.zigs) |one| {
-    if (std.mem.eql(u8, one.system, @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag))) break one.input;
+    if (mem.eql(u8, one.system, @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag))) break one.input;
 } else null;
 
 /// Makes `to`, unless it is there. A command that stops half way leaves nothing at `to`.
@@ -35,7 +37,7 @@ fn there(io: Io, to: S) !bool {
 /// without it two commands could hold two files of one name.
 fn once(a: A, io: Io, input: pins.Input, uri: S, to: S, w: *Io.Writer, client: anytype) !void {
     try Io.Dir.cwd().createDirPath(io, path.dirname(to) orelse return error.InvalidInputPlace);
-    const name = try std.mem.concat(a, u8, &.{ to, ".lock" });
+    const name = try mem.concat(a, u8, &.{ to, ".lock" });
     defer a.free(name);
     const guard = try Io.Dir.cwd().createFile(io, name, .{ .truncate = false, .lock = .exclusive });
     defer guard.close(io);
@@ -58,11 +60,14 @@ pub fn begin(w: *Io.Writer, input: pins.Input) !void {
 fn place(a: A, io: Io, bytes: S, input: pins.Input, to: S) !void {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), input.sha256)) return error.InputChecksumMismatch;
+    if (!mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), input.sha256)) return error.InputChecksumMismatch;
     const above = path.dirname(to) orelse return error.InvalidInputPlace;
     try Io.Dir.cwd().createDirPath(io, above);
     const tmp = try stage(a, io, to);
     defer Io.Dir.cwd().deleteTree(io, tmp) catch |err| std.debug.print("blaze: {s} is left over: {t}\n", .{ tmp, err });
+    var diag: zip.Diagnostics = .{ .allocator = a };
+    defer diag.deinit();
+    var root_to_move: S = tmp;
     {
         const dir = try Io.Dir.cwd().openDir(io, tmp, .{});
         defer dir.close(io);
@@ -80,10 +85,22 @@ fn place(a: A, io: Io, bytes: S, input: pins.Input, to: S) !void {
                 var gzip: compress.flate.Decompress = .init(&in, .gzip, window);
                 try std.tar.extract(io, dir, &gzip.reader, how);
             },
+            .zip => {
+                const zip_path = try mem.concat(a, u8, &.{ tmp, ".zip" });
+                defer Io.Dir.cwd().deleteFile(io, zip_path) catch |err|
+                    std.debug.print("blaze: {s} is left over: {t}\n", .{ zip_path, err });
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = zip_path, .data = bytes });
+                const zip_file = try Io.Dir.cwd().openFile(io, zip_path, .{});
+                defer zip_file.close(io);
+                var read_buf: [4096]u8 = undefined;
+                var reader = zip_file.reader(io, &read_buf);
+                try zip.extract(dir, &reader, .{ .diagnostics = &diag });
+                if (diag.root_dir.len != 0) root_to_move = try path.join(a, &.{ tmp, diag.root_dir });
+            },
         }
     }
-    if (input.read_only) try protect(a, io, tmp);
-    Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), to, io) catch |err| {
+    if (input.read_only) try protect(a, io, root_to_move);
+    Io.Dir.cwd().rename(root_to_move, Io.Dir.cwd(), to, io) catch |err| {
         // Another command put the same bytes there first.
         if (Io.Dir.cwd().access(io, to, .{})) |_| return else |_| return err;
     };
@@ -232,5 +249,86 @@ test "inputs: a placed library refuses an edit, and placing it again leaves no s
     try t.expectError(error.AccessDenied, tmp.dir.openFile(t.io, "library/core/lib.rs", .{ .mode = .write_only }));
     var it = tmp.dir.iterate();
     try t.expectEqualStrings("library", (try it.next(t.io)).?.name);
+    try t.expectEqual(null, try it.next(t.io));
+}
+
+fn appendInt(out: *std.ArrayList(u8), a: A, comptime T: type, value: T) !void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    mem.writeInt(T, &buf, value, .little);
+    try out.appendSlice(a, &buf);
+}
+
+test "inputs: zip archive verifies checksum and strips top directory" {
+    const t = std.testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entry_name = "top/bin/zig.exe";
+    const payload = "MZ-stub";
+    const crc = std.hash.Crc32.hash(payload);
+    var archive: std.ArrayList(u8) = .empty;
+    // Local file header (store, method 0).
+    try archive.appendSlice(a, &zip.local_file_header_sig);
+    try appendInt(&archive, a, u16, 20);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u32, crc);
+    try appendInt(&archive, a, u32, payload.len);
+    try appendInt(&archive, a, u32, payload.len);
+    try appendInt(&archive, a, u16, entry_name.len);
+    try appendInt(&archive, a, u16, 0);
+    try archive.appendSlice(a, entry_name);
+    try archive.appendSlice(a, payload);
+    const cd_offset: u32 = @intCast(archive.items.len);
+    // Central directory file header.
+    try archive.appendSlice(a, &zip.central_file_header_sig);
+    try appendInt(&archive, a, u16, 20);
+    try appendInt(&archive, a, u16, 20);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u32, crc);
+    try appendInt(&archive, a, u32, payload.len);
+    try appendInt(&archive, a, u32, payload.len);
+    try appendInt(&archive, a, u16, entry_name.len);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u32, 0);
+    try appendInt(&archive, a, u32, 0);
+    try archive.appendSlice(a, entry_name);
+    const cd_size: u32 = @intCast(archive.items.len - cd_offset);
+    // End of central directory record.
+    try archive.appendSlice(a, &zip.end_record_sig);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 0);
+    try appendInt(&archive, a, u16, 1);
+    try appendInt(&archive, a, u16, 1);
+    try appendInt(&archive, a, u32, cd_size);
+    try appendInt(&archive, a, u32, cd_offset);
+    try appendInt(&archive, a, u16, 0);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(archive.items, &digest, .{});
+    const hex = try a.create([64]u8);
+    hex.* = std.fmt.bytesToHex(digest, .lower);
+    const input: pins.Input = .{
+        .name = "zig-test",
+        .sha256 = hex,
+        .form = .zip,
+        .says = "test zip",
+    };
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const to = try path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "zig" });
+    try t.expectError(error.InputChecksumMismatch, place(a, t.io, "wrong", input, to));
+    try place(a, t.io, archive.items, input, to);
+    try t.expectEqualStrings(payload, try tmp.dir.readFileAlloc(t.io, "zig/bin/zig.exe", a, .limited(64)));
+    var it = tmp.dir.iterate();
+    try t.expectEqualStrings("zig", (try it.next(t.io)).?.name);
     try t.expectEqual(null, try it.next(t.io));
 }
