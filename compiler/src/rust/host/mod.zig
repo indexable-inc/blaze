@@ -212,9 +212,7 @@ pub const Runner = struct {
     }
 
     fn pathsOverlap(x: S, y: S) bool {
-        return mem.eql(u8, x, y) or
-            (mem.startsWith(u8, x, y) and fs.path.isSep(x[y.len])) or
-            (mem.startsWith(u8, y, x) and fs.path.isSep(y[x.len]));
+        return samePath(x, y) or isUnderPath(x, y) or isUnderPath(y, x);
     }
 
     const ConfinedHome = struct {
@@ -249,7 +247,7 @@ pub const Runner = struct {
         if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
             return error.InvalidDependencyGrant;
         }
-        if (!mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) {
+        if (!samePath(path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) {
             return error.NonCanonicalHostPath;
         }
         if (pathsOverlap(path, out) or (home != null and pathsOverlap(path, home.?))) {
@@ -258,7 +256,7 @@ pub const Runner = struct {
     }
 
     fn containsPath(paths: []const S, path: S) bool {
-        for (paths) |old| if (mem.eql(u8, old, path)) return true;
+        for (paths) |old| if (samePath(old, path)) return true;
         return false;
     }
 
@@ -327,9 +325,9 @@ pub const Runner = struct {
         env: []const Env,
         timeout: Io.Timeout,
     ) !process.RunResult {
-        // windows_box.zig could hold them, but they also need tools, a macro library and their limits there.
-        if (builtin.os.tag == .windows) return error.UnsupportedHostProgram;
-        if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.HostConfinementUnavailable;
+        if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) {
+            return error.HostConfinementUnavailable;
+        }
         self.diagnostic = "";
         self.asked = &.{};
         self.missing = &.{};
@@ -341,7 +339,7 @@ pub const Runner = struct {
                 return error.InvalidHostPath;
             }
             const real = try Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
-            if (!mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
+            if (!samePath(path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
             if (i == 0) try args.append(a, try limits.text(a));
         }
@@ -353,7 +351,7 @@ pub const Runner = struct {
                 .macro_library => |path| {
                     self.diagnostic = path;
                     if (!fs.path.isAbsolute(path) or
-                        !mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a)))
+                        !samePath(path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a)))
                     {
                         return error.NonCanonicalHostPath;
                     }
@@ -387,6 +385,7 @@ pub const Runner = struct {
         for (env) |v| {
             if (v.name.len == 0 or
                 v.name[0] == '/' or
+                fs.path.isAbsolute(v.name) or
                 mem.findAny(u8, v.name, "=\x00") != null or
                 mem.findScalar(u8, v.value, 0) != null)
             {
@@ -402,6 +401,9 @@ pub const Runner = struct {
         defer home.deinit();
         var clean = process.Environ.Map.init(a);
         defer clean.deinit();
+        if (builtin.os.tag == .windows) {
+            try @import("windows_box.zig").addHostEnv(&clean);
+        }
         self.diagnostic = self.worker;
         const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else process.run;
         if (broker) |*b| try b.start();
@@ -552,8 +554,21 @@ test {
     _ = server;
 }
 
+fn samePath(x: S, y: S) bool {
+    return if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(x, y) else mem.eql(u8, x, y);
+}
+
+fn isUnderPath(path: S, root: S) bool {
+    const prefix = if (builtin.os.tag == .windows)
+        std.ascii.startsWithIgnoreCase(path, root)
+    else
+        mem.startsWith(u8, path, root);
+    return prefix and path.len > root.len and fs.path.isSep(path[root.len]);
+}
+
 test {
     if (builtin.os.tag == .linux) _ = @import("linux_worker.zig");
+    if (builtin.os.tag == .windows) _ = @import("windows_worker.zig");
     _ = @import("windows_box.zig");
 }
 

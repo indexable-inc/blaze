@@ -89,7 +89,7 @@ pub const Place = struct {
     }
 
     pub fn ofImage(p: Place, a: A) !@FieldType(host.Image, "place") {
-        return .{ .worker = try p.store.tool(a, "worker"), .records = p.records, .probes = p.probes };
+        return .{ .worker = try p.store.tool(a, host.images.worker_name), .records = p.records, .probes = p.probes };
     }
 };
 

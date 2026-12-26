@@ -39,7 +39,32 @@ pub const Question = struct {
     }
 
     fn place(a: A, text: S, source: S, out_dir: S) !S {
-        return mem.replaceOwned(u8, a, try mem.replaceOwned(u8, a, text, out_dir, out), source, "/source");
+        const replaced = try mem.replaceOwned(
+            u8,
+            a,
+            try mem.replaceOwned(u8, a, text, out_dir, out),
+            source,
+            "/source",
+        );
+        if (@import("builtin").os.tag == .windows and
+            (mem.find(u8, replaced, "/out\\") != null or mem.find(u8, replaced, "/source\\") != null))
+        {
+            const normalized = try a.dupe(u8, replaced);
+            inline for (.{ "/out\\", "/source\\" }) |prefix| {
+                var pos: usize = 0;
+                while (mem.findPos(u8, normalized, pos, prefix)) |at| {
+                    var i = at + prefix.len - 1;
+                    while (i < normalized.len and normalized[i] != ' ' and normalized[i] != '\t' and
+                        normalized[i] != '"' and normalized[i] != '\'') : (i += 1)
+                    {
+                        if (normalized[i] == '\\') normalized[i] = '/';
+                    }
+                    pos = i;
+                }
+            }
+            return normalized;
+        }
+        return replaced;
     }
 };
 
@@ -199,4 +224,26 @@ test "rust.host a probe is compiled once for every crate, and again by another c
     // An SDK that this machine does not have made the output.
     try t.expect(!try records.same(a, &.{.{ .question = apple_sdk.question, .answer = @splat(7) }}));
     try t.expect(try records.same(a, &.{apple_sdk.asked(try apple_sdk.installed(a, t.io))}));
+}
+
+test "rust.host probes normalize embedded Windows separators under /out and /source" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const q: Question = try .placed(
+        a,
+        "h",
+        "t",
+        &.{ "C:\\o\\sub\\file.rs", "--out-dir=C:\\o\\nested\\dir", "--cfg=foo", "C:\\s\\src\\lib.rs" },
+        &.{.{ .name = "C:\\s\\src\\lib.rs", .text = "" }},
+        "C:\\s",
+        "C:\\o",
+    );
+    try t.expectEqualStrings("/out/sub/file.rs", q.args[0]);
+    try t.expectEqualStrings("--out-dir=/out/nested/dir", q.args[1]);
+    try t.expectEqualStrings("--cfg=foo", q.args[2]);
+    try t.expectEqualStrings("/source/src/lib.rs", q.args[3]);
+    try t.expectEqualStrings("/source/src/lib.rs", q.files[0].name);
 }

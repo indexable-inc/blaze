@@ -4,14 +4,13 @@
 //! command names (or standard input for a C/C++ compiler `-` operand), to the driver, waits for the
 //! answer and repeats it. See src/rust/host/tool_broker.zig.
 const std = @import("std");
+const builtin = @import("builtin");
+const os_fast = @import("fast/os_fast.zig");
 const Io = std.Io;
 const S = []const u8;
 const native_tool = @import("rust/host/native_tool.zig");
 const Request = native_tool.Request;
 const File = @import("rust/host/probes.zig").File;
-const programs = @import("base/programs.zig");
-const shell = @import("base/sh.zig");
-const tool = @import("base/tool.zig");
 const fmt = std.fmt;
 const process = std.process;
 const fs = std.fs;
@@ -19,7 +18,7 @@ const mem = std.mem;
 const assert = std.debug.assert;
 
 pub fn main(init: process.Init) !void {
-    try base(init);
+    if (builtin.os.tag != .windows) try base(init);
     ask(init) catch |err| {
         // Its own fault is no answer either.
         std.debug.print("tool request: {t}\n", .{err});
@@ -29,6 +28,9 @@ pub fn main(init: process.Init) !void {
 
 /// Returns when the name is not one of the base set.
 fn base(init: process.Init) !void {
+    const programs = @import("base/programs.zig");
+    const shell = @import("base/sh.zig");
+    const tool = @import("base/tool.zig");
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const kind = programs.find(fs.path.basename(args[0])) orelse return;
@@ -45,6 +47,25 @@ fn base(init: process.Init) !void {
     process.exit(shell.run(a, line, &env, @import("base/refuse.zig").now));
 }
 
+fn programName(arg0: S) S {
+    const name = fs.path.basename(arg0);
+    if (builtin.os.tag == .windows and std.ascii.endsWithIgnoreCase(name, ".exe")) {
+        return name[0 .. name.len - 4];
+    }
+    return name;
+}
+
+fn nameEql(x: S, y: S) bool {
+    return if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(x, y) else mem.eql(u8, x, y);
+}
+
+fn isBaseTool(name: S) bool {
+    for (@import("base/names.zig").all) |entry| {
+        if (nameEql(name, entry)) return true;
+    }
+    return false;
+}
+
 fn ask(init: process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
@@ -53,12 +74,14 @@ fn ask(init: process.Init) !void {
     // status would be a wrong answer. Wait for the supervisor's limit.
     const root = init.environ_map.get("BLAZE_TOOLS") orelse while (true) try Io.sleep(io, .fromSeconds(60), .awake);
     const cwd = Io.Dir.cwd();
-    const program = fs.path.basename(args[0]);
+    const program = programName(args[0]);
     const raw_args: []const S = @ptrCast(args[1..]);
+    const here = try cwd.realPathFileAlloc(io, ".", a);
+    const unsupported_base = builtin.os.tag == .windows and isBaseTool(program);
     var files: std.ArrayList(File) = .empty;
     var stdin_b64: ?S = null;
     var stdin_too_large = false;
-    if (mem.eql(u8, program, "rustc")) {
+    if (!unsupported_base and nameEql(program, "rustc")) {
         for (raw_args) |arg| {
             if (mem.eql(u8, arg, "-")) {
                 try files.append(a, .{ .name = arg, .text = try readStdin(a, io) });
@@ -76,7 +99,7 @@ fn ask(init: process.Init) !void {
                 }
             }
         }
-    } else if (shimReadsStdin(a, io, program, raw_args)) {
+    } else if (!unsupported_base and shimReadsStdin(a, io, program, raw_args)) {
         if (readStdin(a, io)) |raw| {
             const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
             stdin_b64 = std.base64.standard.Encoder.encode(encoded, raw);
@@ -85,15 +108,22 @@ fn ask(init: process.Init) !void {
             else => return err,
         }
     }
-    const request: Request = .{
+    const base_args = [_]S{program};
+    const request: Request = if (unsupported_base) .{
+        .files = &.{},
+        .program = "+unsupported",
+        .cwd = here,
+        .args = &base_args,
+    } else .{
         .files = files.items,
         .stdin_b64 = stdin_b64,
         .stdin_too_large = stdin_too_large,
         .program = program,
-        .cwd = try cwd.realPathFileAlloc(io, ".", a),
+        .cwd = here,
         .args = raw_args,
     };
-    const name = try fmt.allocPrint(a, "{d}-{d}", .{ std.c.getpid(), Io.Clock.awake.now(io).nanoseconds });
+    const pid = if (builtin.os.tag == .windows) os_fast.Win.GetCurrentProcessId() else std.c.getpid();
+    const name = try fmt.allocPrint(a, "{d}-{d}", .{ pid, Io.Clock.awake.now(io).nanoseconds });
     const part = try fmt.allocPrint(a, "{s}/ask/{s}.part", .{ root, name });
     try cwd.writeFile(io, .{
         .sub_path = part,
@@ -140,7 +170,7 @@ fn readStdin(a: mem.Allocator, io: Io) !S {
 fn readShimResponseFile(a: mem.Allocator, io: Io, raw_path: S, max_bytes: usize) ?struct { real: S, bytes: S } {
     assert(max_bytes <= native_tool.response_file_limit_bytes);
     if (raw_path.len == 0 or mem.findScalar(u8, raw_path, 0) != null) return null;
-    const f: Io.File = if (@import("builtin").os.tag != .windows) blk: {
+    const f: Io.File = if (builtin.os.tag != .windows) blk: {
         const fd = std.posix.openat(
             std.posix.AT.FDCWD,
             raw_path,
@@ -219,7 +249,13 @@ fn shimReadsStdin(a: mem.Allocator, io: Io, program: S, raw_args: []const S) boo
         );
         const loaded = readShimResponseFile(a, io, arg[1..], max_read) orelse return false;
         for (stack[0 .. depth + 1]) |frame| {
-            if (frame.path) |active| if (mem.eql(u8, active, loaded.real)) return false;
+            if (frame.path) |active| {
+                const same = if (builtin.os.tag == .windows)
+                    std.ascii.eqlIgnoreCase(active, loaded.real)
+                else
+                    mem.eql(u8, active, loaded.real);
+                if (same) return false;
+            }
         }
         total_read_bytes += loaded.bytes.len;
         var why: S = "";

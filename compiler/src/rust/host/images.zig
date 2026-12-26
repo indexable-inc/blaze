@@ -177,11 +177,17 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 
-const worker_name = "worker";
+const is_windows = @import("builtin").os.tag == .windows;
+const exe_suffix = if (is_windows) ".exe" else "";
+pub const worker_name = if (is_windows) "worker.exe" else "worker";
 const bin_folder = "bin";
 const Digest = [32]u8;
 const Dir = std.Io.Dir;
 const join = std.fs.path.join;
+
+fn shimName(a: A, name: S) !S {
+    return if (is_windows) mem.concat(a, u8, &.{ name, ".exe" }) else name;
+}
 
 fn hex(a: A, digest: Digest) !S {
     return a.dupe(u8, &fmt.bytesToHex(digest, .lower));
@@ -198,7 +204,7 @@ fn exists(io: Io, path: S) !bool {
 /// The file of a program that the compiler with this digest made. The digest is in the names of its output directories
 /// too, so two compilers never share an answer.
 fn fileBy(a: A, by: Digest) !S {
-    return mem.concat(a, u8, &.{ "native-", (try hex(a, by))[0..16] });
+    return mem.concat(a, u8, &.{ "native-", (try hex(a, by))[0..16], exe_suffix });
 }
 
 /// Why `script` has no output, or a macro crate no program.
@@ -338,7 +344,11 @@ pub const Store = struct {
         if (mem.find(u8, bytes, text) == null) return error.MacroLibraryOfAnotherBridge;
         var digest: Digest = undefined;
         crypto.hash.Blake3.hash(bytes, &digest, .{});
-        const name = try mem.concat(a, u8, &.{ "macros-", (try hex(a, digest))[0..16] });
+        const name = try mem.concat(a, u8, &.{
+            "macros-",
+            (try hex(a, digest))[0..16],
+            if (is_windows) ".dll" else "",
+        });
         const to = try join(a, &.{ self.home, name });
         if (!try exists(self.io, to)) _ = try Dir.cwd().updateFile(self.io, file, Dir.cwd(), to, .{});
         try replace(self.io, try join(a, &.{ self.home, try bridgeFile(a, text) }), name);
@@ -549,9 +559,9 @@ pub const Store = struct {
         var runtime: Runtime = .{
             .path = tools.shims,
             .out_dir = self.home,
-            .cargo = try self.tool(a, "cargo"),
-            .rustc_probe = try join(a, &.{ tools.shims, "rustc" }),
-            .rustdoc = try self.tool(a, "rustdoc"),
+            .cargo = try self.tool(a, "cargo" ++ exe_suffix),
+            .rustc_probe = try join(a, &.{ tools.shims, "rustc" ++ exe_suffix }),
+            .rustdoc = try self.tool(a, "rustdoc" ++ exe_suffix),
             .jobs = 1,
             .debug_info = effective_goal == .build,
             .opt_level = switch (effective_goal) {
@@ -751,10 +761,10 @@ pub const Parts = struct {
     pub fn beside(a: A, io: Io, home: S) !Parts {
         const bin = try std.process.executableDirPathAlloc(io, a);
         return .{
-            .worker = try join(a, &.{ bin, "blaze-host-worker" }),
+            .worker = try join(a, &.{ bin, "blaze-host-worker" ++ exe_suffix }),
             .library = try join(a, &.{ bin, macro_library }),
-            .shim = try join(a, &.{ bin, "blaze-host-tool" }),
-            .parents = try join(a, &.{ bin, parents_name }),
+            .shim = try join(a, &.{ bin, "blaze-host-tool" ++ exe_suffix }),
+            .parents = if (is_windows) "" else try join(a, &.{ bin, parents_name }),
             .zig = try compiler(a, home),
         };
     }
@@ -771,8 +781,8 @@ pub const Parts = struct {
         return .{
             .worker = try store.tool(a, worker_name),
             .library = try store.macroLibrary(a),
-            .shim = try join(a, &.{ chain.shims, "rustc" }),
-            .parents = try join(a, &.{ chain.shims, parents_name }),
+            .shim = try join(a, &.{ chain.shims, "rustc" ++ exe_suffix }),
+            .parents = if (is_windows) "" else try join(a, &.{ chain.shims, parents_name }),
             .zig = chain.zig,
         };
     }
@@ -780,6 +790,7 @@ pub const Parts = struct {
     /// Whether `store` has these, and all of them.
     pub fn same(self: Parts, a: A, store: Store) !bool {
         const other = try installed(a, store) orelse return false;
+        if (is_windows and !mem.endsWith(u8, other.library, ".dll")) return false;
         const zig = Dir.cwd().realPathFileAlloc(store.io, self.zig, a) catch |err| switch (err) {
             // An offline replay may lack the local Zig directory while the store still matches its path.
             error.FileNotFound => self.zig,
@@ -790,19 +801,23 @@ pub const Parts = struct {
             .{ self.worker, other.worker },   .{ self.library, other.library }, .{ self.shim, other.shim },
             .{ self.parents, other.parents },
         }) |pair| {
+            if (pair[0].len == 0 and pair[1].len == 0) continue;
+            if (pair[0].len == 0 or pair[1].len == 0) return false;
             const there = Known.file(store.known, store.io, Dir.cwd(), pair[1]) catch |err|
                 if (err == error.FileNotFound) return false else return err;
             if (!mem.eql(u8, &try Known.file(store.known, store.io, Dir.cwd(), pair[0]), &there)) return false;
         }
         for (host.tool_broker.Tools.names) |name| {
-            if (!try exists(store.io, try join(a, &.{ try store.tool(a, bin_folder), name }))) return false;
+            if (!try exists(store.io, try join(a, &.{ try store.tool(a, bin_folder), try shimName(a, name) }))) {
+                return false;
+            }
         }
         return true;
     }
 };
-const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
-const macro_library = "libblaze-macro-host" ++ suffix;
-const parents_name = "libblaze-host-parents" ++ suffix;
+const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else if (is_windows) ".dll" else ".so";
+const macro_library = (if (is_windows) "blaze-macro-host" else "libblaze-macro-host") ++ suffix;
+const parents_name = if (is_windows) "" else "libblaze-host-parents" ++ suffix;
 
 /// Fills the store. Only the holder of HOME/lock has one.
 pub const Builder = struct {
@@ -815,10 +830,14 @@ pub const Builder = struct {
         const toolchain = cwd.realPathFileAlloc(io, zig, a) catch |err|
             return if (err == error.FileNotFound) error.MissingScriptCompiler else err;
         const pinned = try host.tool_broker.Tools.measure(a, io, toolchain);
+        const programs: []const S = if (from.parents.len == 0)
+            &.{ worker, shim }
+        else
+            &.{ worker, shim, from.parents };
         var store = Store{
             .io = io,
             .home = try cwd.realPathFileAlloc(io, home, a),
-            .tools = try sees(a, io, &.{ worker, shim, from.parents }, pinned),
+            .tools = try sees(a, io, programs, pinned),
         };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         try store.bring(a, library);
@@ -826,15 +845,23 @@ pub const Builder = struct {
         try cwd.createDirPath(io, try store.tool(a, bin_folder));
         _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, worker_name), .{});
         for (host.tool_broker.Tools.names) |name| {
-            _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, bin_folder), name }), .{});
+            _ = try cwd.updateFile(
+                io,
+                shim,
+                cwd,
+                try join(a, &.{ try store.tool(a, bin_folder), try shimName(a, name) }),
+                .{},
+            );
         }
-        _ = try cwd.updateFile(
-            io,
-            from.parents,
-            cwd,
-            try join(a, &.{ try store.tool(a, bin_folder), parents_name }),
-            .{},
-        );
+        if (from.parents.len != 0) {
+            _ = try cwd.updateFile(
+                io,
+                from.parents,
+                cwd,
+                try join(a, &.{ try store.tool(a, bin_folder), parents_name }),
+                .{},
+            );
+        }
         try replace(
             io,
             try store.tool(a, "toolchain"),
@@ -1146,17 +1173,23 @@ test "rust.host a new macro library keeps the tools and the output directories o
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     for ([_]S{ "zig/lib", "moved/lib", "home" }) |name| try tmp.dir.createDirPath(t.io, name);
     for ([_][2]S{
-        .{ "worker", "w" },             .{ "shim", "s" },               .{ "shim2", "t" },
-        .{ "one", bridge.text ++ "1" }, .{ "two", bridge.text ++ "2" }, .{ "parents", "p" },
-        .{ "zig/zig", "z" },            .{ "moved/zig", "z" },
+        .{ "worker", "w" },                .{ "shim", "s" },                    .{ "shim2", "t" },
+        .{ "one", bridge.text ++ "1" },    .{ "two", bridge.text ++ "2" },      .{ "parents", "p" },
+        .{ "zig/zig" ++ exe_suffix, "z" }, .{ "moved/zig" ++ exe_suffix, "z" },
     }) |file|
         try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const home = try join(a, &.{ base, "home" });
     const Made = struct {
         fn with(b: A, root: S, library: S, shim: S, zig: S) !Store {
-            var from = Parts{ .worker = "worker", .library = library, .shim = shim, .parents = "parents", .zig = zig };
+            var from = Parts{
+                .worker = "worker",
+                .library = library,
+                .shim = shim,
+                .parents = if (is_windows) "" else "parents",
+                .zig = zig,
+            };
             inline for (comptime std.meta.fieldNames(Parts)) |name| {
-                @field(from, name) = try join(b, &.{ root, @field(from, name) });
+                if (@field(from, name).len != 0) @field(from, name) = try join(b, &.{ root, @field(from, name) });
             }
             return (try Builder.install(b, t.io, try join(b, &.{ root, "home" }), from)).store;
         }
@@ -1223,8 +1256,8 @@ test "rust.host Parts.same detects any changed host tool, zig toolchain, or miss
         .{ "parents2", "p2" },
         .{ "lib", bridge.text ++ "1" },
         .{ "lib2", bridge.text ++ "2" },
-        .{ "zig/zig", "z1" },
-        .{ "zig2/zig", "z1" },
+        .{ "zig/zig" ++ exe_suffix, "z1" },
+        .{ "zig2/zig" ++ exe_suffix, "z1" },
     }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const at = struct {
         fn f(b: A, root: S, name: S) !S {
@@ -1235,7 +1268,7 @@ test "rust.host Parts.same detects any changed host tool, zig toolchain, or miss
         .worker = try at(a, base, "worker"),
         .library = try at(a, base, "lib"),
         .shim = try at(a, base, "shim"),
-        .parents = try at(a, base, "parents"),
+        .parents = if (is_windows) "" else try at(a, base, "parents"),
         .zig = try at(a, base, "zig"),
     };
     var store = (try Builder.install(a, t.io, try at(a, base, "home"), parts)).store;
@@ -1250,9 +1283,11 @@ test "rust.host Parts.same detects any changed host tool, zig toolchain, or miss
     changed = parts;
     changed.shim = try at(a, base, "shim2");
     try t.expect(!try changed.same(a, store));
-    changed = parts;
-    changed.parents = try at(a, base, "parents2");
-    try t.expect(!try changed.same(a, store));
+    if (!is_windows) {
+        changed = parts;
+        changed.parents = try at(a, base, "parents2");
+        try t.expect(!try changed.same(a, store));
+    }
     changed = parts;
     changed.library = try at(a, base, "lib2");
     try t.expect(!try changed.same(a, store));
@@ -1260,7 +1295,7 @@ test "rust.host Parts.same detects any changed host tool, zig toolchain, or miss
     changed.zig = try at(a, base, "zig2");
     try t.expect(!try changed.same(a, store));
 
-    try Dir.cwd().deleteFile(t.io, try join(a, &.{ try store.tool(a, "bin"), "cc" }));
+    try Dir.cwd().deleteFile(t.io, try join(a, &.{ try store.tool(a, "bin"), try shimName(a, "cc") }));
     try t.expect(!try parts.same(a, store));
 
     // Offline replay: if the local Zig directory is absent, matching path still compares equal while a different path
@@ -1579,9 +1614,9 @@ test "rust.host build goals set OPT_LEVEL, PROFILE, DEBUG, effective_cfg, and di
             const legacy: Runtime = .{
                 .path = shims,
                 .out_dir = base,
-                .cargo = try store.tool(a, "cargo"),
-                .rustc_probe = try join(a, &.{ shims, "rustc" }),
-                .rustdoc = try store.tool(a, "rustdoc"),
+                .cargo = try store.tool(a, "cargo" ++ exe_suffix),
+                .rustc_probe = try join(a, &.{ shims, "rustc" ++ exe_suffix }),
+                .rustdoc = try store.tool(a, "rustdoc" ++ exe_suffix),
                 .jobs = 1,
                 .debug_info = true,
                 .opt_level = .@"0",

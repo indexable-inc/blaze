@@ -128,7 +128,7 @@ pub const Macros = struct {
             .wide = wide,
             .io = store.io,
             .home = store.home,
-            .worker = try store.tool(a, "worker"),
+            .worker = try store.tool(a, images.worker_name),
             .library = try store.macroLibrary(a),
             .tools = try store.expanding(a),
             .records = records,
@@ -219,10 +219,6 @@ const Caller = struct {
     }
 
     fn answer(self: *Caller, c: *Crate, calls: []const proc.Call, answers: []proc.Answer) !void {
-        if (builtin.os.tag == .windows) {
-            @memset(answers, .{ .gap = "macros do not run on Windows" });
-            return;
-        }
         var arena = heap.ArenaAllocator.init(heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -490,10 +486,13 @@ const Run = struct {
     }
 
     /// Sets its key. A call that asked for its positions in an earlier run gets them at once.
+    /// Windows host binaries use `panic="abort"` (no PE SEH tables yet), so send placed spans upfront to avoid
+    /// triggering the intentional `MacroNeedsPositions` unwind abort inside `serde_derive` and similar macros.
     fn identified(r: *Run, w: *Work) !void {
         w.alone = try r.identify(w, r.caller.macros.tools);
         if (w.places.len == 0 and
-            try Transcript.load(r.a, r.caller.macros.records, r.caller.macros.io, asks(w)) != null)
+            (builtin.os.tag == .windows or
+                try Transcript.load(r.a, r.caller.macros.records, r.caller.macros.io, asks(w)) != null))
         {
             try r.placed(w);
         }
@@ -1123,17 +1122,16 @@ test "rust.host a macro call without a program is a gap with its reason" {
     var given: Macros.Given = .{ .a = a, .io = t.io, .collect_keys = false };
     m.given = &given;
     try given.requireComplete();
-    const here = builtin.os.tag != .windows;
     try Fixture.check(
         a,
         &m,
         dir,
         "#[derive(m::Show)] pub struct A;",
         &.{"A"},
-        &.{if (here) "Show: MacroProgramNotCompiled" else "Show: macros do not run on Windows"},
+        &.{"Show: MacroProgramNotCompiled"},
     );
     try t.expectError(error.MissingHostMacroAnswer, given.requireComplete());
-    try t.expectEqualStrings(if (here) "MacroProgramNotCompiled" else "macros do not run on Windows", given.gap.?.why);
+    try t.expectEqualStrings("MacroProgramNotCompiled", given.gap.?.why);
     m.ids = &.{ null, null };
     try Fixture.check(
         a,
@@ -1141,7 +1139,7 @@ test "rust.host a macro call without a program is a gap with its reason" {
         dir,
         "m::same!{}",
         &.{},
-        &.{if (here) "same: MacroCrateWaitsForBuildScript" else "same: macros do not run on Windows"},
+        &.{"same: MacroCrateWaitsForBuildScript"},
     );
 }
 
