@@ -5,6 +5,7 @@ const std = @import("std");
 const h = @import("../body/hir.zig");
 const Typed = @import("../body/typed.zig").Typed;
 const ty = @import("../types/ty.zig");
+const numbers = @import("../types/numbers.zig");
 const primRange = @import("range/prove.zig").primRange;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
@@ -390,8 +391,7 @@ const Input = struct {
         for (body.exprs) |n| {
             if (p.len == budget) break;
             if (n != .lit or n.lit != .int) continue;
-            const x: Int = n.lit.int.value;
-            const v = if (n.lit.int.negated) -x else x;
+            const v = numbers.written(n.lit.int.value, n.lit.int.negated);
             p.add(v);
             p.add(v - 1);
             p.add(v + 1);

@@ -32,18 +32,23 @@ pub fn width(p: ty.Prim) u8 {
     };
 }
 
+/// The number that a literal writes, before any type holds it.
+pub fn written(magnitude: u128, negated: bool) i130 {
+    return if (negated) -@as(i130, magnitude) else magnitude;
+}
+
 /// A type of integers, by what its numbers are.
 pub const Integer = struct {
     bits: u8,
     signed: bool,
 
     pub fn fits(k: Integer, magnitude: u128, negated: bool) bool {
-        return span(k.bits, k.signed).has(if (negated) -@as(i130, magnitude) else magnitude);
+        return span(k.bits, k.signed).has(written(magnitude, negated));
     }
 
     /// The number that is left of a written one in this many bits. The same for each that fits.
     pub fn wrapped(k: Integer, magnitude: u128, negated: bool) i130 {
-        return span(k.bits, k.signed).wrap(if (negated) -@as(i130, magnitude) else magnitude);
+        return span(k.bits, k.signed).wrap(written(magnitude, negated));
     }
 
     /// Its bits, with the sign in all above them.

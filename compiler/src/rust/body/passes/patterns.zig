@@ -15,6 +15,7 @@ const integer = numbers.integer;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const math = std.math;
+const assert = std.debug.assert;
 const Error = A.Error || error{
     PatternDepth,
     PatternConstructor,
@@ -246,7 +247,8 @@ fn emptied(
     defer m.deinit();
     const span = try m.between(x) orelse known: {
         try constants.evaluate(a, ts, b, t, q);
-        break :known try m.between(x) orelse return null;
+        // `evaluate` leaves no end of a range of integers unknown.
+        break :known (try m.between(x)).?;
     };
     return if (span.lo < span.end) null else wide;
 }
@@ -277,7 +279,7 @@ pub const Matrix = struct {
             return null;
         }
         return switch (x.lit) {
-            .int => |l| m.bounds.wrap(if (l.negated) -@as(i130, l.value) else l.value),
+            .int => |l| m.bounds.wrap(numbers.written(l.value, l.negated)),
             .bool => |l| @intFromBool(l),
             .char => |l| scalar(l),
             .byte => |l| l,
@@ -289,7 +291,8 @@ pub const Matrix = struct {
     fn between(m: *Matrix, x: Range) A.Error!?Span {
         const lo = if (x.start.unwrap()) |e| try m.endpoint(e) else m.bounds.lo;
         const end = if (x.end.unwrap()) |e| try m.endpoint(e) else m.bounds.end;
-        const past = @intFromBool(x.closed and x.end != .none);
+        assert(!x.closed or x.end != .none);
+        const past = @intFromBool(x.closed);
         return .{ .lo = lo orelse return null, .end = (end orelse return null) + past };
     }
 
@@ -427,7 +430,8 @@ fn binding(
     return .{ .code = .refutable, .origin = b.pat_origins[@backingInt(p)] };
 }
 
-pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
+/// What is wrong with a constant or an end of a range that a pattern names, by itself.
+fn operands(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
     for (b.pats, 0..) |node, i| {
         const ends: [2]hir.Opt(hir.Expr) = switch (node) {
             .path => |x| if (t.pat_resolution[i] == .variant) continue else .{ x.value, .none },
@@ -462,6 +466,11 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
             }
         }
     }
+    return null;
+}
+
+pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
+    if (try operands(a, ts, b, t, q)) |fault| return fault;
     for (b.params) |p| if (try binding(a, ts, b, t, p, q, true)) |fault| return fault;
     for (b.stmts) |stmt| {
         if (stmt == .let and stmt.let.else_ == .none) {
