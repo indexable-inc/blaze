@@ -406,7 +406,7 @@ pub fn For(comptime Ra: type) type {
                         x.other - webs_.Wish.fixed
                     else
                         s.registerOf(x.other, x.other_at);
-                    if (r == NONE) continue;
+                    if (r >= Ra.MAX_REGS) continue;
                     const often: i64 = @min(s.plan.often[x.at], s.plan.often[x.other_at]);
                     all += often;
                     saved[r] += often;

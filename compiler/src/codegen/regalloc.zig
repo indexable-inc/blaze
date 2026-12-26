@@ -290,6 +290,7 @@ pub threadlocal var withheld: u32 = 0;
 pub fn For(comptime Config: type) type {
     return struct {
         pub const MAX_REGS = Config.MAX_REGS;
+        const has_fp_bank = @hasDecl(Config, "FP_CALLER_REGS");
         const CodegenMode = Config.CodegenMode;
         const CodegenError = Config.CodegenError;
         const arg_regs: []const u5 = Config.ARG_REGS;
@@ -325,6 +326,8 @@ pub fn For(comptime Config: type) type {
             saved_callee_len: usize,
             /// Vector registers whose low half the caller wants back, from v8 up. See `leaveOut`.
             saved_vectors: u8 = 0,
+            /// Callee-saved scalar FP registers used by this function's FP bank (e.g. Win64 xmm6..xmm15).
+            saved_fp: u16 = 0,
             has_calls: bool,
             outgoing_bytes: u32,
             locals_base: u32,
@@ -434,6 +437,8 @@ pub fn For(comptime Config: type) type {
                 mode,
                 p.kept,
                 p.used,
+                p.fp_kept,
+                p.fp_used,
                 frame.has_calls,
                 frame.outgoing,
                 frame.locals,
@@ -599,6 +604,11 @@ pub fn For(comptime Config: type) type {
                 }
                 for (self.placing.kept) |r| {
                     if (self.placing.used >> r & 1 != 0) sum[6] += kept_price;
+                }
+                if (has_fp_bank) {
+                    for (self.placing.fp_kept) |r| {
+                        if (self.placing.fp_used >> @intCast(r) & 1 != 0) sum[6] += kept_price;
+                    }
                 }
                 for (self.wishes) |x| {
                     if (x.other >= webs_.Wish.fixed) {
@@ -780,7 +790,8 @@ pub fn For(comptime Config: type) type {
                         }
                     },
                     .call, .call_indirect => {
-                        for (func.callArgsOf(i)[@intFromBool(tys[i].isPair())..], 0..) |arg, k| {
+                        const args = func.callArgsOf(i)[@intFromBool(tys[i].isPair())..];
+                        for (args, 0..) |arg, k| {
                             if (k == arg_regs.len or !tys[arg].isIntOrPtr()) break;
                             try wishes.append(scratch, .{
                                 .value = arg,
@@ -789,6 +800,30 @@ pub fn For(comptime Config: type) type {
                                 .at = home,
                                 .other_at = home,
                             });
+                        }
+                        if (has_fp_bank) {
+                            const callee_row = ssa.convention.of(func.callConvention(i).target(
+                                if (Config.row.positional) .win64 else .sysv,
+                            ));
+                            var fp_k: usize = 0;
+                            for (args, 0..) |arg, k| {
+                                const fp_reg: ?u5 = if (callee_row.positional)
+                                    (if (k < callee_row.fp.len and tys[arg].isFloat()) callee_row.fp[k] else null)
+                                else if (tys[arg].isFloat() or tys[arg] == .quad_lo) blk: {
+                                    defer fp_k += 1;
+                                    break :blk if (fp_k < callee_row.fp.len and tys[arg].isFloat())
+                                        callee_row.fp[fp_k]
+                                    else
+                                        null;
+                                } else null;
+                                if (fp_reg) |r| if (r >= 2) try wishes.append(scratch, .{
+                                    .value = arg,
+                                    .other = result + fp_base + r,
+                                    .often = here,
+                                    .at = home,
+                                    .other_at = home,
+                                });
+                            }
                         }
                         if (tys[i].isIntOrPtr()) {
                             try wishes.append(scratch, .{
@@ -801,6 +836,28 @@ pub fn For(comptime Config: type) type {
                         }
                     },
                     .param => {
+                        if (has_fp_bank and tys[i].isFloat()) {
+                            const idx = func.insts.items(.aux)[i];
+                            const fp_slot: usize = if (Config.row.positional) idx else blk: {
+                                var count: usize = 0;
+                                if (idx < func.param_count) {
+                                    for (func.param_types[0..idx]) |pty| {
+                                        if (pty.isFloat() or pty == .quad_lo) count += 1;
+                                    }
+                                    break :blk count;
+                                }
+                                break :blk Config.row.fp.len;
+                            };
+                            if (fp_slot < Config.row.fp.len and Config.row.fp[fp_slot] >= 2) {
+                                try wishes.append(scratch, .{
+                                    .value = v,
+                                    .other = result + fp_base + Config.row.fp[fp_slot],
+                                    .often = often[0],
+                                    .at = 0,
+                                    .other_at = 0,
+                                });
+                            }
+                        }
                         if (wide or func.insts.items(.aux)[i] != next) continue;
                         wide = next == arg_regs.len or !tys[i].isIntOrPtr();
                         if (wide) continue;
@@ -818,7 +875,7 @@ pub fn For(comptime Config: type) type {
             }
         }
 
-        const Call = struct { at: u32, often: u32, lost: u16, pad: u32 };
+        const Call = struct { at: u32, often: u32, lost: u16, fp_lost: u16 = 0, pad: u32 };
 
         pub const Placing = struct {
             a: Allocator,
@@ -835,12 +892,16 @@ pub fn For(comptime Config: type) type {
             chunks: usize,
             /// For each register the moments at which something is in it.
             taken: []u64,
+            fp_taken: []u64 = &.{},
             slots: ArrayListUnmanaged([]u64) = .empty,
             where: []Loc,
             slot_of: []u32,
             pool: []const u5,
             kept: []const u5,
+            fp_pool: []const u5 = &.{},
+            fp_kept: []const u5 = &.{},
             used: u32 = 0,
+            fp_used: u16 = 0,
             native: bool,
 
             fn init(
@@ -874,13 +935,17 @@ pub fn For(comptime Config: type) type {
                     .first_call = &.{},
                     .chunks = chunks,
                     .taken = try a.alloc(u64, chunks * Config.MAX_REGS),
+                    .fp_taken = if (has_fp_bank and mode == .native) try a.alloc(u64, chunks * 16) else &.{},
                     .where = try a.alloc(Loc, n),
                     .slot_of = try a.alloc(u32, n),
                     .pool = if (mode == .native) Config.NATIVE_CALLER_REGS else Config.CALLER_REGS,
                     .kept = kept,
+                    .fp_pool = if (has_fp_bank and mode == .native) Config.FP_CALLER_REGS else &.{},
+                    .fp_kept = if (has_fp_bank and mode == .native) Config.FP_CALLEE_REGS_NATIVE else &.{},
                     .native = mode == .native,
                 };
                 @memset(self.taken, 0);
+                if (self.fp_taken.len != 0) @memset(self.fp_taken, 0);
                 @memset(self.where, .{});
                 @memset(self.slot_of, NONE);
                 try self.readCalls(masks);
@@ -896,11 +961,13 @@ pub fn For(comptime Config: type) type {
                     if (i % 32 == 0) first[i / 32] = @intCast(calls.items.len);
                     if (op != .call and op != .call_indirect and op != .thread_addr and !losesRegisters(op)) continue;
                     const lost = callMask(self.func, i, if (op == .call) self.func.callArgsOf(i).len else 0, masks);
-                    if (lost == 0) continue;
+                    const fp_lost: u16 = if (has_fp_bank and self.native) Config.fpClobbers(self.func, i) else 0;
+                    if (lost == 0 and fp_lost == 0) continue;
                     try calls.append(self.a, .{
                         .at = @intCast(i),
                         .often = self.often[self.alive.home[i]],
                         .lost = lost,
+                        .fp_lost = fp_lost,
                         .pad = if (self.func.unwinds(i)) self.func.insts.items(.rhs)[i + 1] else NONE,
                     });
                 }
@@ -1035,7 +1102,64 @@ pub fn For(comptime Config: type) type {
                 return cost;
             }
 
+            fn placeFp(self: *Placing, web: u32) bool {
+                const w = self.webs.web[web];
+                var cost: [16]i64 = @splat(0);
+                var calls = self.crossed(web);
+                while (calls.next()) |c| {
+                    if (c.fp_lost == 0) continue;
+                    for ([_][]const u5{ self.fp_pool, self.fp_kept }) |pool| {
+                        for (pool) |r| {
+                            if (c.fp_lost >> @intCast(r) & 1 != 0) cost[r] = never;
+                        }
+                    }
+                }
+                for (self.fp_kept) |r| {
+                    if (self.fp_used >> @intCast(r) & 1 == 0) cost[r] = @min(never, cost[r] + kept_price);
+                }
+                for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
+                    const r = if (x.other >= webs_.Wish.fixed + fp_base)
+                        x.other - webs_.Wish.fixed - fp_base
+                    else if (x.other < webs_.Wish.fixed) r: {
+                        const loc = self.where[self.webs.find(x.other)];
+                        break :r if (loc.tag == .reg and loc.val >= fp_base) loc.val - fp_base else continue;
+                    } else continue;
+                    if (r < 16) cost[r] -= x.often;
+                }
+                var best: ?u4 = null;
+                var least: i64 = @intCast(@min(w.worth, never - 1));
+                for ([_][]const u5{ self.fp_pool, self.fp_kept }) |pool| {
+                    for (pool) |r| {
+                        const xr: u4 = @intCast(r);
+                        if (cost[xr] >= least or !self.freeFp(xr, w.spans)) continue;
+                        best = xr;
+                        least = cost[xr];
+                    }
+                }
+                if (best) |r| {
+                    self.takeFp(web, r);
+                    return true;
+                }
+                return false;
+            }
+
+            fn freeFp(self: *const Placing, r: u4, spans: []const alive_.Span) bool {
+                if (@import("builtin").is_test and withheld >> (@as(u5, r) + 16) & 1 != 0) return false;
+                const row = self.fp_taken[@as(usize, r) * self.chunks ..][0..self.chunks];
+                for (spans) |s| if (row[s.chunk] & s.bits != 0) return false;
+                return true;
+            }
+
+            fn takeFp(self: *Placing, web: u32, r: u4) void {
+                self.where[web] = .{ .tag = .reg, .val = @as(u32, fp_base) + r };
+                self.fp_used |= @as(u16, 1) << r;
+                for (self.webs.web[web].spans) |s| self.fp_taken[@as(usize, r) * self.chunks + s.chunk] |= s.bits;
+            }
+
             fn place(self: *Placing, web: u32) !void {
+                if (has_fp_bank and self.native and self.func.insts.items(.ty)[web].isFloat()) {
+                    if (self.placeFp(web)) return;
+                }
                 const w = self.webs.web[web];
                 var cost = self.prices(web, w.spans);
                 for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
@@ -1043,6 +1167,7 @@ pub fn For(comptime Config: type) type {
                         const loc = self.where[self.webs.find(x.other)];
                         break :r if (loc.tag == .reg) loc.val else continue;
                     };
+                    if (r >= Config.MAX_REGS) continue;
                     cost[r] -= x.often;
                 }
                 var best: ?u5 = null;
@@ -1067,6 +1192,12 @@ pub fn For(comptime Config: type) type {
             fn put(self: *Placing, web: u32, wanted: u8) !bool {
                 if (wanted == webs_.Given.memory) {
                     self.where[web] = try self.memory(web);
+                    return true;
+                }
+                if (has_fp_bank and wanted >= fp_base) {
+                    const r: u4 = @intCast(wanted - fp_base);
+                    if (!self.freeFp(r, self.webs.web[web].spans)) return false;
+                    self.takeFp(web, r);
                     return true;
                 }
                 const r: u5 = @intCast(wanted);
@@ -1140,7 +1271,10 @@ pub fn For(comptime Config: type) type {
                 var all: ArrayListUnmanaged(Save) = .empty;
                 for (order) |web| {
                     const loc = self.where[web];
-                    if (loc.tag != .reg or mem.findScalar(u5, self.kept, @intCast(loc.val)) != null) continue;
+                    if (loc.tag != .reg or
+                        loc.val >= fp_base or
+                        mem.findScalar(u5, self.kept, @intCast(loc.val)) != null)
+                        continue;
                     const r: u5 = @intCast(loc.val);
                     var calls = self.crossed(web);
                     while (calls.next()) |c| {
@@ -1219,6 +1353,8 @@ pub fn For(comptime Config: type) type {
             mode: CodegenMode,
             callee_pool: []const u5,
             used_callee_mask: u32,
+            fp_callee_pool: []const u5,
+            used_fp_mask: u16,
             has_calls: bool,
             outgoing_bytes: u32,
             local_bytes: u32,
@@ -1235,6 +1371,10 @@ pub fn For(comptime Config: type) type {
                     saved_callee[saved_callee_len] = r;
                     saved_callee_len += 1;
                 }
+            }
+            var saved_fp: u16 = 0;
+            for (fp_callee_pool) |r| {
+                if ((used_fp_mask & (@as(u16, 1) << @intCast(r))) != 0) saved_fp |= @as(u16, 1) << @intCast(r);
             }
 
             // Frame layout (all positive offsets from SP after `sub sp, sp, #frame_size`):
@@ -1280,6 +1420,7 @@ pub fn For(comptime Config: type) type {
                 .saves = saves,
                 .saved_callee = saved_callee,
                 .saved_callee_len = saved_callee_len,
+                .saved_fp = saved_fp,
                 .has_calls = has_calls,
                 .outgoing_bytes = outgoing_bytes,
                 .locals_base = locals_base,

@@ -547,12 +547,20 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             .{ .kind = .op, .rd = gpr(m.reg), .a = gpr(m.rm), .flags_out = true },
         0x10 => return m.load(vec(m.reg), 16),
         0x11 => return m.store(vec(m.reg), 16),
+        0x28 => return if (m.rm == NO) null else .{ .kind = .move, .rd = vec(m.reg), .a = vec(m.rm) },
         0x2e => return comparison(m),
-        0x58, 0x59, 0x5c, 0x5e, 0xc6 => {},
+        0x57, 0x58, 0x59, 0x5c, 0x5e, 0xc6 => {},
         else => return null,
     };
     const d = vec(m.reg);
+    if (prefix == .f2) switch (op) {
+        0x10 => return m.load(d, 8),
+        0x11 => return m.store(d, 8),
+        else => {},
+    };
     if (prefix == .f3) switch (op) {
+        0x10 => return m.load(d, 4),
+        0x11 => return m.store(d, 4),
         0x6f => return m.load(d, 16),
         0x7f => return m.store(d, 16),
         // POPCNT, TZCNT, LZCNT.
@@ -567,6 +575,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     const one = Step{ .kind = .op, .rd = d, .a = n };
     const two = Step{ .kind = .op, .rd = d, .a = d, .b = n };
     switch (op) {
+        0x57 => if (prefix == .none or prefix == .op16) return two,
         0x58, 0x59 => return two,
         0x5c, 0x5e => {
             var s = two;
@@ -583,8 +592,8 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     }
     if (prefix == .op16) switch (op) {
         0x2e => return comparison(m),
-        0x6e => return .{ .kind = .move, .rd = d, .a = gpr(m.rm) },
-        0x7e => return .{ .kind = .move, .rd = gpr(m.rm), .a = d },
+        0x6e => return .{ .kind = .move, .rd = d, .a = gpr(m.rm), .width = if (r.wide) 8 else 4 },
+        0x7e => return .{ .kind = .move, .rd = gpr(m.rm), .a = d, .width = if (r.wide) 8 else 4 },
         0x6f => return .{ .kind = .move, .rd = d, .a = n },
         0x70 => {
             var s = one;
