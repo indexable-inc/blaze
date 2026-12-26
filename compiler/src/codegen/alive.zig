@@ -31,7 +31,7 @@ pub fn chunksOf(f: *const Function) usize {
 
 /// Whether the result may go where an operand dies. A call has moved its arguments away before it makes its result.
 /// Other instructions may be several in the machine, of which an early one writes and a late one reads.
-fn readsFirst(op: ssa.Op) bool {
+fn readsFirst(op: ssa.Op, comptime two_address: bool) bool {
     return switch (op) {
         .add,
         .sub,
@@ -48,6 +48,7 @@ fn readsFirst(op: ssa.Op) bool {
         .call,
         .call_indirect,
         => true,
+        .fadd, .fsub, .fmul, .fdiv => two_address,
         else => false,
     };
 }
@@ -76,6 +77,14 @@ pub const Alive = struct {
     }
 
     pub fn init(a: Allocator, f: *const Function) !Alive {
+        return initWith(a, f, false);
+    }
+
+    pub fn initTwoAddress(a: Allocator, f: *const Function) !Alive {
+        return initWith(a, f, true);
+    }
+
+    fn initWith(a: Allocator, f: *const Function, comptime two_address: bool) !Alive {
         const n = f.insts.len;
         const ops = f.insts.items(.op);
         const heads = try a.alloc(u32, n);
@@ -97,7 +106,7 @@ pub const Alive = struct {
                         const from: u32 = x.block orelse @intCast(b);
                         const at: u32 = if (ops[i] == .phi) f.blocks.items[from].inst_end - 1 else @intCast(i);
                         // What leaves a block reads until the edge is taken.
-                        const end = 2 * at + @as(u32, if (ops[i] != .phi and readsFirst(ops[i])) 1 else 2);
+                        const end = 2 * at + @as(u32, if (ops[i] != .phi and readsFirst(ops[i], two_address)) 1 else 2);
                         try uses.append(a, .{ .block = from, .end = end, .next = heads[x.value] });
                         heads[x.value] = @intCast(uses.items.len - 1);
                         count[x.value] +|= 1;
