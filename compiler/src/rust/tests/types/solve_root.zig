@@ -133,6 +133,34 @@ test "rust.types.solve compare associated types on both sides of a bound" {
     try t.expect(try check(defs ++ " impl A for W{type X=u16;}") == .projection_mismatch);
 }
 
+// Every row was run through rustc.
+test "rust.types.solve give one fn pointer its own lifetime at each depth" {
+    const t = std.testing;
+    const check = @import("../solve.zig").check;
+    // `Own` stands once by itself and once inside of `for<'x>`.
+    const defs =
+        " #[lang=\"sized\"] trait S{} trait P<T>{type X;} struct V; impl<T> P<T> for V{type X=T;} type Of<U>=for<'y> fn(&'y u8,<U as P<&'y u8>>::X); type Own=Of<V>; " ++
+        "type Last=(Own,for<'x> fn(&'x u8,Own)); type First=(for<'x> fn(&'x u8,Own),Own); trait Is<T>{} fn need<T>() where V:Is<T>{} ";
+    const near = "for<'x> fn(&'x u8,for<'y> fn(&'y u8,&'y u8))";
+    const far = "for<'x> fn(&'x u8,for<'y> fn(&'y u8,&'x u8))";
+    const alone = "for<'y> fn(&'y u8,&'y u8)";
+    const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
+        .{ "fn f(){need::<Last>()} impl Is<(" ++ alone ++ "," ++ near ++ ")> for V{}", null },
+        .{ "fn f(){need::<First>()} impl Is<(" ++ near ++ "," ++ alone ++ ")> for V{}", null },
+        .{ "fn f(){need::<Last>()} impl Is<(" ++ alone ++ "," ++ far ++ ")> for V{}", .unsatisfied_bound },
+        .{ "fn f(){need::<First>()} impl Is<(" ++ far ++ "," ++ alone ++ ")> for V{}", .unsatisfied_bound },
+        // The value is not known here.
+        .{
+            "fn f<U:for<'z> P<&'z u8>>(_:(for<'x> fn(&'x u8,Of<U>),Of<U>)){}",
+            null,
+        },
+    };
+    inline for (cases) |case| {
+        errdefer debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}
+
 test "rust.types.solve settle what only a where clause, a closure or a computed length decides" {
     const t = std.testing;
     const check = @import("../solve.zig").check;
