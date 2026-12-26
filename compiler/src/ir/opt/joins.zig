@@ -3,6 +3,7 @@
 //! straight to where all of them meet, and a `select` by such a flag is the value that each way brings.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
+const cfg = @import("cfg.zig");
 const thread = @import("thread.zig");
 const Plan = @import("rewrite.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
@@ -55,7 +56,7 @@ fn skip(a: A, f: *F, scratch: A) !bool {
                 map[v - info.inst_start] = thread.incoming(f, f.insts.get(v), from);
             }
             try thread.arrive(a, f, to, b, from, map, info.inst_start);
-            thread.retarget(f, from, b, to);
+            cfg.retarget(f, from, b, to);
         }
         thread.leave(f, to, b);
         f.blocks.items[b].preds_len = 0;
@@ -172,7 +173,7 @@ test "a flag that each way knows chooses on that way, and a block that only gath
         var f = try b.finish();
         defer f.deinit(a);
         try t.expect(try run(a, &f, a));
-        _ = try @import("cfg.zig").simplify(a, &f, a, null);
+        _ = try cfg.simplify(a, &f, a, null);
         if (known) try t.expect(try run(a, &f, a));
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(!known, std.mem.findScalar(ssa.Op, f.insts.items(.op), .select) != null);

@@ -7,6 +7,7 @@
 //! `f"{x}\n"` is a call that writes `x` and one that writes the end of the line.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
+const cfg = @import("cfg.zig");
 const cost = @import("cost.zig");
 const repair = @import("repair.zig");
 const thread = @import("thread.zig");
@@ -401,7 +402,6 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
     for (map, 0..) |*id, i| id.* = @intCast(i);
     const to = try s.alloc(Block, f.blocks.items.len);
     const head = f.blocks.items[loop.header];
-    const first: Block = @intCast(f.blocks.items.len);
     var before = loop.pre;
     for (loop.turns, 0..) |now, turn| {
         const says = now.says;
@@ -462,18 +462,6 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
             if (said) |c| try f.insts.append(a, .makeConst(.u64, @intFromBool(c)));
             try relocated(a, f, info.inst_end - 1, &end, map, to);
             if (said != null) end.lhs = asked;
-            // The way back goes on to the next turn, and from the last one to the loop.
-            if (b == loop.latch) {
-                for (end.targets()) |target| {
-                    if (target) |t| {
-                        if (t.* != to[loop.header]) continue;
-                        t.* = if (turn + 1 == loop.turns.len)
-                            loop.header
-                        else
-                            base + @as(Block, @intCast(loop.blocks.len));
-                    }
-                }
-            }
             try f.insts.append(a, end);
             const preds: u32 = @intCast(f.block_preds.items.len);
             if (b == loop.header) try f.block_preds.append(a, before) else for (0..info.preds_len) |i| {
@@ -491,9 +479,11 @@ fn write(a: A, f: *F, s: A, loop: Loop, copies: *ArrayList(repair.Copy), scopes:
                 }
             }
         }
+        // The way back goes to the loop, until the next turn stands in front of it.
+        cfg.retarget(f, to[loop.latch], to[loop.header], loop.header);
+        cfg.retarget(f, before, loop.header, to[loop.header]);
         before = to[loop.latch];
     }
-    thread.retarget(f, loop.pre, loop.header, first);
     // Into the loop as from the last turn.
     const preds = f.block_preds.items[head.preds_start..][0..head.preds_len];
     preds[mem.findScalar(Block, preds, loop.pre).?] = before;
@@ -636,7 +626,7 @@ test "digits that a loop writes from the last to the first need no loop" {
     defer f.deinit(a);
     try t.expect(try run(a, &f, null, a));
     try ssa.validateFunc(a, &f, null);
-    _ = try @import("cfg.zig").simplify(a, &f, a, null);
+    _ = try cfg.simplify(a, &f, a, null);
     try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try t.expectEqual(1, f.blocks.items.len);
@@ -671,7 +661,7 @@ test "the ends of a loop are as far apart as the numbers in their sums, however 
         defer f.deinit(a);
         try t.expectEqual(!far, try run(a, &f, null, a));
         try ssa.validateFunc(a, &f, null);
-        _ = try @import("cfg.zig").simplify(a, &f, a, null);
+        _ = try cfg.simplify(a, &f, a, null);
         try t.expectEqual(@as(usize, if (far) 1 else 3), mem.countScalar(ssa.Op, f.insts.items(.op), .store8));
     }
 }
@@ -732,7 +722,7 @@ test "the borrows of one turn say nothing of those of another" {
     defer f.deinit(a);
     try t.expect(try run(a, &f, null, a));
     try ssa.validateFunc(a, &f, null);
-    _ = try @import("cfg.zig").simplify(a, &f, a, null);
+    _ = try cfg.simplify(a, &f, a, null);
     var named: ArrayList(Id) = .empty;
     defer named.deinit(a);
     for (0..f.insts.len) |k| {
@@ -784,9 +774,43 @@ test "a cleanup that can unwind has its own landing pad on every turn" {
     try ssa.validateFunc(a, &f, null);
     try t.expect(try run(a, &f, null, a));
     try ssa.validateFunc(a, &f, null);
-    _ = try @import("cfg.zig").simplify(a, &f, a, null);
+    _ = try cfg.simplify(a, &f, a, null);
     try ssa.validateFunc(a, &f, null);
     try t.expectEqual(4, mem.countScalar(ssa.Op, f.insts.items(.op), .caught));
+}
+
+test "a loop behind a call that can unwind is written out like any other" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "behind", &.{.ptr}, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const pad = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const words = try b.param(0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    _ = try b.call(0, .void, &.{});
+    try b.unwind(loop, pad);
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    try b.store64(try b.gep(words, i, 8), i, 0);
+    const next = try b.add(i, try b.constU64(1));
+    try b.writeVar(0, loop, next);
+    try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(3)), loop, exit);
+    b.switchToBlock(pad);
+    _ = try b.caught(.cleanup);
+    try b.trap();
+    b.switchToBlock(exit);
+    try b.ret(null);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try run(a, &f, null, a));
+    try ssa.validateFunc(a, &f, null);
+    _ = try cfg.simplify(a, &f, a, null);
+    try t.expectEqual(null, mem.findScalar(ssa.Op, f.insts.items(.op), .phi));
+    try t.expectEqual(3, mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
 }
 
 test "an interpreter with a constant program becomes what the program says" {
@@ -847,7 +871,7 @@ test "an interpreter with a constant program becomes what the program says" {
         try t.expectEqual(given, try run(a, f, &m, a));
         if (!given) continue;
         try ssa.validateModule(a, &m);
-        _ = try @import("cfg.zig").simplify(a, f, a, null);
+        _ = try cfg.simplify(a, f, a, null);
         try ssa.validateModule(a, &m);
         var order: ArrayList(u32) = .empty;
         defer order.deinit(a);
