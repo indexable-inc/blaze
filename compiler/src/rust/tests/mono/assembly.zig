@@ -479,6 +479,70 @@ test "rust.code an instruction of the ARM processor stays one operation in the b
     try testing.expectEqual(4, most);
 }
 
+test "rust.code an instruction of the x86-64 processor stays one operation in the body that asks for it" {
+    const ssa = @import("../../../ir/ssa/mod.zig");
+    const Value = @import("../../names/cfg.zig").Value;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{
+        .target = .sysv,
+        .cfg = &[_]Value{ .{ .key = "target_os", .value = "linux" }, .{ .key = "target_arch", .value = "x86_64" } },
+    };
+    errdefer debug.print("fault {?s}\n", .{product.fault});
+    const source = try mem.concat(a, u8, &.{
+        mono.fixture[0..mem.find(u8, mono.fixture, "fn leaf").?],
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[repr(simd)] struct V([i32;4]); impl Duplicable for V{}
+        \\unsafe extern "llvm-intrinsic"{
+        \\  #[link_name="llvm.x86.sha256rnds2"] fn rnds2(_:V,_:V,_:V)->V;
+        \\  #[link_name="llvm.x86.sha256msg1"] fn msg1(_:V,_:V)->V;
+        \\  #[link_name="llvm.x86.sha256msg2"] fn msg2(_:V,_:V)->V;
+        \\  #[link_name="llvm.x86.ssse3.pshuf.b.128"] fn pshufb(_:V,_:V)->V;
+        \\}
+        \\#[inline] #[target_feature(enable="sha,ssse3")] unsafe fn step(a:V,b:V,w:V)->V{unsafe{let m=msg2(msg1(a,w),b); rnds2(pshufb(a,w),b,m)}}
+        \\#[inline(never)] #[target_feature(enable="sha,ssse3")] unsafe fn g(a:V,b:V,w:V)->V{unsafe{step(a,b,w)}}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{unsafe{g(V([1,2,3,4]),V([5,6,7,8]),V([9,10,11,12]));} 0}
+    });
+    try compile.single(a, source, null, &product);
+    const m = &product.module;
+    _ = try @import("../../../ir/opt.zig").optimizeModule(a, m);
+    var most: usize = 0;
+    for (m.functions.items) |*f| {
+        if (f.machine != null) continue;
+        try ssa.validateFunc(a, f, m);
+        const ops = f.insts.items(.op);
+        const n = mem.countScalar(ssa.Op, ops, .encoded);
+        most = @max(most, n);
+        if (n != 0) try testing.expectEqual(0, mem.countScalar(ssa.Op, ops, .call));
+    }
+    try testing.expectEqual(4, most);
+
+    // MXCSR-dependent fallback x86-64 intrinsics stay outlined calls with conservative `.unknown` effects.
+    var fallback: mono.Product = .{
+        .target = .sysv,
+        .cfg = &[_]Value{ .{ .key = "target_os", .value = "linux" }, .{ .key = "target_arch", .value = "x86_64" } },
+    };
+    const fp_source = try mem.concat(a, u8, &.{
+        mono.fixture[0..mem.find(u8, mono.fixture, "fn leaf").?],
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[repr(simd)] struct F([f32;4]); #[repr(simd)] struct I([i32;4]); impl Duplicable for F{} impl Duplicable for I{}
+        \\unsafe extern "llvm-intrinsic"{#[link_name="llvm.x86.sse2.cvtps2dq"] fn cvt(_:F)->I;}
+        \\#[inline(never)] unsafe fn g(x:F)->I{unsafe{cvt(x)}}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{unsafe{g(F([1.5,2.5,3.5,4.5]));} 0}
+    });
+    try compile.single(a, fp_source, null, &fallback);
+    var saw_fallback = false;
+    for (fallback.module.functions.items) |*f| {
+        if (f.machine) |mach| {
+            if (mach.vendor) {
+                try testing.expect(mach.touches == .unknown);
+                try testing.expectEqual(@as(?ssa.Machine.One, null), mach.one);
+                saw_fallback = true;
+            }
+        }
+    }
+    try testing.expect(saw_fallback);
+}
+
 test "rust.code an instruction of the ARM processor on a float keeps its types" {
     const ssa = @import("../../../ir/ssa/mod.zig");
     const Value = @import("../../names/cfg.zig").Value;

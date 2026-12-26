@@ -49,6 +49,14 @@ pub const Row = struct {
     in: ?[]const []const u8 = null,
     out: ?[]const []const u8 = null,
 
+    pub fn registerOnly(row: Row) bool {
+        return switch (row.form) {
+            .tied, .plain, .swapped, .flags => true,
+            .text => eql(u8, row.id, "sha256rnds2"),
+            .gather, .prefetch, .listed => false,
+        };
+    }
+
     pub fn immediate(row: Row, index: usize, count: usize) bool {
         if (row.form == .listed) {
             var words = mem.tokenizeScalar(u8, row.name, ' ');

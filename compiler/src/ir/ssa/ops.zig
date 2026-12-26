@@ -1,5 +1,6 @@
 //! Opcode semantics and operand layout for columnar SSA.
 const std = @import("std");
+const assert = std.debug.assert;
 pub const IrType = enum(u8) {
     void = 0,
     i1 = 1,
@@ -236,11 +237,11 @@ pub const Neon = enum(u8) {
 /// Reserved for decoding signed high multiplies in older SSA records.
 pub const SMULH = 0x534d0000;
 
-/// One instruction of an ARM processor that works on registers alone: what `encoded` holds in `aux`. It is the word
-/// without its registers, which follow from the operands. The result is in bits 0 to 4. The operands are in bits 5 to
-/// 9, 16 to 20 and 10 to 14, in this order. Until the registers are known, the two lowest bits of an operand's place
-/// say how much of it the instruction reads, see `reads`. That and which operands there are is all that code around it
-/// may ask: the word says what it does, and only for the processor.
+/// One instruction of a processor that works on registers alone: what `encoded` holds in `aux`.
+/// On AArch64 it is the instruction word without its registers, which follow from the operands: result in bits 0 to 4,
+/// operands in bits 5 to 9, 16 to 20 and 10 to 14; until the registers are known, the two lowest bits of an operand's
+/// place say how much of it the instruction reads, see `reads`. On x86-64 bits 21 to 31 carry a 128-bit SSE opcode and
+/// form (`X86`) while bits 1 to 20 remain zero so `takes` holds identically.
 pub const Encoded = packed struct(u32) {
     /// The first operand is in the register of the result, and the others follow. In the word this bit is zero.
     onto: bool,
@@ -250,6 +251,93 @@ pub const Encoded = packed struct(u32) {
     const places: [most]u5 = .{ 5, 16, 10 };
     /// How much of an operand it reads. A processor writes zeros above such a result, but nobody asks for that yet.
     pub const Part = enum(u2) { whole, low4, low8, _ };
+
+    /// x86-64 128-bit pure integer/crypto/shuffle register-only SSE instruction packed in bits 21..31
+    /// (disjoint from `fields` and `takes`). Excludes MXCSR-dependent FP ops and partial-result ops.
+    pub const X86 = struct {
+        pub const Kind = enum(u3) {
+            /// `0F 38 op /r` tied 2-op (`sha256msg1`, `sha256msg2`, `sha1msg1`, `sha1msg2`, `sha1nexte`).
+            op_0f38 = 1,
+            /// `0F 38 op /r` tied 3-op with implicit `xmm0` (`sha256rnds2`).
+            op_0f38_xmm0 = 2,
+            /// `66 0F 38 op /r` tied 2-op (`aesenc`, `pshufb`, ...) or non-tied 1-op (`aesimc`, `phminposuw`).
+            op_66_0f38 = 3,
+            /// `66 0F op /r` tied 2-op (`packssdw`, `pavgb`, `pmaddwd`, `psllw/d/q`, ...).
+            op_66_0f = 4,
+        };
+
+        const reserved_mask: u32 = 0x001f_fffe;
+        comptime {
+            assert(reserved_mask == ((@as(u32, 1) << 21) - 1) ^ 1);
+            assert((Encoded.fields(Encoded.most) & ~reserved_mask) == 1);
+        }
+
+        kind: Kind,
+        opcode: u8,
+        onto: bool,
+
+        /// Whether `(kind, opcode, onto)` names a pure, full-128-bit, non-MXCSR, non-flag SSE instruction.
+        pub fn isValid(self: X86) bool {
+            return switch (self.kind) {
+                .op_0f38 => self.onto and switch (self.opcode) {
+                    0xc8, 0xc9, 0xca, 0xcc, 0xcd => true,
+                    else => false,
+                },
+                .op_0f38_xmm0 => self.onto and self.opcode == 0xcb,
+                .op_66_0f38 => if (self.onto) switch (self.opcode) {
+                    0x00, 0x04, 0x08, 0x09, 0x0a, 0x0b, 0x2b, 0xcf, 0xdc, 0xdd, 0xde, 0xdf => true,
+                    else => false,
+                } else switch (self.opcode) {
+                    0x41, 0xdb => true,
+                    else => false,
+                },
+                .op_66_0f => self.onto and switch (self.opcode) {
+                    0x63,
+                    0x67,
+                    0x6b,
+                    0xd1,
+                    0xd2,
+                    0xd3,
+                    0xe0,
+                    0xe1,
+                    0xe2,
+                    0xe3,
+                    0xe4,
+                    0xe5,
+                    0xf1,
+                    0xf2,
+                    0xf3,
+                    0xf5,
+                    0xf6,
+                    => true,
+                    else => false,
+                },
+            };
+        }
+
+        pub fn encode(self: X86) Encoded {
+            assert(self.isValid());
+            const raw: u32 = @intFromBool(self.onto) |
+                (@as(u32, @backingInt(self.kind)) << 21) |
+                (@as(u32, self.opcode) << 24);
+            assert((raw & reserved_mask) == 0);
+            return @bitCast(raw);
+        }
+
+        pub fn decode(code: Encoded) ?X86 {
+            const raw = code.encode();
+            if ((raw & reserved_mask) != 0) return null;
+            const kind: Kind = switch (@as(u3, @truncate(raw >> 21))) {
+                1 => .op_0f38,
+                2 => .op_0f38_xmm0,
+                3 => .op_66_0f38,
+                4 => .op_66_0f,
+                else => return null,
+            };
+            const x: X86 = .{ .kind = kind, .opcode = @truncate(raw >> 24), .onto = code.onto };
+            return if (x.isValid()) x else null;
+        }
+    };
 
     /// The word with these registers. `sources`: without the operand that `onto` speaks of.
     pub fn with(self: Encoded, to: u5, sources: []const u5) u32 {
@@ -481,7 +569,7 @@ pub const VectorOp = enum(u8) {
         }
 
         pub fn encode(self: Turn, op: VectorOp) u32 {
-            std.debug.assert(op.immediate() and self.by != 0 and self.by < self.width);
+            assert(op.immediate() and self.by != 0 and self.by < self.width);
             return op.encode() | @as(u32, self.width + self.by) << 8;
         }
 
@@ -1249,7 +1337,7 @@ pub const Op = enum(u8) {
             .ret => .ret,
             .trap => .trap,
             else => {
-                std.debug.assert(!self.isTerminator());
+                assert(!self.isTerminator());
                 return null;
             },
         };

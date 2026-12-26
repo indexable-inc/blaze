@@ -1246,7 +1246,9 @@ pub fn For(comptime Isa: type) type {
                         try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
                     }
                     if (c.vectorOp(i)) |v| {
-                        if (v.ordered()) {
+                        if (v == .vonto1 and c.in.abi.x86) {
+                            try c.pair(.arith, try c.operand(args[0]), try c.operand(args[2]));
+                        } else if (v.ordered()) {
                             const l = try c.operand(args[0]);
                             const r = try c.operand(args[1]);
                             if (v == .vwords) c.words = .{ .data = .{ l, r }, .to = args[2] };
@@ -1258,6 +1260,8 @@ pub fn For(comptime Isa: type) type {
                                 const m = try c.operand(args[2]);
                                 c.pick3 = .{ .mask = m, .yes = l, .no = r };
                                 try c.pair(.arith, l | m, r);
+                            } else if (v == .vonto2 and c.in.abi.x86) {
+                                c.pick3 = .{ .mask = l, .no = r, .yes = try c.operand(args[3]) };
                             } else {
                                 try c.pair(.arith, l, r);
                             }
