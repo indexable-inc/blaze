@@ -40,7 +40,14 @@ pub const Status = enum(u8) {
     file_size = 79,
 };
 
-pub const Limits = struct { cpu: u64, file: u64, wall: u64, all: u64, memory: u64 };
+pub const Limits = struct {
+    cpu: u64,
+    file: u64,
+    wall: u64,
+    all: u64,
+    memory: u64,
+    processes: u64 = linux_tree.most,
+};
 
 /// Only a script with tools reads these: libsodium aborts without them.
 pub const random = [_]rules.Grant{
@@ -104,12 +111,13 @@ const libraries = [_]S{ "libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.s
 fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
-    var numbers: [5]u64 = undefined;
+    var numbers: [6]u64 = undefined;
     var it = mem.splitScalar(u8, args[1], ',');
     for (&numbers) |*n| {
         n.* = fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
     }
     if (it.next() != null) return error.HostArguments;
+    if (numbers[5] == 0 or numbers[5] > linux_tree.max) return error.HostArguments;
     const image, const source, const out = args[2..5].*;
     var grants: ArrayList(rules.Grant) = .empty;
     var env: ArrayList(?[*:0]const u8) = .empty;
@@ -121,6 +129,7 @@ fn parse(a: A, args: []const Z) !Job {
             .wall = numbers[2],
             .all = numbers[3],
             .memory = numbers[4],
+            .processes = numbers[5],
         },
         .grants = undefined,
         .known = undefined,
@@ -297,6 +306,8 @@ fn stop(_: linux.SIG) callconv(.c) void {
 
 /// Nothing of the run is left when this returns.
 pub fn run(a: A, job: Job) !Status {
+    std.debug.assert(job.limits.processes > 0);
+    std.debug.assert(job.limits.processes <= linux_tree.max);
     const parent = linux.getppid();
     try room(job.limits.memory);
     const subreaper = 36;
@@ -315,7 +326,7 @@ pub fn run(a: A, job: Job) !Status {
     _ = linux.close(up[1]);
     _ = linux.close(down[0]);
     if (linux.errno(forked) != .SUCCESS) return error.HostBusy;
-    var tree: Tree = .of(a);
+    var tree: Tree = .of(a, @intCast(job.limits.processes));
     const pid: linux.pid_t = @intCast(forked);
     const listener = switch (answers.take(pid, up[0], down[1]) catch |err| {
         try tree.clear();
@@ -443,6 +454,7 @@ fn now() u64 {
 /// Until the first process ended, or a limit is met. Never relies on what the guest controls.
 fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
     const l = job.limits;
+    std.debug.assert(s.tree.?.most == l.processes);
     const ended = linux.pidfd_open(pid, 0);
     if (linux.errno(ended) != .SUCCESS) return error.HostSupervisor;
     defer _ = linux.close(@intCast(ended));
@@ -473,7 +485,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         if (time - looked < look_each) continue;
         looked = time;
         const sum = try s.tree.?.look();
-        if (sum.count > linux_tree.most) return .processes;
+        if (sum.count > l.processes) return .processes;
         if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
         if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
@@ -528,14 +540,28 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
+    const a = arena.allocator();
     const job = try parse(
-        arena.allocator(),
-        &.{ "worker", "1,1,1,1,1", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
+        a,
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
     );
+    try testing.expectEqual(@as(u64, 16), job.limits.processes);
     for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
         for (job.known) |known| {
             if (mem.eql(u8, known, path)) break;
         } else return error.TestExpectedEqual;
+    }
+    const tool = try parse(
+        a,
+        &.{ "worker", "1,1,1,1,1,256", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
+    );
+    try testing.expect(tool.tool);
+    try testing.expectEqual(@as(u64, 256), tool.limits.processes);
+    for ([_]Z{ "1,1,1,1,1", "1,1,1,1,1,0", "1,1,1,1,1,1025" }) |bad| {
+        try testing.expectError(
+            error.HostArguments,
+            parse(a, &.{ "worker", bad, "/x/image", "/ws/a", "/x/out", "+exec" }),
+        );
     }
 }
 
@@ -547,32 +573,32 @@ test "rust.host linux worker accepts +stdin inside tool cache and rejects paths 
     const job = try parse(
         a,
         &.{
-            "worker", "1,1,1,1,1",      "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", "1,1,1,1,1,16",   "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/stdin", "/x/lib", "--",    "cc",     "-E",    "-",
         },
     );
     try testing.expectEqualStrings("/x/cache/stdin", job.stdin.?);
     for ([_][]const Z{
-        &.{ "worker", "1,1,1,1,1", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "+stdin" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "+stdin" },
         &.{
-            "worker", "1,1,1,1,1",   "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
-            "+stdin", "/etc/passwd", "--",     "cc",    "-E",     "-",
+            "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/etc/passwd",  "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1",          "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", "1,1,1,1,1,16",       "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/../secret", "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1",            "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", "1,1,1,1,1,16",         "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache_other/stdin", "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1",      "/x/zig", "/ws/a",          "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", "1,1,1,1,1,16",   "/x/zig", "/ws/a",          "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/stdin", "+stdin", "/x/cache/stdin", "--",     "cc",    "-E",       "-",
         },
         &.{
-            "worker", "1,1,1,1,1", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
-            "+exec",  "--",        "cc",     "-E",    "-",
+            "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+exec",  "--",           "cc",     "-E",    "-",
         },
     }) |bad| {
         try testing.expectError(error.HostArguments, parse(a, bad));

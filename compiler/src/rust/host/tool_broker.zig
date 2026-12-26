@@ -100,6 +100,7 @@ pub const Broker = struct {
     /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
     kept: heap.ArenaAllocator,
     arena: heap.ArenaAllocator,
+    tool_limits: host.Limits = host.Limits.tool,
 
     const suffix = ".json";
     const max_request_bytes: usize = 4 << 20;
@@ -281,7 +282,7 @@ pub const Broker = struct {
         host.Runner.ended(ran.term) catch |err| {
             why.* = try fmt.allocPrint(a, "{s}: {s}", .{
                 request.program,
-                try host.Limits.tool.met(a, ran.term) orelse ran.stderr,
+                try b.tool_limits.met(a, ran.term) orelse ran.stderr,
             });
             if (err != error.HostGuestFailed) return err;
             // The words of our own confinement and of a machine that ran out, never of the source. Linux refuses a file
@@ -481,7 +482,7 @@ pub const Broker = struct {
         var args: ArrayList(S) = .empty;
         try args.appendSlice(
             a,
-            &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd },
+            &.{ b.o.worker, try b.tool_limits.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd },
         );
         if (stdin_path) |path| try args.appendSlice(a, &.{ "+stdin", path });
         try args.append(a, lib);
@@ -900,6 +901,7 @@ test "rust.host neither a script nor its tool reaches past its grants" {
         errdefer debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
         try testing.expectEqualStrings(try fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
     }
+    b.tool_limits.processes = 16;
     try testing.expectError(
         error.HostProcessesExceeded,
         host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term),

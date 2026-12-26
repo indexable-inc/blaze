@@ -758,6 +758,69 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             alone.status,
         });
     }
+    // Exact process limit boundaries (counting the root guest as one process): higher limits allow parallel children
+    // above 16 while still enforcing their own bound.
+    const spawnMany = struct {
+        fn concurrently(comptime count: usize) *const fn (*const Place) usize {
+            return struct {
+                fn f(_: *const Place) usize {
+                    const ready = worker.pipe() catch return refusal(@backingInt(linux.E.MFILE));
+                    const release = worker.pipe() catch return refusal(@backingInt(linux.E.MFILE));
+                    var pids: [count]linux.pid_t = undefined;
+                    for (&pids) |*slot| {
+                        const pid = linux.fork();
+                        if (pid == 0) {
+                            _ = linux.close(ready[0]);
+                            _ = linux.close(release[1]);
+                            _ = linux.write(ready[1], "x", 1);
+                            var byte: [1]u8 = undefined;
+                            _ = linux.read(release[0], &byte, 1);
+                            linux.exit_group(0);
+                        }
+                        if (!ok(pid)) return pid;
+                        slot.* = @intCast(pid);
+                    }
+                    _ = linux.close(ready[1]);
+                    _ = linux.close(release[0]);
+                    var seen: usize = 0;
+                    while (seen < count) {
+                        var buf: [count]u8 = undefined;
+                        const n = linux.read(ready[0], &buf, count - seen);
+                        if (!ok(n) or n == 0) return refusal(@backingInt(linux.E.IO));
+                        seen += n;
+                    }
+                    _ = linux.close(ready[0]);
+                    _ = linux.close(release[1]);
+                    for (pids) |pid| {
+                        var status: i32 = 0;
+                        if (!ok(linux.waitpid(pid, &status, 0)) or status != 0) {
+                            return refusal(@backingInt(linux.E.CHILD));
+                        }
+                    }
+                    return 0;
+                }
+            }.f;
+        }
+    };
+    job.forks = true;
+    const ProcessCase = struct { limit: u64, children: usize, do: *const fn (*const Place) usize, want: worker.Status };
+    for ([_]ProcessCase{
+        .{ .limit = 1, .children = 1, .do = spawnMany.concurrently(1), .want = .processes },
+        .{ .limit = 16, .children = 15, .do = spawnMany.concurrently(15), .want = .done },
+        .{ .limit = 16, .children = 16, .do = spawnMany.concurrently(16), .want = .processes },
+        .{ .limit = 24, .children = 23, .do = spawnMany.concurrently(23), .want = .done },
+        .{ .limit = 24, .children = 24, .do = spawnMany.concurrently(24), .want = .processes },
+    }) |case| {
+        job.limits.processes = case.limit;
+        const got = try attempt(a, &p, case.do, job);
+        if (got.status != case.want or (case.want == .done and got.result != 0)) {
+            failures += 1;
+            debug.print(
+                "WRONG {d} concurrent children under limit {d}: gave {?d}, ended with {t}, shall end with {t}\n",
+                .{ case.children, case.limit, got.result, got.status, case.want },
+            );
+        }
+    }
     if (failures != 0) return error.ActsWentWrong;
 }
 
