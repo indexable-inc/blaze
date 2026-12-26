@@ -234,17 +234,19 @@ pub const Broker = struct {
             .nowhere = try join(a, &.{ b.dir, "cache", "null" }),
         };
         why.* = file;
-        const stdin_text = try stdinInput(a, request, why);
-        if (native_tool.unknown(call, request.program, request.args)) |no| {
+        const effective = try b.prepareNativeRequest(a, call, name, request, why) orelse return "1";
+        why.* = file;
+        const stdin_text = try stdinInput(a, effective, why);
+        if (native_tool.unknown(call, effective.program, effective.args)) |no| {
             try b.write(a, name, ".err", try fmt.allocPrint(a, "{s}: \"{s}\"\n", no));
             return "1";
         }
-        if (try native_tool.told(a, request.args)) |words| {
+        if (try native_tool.told(a, effective.args)) |words| {
             try b.write(a, name, ".out", words);
             return "0";
         }
-        const command = try native_tool.argv(a, call, request, why);
-        why.* = request.program;
+        const command = try native_tool.argv(a, call, effective, why);
+        why.* = effective.program;
         // The output would be refused in the end, after all that is still to compile. The first command comes after the
         // links of cxx-build. Each time the number doubles, one look more costs little.
         b.commands += 1;
@@ -254,11 +256,11 @@ pub const Broker = struct {
                 return error.UnsupportedHostFile;
             }
         }
-        const sdk = try b.apple(a, request.cwd, command, stdin_text, why);
+        const sdk = try b.apple(a, effective.cwd, command, stdin_text, why);
         const ran = if (sdk) |one|
             try b.runWithStdin(
                 a,
-                request.cwd,
+                effective.cwd,
                 try mem.concat(a, S, &.{ command, &try one.flags(a) }),
                 &.{one.dir},
                 stdin_text,
@@ -272,16 +274,16 @@ pub const Broker = struct {
             for (system) |dir| try words.appendSlice(a, &.{ "-idirafter", dir });
             break :ran try b.runWithStdin(
                 a,
-                request.cwd,
+                effective.cwd,
                 words.items,
                 try mem.concat(a, S, &.{ system, b.includes.items }),
                 stdin_text,
             );
-        } else try b.runWithStdin(a, request.cwd, command, &.{}, stdin_text);
-        try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, json.fmt(request.args, .{}), ran.stderr });
+        } else try b.runWithStdin(a, effective.cwd, command, &.{}, stdin_text);
+        try b.log.writer.print("+ {s} {f}\n{s}", .{ effective.program, json.fmt(effective.args, .{}), ran.stderr });
         host.Runner.ended(ran.term) catch |err| {
             why.* = try fmt.allocPrint(a, "{s}: {s}", .{
-                request.program,
+                effective.program,
                 try b.tool_limits.met(a, ran.term) orelse ran.stderr,
             });
             if (err != error.HostGuestFailed) return err;
@@ -303,7 +305,7 @@ pub const Broker = struct {
             }
             // cc-rs asks every compiler `-?` to know a clang-cl by its help, so this refusal is no reason of the
             // script.
-            const asks = for (request.args) |arg| {
+            const asks = for (effective.args) |arg| {
                 if (mem.eql(u8, arg, "-?")) break true;
             } else false;
             if (!asks) b.said = try b.kept.allocator().dupe(u8, why.*[0..@min(why.len, 4096)]);
@@ -513,14 +515,506 @@ pub const Broker = struct {
         return result;
     }
 
+    fn withinRoots(roots: []const S, path: S) bool {
+        for (roots) |root| {
+            debug.assert(root.len >= 2);
+            debug.assert(root[0] == '/');
+            if (mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/')) return true;
+        }
+        return false;
+    }
+
     fn granted(b: *Broker, a: A, path: S) !bool {
         if (path.len < 2 or path[0] != '/' or mem.findScalar(u8, path, 0) != null) return false;
         if (!mem.eql(u8, path, Dir.cwd().realPathFileAlloc(b.io, path, a) catch return false)) return false;
         const roots = try mem.concat(a, S, &.{ &.{ b.o.source, b.o.out }, b.o.reads });
-        for (roots) |root| {
-            if (mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/')) return true;
+        return withinRoots(roots, path);
+    }
+
+    const ResponseExpanded = union(enum) {
+        args: []const S,
+        missing: S,
+        is_dir: S,
+    };
+
+    const ResponseRead = union(enum) {
+        file: struct { real_path: S, bytes: S },
+        missing: S,
+        is_dir: S,
+    };
+
+    const ResponseFrame = struct { args: []const S, index: usize = 0, path: ?S = null };
+
+    fn appendExpandedArg(a: A, expanded: *ArrayList(S), expanded_bytes: *usize, arg: S, why: *S) !void {
+        debug.assert(expanded.items.len <= native_tool.response_args_limit);
+        debug.assert(expanded_bytes.* <= native_tool.response_total_bytes_limit);
+        if (expanded.items.len >= native_tool.response_args_limit) {
+            why.* = fmt.comptimePrint("response file exceeds {d} arguments", .{native_tool.response_args_limit});
+            return error.InvalidNativeArgument;
         }
-        return false;
+        if (arg.len > native_tool.response_total_bytes_limit - expanded_bytes.*) {
+            why.* = fmt.comptimePrint(
+                "response file arguments exceed {d} bytes",
+                .{native_tool.response_total_bytes_limit},
+            );
+            return error.InvalidNativeArgument;
+        }
+        expanded_bytes.* += arg.len;
+        try expanded.append(a, arg);
+    }
+
+    const LoadedFrame = union(enum) {
+        frame: ResponseFrame,
+        missing: S,
+        is_dir: S,
+    };
+
+    fn loadResponseFrame(
+        b: *Broker,
+        a: A,
+        roots: []const S,
+        cwd: S,
+        arg: S,
+        active: []const ResponseFrame,
+        files_opened: *u32,
+        total_read_bytes: *usize,
+        why: *S,
+    ) !LoadedFrame {
+        debug.assert(active.len > 0);
+        debug.assert(total_read_bytes.* <= native_tool.response_total_bytes_limit);
+        if (active.len > native_tool.response_depth_limit) {
+            why.* = fmt.comptimePrint("response file nesting exceeds depth {d}", .{native_tool.response_depth_limit});
+            return error.InvalidNativeArgument;
+        }
+        if (files_opened.* >= native_tool.response_files_limit) {
+            why.* = fmt.comptimePrint("response files exceed {d}", .{native_tool.response_files_limit});
+            return error.InvalidNativeArgument;
+        }
+        files_opened.* += 1;
+        const max_read_bytes = @min(
+            native_tool.response_file_limit_bytes,
+            native_tool.response_total_bytes_limit - total_read_bytes.*,
+        );
+        const file = switch (try b.readGrantedResponseFile(a, roots, cwd, arg, max_read_bytes, why)) {
+            .file => |loaded| loaded,
+            .missing => |m| return .{ .missing = m },
+            .is_dir => |d| return .{ .is_dir = d },
+        };
+        for (active) |frame| {
+            if (frame.path) |open_path| {
+                if (mem.eql(u8, open_path, file.real_path)) {
+                    why.* = "cyclic response file";
+                    return error.InvalidNativeArgument;
+                }
+            }
+        }
+        debug.assert(file.bytes.len <= max_read_bytes);
+        total_read_bytes.* += file.bytes.len;
+        const tokens = try native_tool.tokenizeResponseFile(
+            a,
+            file.bytes,
+            native_tool.response_args_limit + native_tool.response_files_limit,
+            native_tool.response_total_bytes_limit,
+            why,
+        );
+        return .{ .frame = .{ .args = tokens, .path = file.real_path } };
+    }
+
+    /// Expands `@<file>` response files iteratively within granted roots so every expanded token
+    /// passes through `unknown`, `told`, `readsStdin`, `apple_sdk`, and `native_tool.argv`.
+    fn expandResponseFiles(b: *Broker, a: A, request: native_tool.Request, why: *S) !ResponseExpanded {
+        const has_at = for (request.args) |arg| {
+            if (mem.startsWith(u8, arg, "@")) break true;
+        } else false;
+        if (!has_at) return .{ .args = request.args };
+        const roots = try mem.concat(a, S, &.{ &.{ b.o.source, b.o.out }, b.o.reads });
+        var stack: [native_tool.response_depth_limit + 1]ResponseFrame = undefined;
+        var depth: usize = 0;
+        stack[0] = .{ .args = request.args };
+        var expanded: ArrayList(S) = .empty;
+        var expanded_bytes: usize = 0;
+        var total_read_bytes: usize = 0;
+        var files_opened: u32 = 0;
+        // Terminates: each iteration advances a frame index, pops a frame, or opens a file (capped by
+        // `response_files_limit` and `response_depth_limit`).
+        while (true) {
+            debug.assert(depth <= native_tool.response_depth_limit);
+            debug.assert(stack[depth].index <= stack[depth].args.len);
+            if (stack[depth].index == stack[depth].args.len) {
+                if (depth == 0) break;
+                depth -= 1;
+                continue;
+            }
+            const arg = stack[depth].args[stack[depth].index];
+            stack[depth].index += 1;
+            if (!mem.startsWith(u8, arg, "@")) {
+                try appendExpandedArg(a, &expanded, &expanded_bytes, arg, why);
+                continue;
+            }
+            const loaded = try b.loadResponseFrame(
+                a,
+                roots,
+                request.cwd,
+                arg,
+                stack[0 .. depth + 1],
+                &files_opened,
+                &total_read_bytes,
+                why,
+            );
+            switch (loaded) {
+                .frame => |next_frame| {
+                    depth += 1;
+                    stack[depth] = next_frame;
+                },
+                .missing => |m| return .{ .missing = m },
+                .is_dir => |d| return .{ .is_dir = d },
+            }
+        }
+        return .{ .args = expanded.items };
+    }
+
+    /// Validates request envelope and expands confined `@<file>` response files.
+    /// Returns `null` after writing a tool error message when a granted response file is missing or a directory.
+    fn prepareNativeRequest(
+        b: *Broker,
+        a: A,
+        call: native_tool.Call,
+        name: S,
+        request: native_tool.Request,
+        why: *S,
+    ) !?native_tool.Request {
+        debug.assert(name.len > 0);
+        debug.assert(request.cwd.len >= 2);
+        if (request.files.len != 0) return error.InvalidToolRequest;
+        if (request.stdin_too_large) {
+            why.* = fmt.comptimePrint("standard input exceeds {d} bytes", .{native_tool.stdin_limit_bytes});
+            return error.InvalidToolRequest;
+        }
+        var effective = request;
+        if (!native_tool.expandsResponseFiles(call, request.program)) return effective;
+        switch (try b.expandResponseFiles(a, request, why)) {
+            .args => |args| {
+                effective.args = args;
+                return effective;
+            },
+            .missing => |arg| {
+                if (request.stdin_b64 != null) return error.InvalidToolRequest;
+                try b.write(
+                    a,
+                    name,
+                    ".err",
+                    try fmt.allocPrint(a, "{s}: {s}: No such file or directory\n", .{ request.program, arg }),
+                );
+                return null;
+            },
+            .is_dir => |arg| {
+                if (request.stdin_b64 != null) return error.InvalidToolRequest;
+                try b.write(
+                    a,
+                    name,
+                    ".err",
+                    try fmt.allocPrint(a, "{s}: {s}: Is a directory\n", .{ request.program, arg }),
+                );
+                return null;
+            },
+        }
+    }
+
+    fn readBoundedRegularFile(b: *Broker, a: A, f: Io.File, max_bytes: usize, why: *S) !S {
+        debug.assert(max_bytes <= native_tool.response_file_limit_bytes);
+        const info = try f.stat(b.io);
+        debug.assert(info.kind == .file);
+        if (info.size > max_bytes) {
+            why.* = try fmt.allocPrint(a, "response file exceeds {d} bytes", .{max_bytes});
+            return error.InvalidNativeArgument;
+        }
+        var out: ArrayList(u8) = .empty;
+        try out.ensureTotalCapacityPrecise(a, @intCast(info.size));
+        var chunk: [4096]u8 = undefined;
+        var offset: u64 = 0;
+        // Terminates: offset advances by at least 1 byte per iteration and stops at EOF or `max_bytes`.
+        while (out.items.len < max_bytes) {
+            const want = @min(chunk.len, max_bytes - out.items.len);
+            const n = try f.readPositionalAll(b.io, chunk[0..want], offset);
+            if (n == 0) {
+                debug.assert(out.capacity <= max_bytes);
+                return out.items;
+            }
+            if (out.items.len + n > out.capacity) try out.ensureTotalCapacityPrecise(a, out.items.len + n);
+            out.appendSliceAssumeCapacity(chunk[0..n]);
+            offset += n;
+        }
+        var extra: [1]u8 = undefined;
+        if (try f.readPositionalAll(b.io, &extra, offset) != 0) {
+            why.* = try fmt.allocPrint(a, "response file exceeds {d} bytes", .{max_bytes});
+            return error.InvalidNativeArgument;
+        }
+        debug.assert(out.items.len == max_bytes);
+        debug.assert(out.capacity <= max_bytes);
+        return out.items;
+    }
+
+    fn verifyOpenedRegularFile(b: *Broker, a: A, roots: []const S, f: Io.File, arg: S, why: *S) !?S {
+        debug.assert(roots.len > 0);
+        debug.assert(mem.startsWith(u8, arg, "@"));
+        const info = try f.stat(b.io);
+        if (info.kind == .directory) return null;
+        if (info.kind != .file) {
+            why.* = arg;
+            return error.UnsupportedHostFile;
+        }
+        var real_buf: [fs.max_path_bytes]u8 = undefined;
+        const real_len = f.realPath(b.io, &real_buf) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => {
+                why.* = arg;
+                return error.ToolOutsideGrants;
+            },
+            else => {
+                why.* = arg;
+                return error.InvalidNativeArgument;
+            },
+        };
+        const opened_real = real_buf[0..real_len];
+        if (!withinRoots(roots, opened_real)) {
+            why.* = arg;
+            return error.ToolOutsideGrants;
+        }
+        return try a.dupe(u8, opened_real);
+    }
+
+    fn readGrantedResponseFile(
+        b: *Broker,
+        a: A,
+        roots: []const S,
+        cwd: S,
+        arg: S,
+        max_bytes: usize,
+        why: *S,
+    ) !ResponseRead {
+        debug.assert(mem.startsWith(u8, arg, "@"));
+        debug.assert(max_bytes <= native_tool.response_file_limit_bytes);
+        if (arg.len <= 1 or mem.findScalar(u8, arg, 0) != null) {
+            why.* = arg;
+            return error.InvalidNativeArgument;
+        }
+        const raw_path = arg[1..];
+        const candidate = if (fs.path.isAbsolute(raw_path)) raw_path else try join(a, &.{ cwd, raw_path });
+        const real = Dir.cwd().realPathFileAlloc(b.io, candidate, a) catch |err| return switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => b.classifyMissingResponsePath(
+                a,
+                roots,
+                cwd,
+                raw_path,
+                arg,
+                why,
+            ),
+            error.AccessDenied, error.PermissionDenied => blk: {
+                why.* = arg;
+                break :blk error.ToolOutsideGrants;
+            },
+            error.NameTooLong, error.BadPathName => blk: {
+                why.* = arg;
+                break :blk error.InvalidNativeArgument;
+            },
+            else => err,
+        };
+        if (!withinRoots(roots, real)) {
+            why.* = arg;
+            return error.ToolOutsideGrants;
+        }
+        const f = switch (try b.openResponseFileNoBlock(real, arg, why)) {
+            .opened => |file| file,
+            .missing => |m| return .{ .missing = m },
+            .is_dir => |d| return .{ .is_dir = d },
+        };
+        defer f.close(b.io);
+        const opened_real = try b.verifyOpenedRegularFile(a, roots, f, arg, why) orelse return .{ .is_dir = arg };
+        const bytes = try b.readBoundedRegularFile(a, f, max_bytes, why);
+        return .{ .file = .{ .real_path = opened_real, .bytes = bytes } };
+    }
+
+    const OpenResponse = union(enum) { opened: Io.File, missing: S, is_dir: S };
+
+    fn openResponseFileNoBlock(b: *Broker, real: S, arg: S, why: *S) !OpenResponse {
+        debug.assert(real.len >= 2);
+        debug.assert(real[0] == '/');
+        if (@import("builtin").os.tag != .windows) {
+            const fd = posix.openat(
+                posix.AT.FDCWD,
+                real,
+                .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
+                0,
+            ) catch |err| return switch (err) {
+                error.FileNotFound => .{ .missing = arg },
+                error.IsDir => .{ .is_dir = arg },
+                error.AccessDenied, error.PermissionDenied, error.SymLinkLoop => blk: {
+                    why.* = arg;
+                    break :blk error.ToolOutsideGrants;
+                },
+                error.NameTooLong, error.BadPathName => blk: {
+                    why.* = arg;
+                    break :blk error.InvalidNativeArgument;
+                },
+                else => err,
+            };
+            return .{ .opened = .{ .handle = fd, .flags = .{ .nonblocking = true } } };
+        }
+        const f = Dir.cwd().openFile(b.io, real, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+            error.FileNotFound => .{ .missing = arg },
+            error.IsDir => .{ .is_dir = arg },
+            error.AccessDenied, error.PermissionDenied, error.SymLinkLoop => blk: {
+                why.* = arg;
+                break :blk error.ToolOutsideGrants;
+            },
+            else => err,
+        };
+        return .{ .opened = f };
+    }
+
+    const response_path_segments_limit: usize = 256;
+    const response_symlink_hops_limit: u32 = 40;
+
+    fn pushSegmentsReversed(a: A, stack: *ArrayList(S), text: S, why: *S) !void {
+        debug.assert(stack.items.len <= response_path_segments_limit);
+        var parts: ArrayList(S) = .empty;
+        var it = mem.splitScalar(u8, text, '/');
+        while (it.next()) |seg| {
+            if (seg.len == 0 or mem.eql(u8, seg, ".")) continue;
+            if (parts.items.len + stack.items.len >= response_path_segments_limit) {
+                why.* = fmt.comptimePrint("response file path exceeds {d} segments", .{response_path_segments_limit});
+                return error.InvalidNativeArgument;
+            }
+            try parts.append(a, seg);
+        }
+        while (parts.pop()) |seg| try stack.append(a, seg);
+        debug.assert(stack.items.len <= response_path_segments_limit);
+    }
+
+    fn stepPath(a: A, cur: S, seg: S) !S {
+        debug.assert(cur.len > 0);
+        debug.assert(cur[0] == '/');
+        if (mem.eql(u8, seg, "..")) return fs.path.dirname(cur) orelse "/";
+        return if (mem.eql(u8, cur, "/")) try mem.concat(a, u8, &.{ "/", seg }) else try join(a, &.{ cur, seg });
+    }
+
+    fn verifyMissingTail(
+        a: A,
+        roots: []const S,
+        anchor: S,
+        head: S,
+        stack: *ArrayList(S),
+        arg: S,
+        why: *S,
+    ) !ResponseRead {
+        debug.assert(anchor.len > 0);
+        debug.assert(head.len > 0);
+        if (!withinRoots(roots, anchor)) {
+            why.* = arg;
+            return error.ToolOutsideGrants;
+        }
+        var tail = head;
+        while (stack.pop()) |rem| tail = try stepPath(a, tail, rem);
+        if (!withinRoots(roots, tail)) {
+            why.* = arg;
+            return error.ToolOutsideGrants;
+        }
+        return .{ .missing = arg };
+    }
+
+    fn followMissingSymlink(
+        b: *Broker,
+        a: A,
+        roots: []const S,
+        cur: *S,
+        child: S,
+        stack: *ArrayList(S),
+        hops: *u32,
+        arg: S,
+        why: *S,
+    ) !void {
+        debug.assert(cur.*.len > 0);
+        debug.assert(child.len > 0);
+        hops.* += 1;
+        if (hops.* > response_symlink_hops_limit) {
+            if (!withinRoots(roots, cur.*)) {
+                why.* = arg;
+                return error.ToolOutsideGrants;
+            }
+            why.* = fmt.comptimePrint(
+                "response file path exceeds {d} symlink hops",
+                .{response_symlink_hops_limit},
+            );
+            return error.InvalidNativeArgument;
+        }
+        var link_buf: [fs.max_path_bytes]u8 = undefined;
+        const target_len = Dir.cwd().readLink(b.io, child, &link_buf) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => {
+                why.* = arg;
+                return error.ToolOutsideGrants;
+            },
+            else => {
+                why.* = arg;
+                return error.InvalidNativeArgument;
+            },
+        };
+        const target = try a.dupe(u8, link_buf[0..target_len]);
+        if (fs.path.isAbsolute(target)) cur.* = "/";
+        try pushSegmentsReversed(a, stack, target, why);
+    }
+
+    /// Distinguishes a genuinely missing response file inside grants from an outside-grant path
+    /// (including dangling symlinks or symlink directories leading outside grants).
+    fn classifyMissingResponsePath(
+        b: *Broker,
+        a: A,
+        roots: []const S,
+        cwd: S,
+        raw_path: S,
+        arg: S,
+        why: *S,
+    ) !ResponseRead {
+        debug.assert(cwd.len >= 2);
+        debug.assert(raw_path.len > 0);
+        var stack: ArrayList(S) = .empty;
+        try pushSegmentsReversed(a, &stack, raw_path, why);
+        var cur: S = if (fs.path.isAbsolute(raw_path)) "/" else cwd;
+        var hops: u32 = 0;
+        while (stack.pop()) |seg| {
+            if (mem.eql(u8, seg, "..")) {
+                cur = fs.path.dirname(cur) orelse "/";
+                continue;
+            }
+            const child = try stepPath(a, cur, seg);
+            const info = Dir.cwd().statFile(b.io, child, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return verifyMissingTail(
+                    a,
+                    roots,
+                    if (err == error.NotDir) cur else child,
+                    child,
+                    &stack,
+                    arg,
+                    why,
+                ),
+                error.AccessDenied, error.PermissionDenied => {
+                    why.* = arg;
+                    return error.ToolOutsideGrants;
+                },
+                else => {
+                    why.* = arg;
+                    return error.InvalidNativeArgument;
+                },
+            };
+            if (info.kind == .sym_link) {
+                try b.followMissingSymlink(a, roots, &cur, child, &stack, &hops, arg, why);
+                continue;
+            }
+            cur = child;
+        }
+        if (!withinRoots(roots, cur)) {
+            why.* = arg;
+            return error.ToolOutsideGrants;
+        }
+        return .{ .missing = arg };
     }
 
     /// The shim reads a file once it is whole.
@@ -1300,4 +1794,473 @@ test "rust.host broker runs confined zig cc with --include on C and assembly and
         }, &why));
         try t.expect(mem.find(u8, why, "SECRET_VAL") == null);
     }
+}
+
+fn deleteIgnoreMissing(io: Io, dir: Dir, sub_path: S) void {
+    dir.deleteFile(io, sub_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => debug.print("{s}: {t}\n", .{ sub_path, err }),
+    };
+}
+
+test "rust.host broker expands confined response files for cc, ar, and Apple SDK" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tooling = try confinedTooling(a);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try join(a, &.{ base, "src" });
+    const out = try join(a, &.{ base, "out" });
+    try tmp.dir.createDirPath(t.io, "src/inc dir");
+    try tmp.dir.createDirPath(t.io, "out/subdir");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/inc dir/defs.h", .data = "#define RSP_HDR 7\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "src/main.c",
+        .data = "#include \"defs.h\"\nint answer(void) { return RSP_VAL + RSP_HDR; }\n",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/need_sdk.c", .data = "#include <Cocoa/Cocoa.h>\n" });
+    const obj_path = try join(a, &.{ out, "main.o" });
+    const inc_dir = try join(a, &.{ src, "inc dir" });
+    const main_c = try join(a, &.{ src, "main.c" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "out/flags.rsp",
+        .data = try fmt.allocPrint(a, "-DRSP_VAL=35 -I \"{s}\" -c \"{s}\" -o \"{s}\"\r\n", .{
+            inc_dir,
+            main_c,
+            obj_path,
+        }),
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "out/inc_only.rsp",
+        .data = try fmt.allocPrint(a, "\"{s}\"\n", .{inc_dir}),
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/n1.rsp", .data = "@n2.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/n2.rsp", .data = "@n3.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/n3.rsp", .data = "@n4.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/n4.rsp", .data = "-DRSP_VAL=99\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/in_src.rsp", .data = "-DRSP_VAL=12\n" });
+    try tmp.dir.symLink(t.io, "../src/in_src.rsp", "out/link_inside.rsp", .{});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/conftest.lst", .data = "main.o\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/link_script.rsp", .data = "-Wl,--script=foo.ld main.c\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "out/sdk.rsp",
+        .data = try fmt.allocPrint(a, "-c \"{s}\"\n", .{try join(a, &.{ src, "need_sdk.c" })}),
+    });
+
+    var b = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
+        .source = src,
+        .out = out,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+        },
+    });
+    defer b.deinit();
+    var why: S = "";
+
+    // `cc @flags.rsp`, cross-boundary `-I @inc_only.rsp`, nested depth 4, and in-grant symlink.
+    try t.expectEqualStrings(
+        "0",
+        try askBroker(&b, a, "cc_rsp", .{ .program = "cc", .cwd = out, .args = &.{"@flags.rsp"} }, &why),
+    );
+    const obj = try Dir.cwd().readFileAlloc(t.io, obj_path, a, .limited(1 << 20));
+    try t.expect(obj.len > 0);
+    if (builtin.os.tag == .linux) try t.expectStringStartsWith(obj, "\x7fELF");
+
+    try t.expectEqualStrings("0", try askBroker(&b, a, "nested", .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@n1.rsp", "-I", "@inc_only.rsp", "-E", main_c },
+    }, &why));
+    try t.expect(mem.find(
+        u8,
+        try b.answer.readFileAlloc(t.io, "nested.out", a, .limited(1 << 20)),
+        "return 99 + 7;",
+    ) != null);
+
+    try t.expectEqualStrings("0", try askBroker(&b, a, "link_in", .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@link_inside.rsp", "-I", inc_dir, "-E", main_c },
+    }, &why));
+    try t.expect(mem.find(
+        u8,
+        try b.answer.readFileAlloc(t.io, "link_in.out", a, .limited(1 << 20)),
+        "return 12 + 7;",
+    ) != null);
+
+    // Autoconf `ar cr libconftest.a @conftest.lst` succeeds on Linux and fails once object is removed.
+    if (builtin.os.tag == .linux) {
+        try t.expectEqualStrings("0", try askBroker(&b, a, "ar_ok", .{
+            .program = "ar",
+            .cwd = out,
+            .args = &.{ "cr", "libconftest.a", "@conftest.lst" },
+        }, &why));
+        const archive = try Dir.cwd().readFileAlloc(
+            t.io,
+            try join(a, &.{ out, "libconftest.a" }),
+            a,
+            .limited(1 << 20),
+        );
+        try t.expectStringStartsWith(archive, "!<arch>\n");
+        try tmp.dir.deleteFile(t.io, "out/main.o");
+        try t.expectEqualStrings("1", try askBroker(&b, a, "ar_missing_obj", .{
+            .program = "ar",
+            .cwd = out,
+            .args = &.{ "cr", "libconftest.a", "@conftest.lst" },
+        }, &why));
+    }
+
+    // Missing file and directory strictly inside grants exit 1 cleanly without invoking zig.
+    try t.expectEqualStrings("1", try askBroker(&b, a, "missing_in", .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@no_such.rsp", "-c", main_c },
+    }, &why));
+    try t.expect(mem.find(
+        u8,
+        try b.answer.readFileAlloc(t.io, "missing_in.err", a, .limited(4096)),
+        "No such file or directory",
+    ) != null);
+    try t.expectEqualStrings("1", try askBroker(&b, a, "is_dir", .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@subdir", "-c", main_c },
+    }, &why));
+    try t.expect(mem.find(
+        u8,
+        try b.answer.readFileAlloc(t.io, "is_dir.err", a, .limited(4096)),
+        "Is a directory",
+    ) != null);
+
+    // macOS host: `ar @conftest.lst` preserves refusal, `-Wl,--script=` link in rsp returns `ld: unknown options`,
+    // and expanded source files trigger Apple SDK header discovery.
+    var mac_broker = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
+        .source = src,
+        .out = try join(a, &.{ out, "subdir" }),
+        .reads = &.{out},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = "aarch64-apple-darwin" },
+            .{ .name = "TARGET", .value = "aarch64-apple-darwin" },
+        },
+    });
+    defer mac_broker.deinit();
+    try t.expectEqualStrings("1", try askBroker(&mac_broker, a, "mac_ar", .{
+        .program = "ar",
+        .cwd = out,
+        .args = &.{ "cr", "libconftest.a", "@conftest.lst" },
+    }, &why));
+    try t.expect(mem.find(
+        u8,
+        try mac_broker.answer.readFileAlloc(t.io, "mac_ar.err", a, .limited(4096)),
+        "ar: No such file or directory",
+    ) != null);
+    try t.expectEqualStrings("1", try askBroker(&mac_broker, a, "mac_ld", .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{"@link_script.rsp"},
+    }, &why));
+    try t.expect(mem.find(
+        u8,
+        try mac_broker.answer.readFileAlloc(t.io, "mac_ld.err", a, .limited(4096)),
+        "ld: unknown options",
+    ) != null);
+
+    mac_broker.finder = .{
+        .a = mac_broker.kept.allocator(),
+        .io = t.io,
+        .zig = try join(mac_broker.kept.allocator(), &.{ tooling.zig_dir, "lib" }),
+        .fixed = try mac_broker.kept.allocator().dupe(S, &.{ src, out }),
+        .out = mac_broker.o.out,
+        .sdk = null,
+        .looked = true,
+    };
+    try t.expectError(error.MissingAppleSdk, askBroker(&mac_broker, a, "mac_sdk", .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{"@sdk.rsp"},
+    }, &why));
+    try t.expectEqualStrings("Cocoa/Cocoa.h", why);
+}
+
+test "rust.host broker rejects forbidden flags, escapes, and limits in response files" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tooling = try confinedTooling(a);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try join(a, &.{ base, "src" });
+    const out = try join(a, &.{ base, "out" });
+    const outside = try join(a, &.{ base, "outside" });
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "out");
+    try tmp.dir.createDirPath(t.io, "outside");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.c", .data = "int f(void) { return 1; }\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outside/secret.rsp", .data = "-DSECRET_LEAK=1\n" });
+    const main_c = try join(a, &.{ src, "main.c" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/bad_plugin.rsp", .data = "-fplugin=x.so -c main.c\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/bad_script.rsp", .data = "-Wl,--script=foo.ld -c main.c\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "out/bad_out.rsp",
+        .data = try fmt.allocPrint(a, "-c \"{s}\" -o \"{s}/bad.o\"\n", .{ main_c, outside }),
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/bad_quote.rsp", .data = "-DFOO=\"unterminated\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/bad_nul.rsp", .data = "-DFOO=1\x00-c\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/self.rsp", .data = "@self.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/cyc_a.rsp", .data = "@cyc_b.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/cyc_b.rsp", .data = "@cyc_a.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/d0.rsp", .data = "@d1.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/d1.rsp", .data = "@d2.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/d2.rsp", .data = "@d3.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/d3.rsp", .data = "@d4.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/d4.rsp", .data = "-DDEEP=1\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/empty.rsp", .data = "" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "out/outer_escape.rsp",
+        .data = try fmt.allocPrint(a, "@{s}/secret.rsp\n", .{outside}),
+    });
+
+    var b = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
+        .source = src,
+        .out = out,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+        },
+    });
+    defer b.deinit();
+    var why: S = "";
+
+    // Forbidden flags inside response files are still rejected by `native_tool.argv()`.
+    for ([_]struct { S, []const S, anyerror }{
+        .{ "fplugin", &.{"@bad_plugin.rsp"}, error.UnsupportedNativeFlag },
+        .{ "wl_script", &.{"@bad_script.rsp"}, error.UnsupportedNativeFlag },
+        .{ "out_outside", &.{"@bad_out.rsp"}, error.NativeOutputOutsideOutDir },
+    }) |case| {
+        try t.expectError(case[2], askBroker(&b, a, case[0], .{ .program = "cc", .cwd = out, .args = case[1] }, &why));
+    }
+
+    // Outside-grant paths and symlink escapes fail with `ToolOutsideGrants` and never leak contents.
+    {
+        try tmp.dir.symLink(t.io, "../outside/secret.rsp", "out/link_outside.rsp", .{});
+        defer deleteIgnoreMissing(t.io, tmp.dir, "out/link_outside.rsp");
+        try tmp.dir.symLink(t.io, "../outside/no_such.rsp", "out/dangling_outside.rsp", .{});
+        defer deleteIgnoreMissing(t.io, tmp.dir, "out/dangling_outside.rsp");
+        try tmp.dir.symLink(t.io, "../outside", "out/link_outside_dir", .{});
+        defer deleteIgnoreMissing(t.io, tmp.dir, "out/link_outside_dir");
+        const outside_existing = try fmt.allocPrint(a, "@{s}/secret.rsp", .{outside});
+        const outside_missing = try fmt.allocPrint(a, "@{s}/no_such.rsp", .{outside});
+        for ([_]struct { S, S }{
+            .{ "abs_out", outside_existing },
+            .{ "abs_miss", outside_missing },
+            .{ "rel_out", "@../outside/secret.rsp" },
+            .{ "rel_miss", "@../outside/no_such.rsp" },
+            .{ "sym_out", "@link_outside.rsp" },
+            .{ "sym_dang", "@dangling_outside.rsp" },
+            .{ "sym_dir", "@link_outside_dir/no_such.rsp" },
+            .{ "nest_out", "@outer_escape.rsp" },
+        }) |case| {
+            why = "";
+            try t.expectError(error.ToolOutsideGrants, askBroker(&b, a, case[0], .{
+                .program = "cc",
+                .cwd = out,
+                .args = &.{ case[1], "-E", main_c },
+            }, &why));
+            try t.expect(mem.find(u8, why, "SECRET_LEAK") == null);
+        }
+    }
+
+    // FIFO inside OUT_DIR is refused immediately without blocking.
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const fifo_z = try a.dupeSentinel(u8, try join(a, &.{ out, "myfifo" }), 0);
+        const made = linux.syscall4(
+            .mknodat,
+            @bitCast(@as(isize, linux.AT.FDCWD)),
+            @intFromPtr(fifo_z.ptr),
+            linux.S.IFIFO | 0o600,
+            0,
+        );
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(made));
+        defer deleteIgnoreMissing(t.io, tmp.dir, "out/myfifo");
+        try t.expectError(error.UnsupportedHostFile, askBroker(&b, a, "fifo", .{
+            .program = "cc",
+            .cwd = out,
+            .args = &.{ "@myfifo", "-E", main_c },
+        }, &why));
+    }
+
+    // Exact boundary checks: 64 files (with repeated siblings) vs 65, 4096 final args (plus `@empty.rsp`) vs 4097
+    // split across files, and exact cumulative read budget vs cumulative overflow across two individually valid files.
+    var exact_files: ArrayList(u8) = .empty;
+    for (0..native_tool.response_files_limit - 1) |_| try exact_files.appendSlice(a, "@empty.rsp ");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/files64.rsp", .data = exact_files.items });
+    try exact_files.appendSlice(a, "@empty.rsp");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/files65.rsp", .data = exact_files.items });
+    const expanded_64 = try b.expandResponseFiles(a, .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@files64.rsp", "-c", main_c },
+    }, &why);
+    try t.expectEqual(@as(usize, 2), expanded_64.args.len);
+
+    var args_4096: ArrayList(u8) = .empty;
+    for (0..native_tool.response_args_limit) |_| try args_4096.appendSlice(a, "-DX=1 ");
+    try args_4096.appendSlice(a, "@empty.rsp");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/args4096.rsp", .data = args_4096.items });
+    const expanded_4096 = try b.expandResponseFiles(a, .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{"@args4096.rsp"},
+    }, &why);
+    try t.expectEqual(@as(usize, native_tool.response_args_limit), expanded_4096.args.len);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/one_arg.rsp", .data = "-DY=1\n" });
+    try t.expectError(error.InvalidNativeArgument, b.expandResponseFiles(a, .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@args4096.rsp", "@one_arg.rsp" },
+    }, &why));
+
+    const half = native_tool.response_total_bytes_limit / 2;
+    const half_buf = try a.alloc(u8, half);
+    @memset(half_buf, ' ');
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/half_a.rsp", .data = half_buf });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/half_b.rsp", .data = half_buf });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/one_byte.rsp", .data = " " });
+    const exact_bytes = try b.expandResponseFiles(a, .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@half_a.rsp", "@half_b.rsp" },
+    }, &why);
+    try t.expectEqual(@as(usize, 0), exact_bytes.args.len);
+    try t.expectError(error.InvalidNativeArgument, b.expandResponseFiles(a, .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@half_a.rsp", "@half_b.rsp", "@one_byte.rsp" },
+    }, &why));
+
+    const too_large = try a.alloc(u8, native_tool.response_file_limit_bytes + 1);
+    @memset(too_large, ' ');
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/huge.rsp", .data = too_large });
+
+    for ([_]struct { S, S }{
+        .{ "empty_at", "@" },
+        .{ "self_cyc", "@self.rsp" },
+        .{ "two_cyc", "@cyc_a.rsp" },
+        .{ "deep", "@d0.rsp" },
+        .{ "fanout", "@files65.rsp" },
+        .{ "huge", "@huge.rsp" },
+        .{ "quote", "@bad_quote.rsp" },
+        .{ "nul", "@bad_nul.rsp" },
+    }) |case| {
+        try t.expectError(error.InvalidNativeArgument, askBroker(&b, a, case[0], .{
+            .program = "cc",
+            .cwd = out,
+            .args = &.{ case[1], "-E", main_c },
+        }, &why));
+    }
+}
+
+test "rust.host shim and broker handle response files with stdin" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tooling = try confinedTooling(a);
+    const shim_src: S = blk: {
+        if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+            const p = try join(a, &.{ root, "shims", "cc" });
+            if (Dir.cwd().access(t.io, p, .{})) |_| break :blk p else |_| {}
+        }
+        if (Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-tool", a)) |p| break :blk p else |_| {}
+        return error.SkipZigTest;
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try join(a, &.{ base, "src" });
+    const out = try join(a, &.{ base, "out" });
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "out");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/defs.rsp", .data = "-DRSP_VAL=12\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/stdin_inner.rsp", .data = "-E -\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/stdin_outer.rsp", .data = "@defs.rsp @stdin_inner.rsp\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/told.rsp", .data = "-print-search-dirs\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/ver.rsp", .data = "--version\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/unk.rsp", .data = "-V\n" });
+    const cc_shim = try join(a, &.{ out, "cc" });
+    try Dir.cwd().copyFile(shim_src, Dir.cwd(), cc_shim, t.io, .{});
+
+    var b = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
+        .source = src,
+        .out = out,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+        },
+    });
+    defer b.deinit();
+    try b.start();
+    defer b.finish();
+
+    // 1. Raw `-` combined with `@defs.rsp`.
+    const combined = try runShim(
+        a,
+        t.io,
+        cc_shim,
+        out,
+        b.dir,
+        &.{ "-E", "-", "@defs.rsp" },
+        "int from_raw = RSP_VAL;\n",
+    );
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, combined.term);
+    try t.expect(mem.find(u8, combined.stdout, "int from_raw = 12;") != null);
+
+    // 2. Stdin `-` introduced strictly via nested response files (`@stdin_outer.rsp` -> `@stdin_inner.rsp`).
+    const nested = try runShim(a, t.io, cc_shim, out, b.dir, &.{"@stdin_outer.rsp"}, "int from_rsp = RSP_VAL;\n");
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, nested.term);
+    try t.expect(mem.find(u8, nested.stdout, "int from_rsp = 12;") != null);
+
+    // 3. Expanded `-print-search-dirs`, `--version`, and `-V` combined with raw `-` suppress stdin cleanly.
+    const told_res = try runShim(a, t.io, cc_shim, out, b.dir, &.{ "-E", "-", "@told.rsp" }, "");
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, told_res.term);
+    try t.expectEqualStrings("programs: =\nlibraries: =\n", told_res.stdout);
+
+    const ver_res = try runShim(a, t.io, cc_shim, out, b.dir, &.{ "-E", "-", "@ver.rsp" }, "");
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, ver_res.term);
+    try t.expect(ver_res.stdout.len > 0);
+
+    const unk_res = try runShim(a, t.io, cc_shim, out, b.dir, &.{ "-E", "-", "@unk.rsp" }, "");
+    try t.expectEqual(process.Child.Term{ .exited = 1 }, unk_res.term);
+    try t.expect(mem.find(u8, unk_res.stderr, "error: unknown clang option") != null);
+
+    b.finish();
+    try t.expectEqual(@as(?anyerror, null), b.failed);
 }
