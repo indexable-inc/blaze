@@ -224,6 +224,7 @@ const How = struct {
     depth: checker.Depth,
     goal: @FieldType(project.Options, "goal") = .targets,
     member: ?S = null,
+    bin: ?S = null,
     single_package: bool = false,
     tests: bool = false,
     stored_macros: bool = false,
@@ -474,6 +475,30 @@ fn load(
     };
 }
 
+const SourceLocation = struct { real: S, dir: S, file: ?S };
+
+fn sourceLocation(a: A, io: Io, given: S) !SourceLocation {
+    const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
+    const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real))
+        fs.path.basename(real)
+    else
+        null;
+    const dir = if (file != null) fs.path.dirname(real).? else real;
+    return .{ .real = real, .dir = dir, .file = file };
+}
+
+fn reportMissingProgram(messages: *Io.Writer, rows: ?*Rows, name: S, dir: S) !void {
+    try messages.print("there is no program `{s}` in {s}\n", .{ name, dir });
+    if (rows) |result| {
+        try result.add(.{
+            .crate = name,
+            .file = dir,
+            .code = "missing_target",
+            .message = "no matching program to build",
+        });
+    }
+}
+
 fn openQueries(
     a: A,
     io: Io,
@@ -486,12 +511,10 @@ fn openQueries(
 ) !Opened {
     const backing = scratchBacking();
     const start = now();
-    const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
-    const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real))
-        fs.path.basename(real)
-    else
-        null;
-    const dir = if (file != null) fs.path.dirname(real).? else real;
+    const loc = try sourceLocation(a, io, given);
+    const real = loc.real;
+    const file = loc.file;
+    const dir = loc.dir;
     var cache = try project.registry(a, io, how.until);
     if (how.until == null) cache.configure_registry = project.configureRegistry;
     errdefer if (cache.last_missing) |name|
@@ -537,6 +560,7 @@ fn openQueries(
         .file = file,
         .goal = how.goal,
         .member = how.member,
+        .bin = how.bin,
         .graph = options,
         .pool = workers,
         .rust_version = how.rust_version,
@@ -1866,6 +1890,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
     var status: u8 = 0;
     if (made.plan) |plan| {
         for (try ownHarnesses(a, plan.units, asked.build.dir)) |name| {
+            if (!matchesTarget(asked.build.bin, name)) continue;
             if (asked.build.rows) |result| {
                 try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
             }
@@ -2312,12 +2337,17 @@ pub fn make(
         optimization.inventory == null and
         build_options.explain == null and
         !audit_caps) .{ .built = &built } else .verdicts;
+    const target_bin = if (target.programs() and build_options.result == null and build_options.module == null)
+        build_options.bin
+    else
+        null;
     const loaded_package = load(a, io, lib, build_options.dir, target, workers, messages, .{
         .select = build_options.select,
         .script_inputs = build_options.script_inputs,
         .rows = build_options.rows,
         .from = from,
         .depth = .graph,
+        .bin = target_bin,
         .single_package = build_options.single_package,
         .tests = build_options.tests,
         .stored_macros = build_options.stored_macros,
@@ -2335,6 +2365,11 @@ pub fn make(
                 .modules = built.programs.modules,
                 .plan = built.test_plan,
             };
+        }
+        if (err == error.MissingTarget) {
+            const loc = try sourceLocation(a, io, build_options.dir);
+            try reportMissingProgram(messages, build_options.rows, target_bin.?, loc.dir);
+            return .{ .status = 1 };
         }
         return .{ .status = try loadFailure(a, messages, build_options.rows, "built", build_options.dir, err) };
     };
@@ -2429,7 +2464,12 @@ pub fn make(
         if (build_options.module) |name| {
             try messages.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, loaded_package.dir });
         } else if (build_options.bin) |name| {
-            try messages.print("there is no program `{s}` in {s}\n", .{ name, loaded_package.dir });
+            try reportMissingProgram(messages, build_options.rows, name, loaded_package.dir);
+            return .{
+                .status = 1,
+                .plan = loaded_package.package.plan,
+                .library = loaded_package.library,
+            };
         } else {
             try messages.print("{s} has no {s} to build\n", .{
                 loaded_package.dir,
@@ -2437,11 +2477,11 @@ pub fn make(
             });
         }
         // As for cargo, a package without tests has passed them.
-        const none = build_options.tests and build_options.bin == null;
+        const none = build_options.tests;
         if (!none) {
             if (build_options.rows) |result| {
                 try result.add(.{
-                    .crate = build_options.bin orelse loaded_package.name,
+                    .crate = loaded_package.name,
                     .file = loaded_package.dir,
                     .code = "missing_target",
                     .message = "no matching program to build",
@@ -2457,7 +2497,9 @@ pub fn make(
     const asked = bins.items.len;
     if (starts) {
         for (loaded_package.package.plan.units, 0..) |unit, unit_index| {
-            if (unit.target.kind == .bin and !unit.harness) try bins.append(a, unit_index);
+            if (project.startsBin(loaded_package.package.plan.units, bins.items[0..asked], unit)) {
+                try bins.append(a, unit_index);
+            }
         }
     }
     if (entries.len != 0 and !executable.loads(target)) {
@@ -6379,6 +6421,167 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     try t.expect(std.mem.indexOf(u8, out.written(), "old-dep@1.0.0 exceeds its capability limit: process") != null);
     const allowed = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none", "--caps", "old-dep=process" })).?;
     try t.expectEqual(0, try run(t.io, allowed, &.{}, &out.writer));
+}
+
+test "rust.check build --bin skips broken sibling binaries and reports missing targets" {
+    if (Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src/bin");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/lib.rs",
+        .data = "pub const CODE: i32 = 0;",
+    });
+    // Placed alphabetically before `good.rs` so `Plan.init` retains its slot as unneeded.
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/broken.rs",
+        .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { let _: bool = 1u8; 0 }",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/good.rs",
+        .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { app::CODE }",
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+
+    // Unfiltered build checks all targets and fails on `broken.rs`.
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        try t.expectEqual(1, try build(t.io, .{ .dir = root }, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), "broken.rs") != null);
+    }
+
+    // Filtered `--bin good` builds cleanly with its library dependency without checking `broken.rs`.
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}", .{out.written()});
+        try t.expectEqual(0, try build(t.io, .{ .dir = root, .bin = "good" }, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), "built ") != null);
+        try t.expect(std.mem.indexOf(u8, out.written(), "good") != null);
+        try t.expect(std.mem.indexOf(u8, out.written(), "broken") == null);
+    }
+
+    // Missing `--bin` reports status 1, the expected diagnostic, and a `missing_target` row.
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        var rows: Rows = .{ .a = a };
+        try t.expectEqual(1, try buildRows(t.io, .{ .dir = root, .bin = "missing" }, &out.writer, &rows));
+        try t.expect(std.mem.indexOf(u8, out.written(), "there is no program `missing` in ") != null);
+        try t.expectEqual(1, rows.items.items.len);
+        try t.expectEqualStrings("missing_target", rows.items.items[0].code);
+        try t.expectEqualStrings("missing", rows.items.items[0].crate);
+    }
+
+    // Settled records and cache identities separate unfiltered and per-binary builds.
+    const host = Target.host.?;
+    const all_id = try (BuildOptions{ .dir = root }).identity(a, host);
+    const good_id = try (BuildOptions{ .dir = root, .bin = "good" }).identity(a, host);
+    const other_id = try (BuildOptions{ .dir = root, .bin = "broken" }).identity(a, host);
+    try t.expect(!std.mem.eql(u8, all_id, good_id));
+    try t.expect(!std.mem.eql(u8, good_id, other_id));
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    const ready_all = try project.Ready.of(a, &cache, null, .{ .dir = root, .backing = t.allocator, .goal = .targets });
+    const ready_good = try project.Ready.of(
+        a,
+        &cache,
+        null,
+        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bin = "good" },
+    );
+    const ready_broken = try project.Ready.of(
+        a,
+        &cache,
+        null,
+        .{ .dir = root, .backing = t.allocator, .goal = .targets, .bin = "broken" },
+    );
+    const settled_all = Settled.of(t.io, root, @splat(1), @splat(2), &ready_all, root, null, all_id);
+    const settled_good = Settled.of(t.io, root, @splat(1), @splat(2), &ready_good, root, null, good_id);
+    const settled_broken = Settled.of(t.io, root, @splat(1), @splat(2), &ready_broken, root, null, other_id);
+    try t.expect(!std.mem.eql(u8, &settled_all.key, &settled_good.key));
+    try t.expect(!std.mem.eql(u8, &settled_good.key, &settled_broken.key));
+    try t.expect(ready_all.inputs != ready_good.inputs);
+    try t.expect(ready_good.inputs != ready_broken.inputs);
+}
+
+test "rust.check test --bin runs one binary test harness without checking broken siblings" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    try trial.tmp.dir.createDirPath(t.io, "app/src/bin");
+    try trial.tmp.dir.createDirPath(t.io, "app/tests");
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[[test]]\nname='custom'\npath='tests/custom.rs'\nharness=false\n",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/lib.rs",
+        .data = "pub fn answer() -> i32 { 42 }",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/broken.rs",
+        .data = "fn main() { let _: bool = 1u8; }",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/bin/good.rs",
+        .data = "fn main() {}\n#[test] fn ok() { assert_eq!(app::answer(), 42); }\n",
+    });
+    try trial.tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/tests/custom.rs",
+        .data = "fn main() {}",
+    });
+
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+    const made = try make(
+        a,
+        t.io,
+        trial.dir,
+        &trial.lib,
+        .{ .dir = trial.dir, .tests = true, .bin = "good", .target = trial.host },
+        trial.lease.pool,
+        &out.writer,
+    );
+    try t.expectEqual(0, made.status);
+    try t.expectEqual(1, made.programs.len);
+    // An unrelated custom-harness test target must not make `--bin good` return status 2.
+    try t.expectEqual(
+        0,
+        try runMade(
+            a,
+            t.io,
+            made,
+            .{ .build = .{ .dir = trial.dir, .bin = "good" }, .quiet = true },
+            &.{},
+            &out.writer,
+        ),
+    );
+
+    var missing_out: Io.Writer.Allocating = .init(a);
+    var rows: Rows = .{ .a = a };
+    const absent = try make(
+        a,
+        t.io,
+        trial.dir,
+        &trial.lib,
+        .{ .dir = trial.dir, .tests = true, .bin = "missing", .target = trial.host, .rows = &rows },
+        trial.lease.pool,
+        &missing_out.writer,
+    );
+    try t.expectEqual(1, absent.status);
+    try t.expect(std.mem.indexOf(u8, missing_out.written(), "there is no program `missing` in ") != null);
+    try t.expectEqual(1, rows.items.items.len);
+    try t.expectEqualStrings("missing_target", rows.items.items[0].code);
 }
 
 test "rust.world typed facts one forty-line function and a package cold and warm" {
