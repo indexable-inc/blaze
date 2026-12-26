@@ -1039,13 +1039,16 @@ test "rust.host broker validates stdin payloads on C toolchain requests" {
     try t.expect(mem.find(u8, why, "1048576") != null);
 }
 
-test "rust.host broker runs confined zig cc with stdin dash" {
+const ConfinedTooling = struct {
+    worker: S,
+    zig_dir: S,
+    host_triple: S,
+};
+
+fn confinedTooling(a: A) !ConfinedTooling {
     const builtin = @import("builtin");
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     const t = testing;
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     const worker_path: S = blk: {
         if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
             const p = try join(a, &.{ root, "worker" });
@@ -1062,6 +1065,22 @@ test "rust.host broker runs confined zig cc with stdin dash" {
         }
         return error.SkipZigTest;
     };
+    const host_triple = switch (builtin.os.tag) {
+        .macos => if (builtin.cpu.arch == .aarch64) "aarch64-apple-darwin" else "x86_64-apple-darwin",
+        .linux => if (builtin.cpu.arch == .aarch64) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu",
+        else => unreachable,
+    };
+    return .{ .worker = worker_path, .zig_dir = zig_dir, .host_triple = host_triple };
+}
+
+test "rust.host broker runs confined zig cc with stdin dash" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tooling = try confinedTooling(a);
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -1070,21 +1089,16 @@ test "rust.host broker runs confined zig cc with stdin dash" {
     try tmp.dir.createDirPath(t.io, "src");
     try tmp.dir.createDirPath(t.io, "out");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/local.h", .data = "#define LOCAL_VAL 77\n" });
-    const host_triple = switch (builtin.os.tag) {
-        .macos => if (builtin.cpu.arch == .aarch64) "aarch64-apple-darwin" else "x86_64-apple-darwin",
-        .linux => if (builtin.cpu.arch == .aarch64) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu",
-        else => unreachable,
-    };
     var b = try Broker.init(a, t.io, .{
-        .worker = worker_path,
-        .tools = .{ .zig = zig_dir, .shims = out, .digest = @splat(0) },
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
         .source = src,
         .out = out,
         .reads = &.{},
         .probes = null,
         .env = &.{
-            .{ .name = "HOST", .value = host_triple },
-            .{ .name = "TARGET", .value = host_triple },
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
         },
     });
     defer b.deinit();
@@ -1214,4 +1228,76 @@ test "rust.host broker runs confined zig cc with stdin dash" {
     b.finish();
     try t.expectEqual(@as(?anyerror, error.InvalidToolRequest), b.failed);
     try t.expect(mem.find(u8, b.why, "1048576") != null);
+}
+
+test "rust.host broker runs confined zig cc with --include on C and assembly and blocks outside grants" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tooling = try confinedTooling(a);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try join(a, &.{ base, "src" });
+    const out = try join(a, &.{ base, "out" });
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "out");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/prefix.h", .data = "#define PREFIX_VAL 42\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/use.c", .data = "int get_val(void) { return PREFIX_VAL; }\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "src/use.S",
+        .data = "#if !defined(PREFIX_VAL) || PREFIX_VAL != 42\n#error missing prefix\n#endif\n" ++
+            ".data\n.globl asm_prefix_sym\nasm_prefix_sym:\n.long PREFIX_VAL\n",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "secret.h", .data = "#define SECRET_VAL 99\n" });
+    var b = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = out, .digest = @splat(0) },
+        .source = src,
+        .out = out,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+        },
+    });
+    defer b.deinit();
+    const prefix = try join(a, &.{ src, "prefix.h" });
+    const prefix_eq = try mem.concat(a, u8, &.{ "--include=", prefix });
+    const secret = try join(a, &.{ base, "secret.h" });
+    const secret_eq = try mem.concat(a, u8, &.{ "--include=", secret });
+    var why: S = "";
+
+    for ([_]struct { S, []const S, S }{
+        .{ "ceq", &.{ prefix_eq, "-c", "use.c", "-o", try join(a, &.{ out, "c_eq.o" }) }, "c_eq.o" },
+        .{ "csp", &.{ "--include", prefix, "-c", "use.c", "-o", try join(a, &.{ out, "c_sp.o" }) }, "c_sp.o" },
+        .{ "aeq", &.{ prefix_eq, "-c", "use.S", "-o", try join(a, &.{ out, "a_eq.o" }) }, "a_eq.o" },
+        .{ "asp", &.{ "--include", prefix, "-c", "use.S", "-o", try join(a, &.{ out, "a_sp.o" }) }, "a_sp.o" },
+    }) |case| {
+        try t.expectEqualStrings("0", try askBroker(&b, a, case[0], .{
+            .program = "cc",
+            .cwd = src,
+            .args = case[1],
+        }, &why));
+        const obj = try Dir.cwd().readFileAlloc(t.io, try join(a, &.{ out, case[2] }), a, .limited(1 << 20));
+        try t.expect(obj.len > 0);
+        if (builtin.os.tag == .linux) try t.expectStringStartsWith(obj, "\x7fELF");
+    }
+
+    for ([_]struct { S, []const S }{
+        .{ "seq", &.{ secret_eq, "-E", "use.c" } },
+        .{ "ssp", &.{ "--include", secret, "-E", "use.c" } },
+    }) |case| {
+        why = "";
+        try t.expectError(error.ToolOutsideGrants, askBroker(&b, a, case[0], .{
+            .program = "cc",
+            .cwd = src,
+            .args = case[1],
+        }, &why));
+        try t.expect(mem.find(u8, why, "SECRET_VAL") == null);
+    }
 }

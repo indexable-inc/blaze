@@ -149,19 +149,28 @@ pub const Finder = struct {
             f.looked = true;
         }
         var dirs: ArrayList(S) = .empty;
+        var forced: ArrayList(Named) = .empty;
         var queue: ArrayList(S) = .empty;
         var i: usize = 0;
+        const long_include = "--include=";
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            const value: ?S = for ([_]S{ "-isystem", "-iquote", "-idirafter", "-include", "-I" }) |flag| {
+            const value: ?S = if (mem.startsWith(u8, arg, long_include))
+                if (arg.len > long_include.len) arg[long_include.len..] else null
+            else if (mem.eql(u8, arg, "--include")) blk: {
+                i += 1;
+                break :blk if (i < args.len) args[i] else null;
+            } else for ([_]S{ "-isystem", "-iquote", "-idirafter", "-include", "-I" }) |flag| {
                 if (!mem.startsWith(u8, arg, flag)) continue;
                 if (arg.len != flag.len) break arg[flag.len..];
                 i += 1;
                 break if (i < args.len) args[i] else null;
             } else null;
             if (value) |text| {
-                const full = try path.resolvePosix(a, &.{ cwd, text });
-                if (mem.startsWith(u8, arg, "-include")) try queue.append(a, full) else try dirs.append(a, full);
+                if (text.len == 0) continue;
+                if (mem.startsWith(u8, arg, "-include") or mem.startsWith(u8, arg, "--include")) {
+                    try forced.append(a, .{ .name = text, .quoted = true });
+                } else try dirs.append(a, try path.resolvePosix(a, &.{ cwd, text }));
             } else if (mem.eql(u8, arg, "-framework")) {
                 i += 1;
                 if (i < args.len) return args[i];
@@ -177,6 +186,9 @@ pub const Finder = struct {
             }
         }
         var seen: std.StringHashMapUnmanaged(void) = .empty;
+        if (forced.items.len != 0) {
+            if (try f.resolveIncludes(a, cwd, dirs.items, &seen, &queue, forced.items)) |header| return header;
+        }
         if (stdin_text) |text| {
             if (try f.resolveIncludes(a, cwd, dirs.items, &seen, &queue, try scan(a, text))) |header| return header;
         }
@@ -346,6 +358,11 @@ test "rust.host a compile asks for the Apple SDK only by a header that Zig's lib
         .{ &.{ "cc", "-c", "far.c" }, null },
         .{ &.{ "cc", "-c", "asks.c" }, "os/log.h" },
         .{ &.{ "cc", "-include", "asks.c", "-c", "plain.c" }, "os/log.h" },
+        .{ &.{ "cc", "--include=asks.c", "-c", "plain.c" }, "os/log.h" },
+        .{ &.{ "cc", "--include", "asks.c", "-c", "plain.c" }, "os/log.h" },
+        .{ &.{ "cc", "-Iinc", "--include=far.h", "-c", "plain.c" }, "Cocoa/Cocoa.h" },
+        .{ &.{ "cc", "--include=far.h", "-Iinc", "-c", "plain.c" }, "Cocoa/Cocoa.h" },
+        .{ &.{ "cc", "--include=", "-c", "plain.c" }, null },
         .{ &.{ "cc", "x.o", "-framework", "Metal" }, "Metal" },
     }) |case| {
         for (0..2) |_| {
@@ -359,6 +376,14 @@ test "rust.host a compile asks for the Apple SDK only by a header that Zig's lib
     }
     // A file that no grant covers is not read to find out.
     try t.expectEqual(null, try f.need(a, base, &.{ "cc", "-c", "zig/libc/include/any-darwin-any/stdio.h" }));
+    try t.expectEqual(
+        null,
+        try f.need(a, base, &.{ "cc", "--include=zig/libc/include/any-darwin-any/stdio.h", "-c", "src/plain.c" }),
+    );
+    try t.expectEqual(
+        null,
+        try f.need(a, base, &.{ "cc", "--include", "zig/libc/include/any-darwin-any/stdio.h", "-c", "src/plain.c" }),
+    );
     // Standard input text is scanned the same way, resolving quoted includes against cwd.
     try t.expectEqualStrings(
         "Cocoa/Cocoa.h",

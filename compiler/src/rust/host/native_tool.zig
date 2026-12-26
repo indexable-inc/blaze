@@ -212,7 +212,7 @@ fn equals(arg: S, list: []const S) bool {
 }
 
 const paired = &[_]S{
-    "-I",  "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF",
+    "-I",  "-isystem", "-iquote", "-idirafter", "-include", "--include", "-imacros", "-x", "-MF",
     "-MT", "-MQ",      "-D",      "-U",         "-L",
 };
 
@@ -266,9 +266,15 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
         } else if (equals(arg, paired)) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
+            if (mem.eql(u8, arg, "--include") and r.args[i].len == 0) return error.UnsupportedNativeFlag;
             why.* = r.args[i];
             if (mem.eql(u8, r.args[i], "-")) return error.UnsupportedNativeFlag;
-            try out.appendSlice(a, &.{ arg, r.args[i] });
+            const flag = if (mem.eql(u8, arg, "--include")) "-include" else arg;
+            try out.appendSlice(a, &.{ flag, r.args[i] });
+        } else if (starts(arg, &.{"--include="})) |prefix| {
+            const file = arg[prefix.len..];
+            if (file.len == 0 or mem.eql(u8, file, "-")) return error.UnsupportedNativeFlag;
+            try out.appendSlice(a, &.{ "-include", file });
         } else if (mem.eql(u8, arg, "-")) {
             stdin_inputs += 1;
             if (stdin_inputs > 1) return error.InvalidNativeArgument;
@@ -458,7 +464,7 @@ pub fn assembly(a: A, command: []const S, temporary: S) Refused!?Assembly {
             deps = deps or mem.eql(u8, arg, "-MMD");
             file = file or mem.eql(u8, arg, "-MF");
             target = target or equals(arg, &.{ "-MT", "-MQ" });
-            if (starts(arg, &.{ "-M", "-D", "-U", "-include", "-imacros" }) != null) continue;
+            if (starts(arg, &.{ "-M", "-D", "-U", "-include", "--include", "-imacros" }) != null) continue;
         }
         try obj.appendSlice(a, option);
     }
@@ -583,7 +589,9 @@ test "rust.host native tool lets a link fail for flags of another system's linke
         .{ mac, &.{ "a.c", "-Wl,--as-needed" }, "ld: unknown options" },
         .{ mac, &.{ "-V", "a.c" }, "error: unknown clang option" },
         .{ mac, &.{ "-I", "-V", "-E", "-" }, null },
+        .{ mac, &.{ "--include", "-V", "-E", "-" }, null },
         .{ mac, &.{ "-I", "-Wl,-z,relro", "-c", "a.c" }, null },
+        .{ mac, &.{ "--include", "-Wl,-z,relro", "-c", "a.c" }, null },
         .{ mac, &.{ "-Wl,-z,relro", "-c", "a.c" }, null },
         .{ mac, &.{ "-Wl,-dead_strip", "a.c" }, null },
         .{ mac, &.{ "--target=aarch64-linux-gnu", "-Wl,-z,relro", "a.c" }, null },
@@ -605,7 +613,9 @@ test "rust.host native tool lets a link fail for flags of another system's linke
     defer arena.deinit();
     try t.expectEqualStrings("ld\n", (try told(arena.allocator(), &.{"-print-prog-name=ld"})).?);
     try t.expectEqual(null, try told(arena.allocator(), &.{ "-I", "-print-search-dirs", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "--include", "-print-search-dirs", "-E", "-" }));
     try t.expectEqual(null, try told(arena.allocator(), &.{ "-I", "-print-prog-name=ld", "-E", "-" }));
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "--include", "-print-prog-name=ld", "-E", "-" }));
     try t.expectEqual(null, try told(arena.allocator(), &.{ "-c", "a.c" }));
     try t.expectEqualStrings("@list", unknown(mac, "ar", &.{ "cr", "liba.a", "@list" }).?[1]);
     try t.expectEqual(null, unknown(linux, "ar", &.{ "cr", "liba.a", "@list" }));
@@ -629,6 +639,16 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
             "cc",
             "-O3 -I include -include/s/x.h -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o",
             "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -include/s/x.h -DX=1 -c a.c -o /o/a.o",
+        },
+        .{
+            "cc",
+            "--include=/s/prefix.h -c a.c -o /o/a.o",
+            "cc -target aarch64-macos " ++ head ++ " -include /s/prefix.h -c a.c -o /o/a.o",
+        },
+        .{
+            "cc",
+            "--include /s/prefix.h -c a.c -o /o/a.o",
+            "cc -target aarch64-macos " ++ head ++ " -include /s/prefix.h -c a.c -o /o/a.o",
         },
         .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
@@ -746,6 +766,11 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-I - -c a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-D - -c a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-include - -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "--include - -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "--include=- -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "--include= -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-c a.c --include", error.InvalidNativeArgument },
+        .{ "cc", "--include/s/x.h -c a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-MF - -c a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-c a.c -o -", error.UnsupportedNativeFlag },
         .{ "cc", "-E -c -x c - -o -", error.UnsupportedNativeFlag },
@@ -774,7 +799,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
     for ([_]S{
         "-fplugin=x.so", "-Xclang",        "-B/bin",             "--sysroot=/", "-Wl,-x",
         "-Wp,-MD,a,-DX", "-mllvm",         "-fuse-ld=/bin/sh",   "-specs=x",    "--config=x",
-        "-march=native", "-march=armv7-a", "-march=armv8-a+new",
+        "-march=native", "-march=armv7-a", "-march=armv8-a+new", "--include=",  "--include=-",
     }) |flag| {
         try t.expectError(
             error.UnsupportedNativeFlag,
@@ -782,6 +807,11 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         );
         try t.expectEqualStrings(flag, why);
     }
+    try t.expectError(
+        error.UnsupportedNativeFlag,
+        argv(a, call, .{ .program = "cc", .cwd = "/s", .args = &.{ "--include", "", "-c", "a.c" } }, &why),
+    );
+    try t.expectEqualStrings("--include", why);
 }
 
 test "rust.host preprocessed assembly gives dependencies to the preprocessor and the object to the assembler" {
@@ -804,6 +834,20 @@ test "rust.host preprocessed assembly gives dependencies to the preprocessor and
     try t.expectEqualStrings(
         base ++ " -c -o /o/file.o /cache/one.s -Wno-unused-command-line-argument",
         try mem.join(a, " ", plan.assemble),
+    );
+    const inc_raw = try words(a, "--include=/s/prefix.h --include /s/extra.h -c -o /o/file.o file.S");
+    const inc_cmd = try argv(a, call, .{ .program = "cc", .cwd = "/s", .args = inc_raw }, &why);
+    const inc_plan = (try assembly(a, inc_cmd, "/cache/inc.s")).?;
+    const inc_base =
+        "cc -target x86_64-linux-gnu -fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src";
+    try t.expectEqualStrings(
+        inc_base ++
+            " -include /s/prefix.h -include /s/extra.h -E -o /cache/inc.s file.S -Wno-unused-command-line-argument",
+        try mem.join(a, " ", inc_plan.preprocess),
+    );
+    try t.expectEqualStrings(
+        inc_base ++ " -c -o /o/file.o /cache/inc.s -Wno-unused-command-line-argument",
+        try mem.join(a, " ", inc_plan.assemble),
     );
     const explicit = (try assembly(
         a,
@@ -862,8 +906,11 @@ test "rust.host native tool detects standalone dash standard input only for C an
         .{ "c++", "-x c++ -E -", true },
         .{ "x86_64-linux-gnu-gcc", "-dM -E -", true },
         .{ "cc", "-I --version -E -", true },
+        .{ "cc", "--include --version -E -", true },
         .{ "cc", "-E -o - a.c", false },
         .{ "cc", "-I - -c a.c", false },
+        .{ "cc", "--include - -c a.c", false },
+        .{ "cc", "-E - --include", false },
         .{ "cc", "-D - -c a.c", false },
         .{ "cc", "-E - -", false },
         .{ "cc", "--version -", false },
