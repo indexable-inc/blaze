@@ -957,3 +957,218 @@ test "native x86_64 promoted XMM pressure (xmm4..xmm15), aliasing and across-cal
     _ = try arena.call2(calls_id, @intFromPtr(&cbuf), 7);
     try testing.expectEqual(want_out, cbuf[2]);
 }
+
+test "native x86_64 CPU feature paths (POPCNT, TZCNT, LZCNT, SSSE3, SSE4.1, AVX, AVX2) match baseline" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .x86_64) return error.SkipZigTest;
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const mode: x86.CodegenMode = if (host.os.tag == .windows) .native_windows else .native;
+    const native_cpu = x86.CpuFeatures.native();
+
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    const ops = [_]ssa.VectorOp{
+        .tbl,
+        .vmul_u32x4,
+        .vmla_u32x4,
+        .vadd_u32x4,
+        .vsub_u32x4,
+        .vxor128,
+        .vgt_i32x4,
+        .vlow_u32x4,
+        .vshl_u32x4,
+        .vshr_u32x4,
+        .vshr_i32x4,
+        .vshl_u64x2,
+        .vshr_u64x2,
+    };
+    var op_ids: [ops.len]ssa.FnId = undefined;
+    for (ops, 0..) |op, i| {
+        var b = try fixture.builder("feat_vec", &.{ .ptr, .ptr, .ptr });
+        defer b.deinit();
+        const x_ptr = try b.param(0);
+        const y_ptr = try b.param(1);
+        const dst = try b.param(2);
+        const sx = try b.stackAlloc(16, 16);
+        const sy = try b.stackAlloc(16, 16);
+        const sd = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, x_ptr, ssa.NONE, sx);
+        _ = try b.vector(.vload128, y_ptr, ssa.NONE, sy);
+        if (op.updates()) _ = try b.vector(.vload128, dst, ssa.NONE, sd);
+        _ = try b.vector(op, sx, sy, sd);
+        _ = try b.vector(.vstore128, sd, dst, ssa.NONE);
+        try b.ret(try b.load64(dst, 0));
+        op_ids[i] = try mod.addFunction(a, try b.finish());
+    }
+    // Immediate rotate & shift via 3-operand VEX on promoted XMM homes (in-place dst == src, plus same-home self-XOR).
+    var rot_id: ssa.FnId = undefined;
+    var self_xor_id: ssa.FnId = undefined;
+    {
+        var b = try fixture.builder("feat_rot", &.{ .ptr, .ptr });
+        defer b.deinit();
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const s0 = try b.stackAlloc(16, 16);
+        const s1 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, src, ssa.NONE, s0);
+        try b.turnedAt(.vroli, s0, .{ .width = 32, .by = 7 }, s0);
+        try b.turnedAt(.vshri, s0, .{ .width = 32, .by = 13 }, s1);
+        _ = try b.vector(.vstore128, s1, dst, ssa.NONE);
+        try b.ret(try b.load64(dst, 0));
+        rot_id = try mod.addFunction(a, try b.finish());
+    }
+    {
+        var b = try fixture.builder("feat_self_xor", &.{ .ptr, .ptr });
+        defer b.deinit();
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const s0 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, src, ssa.NONE, s0);
+        _ = try b.vector(.vxor128, s0, s0, s0);
+        _ = try b.vector(.vstore128, s0, dst, ssa.NONE);
+        try b.ret(try b.load64(dst, 0));
+        self_xor_id = try mod.addFunction(a, try b.finish());
+    }
+    // Scalar SWAR popcount64/32, ctz64/32, clz64/32 lowered to POPCNT / TZCNT / LZCNT when supported.
+    var popcnt_id: ssa.FnId = undefined;
+    var popcnt32_id: ssa.FnId = undefined;
+    var tzcnt_id: ssa.FnId = undefined;
+    var lzcnt_id: ssa.FnId = undefined;
+    var tzcnt32_id: ssa.FnId = undefined;
+    var lzcnt32_id: ssa.FnId = undefined;
+    inline for (.{
+        .{ 0, true, &popcnt_id },
+        .{ 0, false, &popcnt32_id },
+        .{ 1, true, &tzcnt_id },
+        .{ 2, true, &lzcnt_id },
+        .{ 1, false, &tzcnt32_id },
+        .{ 2, false, &lzcnt32_id },
+    }) |cfg_row| {
+        const kind = cfg_row[0];
+        const wide = cfg_row[1];
+        const out_id = cfg_row[2];
+        const ones: u64 = if (wide) math.maxInt(u64) else math.maxInt(u32);
+        const width: u64 = if (wide) 64 else 32;
+        var b = try fixture.builder("feat_cnt", &.{.u64});
+        defer b.deinit();
+        const mask = try b.constU64(ones);
+        var v = try b.param(0);
+        if (!wide) v = try b.bitAnd(v, mask);
+        if (kind == 1) {
+            var dec = try b.sub(v, try b.constU64(1));
+            if (!wide) dec = try b.bitAnd(dec, mask);
+            v = try b.bitAnd(try b.bitXor(v, mask), dec);
+        } else if (kind == 2) {
+            var by: u64 = 1;
+            while (by < width) : (by *= 2) v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+            v = try b.bitXor(v, mask);
+        }
+        const pairs = try b.constU64(0x3333_3333_3333_3333 & ones);
+        v = try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555 & ones)));
+        if (!wide) v = try b.bitAnd(v, mask);
+        v = try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs));
+        if (!wide) v = try b.bitAnd(v, mask);
+        v = try b.add(v, try b.lsr(v, try b.constU64(4)));
+        if (!wide) v = try b.bitAnd(v, mask);
+        v = try b.bitAnd(v, try b.constU64(0x0f0f_0f0f_0f0f_0f0f & ones));
+        v = try b.mul(v, try b.constU64(0x0101_0101_0101_0101 & ones));
+        if (!wide) v = try b.bitAnd(v, mask);
+        try b.ret(try b.lsr(v, try b.constU64(width - 8)));
+        out_id.* = try mod.addFunction(a, try b.finish());
+    }
+
+    // Compile and verify under baseline, SSSE3+SSE4.1-only, AVX-only (no SSE4.1/AVX2), and native.
+    const configs = [_]x86.CpuFeatures{
+        .{},
+        .{ .ssse3 = native_cpu.ssse3, .sse4_1 = native_cpu.sse4_1 },
+        .{ .avx = native_cpu.avx },
+        native_cpu,
+    };
+    const samples = [_][2]u64{
+        .{ 0x80ff_7f00_01fe_8081, 0x7fff_ffff_8000_0000 },
+        .{ 0x0f0e_0d0c_0b0a_0908, 0x0706_0504_0302_0100 },
+        .{ 0x0000_001f_0000_0020, 0x0000_003f_0000_0040 },
+        .{ 0x0000_0000_0000_00ff, 0x0000_0000_0000_0040 },
+    };
+    for (configs) |cpu| {
+        var image = try x86.compileModuleFor(a, &mod, mode, cpu);
+        defer image.deinit(a);
+        if (cpu.popcnt) {
+            try testing.expectEqual(
+                @as(usize, 1),
+                mem.count(u8, image.functionBytes(popcnt_id), "\xf3\x48\x0f\xb8\xc0"),
+            );
+            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(popcnt32_id), "\xf3\x0f\xb8\xc0"));
+        }
+        if (cpu.bmi1) {
+            try testing.expectEqual(
+                @as(usize, 1),
+                mem.count(u8, image.functionBytes(tzcnt_id), "\xf3\x48\x0f\xbc\xc0"),
+            );
+            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(tzcnt32_id), "\xf3\x0f\xbc\xc0"));
+        }
+        if (cpu.lzcnt) {
+            try testing.expectEqual(
+                @as(usize, 1),
+                mem.count(u8, image.functionBytes(lzcnt_id), "\xf3\x48\x0f\xbd\xc0"),
+            );
+            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(lzcnt32_id), "\xf3\x0f\xbd\xc0"));
+        }
+        if (cpu.ssse3 and !cpu.avx) {
+            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(op_ids[0]), "\x66\x0f\x38\x00"));
+        }
+
+        var arena = try jit.JitArena.load(a, &image);
+        defer arena.deinit();
+
+        for (ops, op_ids) |op, id| {
+            const f = try arena.getFn(*const fn (usize, usize, usize) callconv(.c) u64, id);
+            for (samples) |x_val| {
+                for (samples) |y_val| {
+                    var out: [2]u64 align(16) = .{ 0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321 };
+                    const want = if (op == .vmla_u32x4) blk: {
+                        const prod = ssa.meaning.packet(ssa.VectorOp.vmul_u32x4.encode(), x_val, y_val).?;
+                        break :blk ssa.meaning.packet(ssa.VectorOp.vadd_u32x4.encode(), prod, out).?;
+                    } else ssa.meaning.packet(op.encode(), x_val, y_val).?;
+                    try testing.expectEqual(want[0], f(@intFromPtr(&x_val), @intFromPtr(&y_val), @intFromPtr(&out)));
+                    try testing.expectEqual(want, out);
+                }
+            }
+        }
+        // Exhaustively verify all 256 possible byte indices for `.tbl`.
+        const tbl_fn = try arena.getFn(*const fn (usize, usize, usize) callconv(.c) u64, op_ids[0]);
+        const table: [2]u64 align(16) = .{ 0x7766_5544_3322_1100, 0xffee_ddcc_bbaa_9988 };
+        for (0..16) |chunk| {
+            var idx_bytes: [16]u8 align(16) = undefined;
+            for (0..16) |lane| idx_bytes[lane] = @intCast(chunk * 16 + lane);
+            const idx: [2]u64 = @bitCast(idx_bytes);
+            const want = ssa.meaning.packet(ssa.VectorOp.tbl.encode(), table, idx).?;
+            var out: [2]u64 align(16) = @splat(0xaa);
+            try testing.expectEqual(want[0], tbl_fn(@intFromPtr(&table), @intFromPtr(&idx), @intFromPtr(&out)));
+            try testing.expectEqual(want, out);
+        }
+        for (samples) |x_val| {
+            const r1 = ssa.meaning.packet((ssa.VectorOp.Turn{ .width = 32, .by = 7 }).encode(.vroli), x_val, x_val).?;
+            const want = ssa.meaning.packet((ssa.VectorOp.Turn{ .width = 32, .by = 13 }).encode(.vshri), r1, r1).?;
+            var out: [2]u64 align(16) = @splat(0);
+            try testing.expectEqual(want[0], try arena.call2(rot_id, @intFromPtr(&x_val), @intFromPtr(&out)));
+            try testing.expectEqual(want, out);
+            var zout: [2]u64 align(16) = @splat(1);
+            try testing.expectEqual(@as(u64, 0), try arena.call2(self_xor_id, @intFromPtr(&x_val), @intFromPtr(&zout)));
+            try testing.expectEqual([2]u64{ 0, 0 }, zout);
+        }
+        for ([_]u64{
+            0,       1,                     2,                     0x8000_0000,
+            1 << 63, 0xdead_beef_0000_0000, 0x1234_5678_9abc_def0, math.maxInt(u64),
+        }) |v| {
+            const low32: u32 = @truncate(v);
+            try testing.expectEqual(@as(u64, @popCount(v)), try arena.call1(popcnt_id, v));
+            try testing.expectEqual(@as(u64, @ctz(v)), try arena.call1(tzcnt_id, v));
+            try testing.expectEqual(@as(u64, @clz(v)), try arena.call1(lzcnt_id, v));
+            try testing.expectEqual(@as(u64, @popCount(low32)), try arena.call1(popcnt32_id, v));
+            try testing.expectEqual(@as(u64, @ctz(low32)), try arena.call1(tzcnt32_id, v));
+            try testing.expectEqual(@as(u64, @clz(low32)), try arena.call1(lzcnt32_id, v));
+        }
+    }
+}
