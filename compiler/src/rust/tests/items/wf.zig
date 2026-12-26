@@ -1053,6 +1053,110 @@ test "rust.items an impl has its supertraits, and its types their bounds, for ev
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items a function pointer lives as long as all that it names, but for the lifetimes that it binds" {
+    const pre =
+        "trait Z<'a>{} trait Y<'a>:Z<'a>{} trait Yu<'a,U>:Z<'a>{} impl<'a,T:'a+?Sized> Z<'a> for T{} struct Vy<T>(T); trait Dy<T>{} trait Tr<X>{type A;} trait Ts<X>{type A:'static;} trait As{type O;} impl<'x,'c> As for (&'x u8,&'c u8){type O=&'c u8;} ";
+    // rustc accepts these.
+    try table(&.{
+        .{ pre ++ "impl<'a> Y<'a> for fn(&u8)->&u8{}", null },
+        .{ pre ++ "impl<'a> Y<'a> for for<'x> fn(fn(&'x u8,&u8)){}", null },
+        .{ pre ++ "impl<'a> Y<'a> for fn(&'a u8){}", null },
+        .{ pre ++ "impl<'a,'c:'a> Y<'a> for fn(&'c u8){}", null },
+        .{ pre ++ "impl<'a,U:'a> Y<'a> for fn(Vy<U>){}", null },
+        .{ pre ++ "impl<'a,'c:'a> Y<'a> for fn(&(dyn Dy<&'c u8>+'a)){}", null },
+        .{ pre ++ "impl<'a> Y<'a> for fn(&(dyn for<'x> Dy<&'x u8>+'a)){}", null },
+        .{ pre ++ "impl<'a> Y<'a> for (fn(&u8),*const (dyn Dy<u8>+'a)){}", null },
+        .{ pre ++ "impl<'a> Y<'a> for (fn(&u8),*const (dyn Dy<&'a u8>+'a)){}", null },
+        // Its argument says that `'c` outlives `'a`, which is not read. The object alone is enough.
+        .{ pre ++ "impl<'a,'c> Y<'a> for *const (dyn Dy<&'a &'c u8>+'a){}", null },
+        .{ pre ++ "impl<'a,U:Tr<u8>+'a> Yu<'a,U> for fn(U::A){}", null },
+        .{ pre ++ "impl<'a,U:for<'x> Tr<&'x u8>+'a> Yu<'a,U> for for<'x> fn(<U as Tr<&'x u8>>::A){}", null },
+        .{ pre ++ "impl<'a,U:Ts<u8>> Yu<'a,U> for fn(U::A,&'a u8){}", null },
+        .{ pre ++ "impl<'a,'c:'a> Y<'a> for for<'x> fn(<(&'x u8,&'c u8) as As>::O){}", null },
+        .{
+            "trait Hz{type I;} trait Lz<'a>:Hz<I=Self::S<'a>> where Self:'a{type S<'b> where Self:'b;} struct Mz<T,F>(T,F); impl<T,F> Hz for Mz<T,F>{type I=T;} impl<'a> Lz<'a> for Mz<&'a u8,fn(&u8)->&u8>{type S<'b>=&'b u8 where Self:'b;}",
+            null,
+        },
+    });
+    // rustc accepts these. A fold goes `ty.nesting_limit` terms deep, and each of the structs is three of them.
+    const deep = comptime nested("Vy<*const ", 100, "u8", ">");
+    const held = comptime nested("Vy<*const ", 60, "&'a u8", ">");
+    const param = comptime nested("Vy<*const ", 100, "U", ">");
+    // The value of `U::A` stands in a type as deep again.
+    const value = comptime nested("Vy<*const ", 45, "U::A", ">");
+    const loan = comptime nested("Vy<*const ", 45, "&'a u8", ">");
+    const other = comptime nested("Vy<*const ", 45, "V", ">");
+    const open = "trait Mo<'a,U>{fn m()->impl Sized+'a;} ";
+    try table(&.{
+        .{ pre ++ "impl<'a> Y<'a> for " ++ held ++ "{}", null },
+        .{ pre ++ "impl<'a> Y<'a> for (fn(&u8)," ++ deep ++ "){}", null },
+        .{ pre ++ "impl<'a> Y<'a> for (fn(&u8)," ++ held ++ "){}", null },
+        .{ pre ++ "trait Mo<'a>{fn m()->impl Sized+'a;} impl<'a> Mo<'a> for u8{fn m()->" ++ deep ++ "{loop{}}}", null },
+        .{ pre ++ open ++ "impl<'a,U:'a> Mo<'a,U> for u8{fn m()->" ++ param ++ "{loop{}}}", null },
+        .{
+            pre ++ open ++ "impl<'a,U:Tr<u8,A=" ++ loan ++ ">> Mo<'a,U> for u8{fn m()->" ++ value ++ "{loop{}}}",
+            null,
+        },
+    });
+    const quantified = "trait Zd<'a>{} trait Yb<'a>:Z<'a>+Zd<'a>{} ";
+    const both = "impl<'a> Yb<'a> for fn(&u8){}";
+    // rustc refuses these. They stay open, because the parts of a pointer prove but do not refuse.
+    try table(&.{
+        .{ pre ++ "impl<'a,'c> Y<'a> for fn(&'c u8){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,'c> Y<'a> for for<'x> fn(fn(&'x u8,&'c u8)){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,U> Y<'a> for fn(Vy<U>){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,'c> Y<'a> for fn(&(dyn Dy<&'c u8>+'a)){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,'c> Y<'a> for (fn(&u8),*const (dyn Dy<&'c u8>+'a)){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,'c> Y<'a> for (*const (dyn Dy<&'c u8>+'a),fn(&u8)){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,U:Tr<u8>> Yu<'a,U> for fn(U::A){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,'c> Y<'a> for for<'x> fn(<(&'x u8,&'c u8) as As>::O){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,'c> Y<'a> for (fn(&u8),&'c u8){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,'c> Y<'a> for (fn(u8),&'c u8){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,'c> Y<'a> for (fn(u8),*const (dyn Dy<&'c u8>+'a)){}", "GapTraitOpaque" },
+        // What the second trait asks proves nothing, and then the pointer that the first one meets is a gap.
+        .{ pre ++ quantified ++ "impl<'a,T> Zd<'a> for T where for<'q> &'q T:'q{} " ++ both, "GapTraitOpaque" },
+        // In a method such a pointer is not read: an open lifetime would be chosen to fit.
+        .{
+            "trait Mo{fn m<'x>(x:fn(&'x u8))->impl Sized+'static;} impl Mo for u8{fn m<'x>(x:fn(&'x u8))->fn(&'x u8){x}}",
+            "GapTraitOpaque",
+        },
+        .{
+            "trait Yc{} impl Yc for fn(&'static u8){} trait Mo{fn m<'x>(x:fn(&'x u8))->impl Yc+'static;} impl Mo for u8{fn m<'x>(x:fn(&'x u8))->fn(&'x u8){x}}",
+            "GapTraitOpaque",
+        },
+    });
+    // rustc accepts these.
+    try table(&.{
+        // It takes from `&'a &'c u8` that `'c` outlives `'a`, and from `&'a U` that `U` does.
+        .{ pre ++ "impl<'a,'c> Y<'a> for (fn(&'a &'c u8),&'c u8){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,U> Yu<'a,U> for fn(&'a U){}", "GapTraitOpaque" },
+        // The same where the pointer names nothing, so what stands beside it must not be refused either.
+        .{ pre ++ "impl<'a,'c> Y<'a> for (fn(u8),*const (dyn Dy<&'a &'c u8>+'a),&'c u8){}", "GapTraitOpaque" },
+        .{ pre ++ "impl<'a,U:Tr<u8>> Yu<'a,U> for (fn(u8),*const (dyn Dy<&'a U>+'a),U){}", "GapTraitOpaque" },
+        // It tries each of the two clauses about `U::A`.
+        .{ pre ++ "impl<'a,'b,U:Tr<u8,A:'b>+'a> Yu<'a,(U,&'b u8)> for fn(U::A){}", "GapTraitOpaque" },
+        // The value of `U::A` is too deep to prove anything, and then the pointer is a gap.
+        .{
+            pre ++ "impl<'a,U:Tr<u8,A=" ++ other ++ ">,V:'a> Yu<'a,(U,V)> for (fn(&u8)," ++ value ++ "){}",
+            "GapTraitOpaque",
+        },
+        .{ pre ++ quantified ++ "impl<'a,T:'static> Zd<'a> for T where for<'q> &'q T:'q{} " ++ both, "GapTraitOpaque" },
+        // Methods.
+        .{
+            "trait Mo<'a>{fn m()->impl Sized+'a;} impl<'a> Mo<'a> for u8{fn m()->fn(&'a u8){loop{}}}",
+            "GapTraitOpaque",
+        },
+        .{ "trait Mo<'a>{fn m()->impl Sized+'a;} impl<'a> Mo<'a> for u8{fn m()->fn(u8){loop{}}}", "GapTraitOpaque" },
+        .{
+            pre ++
+                "trait Mo<'a,'b,U:Tr<u8,A:'b>+'a>{fn m()->impl Sized+'a;} impl<'a,'b,U:Tr<u8,A:'b>+'a> Mo<'a,'b,U> for u8{fn m()->(fn(u8),U::A){loop{}}}",
+            "GapTraitOpaque",
+        },
+        .{ "trait Mo<'a>{fn m();} impl<'a> Mo<'a> for u8{fn m() where fn(&u8):'a{}}", "GapTraitOpaque" },
+    });
+}
+
+// Every row was run through the pinned rustc.
 test "rust.items an impl has all that stands above its trait and what its associated types ask" {
     const pre =
         " trait K{} trait P:K{} trait C:P{} impl<T> P for T where T:C{} trait Lk<'a>{} trait Ph:for<'a> Lk<'a>{} trait Ch:Ph{} impl<T> Ph for T where T:Ch{} trait It{type X;} trait Pi:It<X=u8>{} trait Ci:Pi{} impl<T> Pi for T where T:Ci{} trait Q<X:?Sized>:K{} trait Cq{type A:Q<Self>;} impl<T> Q<T> for T::A where T:Cq{} struct U; struct V; impl K for V{} impl<'a> Lk<'a> for V{} impl It for U{type X=u16;} impl It for V{type X=u8;} trait D{type G<T:K>;} trait E{type A where Self:K;} trait F{type A where Self:Sized;} ";
