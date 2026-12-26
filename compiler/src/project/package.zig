@@ -37,6 +37,8 @@ pub const Options = struct {
     goal: enum { main, targets, items },
     /// Limit an item query before opening any unrelated crate.
     member: ?S = null,
+    /// Limit a target build or test run to the named target before loading sibling targets.
+    bin: ?S = null,
     graph: graph.Options = .own,
     pool: ?*WorkPool = null,
     /// Crates that other programs built, for one thread. The package is valid until it is released.
@@ -75,7 +77,8 @@ pub const Ready = struct {
             try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)})
         else
             try graph.plan(a, cache, o.dir, o.graph);
-        if (units.len == 0) return error.NoTargets;
+        if (units.len == 0) return if (o.goal == .targets and o.bin != null) error.MissingTarget else error.NoTargets;
+        std.debug.assert(o.bin == null or o.goal == .targets);
         const requested = switch (o.goal) {
             .main => if (o.file != null)
                 try session.mainUnits(a, units, o.dir)
@@ -85,11 +88,11 @@ pub const Ready = struct {
                 try session.mainUnits(a, units, o.dir)
             else
                 try itemRoots(a, units, try graph.chosenDirs(a, cache, o.dir), o.member),
-            .targets => try targetRoots(a, units, o.graph.testing),
+            .targets => try targetRoots(a, units, o.graph.testing, o.bin),
         };
         var plan = try session.Plan.init(a, units, requested);
-        // Ready.half also needs roots on the host for the macros the tests use.
-        const main = if (o.goal == .targets and o.graph.testing) blk: {
+        // Ready.half also needs roots on the host for the macros that selected targets use.
+        const main = if (o.goal == .targets and (o.graph.testing or o.bin != null)) blk: {
             var needed: ArrayList(usize) = .empty;
             for (plan.needed, 0..) |yes, i| if (yes) try needed.append(a, i);
             break :blk needed.items;
@@ -254,10 +257,40 @@ pub const Package = struct {
     }
 };
 
+/// Whether `unit` is a non-harness binary that one of `selected` integration test harnesses may start.
+pub fn startsBin(units: []const Unit, selected: []const usize, unit: Unit) bool {
+    if (unit.harness or unit.target.kind != .bin) return false;
+    for (selected) |idx| {
+        if (units[idx].target.kind == .@"test" and mem.eql(u8, units[idx].package.dir, unit.package.dir)) return true;
+    }
+    return false;
+}
+
 /// A library harness defines the library's items itself. Only a dependency edge
 /// should bring in its ordinary copy. Integration tests also start binaries.
-fn targetRoots(a: A, units: []const Unit, testing: bool) ![]const usize {
+fn targetRoots(a: A, units: []const Unit, testing: bool, bin: ?S) ![]const usize {
+    std.debug.assert(units.len != 0);
     const roots = try a.alloc(usize, units.len);
+    if (bin) |name| {
+        var n: usize = 0;
+        for (units, 0..) |u, i| {
+            if (u.harness != testing) continue;
+            if (!testing and u.target.kind != .bin) continue;
+            if (!mem.eql(u8, u.target.name, name)) continue;
+            roots[n] = i;
+            n += 1;
+        }
+        const matched = n;
+        for (units, 0..) |u, i| {
+            if (startsBin(units, roots[0..matched], u)) {
+                roots[n] = i;
+                n += 1;
+            }
+        }
+        if (n == 0) return error.MissingTarget;
+        std.debug.assert(n <= units.len);
+        return roots[0..n];
+    }
     if (testing) {
         var n: usize = 0;
         for (units, 0..) |u, i| {
@@ -325,6 +358,114 @@ test "rust.check test roots include only the libraries needed by harnesses and i
         binary = binary or u.target.kind == .bin;
     }
     try t.expect(library and binary);
+}
+
+test "rust.check bin target filter selects only the named target and its dependencies" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src/bin");
+    try tmp.dir.createDirPath(t.io, "tests");
+    try tmp.dir.createDirPath(t.io, "derive/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/bin/broken.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/bin/good.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tests/integ.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "derive/src/lib.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "derive/Cargo.toml",
+        .data = "[package]\nname='derive'\nversion='1.0.0'\n[lib]\nproc-macro=true\n",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nderive={path='derive'}\n",
+    });
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    var o: Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets, .bin = "good" };
+    o.graph.host = "x86_64-unknown-linux-gnu";
+    o.graph.target = "aarch64-apple-darwin";
+
+    // Build mode: only `good`, the package library, and its host proc-macro are needed.
+    const one = try Ready.of(a, &cache, null, o);
+    for (one.plan.units, one.plan.needed) |u, needed| {
+        const expected = (u.target.kind == .bin and mem.eql(u8, u.target.name, "good")) or
+            u.target.kind == .lib or u.target.kind == .proc_macro;
+        try t.expectEqual(expected, needed);
+    }
+    const host = try one.half(a, o.graph.host, &.{});
+    try t.expectEqual(1, host.roots.len);
+    try t.expect(host.plan.units[host.roots[0]].target.kind == .proc_macro);
+
+    // Unknown target returns MissingTarget before any compilation.
+    o.bin = "missing";
+    try t.expectError(error.MissingTarget, Ready.of(a, &cache, null, o));
+
+    // Test mode on a binary harness skips sibling binaries and integration tests.
+    o.graph.testing = true;
+    o.bin = "good";
+    const bin_test = try Ready.of(a, &cache, null, o);
+    for (bin_test.plan.units, bin_test.plan.needed) |u, needed| {
+        const expected = (u.harness and u.target.kind == .bin and mem.eql(u8, u.target.name, "good")) or
+            (!u.harness and (u.target.kind == .lib or u.target.kind == .proc_macro));
+        try t.expectEqual(expected, needed);
+    }
+
+    // Test mode on an integration test also keeps non-harness binaries of its package for CARGO_BIN_EXE_*.
+    o.bin = "integ";
+    const integ_test = try Ready.of(a, &cache, null, o);
+    for (integ_test.plan.units, integ_test.plan.needed) |u, needed| {
+        const expected = (u.harness and u.target.kind == .@"test" and mem.eql(u8, u.target.name, "integ")) or
+            (!u.harness and (u.target.kind == .bin or u.target.kind == .lib or u.target.kind == .proc_macro));
+        try t.expectEqual(expected, needed);
+    }
+
+    // In a workspace, an integration test in member `one` does not pull in member `two`'s binaries.
+    try tmp.dir.createDirPath(t.io, "ws/one/src/bin");
+    try tmp.dir.createDirPath(t.io, "ws/one/tests");
+    try tmp.dir.createDirPath(t.io, "ws/two/src/bin");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ws/Cargo.toml", .data = "[workspace]\nmembers=['one','two']\n" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "ws/one/Cargo.toml",
+        .data = "[package]\nname='one'\nversion='1.0.0'\nedition='2021'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "ws/two/Cargo.toml",
+        .data = "[package]\nname='two'\nversion='1.0.0'\nedition='2021'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ws/one/src/bin/a_bin.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ws/one/tests/integ.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ws/two/src/bin/b_bin.rs", .data = "fn main() {}" });
+    const ws_dir = try tmp.dir.realPathFileAlloc(t.io, "ws", a);
+    var ws_o: Options = .{
+        .dir = ws_dir,
+        .backing = t.allocator,
+        .goal = .targets,
+        .bin = "integ",
+    };
+    ws_o.graph.testing = true;
+    const ws_ready = try Ready.of(a, &cache, null, ws_o);
+    for (ws_ready.plan.units, ws_ready.plan.needed) |u, needed| {
+        const expected = mem.eql(u8, u.package.name, "one") and
+            ((u.harness and u.target.kind == .@"test") or (!u.harness and u.target.kind == .bin));
+        try t.expectEqual(expected, needed);
+    }
+
+    // Empty graph (all binaries gated off by features) still reports MissingTarget when `--bin` is given.
+    try tmp.dir.createDirPath(t.io, "empty/src/bin");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "empty/Cargo.toml",
+        .data = "[package]\nname='empty'\nversion='1.0.0'\nedition='2021'\n[features]\nextra=[]\n[[bin]]\nname='gated'\npath='src/bin/gated.rs'\nrequired-features=['extra']\n",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "empty/src/bin/gated.rs", .data = "fn main() {}" });
+    const empty_dir = try tmp.dir.realPathFileAlloc(t.io, "empty", a);
+    try t.expectError(
+        error.MissingTarget,
+        Ready.of(a, &cache, null, .{ .dir = empty_dir, .backing = t.allocator, .goal = .targets, .bin = "gated" }),
+    );
 }
 
 /// A binary can have its own definitions even in a package with a library.
