@@ -157,7 +157,7 @@ the driver nothing:
 - not there: cmake, perl, python. A script then hears of a missing program, as on a machine without it.
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
-- its standard input is `/dev/null`. With none at all, Zig cannot become clang, so every bare `cc -E` and `cc -MM` fails
+- its standard input is `/dev/null` by default (with none at all, Zig cannot become clang, so bare `cc -E` and `cc -MM` fail). When a C or C++ command passes a standalone `-` input operand, the shim forwards bounded standard input (1 MiB) and the broker stages it read-only inside the tool cache (`+stdin`) for the confined guest; `-o -` is also permitted when preprocessing (`-E` without `-c`/`-S`)
 - a list of dependencies (`-MD`, `-M`) leaves out the system headers, as `-MMD` does: the script cannot read them
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
