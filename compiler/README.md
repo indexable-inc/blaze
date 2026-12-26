@@ -233,13 +233,12 @@ Prefer making the general path handle a case over adding a special case for one 
 ## What a Windows target needs
 
 `x86_64-pc-windows-msvc` builds from every system, without a linker or a library of Microsoft: `codegen/pe_coff.zig`
-writes the program and names each DLL that std's declarations name (`raw-dylib`). CI runs such programs. What is missing:
+writes the program and names each DLL that std's declarations name (`raw-dylib`). Build scripts and procedural macros
+run on Windows inside AppContainer (`host/windows_box.zig`, `host/windows_worker.zig`) with the `rustc` and C/C++ shims
+and `blaze-macro-host.dll`, and COFF short import libraries (`*.lib`) resolve to `DLL!symbol` imports in
+`project/archives.zig`. CI runs such programs. What is missing:
 
-1. Build scripts and macros. `host/windows_box.zig` could hold them. They also need the shims for `rustc` and a C
-   compiler, their limits, and a library that the program of a macro opens.
-2. Crates that link an import library, as `windows-sys` does before `raw-dylib`. `linked.zig` refuses the name; the DLL's
-   name would have to come from the library's file.
-3. Unwinding. `personality` in `src/rust/mono/mod.zig` refuses win64 by name until all of this exists, and
+1. Unwinding. `personality` in `src/rust/mono/mod.zig` refuses win64 by name until all of this exists, and
    `package/cfg.zig` says that Windows aborts. Remove both together with `no_runtime` in `src/rust/tests/unwinding.zig`.
    - Tables: `.pdata` and `.xdata` for each function that calls, and data directory 3 of the PE header, which
      `verifyLinked` must accept. `codegen/unwind_tables.zig` writes the DWARF form only. Code and constants move by

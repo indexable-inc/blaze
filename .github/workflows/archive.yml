@@ -64,8 +64,13 @@ jobs:
       - name: Put Zig where blaze looks
         run: |
           mkdir -p "$HOME/.blaze/zig"
-          # Windows gives no user links, and nothing there asks for Zig yet.
-          [ "$RUNNER_OS" = Windows ] || ln -s "$(dirname "$(command -v zig)")" "$HOME/.blaze/zig/$(zig version)"
+          zig_dest="$HOME/.blaze/zig/$(zig version)"
+          if [ "$RUNNER_OS" = Windows ]; then
+            rm -rf "$zig_dest"
+            cp -r "$(dirname "$(command -v zig)")" "$zig_dest"
+          else
+            ln -s "$(dirname "$(command -v zig)")" "$zig_dest"
+          fi
       - name: Install it with install.ps1
         if: runner.os == 'Windows'
         shell: powershell

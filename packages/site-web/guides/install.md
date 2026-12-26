@@ -58,10 +58,11 @@ The first release with a build for Windows is the one after `0.20261222.2`. In P
 irm https://blaze-releases.ix.dev/install.ps1 | iex
 ```
 
-It puts `blaze.exe` in `.blaze\bin` in your user folder and adds that folder to your `PATH`. No Visual Studio and no
-other linker is needed. `blaze check`, `run`, `build` and `test` pass on a new program. What does not work yet:
+It puts `blaze.exe` and its host binaries (`blaze-host-tool.exe`, `blaze-host-worker.exe`, and `blaze-macro-host.dll`)
+in `.blaze\bin` in your user folder and adds that folder to your `PATH`. No Visual Studio and no other linker is needed.
+`blaze check`, `run`, `build` and `test` pass on a new program, build scripts, procedural macros, C/C++ via the pinned
+Zig, and `ripgrep` `check`, `build`, and `run` work. What does not work yet:
 
-- **Build scripts and procedural macros do not run**, so a project with such a dependency is not built. ripgrep is one.
 - A panic ends the program: `catch_unwind` catches nothing, and the first test that fails ends the whole test run.
 - `blaze test` runs every test each time, also those that nothing changed for.
 
