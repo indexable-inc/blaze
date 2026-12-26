@@ -1385,3 +1385,55 @@ test "rust.mono overlapping task loans carry no atomic reference count" {
         try testing.expect(word & 0x3f20_0c00 != 0x3820_0000);
     }
 }
+
+test "rust.code array literals lower deref coercions across heterogeneous references" {
+    const source =
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
+        \\#[lang="unsize"] trait Unsize<T: ?Sized> {}
+        \\#[lang="coerce_unsized"] trait CoerceUnsized<T> {}
+        \\impl<'a, 'b: 'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a U> for &'b T {}
+        \\#[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
+        \\#[lang="deref_mut"] trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }
+        \\#[lang="panic_bounds_check"] fn bounds(_: usize, _: usize) -> ! { loop {} }
+        \\#[rustc_intrinsic] unsafe fn transmute<T, U>(x: T) -> U;
+        \\struct OwnedStr(&'static str);
+        \\impl Deref for OwnedStr { type Target = str; fn deref(&self) -> &str { self.0 } }
+        \\struct OwnedBytes([u8; 2]);
+        \\impl Deref for OwnedBytes { type Target = [u8]; fn deref(&self) -> &[u8] { &self.0 } }
+        \\struct MyBox<T>(T);
+        \\impl<T> Deref for MyBox<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+        \\impl<T> DerefMut for MyBox<T> { fn deref_mut(&mut self) -> &mut T { &mut self.0 } }
+        \\fn bytes(s: &str) -> &[u8] { unsafe { transmute(s) } }
+        \\fn sum_first_bytes(xs: &[&str]) -> i32 {
+        \\    (bytes(xs[0])[0] - b'a') as i32 + (bytes(xs[1])[0] - b'a') as i32
+        \\}
+        \\fn first<T>(xs: &[T]) -> &T { &xs[0] }
+        \\fn second<T>(xs: &[T]) -> &T { &xs[1] }
+        \\fn bump_all(xs: &mut [&mut i32]) -> i32 {
+        \\    *xs[0] += 10; *xs[1] += 20; *xs[0] + *xs[1]
+        \\}
+        \\fn f() -> i32 {
+        \\    let mut s = OwnedStr("c");
+        \\    let r1 = sum_first_bytes(&[&s, "e"]);
+        \\    let a: &str = *first(&[&s, "e"]);
+        \\    let r2a = (bytes(a)[0] - b'a') as i32;
+        \\    let b: &str = *second(&[&mut s, "g"]);
+        \\    let r2 = r2a + (bytes(b)[0] - b'a') as i32;
+        \\    let arr = [&s, "d"];
+        \\    let r3 = (bytes(arr[0])[0] - b'a') as i32 + (bytes(arr[1])[0] - b'a') as i32;
+        \\    let buf = OwnedBytes([4, 5]);
+        \\    let raw: &[u8] = &[6, 7];
+        \\    let b0: &[u8] = *first(&[&buf, raw]);
+        \\    let b1: &[u8] = *second(&[&buf, raw]);
+        \\    let r4 = (b0[0] + b1[1]) as i32;
+        \\    let mut mb = MyBox(3i32);
+        \\    let mut n = 4i32;
+        \\    let r5 = bump_all(&mut [&mut mb, &mut n]);
+        \\    let r6 = **first(&[&mut mb, &mut n]);
+        \\    if r1 == 6 && r2 == 8 && r3 == 5 && r4 == 11 && r6 == 13 { r5 } else { 0 }
+        \\}
+    ;
+    try expectSource(source, 37);
+}
