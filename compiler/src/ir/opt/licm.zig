@@ -150,6 +150,8 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                         .load32,
                         .load64,
                         .load128,
+                        .memchr,
+                        .peek128,
                         .sfi_load8,
                         .sfi_load64,
                         => mandatory = NONE,
@@ -644,6 +646,62 @@ test "LICM hoists disjoint struct fields across unknown bases, borrows, calls, a
         var f = try b.finish();
         defer f.deinit(a);
         if (c == .opaque_call_budget) f.param_noalias_mask = 1;
+        const pre_before = mem.countScalar(
+            ssa.Op,
+            f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
+            .load64,
+        );
+        _ = try runLicm(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const pre_after = mem.countScalar(
+            ssa.Op,
+            f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
+            .load64,
+        );
+        try testing.expectEqual(pre_before, pre_after);
+    }
+}
+
+test "licm does not hoist a potentially faulting load past earlier memchr or peek128" {
+    const a = testing.allocator;
+    inline for ([_]enum { memchr, peek128 }{ .memchr, .peek128 }) |kind| {
+        var b = try ssa.SsaBuilder.init(a, "licm_fault_barrier", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const wp = try b.param(1);
+        const n = try b.param(2);
+        const q = try b.reinterpret(try b.load64(wp, 0), .ptr);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        const acc = try b.readVar(1, header);
+        const probed = switch (kind) {
+            .memchr => try b.memchr(p, one, n),
+            .peek128 => blk: {
+                const v = try b.peek128(p, 0);
+                break :blk try b.v128(.vmask_u8x16, v, ssa.NONE);
+            },
+        };
+        const val = try b.load64(q, 0);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        try b.store64(q, val, 8);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.writeVar(1, body, try b.add(acc, try b.add(probed, val)));
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
         const pre_before = mem.countScalar(
             ssa.Op,
             f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
