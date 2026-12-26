@@ -44,7 +44,7 @@ pub fn infer(a: Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
                 depth += 1;
                 break;
             } else {
-                facts[frame.id] = analyze(f, facts, facts[frame.id]);
+                facts[frame.id] = analyze(f, module, facts, facts[frame.id]);
                 borrows(f, module, facts, from[0..f.insts.len], &facts[frame.id]);
                 depth -= 1;
             }
@@ -86,7 +86,8 @@ const Written = struct {
 
     fn add(w: *Written, at: ?u64, width: u64) void {
         const first = at orelse return w.lose();
-        if (first > 255) return w.lose();
+        if (width == 0) return;
+        if (first > 255 or width > 255 - first) return w.lose();
         w.first = @min(w.first, first);
         w.end = @max(w.end, first + width);
     }
@@ -102,7 +103,7 @@ const Written = struct {
     }
 };
 
-fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs {
+fn analyze(f: *const ssa.Function, module: *const ssa.Module, facts: ssa.CalleeFacts, unknown: Attrs) Attrs {
     if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return unknown;
     const is_pair = f.ret_type.isPair();
     var out = unknown;
@@ -141,7 +142,7 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
             const target = f.insts.items(.aux)[idx];
             switch (op) {
                 .block, .branch, .jump, .ret, .phi, .param, .nop, .copy, .const_u64, .reinterpret, .select, .gep => {},
-                .str_ptr, .global_addr, .fn_ptr, .stack_alloc => {},
+                .str_ptr, .global_addr, .extern_addr, .fn_ptr, .stack_alloc => {},
                 .v128,
                 .add,
                 .sub,
@@ -193,14 +194,14 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                             if (orig != .local) out.readonly = false;
                             if (orig == .arg0) {
                                 // The first operand of a call with two results is the caller's slot, not an argument.
-                                const at = if (callee.written_end == 0 or f.insts.items(.ty)[idx].isPair())
-                                    null
-                                else
-                                    place.at;
-                                written.add(
-                                    if (at) |n| n +| callee.written_first else null,
-                                    callee.written_end - callee.written_first,
-                                );
+                                if (callee.written_end == 0 or f.insts.items(.ty)[idx].isPair()) {
+                                    written.lose();
+                                } else {
+                                    written.add(
+                                        if (place.at) |n| n +| callee.written_first else null,
+                                        callee.written_end - callee.written_first,
+                                    );
+                                }
                             }
                             if (orig == .other or (is_pair and orig == .arg0)) out.writes_only_arg0 = false;
                         } else {
@@ -240,10 +241,34 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                 .udiv, .sdiv, .urem => out.removable = false,
                 // Removable would let a call of it run before the test that the processor has the instruction.
                 .encoded => out.removable = false,
-                .argument_area, .extern_addr, .thread_addr => return unknown,
+                .call_indirect => {
+                    if (f.unwinds(idx)) return unknown;
+                    // Blaze guarantees canonical C-library semantics for `derived.library` (see `derived.zig` & `cfg.zig`).
+                    const kind = derived.library(module, f, idx) orelse return unknown;
+                    out.pure = false;
+                    out.removable = false;
+                    if (kind == .memcmp) continue;
+                    const cargs = f.callArgsOf(idx);
+                    const place: Origin = if (cargs.len >= 1) ptrOrigin(f, cargs[0]) else .{ .of = .other };
+                    switch (place.of) {
+                        .local => {},
+                        .arg0 => {
+                            if (cargs.len >= 3 and f.insts.items(.op)[cargs[2]] == .const_u64) {
+                                const len = f.constValueAt(cargs[2]);
+                                if (len != 0) written.add(place.at, len);
+                            } else written.lose();
+                            out.readonly = false;
+                            if (is_pair) out.writes_only_arg0 = false;
+                        },
+                        .other => {
+                            out.readonly = false;
+                            out.writes_only_arg0 = false;
+                        },
+                    }
+                },
+                .argument_area, .thread_addr => return unknown,
                 .caught,
                 .unwind,
-                .call_indirect,
                 .syscall,
                 .sfi_load8,
                 .sfi_load64,
@@ -428,7 +453,7 @@ const Graph = struct {
         if (x.op.accessWidth() != 0 and y.op.accessWidth() != 0) {
             const p = address(g.f, x);
             const q = address(g.f, y);
-            if ((x.op.isStore() or y.op.isStore()) and p.overlaps(q, g.f)) {
+            if ((x.op.isStore() or y.op.isStore()) and p.overlapsExact(q, g.f)) {
                 result.reason = if (p.ptr == q.ptr) .overlap else .possible_alias;
             } else if (safe(g.f, p) and safe(g.f, q)) return null else result.reason = .fault;
         }
@@ -440,7 +465,7 @@ const Graph = struct {
     }
 
     fn safe(f: *const ssa.Function, addr: Access) bool {
-        if (addr.base == .slot) return true;
+        if (addr.base == .slot or addr.safe(f)) return true;
         const proof = f.borrow(addr.ptr) orelse return false;
         return @as(u64, addr.offset) + addr.width <= proof.whole();
     }
@@ -583,4 +608,98 @@ test "a function tells which addresses it does not keep" {
         try t.expectEqual(kept, fact.lent);
         try t.expectEqual(read, fact.unwritten);
     }
+}
+
+test "effects infers readonly, nounwind, and arg0 write ranges through memcmp/memcpy/memset" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    const s_memcmp = try m.internExternSym(a, "memcmp");
+    const s_memcpy = try m.internExternSym(a, "memcpy");
+    const s_memset = try m.internExternSym(a, "memset");
+    const s_unknown = try m.internExternSym(a, "custom_fn");
+    // 0: memcmp -> readonly + nounwind + writes_only_arg0
+    // 1: memcpy into local stack_alloc -> readonly + nounwind + writes_only_arg0
+    // 2: memcpy into arg0 + 8 (len 16) -> !readonly + nounwind + writes_only_arg0 + [8, 24)
+    // 3: memset into arg1 -> !readonly + nounwind + !writes_only_arg0
+    // 4: unknown extern call_indirect -> unknown
+    for (0..5) |k| {
+        var b = try ssa.SsaBuilder.init(a, "lib", &.{ .ptr, .ptr, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const n = try b.param(2);
+        const slot = try b.stackAlloc(16, 8);
+        const res = switch (k) {
+            0 => try b.callIndirect(try b.externAddr(s_memcmp), .u64, &.{ p0, p1, n }),
+            1 => try b.callIndirect(try b.externAddr(s_memcpy), .u64, &.{ slot, p0, try b.constU64(16) }),
+            2 => try b.callIndirect(
+                try b.externAddr(s_memcpy),
+                .u64,
+                &.{ try b.add(p0, try b.constU64(8)), p1, try b.constU64(16) },
+            ),
+            3 => try b.callIndirect(try b.externAddr(s_memset), .u64, &.{ p1, try b.constU64(0), try b.constU64(16) }),
+            else => try b.callIndirect(try b.externAddr(s_unknown), .u64, &.{ p0, p1, n }),
+        };
+        try b.ret(res);
+        try m.functions.append(a, try b.finish());
+    }
+    const facts = try infer(a, &m);
+    try t.expect(facts[0].readonly and facts[0].nounwind and facts[0].writes_only_arg0);
+    try t.expect(facts[1].readonly and facts[1].nounwind and facts[1].writes_only_arg0);
+    try t.expect(!facts[2].readonly and facts[2].nounwind and facts[2].writes_only_arg0);
+    try t.expectEqual([2]u8{ 8, 24 }, [2]u8{ facts[2].written_first, facts[2].written_end });
+    try t.expect(!facts[3].readonly and facts[3].nounwind and !facts[3].writes_only_arg0);
+    try t.expect(!facts[4].readonly and !facts[4].nounwind and !facts[4].writes_only_arg0);
+
+    // Boundary lengths on C-library arg0 writes: 0, 247 (8+247=255), 248 (overflows 255), maxInt(u64) (no u64
+    // overflow).
+    var m2: ssa.Module = .{};
+    const s_set2 = try m2.internExternSym(a, "memset");
+    const lens = [_]u64{ 0, 247, 248, std.math.maxInt(u64) };
+    for (lens) |len| {
+        var b = try ssa.SsaBuilder.init(a, "len_bound", &.{.ptr}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p0 = try b.param(0);
+        const res = try b.callIndirect(
+            try b.externAddr(s_set2),
+            .u64,
+            &.{ try b.add(p0, try b.constU64(8)), try b.constU64(0), try b.constU64(len) },
+        );
+        try b.ret(res);
+        try m2.functions.append(a, try b.finish());
+    }
+    const f2 = try infer(a, &m2);
+    try t.expectEqual([2]u8{ 0, 0 }, [2]u8{ f2[0].written_first, f2[0].written_end });
+    try t.expectEqual([2]u8{ 8, 255 }, [2]u8{ f2[1].written_first, f2[1].written_end });
+    try t.expectEqual([2]u8{ 0, 0 }, [2]u8{ f2[2].written_first, f2[2].written_end });
+    try t.expectEqual([2]u8{ 0, 0 }, [2]u8{ f2[3].written_first, f2[3].written_end });
+    for (f2) |fact| try t.expect(fact.writes_only_arg0 and fact.nounwind and !fact.readonly);
+
+    // Calling a callee with unknown arg0 range (`written_end == 0`) followed by a known store must keep range lost!
+    var m3: ssa.Module = .{};
+    {
+        var inner = try ssa.SsaBuilder.init(a, "inner", &.{ .ptr, .u64 }, .void);
+        inner.switchToBlock(try inner.createBlock());
+        const p = try inner.param(0);
+        const idx = try inner.param(1);
+        try inner.store64(try inner.gep(p, idx, 8), try inner.constU64(42), 0);
+        try inner.ret(null);
+        try m3.functions.append(a, try inner.finish());
+    }
+    {
+        var wrap = try ssa.SsaBuilder.init(a, "wrapper", &.{ .ptr, .u64 }, .void);
+        wrap.switchToBlock(try wrap.createBlock());
+        const p = try wrap.param(0);
+        const idx = try wrap.param(1);
+        _ = try wrap.call(0, .void, &.{ p, idx });
+        try wrap.store64(p, try wrap.constU64(1), 0);
+        try wrap.ret(null);
+        try m3.functions.append(a, try wrap.finish());
+    }
+    const f3 = try infer(a, &m3);
+    try t.expect(f3[1].writes_only_arg0);
+    try t.expectEqual([2]u8{ 0, 0 }, [2]u8{ f3[1].written_first, f3[1].written_end });
 }

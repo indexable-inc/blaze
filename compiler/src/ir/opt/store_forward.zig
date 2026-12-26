@@ -50,8 +50,16 @@ pub const StoreTable = struct {
     fn record(self: *StoreTable, i: ValueId, width: u8) !void {
         const inst = self.func.insts.get(i);
         const slot = inst.lhs;
-        if (slot >= self.func.insts.len or self.func.insts.items(.op)[slot] != .stack_alloc)
+        if (slot >= self.func.insts.len or self.func.insts.items(.op)[slot] != .stack_alloc) {
+            // Writes to non-stack address spaces cannot alias any local stack_alloc in this activation.
+            if (slot < self.func.insts.len) {
+                switch (@import("memory_ssa.zig").Access.init(self.func, slot, inst.aux, width).base) {
+                    .parameter, .global, .literal, .heap => return,
+                    else => {},
+                }
+            }
             return self.invalidate();
+        }
 
         const off = inst.aux;
         self.packets = self.packets or width == 16;

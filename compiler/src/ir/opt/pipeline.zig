@@ -134,7 +134,7 @@ pub fn optimize(
     // SROA.
     if (told and passes.hasSlots() and try passes.slots()) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
-    if (told) try passes.narrow(3);
+    if (told) try passes.narrow(3) else if (moved and try passes.loads()) try passes.scalar();
     // Only now do the call and all reads name the same pointer without borrow copies.
     if (to.last and runs(.temporary)) {
         if (to.module) |m| {
