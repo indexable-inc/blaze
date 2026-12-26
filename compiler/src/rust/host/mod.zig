@@ -84,6 +84,12 @@ pub const Limits = struct {
     all: u64,
     /// Resident bytes. The worker waits until the Mac has as many.
     memory: u64 = 256 << 20,
+    /// Living processes of the run.
+    processes: u64 = default_processes,
+
+    /// Default and maximum process limits accepted by the workers.
+    pub const default_processes: u64 = 16;
+    pub const max_processes: u64 = 1024;
 
     pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900 };
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
@@ -93,14 +99,23 @@ pub const Limits = struct {
     pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600 };
     /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
     pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
-    /// Has room for one large source file.
-    pub const tool: Limits = .{ .cpu = 600, .file = 1 << 30, .wall = 600, .all = 600, .memory = 4 << 30 };
+    /// Has room for one large source file, and for Zig's parallel C/C++ runtime compiles on many-core machines.
+    pub const tool: Limits = .{
+        .cpu = 600,
+        .file = 1 << 30,
+        .wall = 600,
+        .all = 600,
+        .memory = 4 << 30,
+        .processes = 256,
+    };
 
     /// The worker's first argument.
     pub fn text(l: Limits, a: A) !S {
-        return fmt.allocPrint(a, "{d},{d},{d},{d},{d}", .{
+        std.debug.assert(l.processes > 0);
+        std.debug.assert(l.processes <= max_processes);
+        return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d}", .{
             l.cpu,                     l.file,   l.wall * std.time.ns_per_s,
-            l.all * std.time.ns_per_s, l.memory,
+            l.all * std.time.ns_per_s, l.memory, l.processes,
         });
     }
 
@@ -114,7 +129,7 @@ pub const Limits = struct {
                 }),
                 74 => try fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
                 75 => "this machine had no room for more processes or memory",
-                76 => "the limit of 16 processes",
+                76 => try fmt.allocPrint(a, "the limit of {d} processes", .{l.processes}),
                 78 => try fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
                 79 => try fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
                 else => null,
@@ -574,4 +589,26 @@ test "rust.host runner emits executable dependency grants only with tools and va
     try t.expectError(error.InvalidDependencyGrant, runner.appendGrants(a, &with_tools, out, true));
     runner.exec_reads = &.{out};
     try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, true));
+}
+
+test "rust.host limits format and report their process cap" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectEqualStrings(
+        "600,67108864,180000000000,3600000000000,268435456,16",
+        try Limits.builder.text(a),
+    );
+    try t.expectEqualStrings(
+        "600,1073741824,600000000000,600000000000,4294967296,256",
+        try Limits.tool.text(a),
+    );
+    try t.expectEqualStrings("the limit of 16 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
+    try t.expectEqualStrings("the limit of 256 processes", (try Limits.tool.met(a, .{ .exited = 76 })).?);
+    if (builtin.os.tag == .linux) {
+        const tree = @import("linux_tree.zig");
+        try t.expectEqual(@as(u64, tree.most), Limits.default_processes);
+        try t.expectEqual(@as(u64, tree.max), Limits.max_processes);
+    }
 }

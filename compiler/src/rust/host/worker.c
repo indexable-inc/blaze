@@ -15,22 +15,24 @@ extern const int SANDBOX_CHECK_NO_REPORT;
 // The system limits the processes of a user, not of a guest, and other work of this user starts some too. So the
 // limit leaves room for that work, and the supervisor counts the guest's own. A guest whose probe could not start
 // takes that for an answer. So a run that came near the limit does not count.
-enum { ROOM = 256, NEAR = 64, OWN = 16 };
+enum { ROOM = 256, TOOL_ROOM = 256, NEAR = 64, MAX_PROCESSES = 1024 };
 
 // What the person's own programs keep.
 #define SPARE (4ull << 30)
 
 enum { RUN_NAME = 64 };
 
-// The driver gives them as "CPU,FILE,WALL,ALL,MEMORY", because this file is in the key of every answer and a run
-// that ended well ends the same under any other limit. FILES is here, because a guest that cannot open one more
+// The driver gives them as "CPU,FILE,WALL,ALL,MEMORY,PROCESSES", because this file is in the key of every answer and
+// a run that ended well ends the same under any other limit. FILES is here, because a guest that cannot open one more
 // file goes on without it.
-struct bounds { unsigned long long cpu, file, wall, all, memory; };
+struct bounds { unsigned long long cpu, file, wall, all, memory, processes; };
 enum { FILES = 64, TOOL_FILES = 1024 };
 
 static int bounded(const char *text, struct bounds *b) {
     int end = 0;
-    return sscanf(text, "%llu,%llu,%llu,%llu,%llu%n", &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &end) == 5 && !text[end];
+    return sscanf(text, "%llu,%llu,%llu,%llu,%llu,%llu%n",
+        &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &b->processes, &end) == 6 &&
+        !text[end] && b->processes >= 1 && b->processes <= MAX_PROCESSES;
 }
 
 static pid_t pids[32768];
@@ -43,6 +45,19 @@ static int limit(int kind, rlim_t value) {
 
 // The pinned C toolchain runs for a script as a guest of its own.
 static int is_tool(int argc, char **argv) { return argc > 6 && !strcmp(argv[4], "+tool"); }
+
+static int inside_store(const char *store, const char *path) {
+    const size_t n = strlen(store);
+    if (n == 0 || strncmp(path, store, n) != 0 || path[n] != '/' || !path[n + 1]) return 0;
+    for (const char *p = path + n + 1; *p;) {
+        const char *slash = strchr(p, '/');
+        const size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 || (len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        p = slash ? slash + 1 : p + len;
+        if (slash && !*p) return 0;
+    }
+    return 1;
+}
 
 static int guest(int argc, char **argv, const struct bounds *b) {
     const int tool = is_tool(argc, argv);
@@ -67,8 +82,11 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         program = 1;
         store = argv[5];
         first = 7;
-        if (first < argc && (!strcmp(argv[first], "+exec") || !strcmp(argv[first], "+tools") ||
-            !strcmp(argv[first], "+library") || !strcmp(argv[first], "+exec-read"))) return 64;
+        if (first < argc && !strcmp(argv[first], "+stdin")) {
+            if (first + 1 >= argc || !inside_store(store, argv[first + 1])) return 64;
+            first += 2;
+        }
+        if (first < argc && argv[first][0] == '+') return 64;
     } else if (first < argc && !strcmp(argv[first], "+exec")) {
         program = 1;
         first++;
@@ -317,8 +335,8 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
     for (;;) {
         int status, failed = count(pid, run, &sum);
         if (failed) return failed;
-        if (sum.user + NEAR >= most) crowded = 1;
-        if (sum.own > OWN) return 76;
+        if ((tool || ask) && sum.user + NEAR >= most) crowded = 1;
+        if (sum.own > (int)b->processes) return 76;
         if (sum.memory > b->memory) return 74;
         if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu) return 78;
         int result = waitpid(pid, &status, WNOHANG);
@@ -363,6 +381,18 @@ int main(int argc, char **argv) {
         if (waits == 600) return 75;
         usleep(100000);
     }
+    const char *input = "/dev/null";
+    int input_flags = O_RDONLY;
+    if (tool) {
+        int first = 7;
+        if (first < argc && !strcmp(argv[first], "+stdin")) {
+            if (first + 1 >= argc || !inside_store(argv[5], argv[first + 1])) return 64;
+            input = argv[first + 1];
+            input_flags = O_RDONLY | O_NOFOLLOW;
+            first += 2;
+        }
+        if (first < argc && argv[first][0] == '+') return 64;
+    }
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) ||
         posix_spawnattr_setpgroup(&attr, 0) ||
@@ -370,28 +400,33 @@ int main(int argc, char **argv) {
     posix_spawn_file_actions_t files;
     if (posix_spawn_file_actions_init(&files) ||
         // Zig cannot become clang with this descriptor closed, and the first file that a guest opens would take it.
-        posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0) ||
+        posix_spawn_file_actions_addopen(&files, STDIN_FILENO, input, input_flags, 0) ||
         posix_spawn_file_actions_addinherit_np(&files, STDOUT_FILENO) ||
         posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return 71;
     all[0] = "@worker";
+    char ask[4096];
+    int asks = 0;
+    for (int i = 4; !asks && !tool && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
+        if (!strcmp(argv[i], "+tools")) asks = snprintf(ask, sizeof(ask), "%s/ask", argv[i+2]) < (int)sizeof(ask);
     // None of these is ours.
     struct sum before = {0};
     if (count(0, NULL, &before)) return 71;
     const int used = before.user;
+    struct rlimit nproc;
+    if (getrlimit(RLIMIT_NPROC, &nproc)) return 71;
+    // A script with tools shares the user's process count with its concurrent broker tool.
+    int limit_procs = used + (int)limits.processes + ROOM + (asks ? TOOL_ROOM : 0);
+    if (nproc.rlim_max != RLIM_INFINITY && nproc.rlim_max < (rlim_t)limit_procs) limit_procs = (int)nproc.rlim_max;
     char most[32], run[RUN_NAME + 4];
     snprintf(run, sizeof(run), "RUN=blaze.run.%d.%llu", getpid(), clock_gettime_nsec_np(CLOCK_REALTIME));
-    snprintf(most, sizeof(most), "MOST=%d", used + ROOM);
+    snprintf(most, sizeof(most), "MOST=%d", limit_procs);
     char *clean[] = {most, run, NULL};
     // The guest has a group of its own, so whoever stops ours does not reach it.
     for (int i = 0; i < 3; i++) if (signal((int[]){SIGTERM, SIGINT, SIGHUP}[i], stop) == SIG_ERR) return 71;
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, all, clean)) return 71;
-    char ask[4096];
-    int asks = 0;
-    for (int i = 4; !asks && !tool && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
-        if (!strcmp(argv[i], "+tools")) asks = snprintf(ask, sizeof(ask), "%s/ask", argv[i+2]) < (int)sizeof(ask);
     int gone = 0;
-    int code = supervise(pid, used + ROOM, tool, &limits, asks ? ask : NULL, run + 4, &gone);
+    int code = supervise(pid, limit_procs, tool, &limits, asks ? ask : NULL, run + 4, &gone);
     // Once waited for, its id may be another process's.
     if (code && !gone) {
         kill(pid, SIGKILL);

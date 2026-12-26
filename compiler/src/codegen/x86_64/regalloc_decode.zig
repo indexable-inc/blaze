@@ -572,10 +572,13 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             s.upper = r.byte() == 0xee;
             return s;
         },
-        0x71, 0x73 => {
+        0x71, 0x72, 0x73 => {
+            const ext = m.reg & 7;
+            const valid = ext == 2 or ext == 6 or (ext == 4 and op != 0x73) or ((ext == 3 or ext == 7) and op == 0x73);
+            if (!valid) return null;
             const count = r.byte();
             // PSRLDQ by 8 bytes.
-            return .{ .kind = .op, .rd = n, .a = n, .upper = op == 0x73 and m.reg & 7 == 3 and count == 8 };
+            return .{ .kind = .op, .rd = n, .a = n, .upper = op == 0x73 and ext == 3 and count == 8 };
         },
         0xd7 => return .{ .kind = .op, .rd = gpr(m.reg), .a = n },
         0xef => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = 0 } else two,

@@ -31,8 +31,121 @@ const macros = @import("macros.zig");
 const bridge = @import("bridge.zig");
 const Unit = @import("../package/units.zig").Unit;
 const Env = @import("../package/model.zig").Env;
+const package_env = @import("../package/environment.zig");
 const environment = @import("environment.zig");
 const Runtime = environment.Runtime;
+const assert = std.debug.assert;
+pub const Goal = enum { build, speed, size };
+pub const Profile = @import("../package/cfg.zig").Profile;
+
+/// Target build configuration that a non-host build script observes in its runtime environment.
+/// - `.build`: `OPT_LEVEL=0`, `PROFILE=debug`, `DEBUG=true`, `effective_cfg = null` (preserves corpus/replay keys).
+/// - `.speed`: `OPT_LEVEL=3`, `PROFILE=release`, `DEBUG=false`, `effective_cfg` from target consumer cfgs.
+/// - `.size`: `OPT_LEVEL=z`, `PROFILE=release`, `DEBUG=false`, `effective_cfg` from target consumer cfgs.
+/// Optimized tests (`blaze test --opt speed|size`) pass `.profile = .dev` so Rust tests keep debug assertions while
+/// compiled C/native build-script artifacts still optimize with `PROFILE=release` / `DEBUG=false`.
+/// Host-only scripts (proc-macro / build-dependency closures) always stay on `.build`.
+pub const Build = struct {
+    goal: Goal = .build,
+    profile: Profile = .dev,
+    /// Selected target-reachable units from `targetReachable`, computed once per plan.
+    target_units: ?[]const bool = null,
+};
+
+/// Units reachable from target roots through normal (non-proc-macro) dependency edges.
+/// When `needed` is non-null, only selected target units (`needed[i] and !units[i].host`) seed the traversal.
+pub fn targetReachable(a: A, units: []const Unit, needed: ?[]const bool) ![]const bool {
+    if (needed) |selected| assert(selected.len == units.len);
+    const reached = try a.alloc(bool, units.len);
+    @memset(reached, false);
+    var i = units.len;
+    while (i != 0) {
+        i -= 1;
+        if ((needed == null or needed.?[i]) and !units[i].host) reached[i] = true;
+        if (!reached[i]) continue;
+        for (units[i].dependencies) |dep| {
+            if (dep.unit >= i) return error.InvalidBuildOrder;
+            if (units[dep.unit].target.kind == .proc_macro) continue;
+            reached[dep.unit] = true;
+        }
+    }
+    return reached;
+}
+
+/// Per-unit rerun watch scope digests for target build scripts under a non-default `build.goal`.
+/// Includes `build.goal`, `build.profile`, the exact effective cfgs of each script's target consumer (including
+/// package-level `[profile.dev]` check overrides), and the scopes of any `links` metadata dependencies so narrow
+/// `rerun-if-changed` watches stay isolated across goals, overrides, and transitive metadata changes.
+/// Host-only scripts and default `.build` runs receive `null` and keep legacy unscoped watch seeds.
+pub fn targetScriptScopes(a: A, units: []const Unit, target_units: []const bool, build: Build) ![]const ?Digest {
+    assert(units.len == target_units.len);
+    const scopes = try a.alloc(?Digest, units.len);
+    @memset(scopes, null);
+    if (build.goal == .build) return scopes;
+    const consumers = try a.alloc(?usize, units.len);
+    @memset(consumers, null);
+    for (units, target_units, 0..) |u, is_target, consumer_idx| {
+        if (!is_target) continue;
+        const script = u.build_script orelse continue;
+        if (consumers[script] == null) consumers[script] = consumer_idx;
+    }
+    for (units, consumers, 0..) |unit, maybe_consumer, script| {
+        if (unit.target.kind != .build) continue;
+        var has_dep_scope = false;
+        for (unit.metadata_sources) |src| {
+            if (src.script >= script) return error.InvalidBuildOrder;
+            if (scopes[src.script] != null) has_dep_scope = true;
+        }
+        if (maybe_consumer == null and !has_dep_scope) continue;
+        var h = crypto.hash.Blake3.init(.{});
+        if (maybe_consumer) |consumer_idx| {
+            const target = targetOf(unit.run_env);
+            const cfg_entries = try effectiveCfgOf(a, units, .{ .consumer = consumer_idx }, target, build.profile);
+            cache.add(&h, @tagName(build.goal));
+            cache.add(&h, @tagName(build.profile));
+            for (cfg_entries) |entry| {
+                cache.add(&h, entry.name);
+                cache.add(&h, entry.value);
+            }
+        } else {
+            cache.add(&h, "host-only");
+        }
+        for (unit.metadata_sources) |src| {
+            cache.add(&h, src.links);
+            cache.add(&h, if (scopes[src.script]) |*dep| dep else "");
+        }
+        scopes[script] = cache.finish(&h);
+    }
+    return scopes;
+}
+
+fn targetOf(run_env: []const Env) ?S {
+    for (run_env) |v| if (mem.eql(u8, v.name, "TARGET")) return v.value;
+    return null;
+}
+
+fn effectiveCfgOf(
+    a: A,
+    units: []const Unit,
+    target_consumer: TargetScript,
+    target: ?S,
+    profile: Profile,
+) ![]const Env {
+    return switch (target_consumer) {
+        .host_only => unreachable,
+        .consumer => |consumer_idx| if (units[consumer_idx].cfgs.len != 0)
+            try package_env.effectiveCfgFromFlags(a, units[consumer_idx].cfgs)
+        else if (target) |triple|
+            try package_env.effectiveCfg(a, triple, .target, profile)
+        else
+            return error.MissingEffectiveCfg,
+        .standalone => if (target) |triple|
+            try package_env.effectiveCfg(a, triple, .target, profile)
+        else
+            return error.MissingEffectiveCfg,
+    };
+}
+
 const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -356,8 +469,9 @@ pub const Store = struct {
         index: usize,
         id: Digest,
         outputs: []const ?host.Output,
+        build: Build,
     ) !?cache.Image {
-        return try self.imageBy(a, units, index, id, outputs, try self.compiled(a, id) orelse return null);
+        return try self.imageBy(a, units, index, id, outputs, try self.compiled(a, id) orelse return null, build);
     }
 
     /// The image of one compiler's program, for example to compare two of them.
@@ -369,11 +483,15 @@ pub const Store = struct {
         id: Digest,
         outputs: []const ?host.Output,
         by: Digest,
+        build: Build,
     ) !cache.Image {
+        assert(index < units.len);
         const unit = units[index];
         var tools = try self.toolchain(a) orelse return error.CorruptHostStore;
+        var target: ?S = null;
         for (unit.run_env) |v| {
             if (mem.eql(u8, v.name, "TARGET")) {
+                target = v.value;
                 tools.libraries = host.libraries.of(v.value);
                 tools.machine = host.libraries.here(v.value);
             }
@@ -396,6 +514,15 @@ pub const Store = struct {
                 if (mem.eql(u8, old, dir)) break;
             } else try exec_reads.append(a, dir);
         }
+        const target_consumer = if (build.goal == .build)
+            TargetScript.host_only
+        else
+            try classifyScript(a, units, index, build.target_units);
+        const effective_goal: Goal = if (target_consumer == .host_only) .build else build.goal;
+        const effective_cfg: ?[]const Env = if (target_consumer == .host_only)
+            null
+        else
+            try effectiveCfgOf(a, units, target_consumer, target, build.profile);
         var runtime: Runtime = .{
             .path = tools.shims,
             .out_dir = self.home,
@@ -403,10 +530,15 @@ pub const Store = struct {
             .rustc_probe = try join(a, &.{ tools.shims, "rustc" }),
             .rustdoc = try self.tool(a, "rustdoc"),
             .jobs = 1,
-            .debug_info = true,
-            .opt_level = .@"0",
-            .profile = .debug,
+            .debug_info = effective_goal == .build,
+            .opt_level = switch (effective_goal) {
+                .build => .@"0",
+                .speed => .@"3",
+                .size => .z,
+            },
+            .profile = if (effective_goal == .build) .debug else .release,
             .rustflags = &.{},
+            .effective_cfg = effective_cfg,
         };
         const metadata = try a.alloc(?[]const Env, index);
         @memset(metadata, null);
@@ -454,6 +586,40 @@ pub const Store = struct {
         };
     }
 };
+
+const TargetScript = union(enum) {
+    host_only,
+    consumer: usize,
+    standalone,
+};
+
+/// Classifies `units[index]` as feeding a target consumer, standalone (no consumers in `units`), or host-only.
+fn classifyScript(a: A, units: []const Unit, index: usize, precomputed: ?[]const bool) !TargetScript {
+    assert(index < units.len);
+    assert(units[index].target.kind == .build);
+    if (precomputed) |reached| {
+        assert(reached.len == units.len);
+        var has_consumer = false;
+        for (units, reached, 0..) |u, is_target, i| {
+            if (u.build_script != index) continue;
+            has_consumer = true;
+            if (is_target) return .{ .consumer = i };
+        }
+        return if (has_consumer) .host_only else .standalone;
+    }
+    var has_consumer = false;
+    for (units, 0..) |u, i| {
+        if (u.build_script != index) continue;
+        has_consumer = true;
+        if (!u.host) return .{ .consumer = i };
+    }
+    if (!has_consumer) return .standalone;
+    const reached = try targetReachable(a, units, null);
+    for (units, reached, 0..) |u, is_target, i| {
+        if (is_target and u.build_script == index) return .{ .consumer = i };
+    }
+    return .host_only;
+}
 
 /// The script and every library it links, by unit number. Its macro crates ran
 /// before it compiles, so it does not link them. With `transitive_macros == false`, proc-macro edges are skipped
@@ -669,10 +835,11 @@ pub const Builder = struct {
         index: usize,
         id: Digest,
         outputs: []const ?host.Output,
+        build: Build,
     ) !?cache.Image {
         var live_store = self.store;
         live_store.legacy = false;
-        const result = try live_store.image(a, units, index, id, outputs) orelse return null;
+        const result = try live_store.image(a, units, index, id, outputs, build) orelse return null;
         try Dir.cwd().createDirPath(self.store.io, result.runtime.out_dir);
         return result;
     }
@@ -759,7 +926,7 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     }
     try t.expect(!mem.eql(u8, &ids[0], &ids[1]));
     // That it is compiled from them gives it no right to read what lies there while it runs.
-    const made = try store.imageBy(a, &units, 1, @splat(2), &.{}, @splat(5));
+    const made = try store.imageBy(a, &units, 1, @splat(2), &.{}, @splat(5), .{});
     try t.expectEqual(1, made.reads.len);
     try t.expectEqualStrings(tool.package.dir, made.reads[0]);
     // A script below the package's top reaches the package's own files that way.
@@ -778,7 +945,7 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     try t.expectEqual(0, (try host.modules.beside(a, t.io, deeper)).len);
     // The macros of a script ran before it compiled.
     units[0].target.kind = .proc_macro;
-    try t.expectEqual(0, (try store.imageBy(a, &units, 1, @splat(2), &.{}, @splat(5))).reads.len);
+    try t.expectEqual(0, (try store.imageBy(a, &units, 1, @splat(2), &.{}, @splat(5), .{})).reads.len);
     // A run that has not finished takes nothing from a reader.
     try t.expect(try Store.open(a, t.io, base) == null);
     var done = store;
@@ -824,7 +991,7 @@ test "rust.host a script gets the package of a direct dependency from the regist
     units[2].metadata_sources = &.{.{ .script = 1, .links = "near" }};
     const given: host.Output = .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" };
     const outputs = [_]?host.Output{ given, given, null };
-    const first = try store.imageBy(a, &units, 2, @splat(2), &outputs, @splat(5));
+    const first = try store.imageBy(a, &units, 2, @splat(2), &outputs, @splat(5), .{});
     try t.expectEqual(0, first.reads.len);
     try t.expectEqualDeep(
         @as([]const cache.Published, &.{.{ .dir = units[1].package.dir, .checksum = @splat(1) }}),
@@ -840,7 +1007,7 @@ test "rust.host a script gets the package of a direct dependency from the regist
             1 => near.version = "1.0.1",
             else => near.checksum = null,
         }
-        const image = try store.imageBy(a, &units, 2, @splat(2), &outputs, @splat(5));
+        const image = try store.imageBy(a, &units, 2, @splat(2), &outputs, @splat(5), .{});
         try t.expectEqual(@as(usize, if (i == 2) 0 else 1), image.published.len);
         run.* = image.run;
     }
@@ -905,8 +1072,8 @@ test "rust.host two compilers never share a program or an output directory" {
         .host = true,
         .harness = false,
     }};
-    const one = try store.imageBy(a, &units, 0, id, &.{}, @splat(5));
-    const two = try store.imageBy(a, &units, 0, id, &.{}, native);
+    const one = try store.imageBy(a, &units, 0, id, &.{}, @splat(5), .{});
+    const two = try store.imageBy(a, &units, 0, id, &.{}, native, .{});
     try t.expect(!mem.eql(u8, one.library, two.library));
     try t.expect(!mem.eql(u8, one.runtime.out_dir, two.runtime.out_dir));
     // What a script before it gave can change under the same key, and both outputs stay.
@@ -916,7 +1083,7 @@ test "rust.host two compilers never share a program or an output directory" {
         .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" },
         null,
     };
-    const before = try store.imageBy(a, &fed, 1, id, &given, @splat(5));
+    const before = try store.imageBy(a, &fed, 1, id, &given, @splat(5), .{});
     const first = given[0].?;
     var other = [_]host.Output{ first, first, first };
     other[0].digest = @splat(2);
@@ -927,7 +1094,7 @@ test "rust.host two compilers never share a program or an output directory" {
         try t.expect(!mem.eql(
             u8,
             before.runtime.out_dir,
-            (try store.imageBy(a, &fed, 1, id, &given, @splat(5))).runtime.out_dir,
+            (try store.imageBy(a, &fed, 1, id, &given, @splat(5), .{})).runtime.out_dir,
         ));
     }
 }
@@ -1141,7 +1308,7 @@ test "rust.host only build-dependency packages get executable read grants, not b
     var planner: host.modules.Planner = .{ .a = a, .io = t.io };
     const earlier = [_]Digest{ @splat(1), @splat(2), @splat(3), @splat(4), @splat(5) };
     const id_with_dep = try planner.next(units[5], &earlier, null);
-    const made = try store.imageBy(a, &units, 5, id_with_dep, &outputs, @splat(5));
+    const made = try store.imageBy(a, &units, 5, id_with_dep, &outputs, @splat(5), .{});
     // Transitive runtime build-dep libraries get exec_reads; workspace build-reads, proc-macros, libraries used
     // exclusively by a transitive proc-macro, own package, and published metadata packages never do.
     try t.expectEqualDeep(@as([]const S, &.{ units[0].package.dir, units[3].package.dir }), made.exec_reads);
@@ -1166,7 +1333,7 @@ test "rust.host only build-dependency packages get executable read grants, not b
     without_dep[5].package.build_reads = &.{ docs, units[0].package.dir, units[3].package.dir };
     const id_without_dep = try planner.next(without_dep[5], &earlier, null);
     try t.expect(!mem.eql(u8, &id_with_dep, &id_without_dep));
-    const alt = try store.imageBy(a, &without_dep, 5, id_without_dep, &outputs, @splat(5));
+    const alt = try store.imageBy(a, &without_dep, 5, id_without_dep, &outputs, @splat(5), .{});
     try t.expectEqual(0, alt.exec_reads.len);
     try t.expect(!mem.eql(u8, &made.run, &alt.run));
 }
@@ -1225,11 +1392,11 @@ test "rust.host Store.open falls back to legacy v1 ready while Store.commit publ
         .host = true,
         .harness = false,
     }};
-    const v1_img = (try opened_legacy.image(a, &units, 0, id, &.{})).?;
+    const v1_img = (try opened_legacy.image(a, &units, 0, id, &.{}, .{})).?;
     var same_tools_v2 = opened_legacy;
     same_tools_v2.legacy = false;
     try t.expect(!mem.eql(u8, try opened_legacy.makers(a), try same_tools_v2.makers(a)));
-    const v2_img = (try (Builder{ .store = opened_legacy }).image(a, &units, 0, id, &.{})).?;
+    const v2_img = (try (Builder{ .store = opened_legacy }).image(a, &units, 0, id, &.{}, .{})).?;
     try t.expect(!mem.eql(u8, &v1_img.run, &v2_img.run));
     try t.expect(!mem.eql(u8, v1_img.runtime.out_dir, v2_img.runtime.out_dir));
     try Dir.cwd().createDirPath(t.io, v1_img.runtime.out_dir);
@@ -1260,4 +1427,407 @@ test "rust.host Store.open falls back to legacy v1 ready while Store.commit publ
     // Legacy ready file remains untouched for older checkouts sharing `home`.
     const legacy_raw = try Dir.cwd().readFileAlloc(t.io, try join(a, &.{ home, legacy_name }), a, .limited(8192));
     try t.expectEqualStrings(try legacy_store.readyText(a), legacy_raw);
+}
+
+fn envVal(env: []const Env, name: S) ?S {
+    for (env) |v| if (mem.eql(u8, v.name, name)) return v.value;
+    return null;
+}
+
+fn findScript(list: []const Unit, pkg_name: S) usize {
+    for (list, 0..) |u, i| {
+        if (u.target.kind == .build and mem.eql(u8, u.package.name, pkg_name)) return i;
+    }
+    unreachable;
+}
+
+test "rust.host build goals set OPT_LEVEL, PROFILE, DEBUG, effective_cfg, and distinct output directories" {
+    const t = std.testing;
+    const m = @import("../package/model.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const store = Store{ .io = t.io, .home = base, .tools = "0" };
+    try withTools(a, store);
+
+    const targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "lib", .path = "lib.rs" },
+    };
+    const nodes = [_]m.Node{.{
+        .pkg = .{ .name = "app", .version = "1.0.0", .dir = try join(a, &.{ base, "app" }), .targets = &targets },
+        .root = true,
+        .host = false,
+        .features = &.{"feat-a"},
+        .edges = &.{},
+    }};
+    const Case = struct {
+        build: Build,
+        opt: S,
+        profile: S,
+        debug: S,
+        has_debug_assertions: bool,
+        has_ub_checks: bool,
+        has_overflow_checks: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .build = .{ .goal = .build, .profile = .dev },
+            .opt = "0",
+            .profile = "debug",
+            .debug = "true",
+            .has_debug_assertions = false,
+            .has_ub_checks = true,
+            .has_overflow_checks = true,
+        },
+        .{
+            .build = .{ .goal = .speed, .profile = .optimized },
+            .opt = "3",
+            .profile = "release",
+            .debug = "false",
+            .has_debug_assertions = false,
+            .has_ub_checks = false,
+            .has_overflow_checks = true,
+        },
+        .{
+            .build = .{ .goal = .size, .profile = .optimized },
+            .opt = "z",
+            .profile = "release",
+            .debug = "false",
+            .has_debug_assertions = false,
+            .has_ub_checks = false,
+            .has_overflow_checks = true,
+        },
+        .{
+            .build = .{ .goal = .speed, .profile = .dev },
+            .opt = "3",
+            .profile = "release",
+            .debug = "false",
+            .has_debug_assertions = true,
+            .has_ub_checks = true,
+            .has_overflow_checks = true,
+        },
+        .{
+            .build = .{ .goal = .size, .profile = .dev },
+            .opt = "z",
+            .profile = "release",
+            .debug = "false",
+            .has_debug_assertions = true,
+            .has_ub_checks = true,
+            .has_overflow_checks = true,
+        },
+    };
+    var runs: [cases.len]Digest = undefined;
+    var out_dirs: [cases.len]S = undefined;
+    for (cases, 0..) |c, i| {
+        const opts: m.Options = .{
+            .host = "x86_64-unknown-linux-gnu",
+            .target = "x86_64-unknown-linux-gnu",
+            .profile = c.build.profile,
+        };
+        const units = try @import("../package/units.zig").emit(a, &nodes, opts);
+        const script = findScript(units, "app");
+        const outputs = try a.alloc(?host.Output, units.len);
+        @memset(outputs, null);
+        var build = c.build;
+        if (build.goal != .build) build.target_units = try targetReachable(a, units, null);
+        const img = try store.imageBy(a, units, script, @splat(2), outputs, @splat(5), build);
+        runs[i] = img.run;
+        out_dirs[i] = img.runtime.out_dir;
+        try t.expectEqual(c.build.goal == .build, img.runtime.effective_cfg == null);
+        const env = try environment.ofScript(a, units[script], img.runtime, &.{});
+        try t.expectEqualStrings(c.opt, envVal(env, "OPT_LEVEL").?);
+        try t.expectEqualStrings(c.profile, envVal(env, "PROFILE").?);
+        try t.expectEqualStrings(c.debug, envVal(env, "DEBUG").?);
+        try t.expectEqualStrings("feat-a", envVal(env, "CARGO_CFG_FEATURE").?);
+        try t.expectEqualStrings("x86_64", envVal(env, "CARGO_CFG_TARGET_ARCH").?);
+        try t.expectEqual(c.has_debug_assertions, envVal(env, "CARGO_CFG_DEBUG_ASSERTIONS") != null);
+        try t.expectEqual(c.has_ub_checks, envVal(env, "CARGO_CFG_UB_CHECKS") != null);
+        try t.expectEqual(c.has_overflow_checks, envVal(env, "CARGO_CFG_OVERFLOW_CHECKS") != null);
+        if (i == 0) {
+            // Independently verify `.build` matches the default runtime and run digest byte-for-byte.
+            const shims = try store.tool(a, bin_folder);
+            const legacy: Runtime = .{
+                .path = shims,
+                .out_dir = base,
+                .cargo = try store.tool(a, "cargo"),
+                .rustc_probe = try join(a, &.{ shims, "rustc" }),
+                .rustdoc = try store.tool(a, "rustdoc"),
+                .jobs = 1,
+                .debug_info = true,
+                .opt_level = .@"0",
+                .profile = .debug,
+                .rustflags = &.{},
+            };
+            var h = crypto.hash.Blake3.init(.{});
+            const id: Digest = @splat(2);
+            const by: Digest = @splat(5);
+            for ([_]S{ &id, store.tools, &by, @import("records.zig").version }) |part| cache.add(&h, part);
+            const expected_run = host.modules.run(
+                cache.finish(&h),
+                try environment.ofScript(a, units[script], legacy, &.{}),
+                &.{},
+            );
+            try t.expectEqual(expected_run, img.run);
+        }
+    }
+    for (runs, out_dirs, 0..) |run_i, dir_i, i| {
+        for (runs[0..i], out_dirs[0..i]) |run_j, dir_j| {
+            try t.expect(!mem.eql(u8, &run_i, &run_j));
+            try t.expect(!mem.eql(u8, dir_i, dir_j));
+        }
+    }
+
+    // Package-level profile overrides (`overflow-checks = false`) propagate into optimized `effective_cfg`.
+    var unchecked = nodes;
+    unchecked[0].checks = .none;
+    const override_units = try @import("../package/units.zig").emit(a, &unchecked, .{
+        .host = "x86_64-unknown-linux-gnu",
+        .target = "x86_64-unknown-linux-gnu",
+        .profile = .optimized,
+    });
+    const override_script = findScript(override_units, "app");
+    const override_outputs = try a.alloc(?host.Output, override_units.len);
+    @memset(override_outputs, null);
+    const override_img = try store.imageBy(
+        a,
+        override_units,
+        override_script,
+        @splat(2),
+        override_outputs,
+        @splat(5),
+        .{
+            .goal = .speed,
+            .profile = .optimized,
+            .target_units = try targetReachable(a, override_units, null),
+        },
+    );
+    const override_env = try environment.ofScript(a, override_units[override_script], override_img.runtime, &.{});
+    try t.expect(envVal(override_env, "CARGO_CFG_OVERFLOW_CHECKS") == null);
+    try t.expect(envVal(override_env, "CARGO_CFG_UB_CHECKS") == null);
+    try t.expect(envVal(override_env, "CARGO_CFG_DEBUG_ASSERTIONS") == null);
+    try t.expect(!mem.eql(u8, &runs[1], &override_img.run));
+
+    // Malformed optimized script without consumer cfgs or TARGET fails loudly instead of silently dropping cfgs.
+    const bare = [_]Unit{.{
+        .package = .{ .dir = base, .name = "bare", .version = "1.0.0" },
+        .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .root = try join(a, &.{ base, "build.rs" }),
+        .crate_name = "build",
+        .edition = .rust2021,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    }};
+    try t.expectError(
+        error.MissingEffectiveCfg,
+        store.imageBy(a, &bare, 0, @splat(9), &.{null}, @splat(5), .{ .goal = .speed, .profile = .optimized }),
+    );
+}
+
+test "rust.host host-only, unselected, shared, and cross-compiled scripts select the right build runtime" {
+    const t = std.testing;
+    const m = @import("../package/model.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const store = Store{ .io = t.io, .home = base, .tools = "0" };
+    try withTools(a, store);
+
+    const app_targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "app", .path = "lib.rs" },
+    };
+    const shared_targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "shared", .path = "lib.rs" },
+    };
+    const bdep_targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "bdep", .path = "lib.rs" },
+    };
+    const macro_with_build = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .proc_macro, .name = "mac", .path = "lib.rs" },
+    };
+    const mac_dep_targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "mac_dep", .path = "lib.rs" },
+    };
+    const nodes = [_]m.Node{
+        .{
+            .pkg = .{
+                .name = "app",
+                .version = "1.0.0",
+                .dir = try join(a, &.{ base, "app" }),
+                .targets = &app_targets,
+                .deps = &.{
+                    .{ .name = "shared", .package = "shared" },
+                    .{ .name = "shared", .package = "shared", .kind = .build },
+                    .{ .name = "bdep", .package = "bdep", .kind = .build },
+                    .{ .name = "mac", .package = "mac" },
+                },
+            },
+            .root = true,
+            .host = false,
+            .features = &.{},
+            .edges = &.{
+                .{ .dep = 0, .node = 1 },
+                .{ .dep = 1, .node = 2 },
+                .{ .dep = 2, .node = 3 },
+                .{ .dep = 3, .node = 4 },
+            },
+        },
+        .{
+            .pkg = .{
+                .name = "shared",
+                .version = "1.0.0",
+                .dir = try join(a, &.{ base, "shared" }),
+                .targets = &shared_targets,
+            },
+            .root = false,
+            .host = false,
+            .features = &.{},
+            .edges = &.{},
+        },
+        .{
+            .pkg = .{
+                .name = "shared",
+                .version = "1.0.0",
+                .dir = try join(a, &.{ base, "shared" }),
+                .targets = &shared_targets,
+            },
+            .root = false,
+            .host = true,
+            .features = &.{},
+            .edges = &.{},
+        },
+        .{
+            .pkg = .{
+                .name = "bdep",
+                .version = "1.0.0",
+                .dir = try join(a, &.{ base, "bdep" }),
+                .targets = &bdep_targets,
+            },
+            .root = false,
+            .host = true,
+            .features = &.{},
+            .edges = &.{},
+        },
+        .{
+            .pkg = .{
+                .name = "mac",
+                .version = "1.0.0",
+                .dir = try join(a, &.{ base, "mac" }),
+                .targets = &macro_with_build,
+                .deps = &.{.{ .name = "mac-dep", .package = "mac-dep" }},
+            },
+            .root = false,
+            .host = true,
+            .features = &.{},
+            .edges = &.{.{ .dep = 0, .node = 5 }},
+        },
+        .{
+            .pkg = .{
+                .name = "mac-dep",
+                .version = "1.0.0",
+                .dir = try join(a, &.{ base, "mac-dep" }),
+                .targets = &mac_dep_targets,
+            },
+            .root = false,
+            .host = true,
+            .features = &.{},
+            .edges = &.{},
+        },
+    };
+    const units = try @import("../package/units.zig").emit(a, &nodes, .{
+        .host = "x86_64-unknown-linux-gnu",
+        .target = "x86_64-unknown-linux-gnu",
+        .profile = .dev,
+    });
+    const outputs = try a.alloc(?host.Output, units.len);
+    @memset(outputs, null);
+    const all_selected = try a.alloc(bool, units.len);
+    @memset(all_selected, true);
+    const all_build: Build = .{
+        .goal = .speed,
+        .profile = .dev,
+        .target_units = try targetReachable(a, units, all_selected),
+    };
+
+    // Pure build-dep, proc-macro's own script, and proc-macro dep all stay on default `.build`.
+    for ([_]S{ "bdep", "mac", "mac-dep" }) |pkg_name| {
+        const idx = findScript(units, pkg_name);
+        const def = try store.imageBy(a, units, idx, @splat(3), outputs, @splat(5), .{});
+        const spd = try store.imageBy(a, units, idx, @splat(3), outputs, @splat(5), all_build);
+        try t.expectEqual(def.run, spd.run);
+        try t.expectEqual(.@"0", spd.runtime.opt_level);
+        try t.expect(spd.runtime.effective_cfg == null);
+    }
+
+    // Shared library (deduplicated with `host = true`) gets `.speed` when target `app` is selected,
+    // and stays `.build` when only host units are selected (unselected target consumer).
+    const shared_idx = findScript(units, "shared");
+    const shared_selected = try store.imageBy(a, units, shared_idx, @splat(4), outputs, @splat(5), all_build);
+    try t.expectEqual(.@"3", shared_selected.runtime.opt_level);
+    try t.expectEqual(.release, shared_selected.runtime.profile);
+    try t.expect(!shared_selected.runtime.debug_info);
+
+    const only_host = try a.alloc(bool, units.len);
+    for (units, only_host) |u, *sel| sel.* = u.host;
+    const shared_unselected = try store.imageBy(a, units, shared_idx, @splat(4), outputs, @splat(5), .{
+        .goal = .speed,
+        .profile = .dev,
+        .target_units = try targetReachable(a, units, only_host),
+    });
+    try t.expectEqual(.@"0", shared_unselected.runtime.opt_level);
+    try t.expect(shared_unselected.runtime.effective_cfg == null);
+
+    // Cross-compilation: target script gets target triple's effective cfg (panic="abort"), host-only stays `.build`.
+    const cross_units = try @import("../package/units.zig").emit(a, &nodes, .{
+        .host = "aarch64-apple-darwin",
+        .target = "x86_64-unknown-linux-musl",
+        .profile = .optimized,
+    });
+    const cross_outputs = try a.alloc(?host.Output, cross_units.len);
+    @memset(cross_outputs, null);
+    const cross_build: Build = .{
+        .goal = .speed,
+        .profile = .optimized,
+        .target_units = try targetReachable(a, cross_units, null),
+    };
+    const cross_app = findScript(cross_units, "app");
+    const cross_img = try store.imageBy(a, cross_units, cross_app, @splat(6), cross_outputs, @splat(5), cross_build);
+    const cross_env = try environment.ofScript(a, cross_units[cross_app], cross_img.runtime, &.{});
+    try t.expectEqualStrings("3", envVal(cross_env, "OPT_LEVEL").?);
+    try t.expectEqualStrings("release", envVal(cross_env, "PROFILE").?);
+    try t.expectEqualStrings("false", envVal(cross_env, "DEBUG").?);
+    try t.expectEqualStrings("x86_64", envVal(cross_env, "CARGO_CFG_TARGET_ARCH").?);
+    try t.expectEqualStrings("abort", envVal(cross_env, "CARGO_CFG_PANIC").?);
+
+    const cross_bdep = findScript(cross_units, "bdep");
+    const cross_host_img = try store.imageBy(
+        a,
+        cross_units,
+        cross_bdep,
+        @splat(7),
+        cross_outputs,
+        @splat(5),
+        cross_build,
+    );
+    const cross_host_env = try environment.ofScript(a, cross_units[cross_bdep], cross_host_img.runtime, &.{});
+    try t.expectEqualStrings("0", envVal(cross_host_env, "OPT_LEVEL").?);
+    try t.expectEqualStrings("aarch64", envVal(cross_host_env, "CARGO_CFG_TARGET_ARCH").?);
+    try t.expectEqualStrings("unwind", envVal(cross_host_env, "CARGO_CFG_PANIC").?);
 }

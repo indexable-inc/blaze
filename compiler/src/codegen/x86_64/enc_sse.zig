@@ -1,5 +1,7 @@
 //! Scalar floats live in GPRs between instructions. Both ABIs allow
 //! clobbering xmm0 and xmm1 without saving them.
+const std = @import("std");
+const assert = std.debug.assert;
 const enc = @import("enc.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 
@@ -227,6 +229,193 @@ fn horizontal(c: anytype, op: ssa.VectorOp) !void {
     if (op == .sum) try b.appendSlice(a, "\x0f\xb6\xc0"); // movzx eax,al
 }
 
+const ShiftKind = enum { shl, shr, sar };
+
+fn broadcastMask(c: anytype, dst: u3, mask: u32) !void {
+    try enc.movImm32(c.b, c.a, .rax, mask);
+    try c.b.appendSlice(c.a, &.{
+        0x66, 0x0f, 0x6e, 0xc0 | (@as(u8, dst) << 3),
+        0x66, 0x0f, 0x70, 0xc0 | (@as(u8, dst) << 3) | dst,
+        0x00,
+    });
+}
+
+/// Immediate lane shift for 16-, 32- or 64-bit lanes (not arithmetic 64-bit, which SSE2 lacks).
+fn shiftImm(c: anytype, dst: u3, width: u8, kind: ShiftKind, by: u8) !void {
+    assert(width == 16 or width == 32 or width == 64);
+    assert(by > 0);
+    assert(by < width);
+    assert(!(width == 64 and kind == .sar));
+    const op: u8 = switch (width) {
+        16 => 0x71,
+        32 => 0x72,
+        64 => 0x73,
+        else => unreachable,
+    };
+    const ext: u8 = switch (kind) {
+        .shl => 6,
+        .shr => 2,
+        .sar => 4,
+    };
+    try c.b.appendSlice(c.a, &.{ 0x66, 0x0f, op, 0xc0 | (ext << 3) | dst, by });
+}
+
+/// Immediate byte-lane shift in SSE2 using word shifts and masks (or high/low byte word shifts for arithmetic right).
+fn shiftBytes(c: anytype, dst: u3, tmp: u3, kind: ShiftKind, by: u8) !void {
+    assert(dst != tmp);
+    assert(by > 0);
+    assert(by < 8);
+    const d: u8 = dst;
+    const t: u8 = tmp;
+    switch (kind) {
+        .shl, .shr => {
+            try shiftImm(c, dst, 16, kind, by);
+            const lane: u8 = if (kind == .shl)
+                @truncate(@as(u16, 0xff) << @intCast(by))
+            else
+                @as(u8, 0xff) >> @intCast(by);
+            try broadcastMask(c, tmp, @as(u32, lane) * 0x0101_0101);
+            try c.b.appendSlice(c.a, &.{ 0x66, 0x0f, 0xdb, 0xc0 | (d << 3) | t });
+        },
+        .sar => {
+            if (by == 7) {
+                return c.b.appendSlice(c.a, &.{
+                    0x66, 0x0f, 0xef, 0xc0 | (t << 3) | t, // pxor tmp, tmp
+                    0x66, 0x0f, 0x64, 0xc0 | (t << 3) | d, // pcmpgtb tmp, dst
+                    0x66, 0x0f, 0x6f, 0xc0 | (d << 3) | t, // movdqa dst, tmp
+                });
+            }
+            // High byte sits at bits 15..8 for psraw; move low byte there first, then clear the other byte of each.
+            try c.b.appendSlice(c.a, &.{ 0x66, 0x0f, 0x6f, 0xc0 | (t << 3) | d });
+            try shiftImm(c, dst, 16, .sar, by);
+            try shiftImm(c, dst, 16, .shr, 8);
+            try shiftImm(c, dst, 16, .shl, 8);
+            try shiftImm(c, tmp, 16, .shl, 8);
+            try shiftImm(c, tmp, 16, .sar, 8 + by);
+            try shiftImm(c, tmp, 16, .shl, 8);
+            try shiftImm(c, tmp, 16, .shr, 8);
+            try c.b.appendSlice(c.a, &.{ 0x66, 0x0f, 0xeb, 0xc0 | (d << 3) | t });
+        },
+    }
+}
+
+/// Uniform immediate shifts and rotates (`vshli`, `vshri`, `vsari`, `vroli`).
+fn turnShift(c: anytype, op: ssa.VectorOp, aux: u32) !void {
+    const turn = ssa.VectorOp.turn(aux) orelse return error.UnsupportedOp;
+    assert(turn.by > 0);
+    assert(turn.by < turn.width);
+    try c.b.appendSlice(c.a, "\xf3\x0f\x6f\x00");
+    switch (op) {
+        .vshli => if (turn.width == 8)
+            try shiftBytes(c, 0, 1, .shl, turn.by)
+        else
+            try shiftImm(c, 0, turn.width, .shl, turn.by),
+        .vshri => if (turn.width == 8)
+            try shiftBytes(c, 0, 1, .shr, turn.by)
+        else
+            try shiftImm(c, 0, turn.width, .shr, turn.by),
+        .vsari => if (turn.width == 8)
+            try shiftBytes(c, 0, 1, .sar, turn.by)
+        else if (turn.width == 64) {
+            if (turn.by == 63) {
+                try shiftImm(c, 0, 32, .sar, 31);
+                return c.b.appendSlice(c.a, "\x66\x0f\x70\xc0\xf5");
+            }
+            // Smear each qword's sign bit into xmm1 via psrad + pshufd 0xf5, then OR in its top `by` bits.
+            try c.b.appendSlice(c.a, "\x66\x0f\x6f\xc8");
+            try shiftImm(c, 1, 32, .sar, 31);
+            try c.b.appendSlice(c.a, "\x66\x0f\x70\xc9\xf5");
+            try shiftImm(c, 0, 64, .shr, turn.by);
+            try shiftImm(c, 1, 64, .shl, 64 - turn.by);
+            try c.b.appendSlice(c.a, "\x66\x0f\xeb\xc1");
+        } else try shiftImm(c, 0, turn.width, .sar, turn.by),
+        .vroli => {
+            try c.b.appendSlice(c.a, "\x66\x0f\x6f\xc8");
+            if (turn.width == 8) {
+                try shiftImm(c, 0, 16, .shl, turn.by);
+                try shiftImm(c, 1, 16, .shr, 8 - turn.by);
+                const keep: u8 = @truncate(@as(u16, 0xff) << @intCast(turn.by));
+                try broadcastMask(c, 2, @as(u32, keep) * 0x0101_0101);
+                // `~keep` is `0xff >> (8 - by)`, so one mask isolates both halves.
+                try c.b.appendSlice(c.a, "\x66\x0f\xdb\xc2\x66\x0f\xdf\xd1\x66\x0f\xeb\xc2");
+            } else {
+                try shiftImm(c, 0, turn.width, .shl, turn.by);
+                try shiftImm(c, 1, turn.width, .shr, turn.width - turn.by);
+                try c.b.appendSlice(c.a, "\x66\x0f\xeb\xc1");
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Per-lane variable shifts modulo the lane width.
+fn laneShift(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
+    const width_bytes = op.shifts().?;
+    assert(args.len == 3);
+    const kind: ShiftKind = switch (op) {
+        .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2 => .shl,
+        .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2 => .shr,
+        .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 => .sar,
+        else => unreachable,
+    };
+    try c.b.appendSlice(c.a, "\xf3\x0f\x6f\x00");
+    try c.read(args[1], .rax);
+    try c.b.appendSlice(c.a, "\xf3\x0f\x6f\x08");
+    if (width_bytes == 8) {
+        // Two 64-bit lanes: shift in GPRs where `cl` already wraps modulo 64.
+        try c.b.appendSlice(c.a, "\x66\x0f\x70\xd0\xee\x66\x0f\x70\xd9\xee" ++ to_rax ++ "\x66\x48\x0f\x7e\xc9");
+        try shiftCl64(c, kind, .rax);
+        try c.b.appendSlice(c.a, "\x66\x49\x0f\x7e\xd2\x66\x48\x0f\x7e\xd9");
+        try shiftCl64(c, kind, .r10);
+        return c.b.appendSlice(c.a, from_rax ++ from_r10 ++ "\x66\x0f\x73\xf9\x08\x66\x0f\xeb\xc1");
+    }
+    if (width_bytes == 1) {
+        // Shift count bits 2..0 into bit 7 of each byte; low-byte overflow stops below bit 7 of the high byte.
+        try shiftImm(c, 1, 16, .shl, 5);
+        for ([_]u8{ 4, 2, 1 }) |by| {
+            try c.b.appendSlice(c.a, "\x66\x0f\x6f\xd8");
+            try shiftBytes(c, 3, 2, kind, by);
+            try c.b.appendSlice(c.a, "\x66\x0f\xef\xd8"); // pxor xmm3, xmm0 (diff)
+            // Blend high bytes of each word using bit 15 of xmm1 as the sign mask.
+            try c.b.appendSlice(c.a, "\x66\x0f\x6f\xd1");
+            try shiftImm(c, 2, 16, .sar, 15);
+            try shiftImm(c, 2, 16, .shr, 8);
+            try shiftImm(c, 2, 16, .shl, 8);
+            try c.b.appendSlice(c.a, "\x66\x0f\xdb\xd3\x66\x0f\xef\xc2");
+            // Blend low bytes of each word using bit 7 of xmm1 moved to bit 15.
+            try c.b.appendSlice(c.a, "\x66\x0f\x6f\xd1");
+            try shiftImm(c, 2, 16, .shl, 8);
+            try shiftImm(c, 2, 16, .sar, 15);
+            try shiftImm(c, 2, 16, .shr, 8);
+            try c.b.appendSlice(c.a, "\x66\x0f\xdb\xd3\x66\x0f\xef\xc2");
+            if (by > 1) try shiftImm(c, 1, 16, .shl, 1);
+        }
+        return;
+    }
+    const width_bits: u8 = 8 * width_bytes;
+    const stages: u8 = if (width_bytes == 2) 4 else 5;
+    try shiftImm(c, 1, width_bits, .shl, width_bits - stages);
+    var k: u8 = stages;
+    while (k > 0) {
+        k -= 1;
+        const by = @as(u8, 1) << @intCast(k);
+        try c.b.appendSlice(c.a, "\x66\x0f\x6f\xd1");
+        try shiftImm(c, 2, width_bits, .sar, width_bits - 1);
+        if (k > 0) try shiftImm(c, 1, width_bits, .shl, 1);
+        try c.b.appendSlice(c.a, "\x66\x0f\x6f\xd8");
+        try shiftImm(c, 3, width_bits, kind, by);
+        try c.b.appendSlice(c.a, "\x66\x0f\xef\xd8\x66\x0f\xdb\xda\x66\x0f\xef\xc3");
+    }
+}
+
+fn shiftCl64(c: anytype, kind: ShiftKind, dst: enc.Reg) !void {
+    return switch (kind) {
+        .shl => enc.shlCl64(c.b, c.a, dst),
+        .shr => enc.shrCl64(c.b, c.a, dst),
+        .sar => enc.sarCl64(c.b, c.a, dst),
+    };
+}
+
 /// Unaligned 128-bit slots. Load all inputs before storing so the result
 /// may alias either source. XMM0..3 are volatile on SysV and Win64.
 pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
@@ -348,6 +537,20 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
                     "\x66\x0f\xeb\xc1",
             );
         },
+        .vshli, .vshri, .vsari, .vroli => try turnShift(c, op, aux),
+        .vshl_u8x16,
+        .vshl_u16x8,
+        .vshl_u32x4,
+        .vshl_u64x2,
+        .vshr_u8x16,
+        .vshr_u16x8,
+        .vshr_u32x4,
+        .vshr_u64x2,
+        .vshr_i8x16,
+        .vshr_i16x8,
+        .vshr_i32x4,
+        .vshr_i64x2,
+        => try laneShift(c, op, args),
         else => {
             if (!op.lanewise()) return error.UnsupportedOp;
             try b.appendSlice(a, "\xf3\x0f\x6f\x00");

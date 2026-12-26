@@ -63,8 +63,10 @@ static int common(const char *what, const char *path) {
     if (!strcmp(what, "exec")) return say(what, start(path, (char *[]){(char *)path, NULL}) < 0);
     if (!strcmp(what, "write")) return say(what, open(path, O_WRONLY | O_CREAT, 0600) < 0);
     if (!strcmp(what, "read")) return say(what, open(path, O_RDONLY) < 0);
-    if (!strcmp(what, "forks")) for (int i = 0; i < 40; i++) if (!fork()) return pause();
-    if (!strcmp(what, "forks")) return pause();
+    if (!strcmp(what, "forks")) {
+        for (int i = 0; i < 40; i++) { pid_t p = fork(); if (p < 0) return 1; if (!p) return pause(); }
+        return pause();
+    }
     // Each leaves its group and its session.
     if (!strcmp(what, "swarm")) { for (int i = 0; i < 40; i++) if (!fork()) { setsid(); return pause(); } return pause(); }
     if (!strcmp(what, "leave")) {
