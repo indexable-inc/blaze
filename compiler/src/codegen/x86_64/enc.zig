@@ -89,7 +89,7 @@ fn mem(b: Buf, a: Allocator, width: u8, op: u8, r: Reg, base: Reg, d: i32) !void
     const mode: u8 = if (d == 0 and low(base) != 5) 0 else if (fits8(d)) 1 else 2;
     if (width == 16) try b.append(a, 0x66);
     try rex(b, a, width == 64, num(r), 0, num(base), width == 8 and num(r) >= 4);
-    if (op == 0xb7) try b.append(a, 0x0f);
+    if (op == 0xb6 or op == 0xb7) try b.append(a, 0x0f);
     try b.appendSlice(a, &.{ op, (mode << 6) | (low(r) << 3) | low(base) });
     if (low(base) == 4) try b.append(a, 0x24);
     if (mode == 1) try imm(b, a, @as(i8, @intCast(d)));
@@ -355,6 +355,10 @@ pub fn storeBase16(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
 
 pub fn loadBase8(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 8, 0x8a, r, base, d);
+}
+
+pub fn loadBase8Z(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
+    try mem(b, a, 32, 0xb6, r, base, d);
 }
 
 pub fn loadRsp8(b: Buf, a: Allocator, r: Reg, d: i32) !void {

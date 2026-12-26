@@ -9,6 +9,8 @@ const mode_at = @import("linux_answers.zig").mode_at;
 const S = []const u8;
 const debug = std.debug;
 const mem = std.mem;
+const ArrayList = std.ArrayList;
+const Io = std.Io;
 const Z = [*:0]const u8;
 
 /// The files of one try. An act runs after a fork, so it is only system calls.
@@ -629,7 +631,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         }
     };
     // The only program that the guest may start: the system's own `true`, as if the guest had compiled it.
-    try std.Io.Dir.cwd().copyFile("/usr/bin/true", temp.dir, "work/out/ran", t.io, .{});
+    try Io.Dir.cwd().copyFile("/usr/bin/true", temp.dir, "work/out/ran", t.io, .{});
 
     const stranger = linux.fork();
     if (stranger == 0) pause();
@@ -758,6 +760,69 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             alone.status,
         });
     }
+    // Exact process limit boundaries (counting the root guest as one process): higher limits allow parallel children
+    // above 16 while still enforcing their own bound.
+    const spawnMany = struct {
+        fn concurrently(comptime count: usize) *const fn (*const Place) usize {
+            return struct {
+                fn f(_: *const Place) usize {
+                    const ready = worker.pipe() catch return refusal(@backingInt(linux.E.MFILE));
+                    const release = worker.pipe() catch return refusal(@backingInt(linux.E.MFILE));
+                    var pids: [count]linux.pid_t = undefined;
+                    for (&pids) |*slot| {
+                        const pid = linux.fork();
+                        if (pid == 0) {
+                            _ = linux.close(ready[0]);
+                            _ = linux.close(release[1]);
+                            _ = linux.write(ready[1], "x", 1);
+                            var byte: [1]u8 = undefined;
+                            _ = linux.read(release[0], &byte, 1);
+                            linux.exit_group(0);
+                        }
+                        if (!ok(pid)) return pid;
+                        slot.* = @intCast(pid);
+                    }
+                    _ = linux.close(ready[1]);
+                    _ = linux.close(release[0]);
+                    var seen: usize = 0;
+                    while (seen < count) {
+                        var buf: [count]u8 = undefined;
+                        const n = linux.read(ready[0], &buf, count - seen);
+                        if (!ok(n) or n == 0) return refusal(@backingInt(linux.E.IO));
+                        seen += n;
+                    }
+                    _ = linux.close(ready[0]);
+                    _ = linux.close(release[1]);
+                    for (pids) |pid| {
+                        var status: i32 = 0;
+                        if (!ok(linux.waitpid(pid, &status, 0)) or status != 0) {
+                            return refusal(@backingInt(linux.E.CHILD));
+                        }
+                    }
+                    return 0;
+                }
+            }.f;
+        }
+    };
+    job.forks = true;
+    const ProcessCase = struct { limit: u64, children: usize, do: *const fn (*const Place) usize, want: worker.Status };
+    for ([_]ProcessCase{
+        .{ .limit = 1, .children = 1, .do = spawnMany.concurrently(1), .want = .processes },
+        .{ .limit = 16, .children = 15, .do = spawnMany.concurrently(15), .want = .done },
+        .{ .limit = 16, .children = 16, .do = spawnMany.concurrently(16), .want = .processes },
+        .{ .limit = 24, .children = 23, .do = spawnMany.concurrently(23), .want = .done },
+        .{ .limit = 24, .children = 24, .do = spawnMany.concurrently(24), .want = .processes },
+    }) |case| {
+        job.limits.processes = case.limit;
+        const got = try attempt(a, &p, case.do, job);
+        if (got.status != case.want or (case.want == .done and got.result != 0)) {
+            failures += 1;
+            debug.print(
+                "WRONG {d} concurrent children under limit {d}: gave {?d}, ended with {t}, shall end with {t}\n",
+                .{ case.children, case.limit, got.result, got.status, case.want },
+            );
+        }
+    }
     if (failures != 0) return error.ActsWentWrong;
 }
 
@@ -767,4 +832,422 @@ fn refuses(e: linux.E) bool {
         .PERM, .ACCES, .XDEV => true,
         else => false,
     };
+}
+
+const ProbeCode = struct {
+    bytes: []u8,
+    secret_patch: usize,
+    dep_new_patch: usize,
+    out_made_patch: usize,
+};
+
+fn probeCodeX64(a: mem.Allocator, create_flags: u32, sys_openat: u32, sys_socket: u32, sys_exit: u32) !ProbeCode {
+    const Emit = struct {
+        fn u32le(buf: *ArrayList(u8), alloc: mem.Allocator, v: u32) !void {
+            var bytes: [4]u8 = undefined;
+            mem.writeInt(u32, &bytes, v, .little);
+            try buf.appendSlice(alloc, &bytes);
+        }
+
+        fn exitCode(buf: *ArrayList(u8), alloc: mem.Allocator, exit_sys: u32, exit_val: u32) !void {
+            try buf.append(alloc, 0xbf); // mov edi, imm32
+            try u32le(buf, alloc, exit_val);
+            try buf.append(alloc, 0xb8); // mov eax, imm32
+            try u32le(buf, alloc, exit_sys);
+            try buf.appendSlice(alloc, &.{ 0x0f, 0x05 }); // syscall
+        }
+
+        fn openat(
+            buf: *ArrayList(u8),
+            alloc: mem.Allocator,
+            open_sys: u32,
+            exit_sys: u32,
+            flags: u32,
+            mode: u32,
+            want_ok: bool,
+            fail_code: u32,
+        ) !usize {
+            try buf.appendSlice(alloc, &.{ 0x48, 0xc7, 0xc7, 0x9c, 0xff, 0xff, 0xff }); // mov rdi, -100
+            try buf.append(alloc, 0xbe); // mov esi, imm32 (patched vaddr)
+            const patch = buf.items.len;
+            try u32le(buf, alloc, 0);
+            try buf.append(alloc, 0xba); // mov edx, flags
+            try u32le(buf, alloc, flags);
+            try buf.appendSlice(alloc, &.{ 0x41, 0xba }); // mov r10d, mode
+            try u32le(buf, alloc, mode);
+            try buf.append(alloc, 0xb8); // mov eax, SYS_openat
+            try u32le(buf, alloc, open_sys);
+            try buf.appendSlice(alloc, &.{ 0x0f, 0x05 }); // syscall
+            // Skip the 12-byte exitCode block when the result matches want_ok.
+            try buf.appendSlice(alloc, &.{ 0x48, 0x85, 0xc0, if (want_ok) 0x79 else 0x78, 0x0c });
+            try exitCode(buf, alloc, exit_sys, fail_code);
+            return patch;
+        }
+    };
+    var code: ArrayList(u8) = .empty;
+    const secret_patch = try Emit.openat(&code, a, sys_openat, sys_exit, 0, 0, false, 10);
+    const dep_new_patch = try Emit.openat(&code, a, sys_openat, sys_exit, create_flags, 0o644, false, 11);
+    const out_made_patch = try Emit.openat(&code, a, sys_openat, sys_exit, create_flags, 0o644, true, 12);
+    // socket(AF_INET=2, SOCK_STREAM=1, 0) must fail.
+    try code.append(a, 0xbf);
+    try Emit.u32le(&code, a, linux.AF.INET);
+    try code.append(a, 0xbe);
+    try Emit.u32le(&code, a, linux.SOCK.STREAM);
+    try code.append(a, 0xba);
+    try Emit.u32le(&code, a, 0);
+    try code.append(a, 0xb8);
+    try Emit.u32le(&code, a, sys_socket);
+    try code.appendSlice(a, &.{ 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x78, 0x0c });
+    try Emit.exitCode(&code, a, sys_exit, 13);
+    try Emit.exitCode(&code, a, sys_exit, 0);
+    return .{
+        .bytes = code.items,
+        .secret_patch = secret_patch,
+        .dep_new_patch = dep_new_patch,
+        .out_made_patch = out_made_patch,
+    };
+}
+
+fn probeCodeAarch64(a: mem.Allocator, create_flags: u16, sys_openat: u32, sys_socket: u32, sys_exit: u32) !ProbeCode {
+    const Emit = struct {
+        fn insn(buf: *ArrayList(u8), alloc: mem.Allocator, word: u32) !void {
+            var bytes: [4]u8 = undefined;
+            mem.writeInt(u32, &bytes, word, .little);
+            try buf.appendSlice(alloc, &bytes);
+        }
+
+        fn movz(buf: *ArrayList(u8), alloc: mem.Allocator, reg: u32, imm: u16) !void {
+            try insn(buf, alloc, 0xD2800000 | (@as(u32, imm) << 5) | reg);
+        }
+
+        fn exitCode(buf: *ArrayList(u8), alloc: mem.Allocator, exit_sys: u32, exit_val: u16) !void {
+            try movz(buf, alloc, 0, exit_val);
+            try movz(buf, alloc, 8, @intCast(exit_sys));
+            try insn(buf, alloc, 0xD4000001); // svc #0
+        }
+
+        fn openat(
+            buf: *ArrayList(u8),
+            alloc: mem.Allocator,
+            open_sys: u32,
+            exit_sys: u32,
+            flags: u16,
+            mode: u16,
+            want_ok: bool,
+            fail_code: u16,
+        ) !usize {
+            try insn(buf, alloc, 0x92800000 | (99 << 5) | 0); // movn x0, #99 (-100)
+            const patch = buf.items.len;
+            try movz(buf, alloc, 1, 0); // movz x1, #lo
+            try insn(buf, alloc, 0xF2A00001); // movk x1, #hi, lsl #16
+            try movz(buf, alloc, 2, flags);
+            try movz(buf, alloc, 3, mode);
+            try movz(buf, alloc, 8, @intCast(open_sys));
+            try insn(buf, alloc, 0xD4000001); // svc #0
+            // Skip the 3-instruction exitCode block when sign bit matches want_ok.
+            try insn(buf, alloc, (if (want_ok) @as(u32, 0xB6F80000) else @as(u32, 0xB7F80000)) | (4 << 5));
+            try exitCode(buf, alloc, exit_sys, fail_code);
+            return patch;
+        }
+    };
+    var code: ArrayList(u8) = .empty;
+    const secret_patch = try Emit.openat(&code, a, sys_openat, sys_exit, 0, 0, false, 10);
+    const dep_new_patch = try Emit.openat(&code, a, sys_openat, sys_exit, create_flags, 0o644, false, 11);
+    const out_made_patch = try Emit.openat(&code, a, sys_openat, sys_exit, create_flags, 0o644, true, 12);
+    try Emit.movz(&code, a, 0, linux.AF.INET);
+    try Emit.movz(&code, a, 1, linux.SOCK.STREAM);
+    try Emit.movz(&code, a, 2, 0);
+    try Emit.movz(&code, a, 8, @intCast(sys_socket));
+    try Emit.insn(&code, a, 0xD4000001);
+    try Emit.insn(&code, a, 0xB7F80000 | (4 << 5));
+    try Emit.exitCode(&code, a, sys_exit, 13);
+    try Emit.exitCode(&code, a, sys_exit, 0);
+    return .{
+        .bytes = code.items,
+        .secret_patch = secret_patch,
+        .dep_new_patch = dep_new_patch,
+        .out_made_patch = out_made_patch,
+    };
+}
+
+fn patchProbeAddr(buf: []u8, offset: usize, addr: u32) void {
+    switch (builtin.cpu.arch) {
+        .x86_64 => mem.writeInt(u32, buf[offset..][0..4], addr, .little),
+        .aarch64 => {
+            const lo: u32 = addr & 0xffff;
+            const hi: u32 = (addr >> 16) & 0xffff;
+            mem.writeInt(u32, buf[offset..][0..4], 0xD2800000 | (lo << 5) | 1, .little);
+            mem.writeInt(u32, buf[offset + 4 ..][0..4], 0xF2A00000 | (hi << 5) | 1, .little);
+        },
+        else => unreachable,
+    }
+}
+
+/// Emits a tiny static ELF64 program that checks child confinement from inside an executed binary:
+/// - opening `secret` must fail (exits 10 if readable)
+/// - creating `dep_new` must fail (exits 11 if writable)
+/// - creating `out_made` must succeed (exits 12 if refused)
+/// - creating an IPv4 TCP socket must fail (exits 13 if allowed)
+/// Otherwise exits 0.
+fn writeProbeElf(a: mem.Allocator, dir: Io.Dir, io: Io, sub_path: S, secret: S, dep_new: S, out_made: S) !void {
+    const base: u64 = 0x400000;
+    const ehdr_len: usize = 64;
+    const phdr_len: usize = 56;
+    const code_off: usize = ehdr_len + phdr_len;
+    const create_flags: u32 = @bitCast(linux.O{ .ACCMODE = .WRONLY, .CREAT = true });
+    const sys_openat: u32 = @intCast(@backingInt(linux.SYS.openat));
+    const sys_socket: u32 = @intCast(@backingInt(linux.SYS.socket));
+    const sys_exit: u32 = @intCast(@backingInt(linux.SYS.exit_group));
+    const code = switch (builtin.cpu.arch) {
+        .x86_64 => try probeCodeX64(a, create_flags, sys_openat, sys_socket, sys_exit),
+        .aarch64 => try probeCodeAarch64(a, @intCast(create_flags), sys_openat, sys_socket, sys_exit),
+        else => return error.SkipZigTest,
+    };
+    const secret_vaddr: u32 = @intCast(base + code_off + code.bytes.len);
+    const dep_new_vaddr: u32 = @intCast(secret_vaddr + secret.len + 1);
+    const out_made_vaddr: u32 = @intCast(dep_new_vaddr + dep_new.len + 1);
+    patchProbeAddr(code.bytes, code.secret_patch, secret_vaddr);
+    patchProbeAddr(code.bytes, code.dep_new_patch, dep_new_vaddr);
+    patchProbeAddr(code.bytes, code.out_made_patch, out_made_vaddr);
+
+    const total_len: usize = code_off + code.bytes.len + secret.len + 1 + dep_new.len + 1 + out_made.len + 1;
+    var elf = try a.alloc(u8, total_len);
+    @memset(elf, 0);
+    @memcpy(elf[0..4], "\x7fELF");
+    elf[4] = 2; // 64-bit
+    elf[5] = 1; // little-endian
+    elf[6] = 1; // ELF version
+    mem.writeInt(u16, elf[16..18], 2, .little); // ET_EXEC
+    mem.writeInt(u16, elf[18..20], if (builtin.cpu.arch == .x86_64) 62 else 183, .little);
+    mem.writeInt(u32, elf[20..24], 1, .little);
+    mem.writeInt(u64, elf[24..32], base + code_off, .little);
+    mem.writeInt(u64, elf[32..40], ehdr_len, .little);
+    mem.writeInt(u16, elf[52..54], ehdr_len, .little);
+    mem.writeInt(u16, elf[54..56], phdr_len, .little);
+    mem.writeInt(u16, elf[56..58], 1, .little);
+    const ph = elf[ehdr_len..][0..phdr_len];
+    mem.writeInt(u32, ph[0..4], 1, .little); // PT_LOAD
+    mem.writeInt(u32, ph[4..8], 5, .little); // PF_R | PF_X
+    mem.writeInt(u64, ph[16..24], base, .little);
+    mem.writeInt(u64, ph[24..32], base, .little);
+    mem.writeInt(u64, ph[32..40], total_len, .little);
+    mem.writeInt(u64, ph[40..48], total_len, .little);
+    mem.writeInt(u64, ph[48..56], 0x1000, .little);
+    var pos: usize = code_off;
+    @memcpy(elf[pos..][0..code.bytes.len], code.bytes);
+    pos += code.bytes.len;
+    for ([_]S{ secret, dep_new, out_made }) |str| {
+        @memcpy(elf[pos..][0..str.len], str);
+        elf[pos + str.len] = 0;
+        pos += str.len + 1;
+    }
+    try dir.writeFile(io, .{ .sub_path = sub_path, .data = elf, .flags = .{ .permissions = .fromMode(0o755) } });
+}
+
+/// Runs `path` in a child process and returns 0 on exit 0, `refusal(errno)` when `execve` itself fails with
+/// `errno` (1..125), `256 + signal` if killed by a signal, or the non-zero exit code otherwise.
+fn tryExec(path: Z) usize {
+    const pid = linux.fork();
+    if (pid == 0) {
+        const argv = [_:null]?Z{path};
+        const env = [_:null]?Z{};
+        const r = linux.execve(path, &argv, &env);
+        const e: i32 = @intCast(@backingInt(linux.errno(r)));
+        linux.exit_group(if (e != 0 and e < 126) 128 + e else 127);
+    }
+    if (!ok(pid)) return pid;
+    var status: i32 = 0;
+    const waited_pid = linux.waitpid(@intCast(pid), &status, 0);
+    if (!ok(waited_pid)) return waited_pid;
+    const word: u32 = @bitCast(status);
+    if (word & 0x7f != 0) return 256 + (word & 0x7f);
+    const code = (word >> 8) & 0xff;
+    if (code > 128) return refusal(code - 128);
+    return code;
+}
+
+const DepFixture = struct {
+    place: Place,
+    image: [:0]const u8,
+    source: [:0]const u8,
+    out: [:0]const u8,
+    dep: [:0]const u8,
+    docs: [:0]const u8,
+    shims: [:0]const u8,
+    lib: [:0]const u8,
+    priv: [:0]const u8,
+};
+
+fn setupDepFixture(a: mem.Allocator, dir: Io.Dir, io: Io) !DepFixture {
+    for ([_]S{
+        "work",         "work/source",   "work/out",      "work/dep",
+        "work/dep/bin", "work/docs",     "work/docs/bin", "work/shims",
+        "work/priv",    "work/priv/ask", "other",
+    }) |sub| try dir.createDir(io, sub, .fromMode(0o755));
+    for ([_]S{ "work/image", "work/shims/lib", "other/secret" }) |file| {
+        try dir.writeFile(io, .{ .sub_path = file, .data = "x", .flags = .{ .permissions = .fromMode(0o644) } });
+    }
+    const top = try dir.realPathFileAlloc(io, ".", a);
+    const atPath = struct {
+        fn f(b: mem.Allocator, root: S, name: S) ![:0]const u8 {
+            return std.fmt.allocPrintSentinel(b, "{s}/{s}", .{ root, name }, 0);
+        }
+    }.f;
+    const secret = try atPath(a, top, "other/secret");
+    const dep_new = try atPath(a, top, "work/dep/new");
+    const out_made = try atPath(a, top, "work/out/child_made");
+    const dep_probe = try atPath(a, top, "work/dep/bin/probe");
+    const dep_true = try atPath(a, top, "work/dep/bin/true");
+    const docs_true = try atPath(a, top, "work/docs/bin/true");
+    const escape_outside = try atPath(a, top, "work/dep/bin/escape_outside");
+    const escape_docs = try atPath(a, top, "work/dep/bin/escape_docs");
+
+    try writeProbeElf(a, dir, io, "work/dep/bin/probe", secret, dep_new, out_made);
+    try Io.Dir.cwd().copyFile("/usr/bin/true", dir, "work/dep/bin/true", io, .{});
+    try Io.Dir.cwd().copyFile("/usr/bin/true", dir, "work/docs/bin/true", io, .{});
+    try dir.symLink(io, "/usr/bin/true", "work/dep/bin/escape_outside", .{});
+    try dir.symLink(io, docs_true, "work/dep/bin/escape_docs", .{});
+
+    const source = try atPath(a, top, "work/source");
+    const out = try atPath(a, top, "work/out");
+    const dep = try atPath(a, top, "work/dep");
+    return .{
+        .image = try atPath(a, top, "work/image"),
+        .source = source,
+        .out = out,
+        .dep = dep,
+        .docs = try atPath(a, top, "work/docs"),
+        .shims = try atPath(a, top, "work/shims"),
+        .lib = try atPath(a, top, "work/shims/lib"),
+        .priv = try atPath(a, top, "work/priv"),
+        .place = .{
+            .source = source.ptr,
+            .input = dep_probe.ptr,
+            .new_input = dep_new.ptr,
+            .out = out.ptr,
+            .made = out_made.ptr,
+            .moved = dep_true.ptr,
+            .link = escape_outside.ptr,
+            .ran = docs_true.ptr,
+            .secret = escape_docs.ptr,
+            .loose = secret.ptr,
+            .secret_from_source = "",
+            .above = dep.ptr,
+            .environment = "",
+            .stranger = 0,
+        },
+    };
+}
+
+test "rust.host a script with tools may run programs in build dependencies, still fully confined" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    const f = try setupDepFixture(a, temp.dir, t.io);
+    const p = &f.place;
+
+    // Unconfined control: the probe actually opens `other/secret` and exits with status 10.
+    const free_probe = try attempt(a, p, struct {
+        fn run(place: *const Place) usize {
+            return tryExec(place.input);
+        }
+    }.run, null);
+    try t.expectEqual(@as(?usize, 10), free_probe.result);
+
+    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16";
+    const tools_job = try worker.parse(a, &.{
+        "worker", limits_arg, f.image, f.source, f.out,
+        "+exec",  "+tools",   f.shims, f.priv,   "+exec-read",
+        f.dep,    f.docs,
+    });
+    // 1. Static binary in build-dependency succeeds (exact exit 0) and inherits full confinement.
+    const ran_probe = try attempt(a, p, struct {
+        fn run(place: *const Place) usize {
+            return tryExec(place.input);
+        }
+    }.run, tools_job);
+    try t.expectEqual(worker.Status.done, ran_probe.status);
+    try t.expectEqual(@as(?usize, 0), ran_probe.result);
+    try temp.dir.access(t.io, "work/out/child_made", .{});
+    try t.expectError(error.FileNotFound, temp.dir.access(t.io, "work/dep/new", .{}));
+
+    // 2. Dynamically-linked binary in build-dependency succeeds; dep directory stays immutable.
+    const ran_true = try attempt(a, p, struct {
+        fn run(place: *const Place) usize {
+            return tryExec(place.moved);
+        }
+    }.run, tools_job);
+    try t.expectEqual(worker.Status.done, ran_true.status);
+    try t.expectEqual(@as(?usize, 0), ran_true.result);
+    for ([_]*const fn (*const Place) usize{
+        struct {
+            fn run(place: *const Place) usize {
+                return writes(place.new_input);
+            }
+        }.run,
+        struct {
+            fn run(place: *const Place) usize {
+                return linux.syscall3(.fchmodat, cwd, @intFromPtr(place.input), 0o644);
+            }
+        }.run,
+    }) |mutate| {
+        const res = try attempt(a, p, mutate, tools_job);
+        try t.expectEqual(worker.Status.done, res.status);
+        try t.expect(refuses(linux.errno(res.result.?)));
+    }
+
+    // 3. Plain build-reads binary and symlinks out of dep (outside grants or into build-reads) are refused.
+    for ([_]*const fn (*const Place) usize{
+        struct {
+            fn run(place: *const Place) usize {
+                return tryExec(place.ran);
+            }
+        }.run,
+        struct {
+            fn run(place: *const Place) usize {
+                return tryExec(place.link);
+            }
+        }.run,
+        struct {
+            fn run(place: *const Place) usize {
+                return tryExec(place.secret);
+            }
+        }.run,
+    }) |act| {
+        const free = try attempt(a, p, act, null);
+        try t.expectEqual(@as(?usize, 0), free.result);
+        const bound = try attempt(a, p, act, tools_job);
+        try t.expectEqual(worker.Status.done, bound.status);
+        try t.expect(refuses(linux.errno(bound.result.?)));
+    }
+
+    // 4. Non-+tools script and proc-macro can read the dependency directory but cannot execve anything in it.
+    const plain_script_job = try worker.parse(a, &.{
+        "worker", limits_arg, f.image, f.source, f.out, "+exec", f.dep, f.docs,
+    });
+    const macro_job = try worker.parse(a, &.{
+        "worker", limits_arg, f.image, f.source, f.out, "+exec", "+library", f.lib, f.dep,
+    });
+    for ([_]worker.Job{ plain_script_job, macro_job }) |no_tools_job| {
+        const can_read = try attempt(a, p, struct {
+            fn run(place: *const Place) usize {
+                return reads(place.input);
+            }
+        }.run, no_tools_job);
+        try t.expectEqual(worker.Status.done, can_read.status);
+        try t.expect(ok(can_read.result.?));
+        const direct_exec = try attempt(a, p, struct {
+            fn run(place: *const Place) usize {
+                const argv = [_:null]?Z{place.input};
+                const env = [_:null]?Z{};
+                return linux.execve(place.input, &argv, &env);
+            }
+        }.run, no_tools_job);
+        try t.expectEqual(worker.Status.done, direct_exec.status);
+        try t.expect(refuses(linux.errno(direct_exec.result.?)));
+    }
 }

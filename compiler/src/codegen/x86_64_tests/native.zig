@@ -144,7 +144,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
         "\x0f\x94\xc0\x0f\x9b\xc4\x20\xe0", // ordered equality
         "\x0f\x95\xc0\x0f\x9a\xc4\x08\xe0", // unordered or unequal
         "\x0f\x97\xc0", "\x0f\x93\xc0", // reversed < and <=
-        "\x4c\x31\xd0", // negate by toggling the sign bit
+        "\x66\x0f\x57", // negate by toggling the sign bit in XMM
         "\x44\x38\x14\x01", // scalar memchr tail
         "\x49\x8b\x02",
         "\x49\x89\x02",
@@ -155,8 +155,8 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     for ([_][]const u8{
         "\x49\x8b\x02",                     "\x49\x89\x02",         "\x49\x87\x02",
         "\x48\xf7\xd8\xf0\x49\x0f\xc1\x02", "\x4c\x01\xd0\x0f\x92", "\x4c\x29\xd0\x0f\x92",
-        "\x0f\x94\xc0\x0f\x9b",             "\x0f\x95\xc0\x0f\x9a", "\x2e\xc8\x0f\x97",
-        "\x2e\xc8\x0f\x93",                 "\x48\x0f\xba\xe8\x3f", "\xf2\x0f\x58\xc0",
+        "\x0f\x94\xc0\x0f\x9b",             "\x0f\x95\xc0\x0f\x9a", "\x66\x0f\x2e",
+        "\x48\x0f\xba\xe8\x3f",             "\xf2\x0f\x58",
     }) |seq| try expect(has(code, seq));
     for ([_]u8{ 0x21, 0x09, 0x31 }) |opcode| {
         try expect(has(code, &.{ 0x4c, opcode, 0xd9, 0xf0, 0x49, 0x0f, 0xb1, 0x0a, 0x75 }));
@@ -221,7 +221,27 @@ test "x86 parallel layout preserves function order and fuses single-use comparis
         try expect(p.word_idx >= c.fn_byte_offsets.items[i]);
         try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
     }
-    try expect(has(c.functionBytes(loop), "\x4c\x39\xd0\x0f\x84"));
+    const loop_bytes = c.functionBytes(loop);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = loop_bytes };
+    const no_reg = @import("../regalloc_check.zig").NO;
+    var fused_cmp = false;
+    var saw_test = false;
+    var pos: u32 = 0;
+    while (pos < loop_bytes.len) {
+        const step = decoder.decode(pos).?;
+        if (step.kind == .op and step.flags_out and step.rd == no_reg) {
+            // `test r, r` decodes with `order == .none` and `b != NO`; fused `cmp` has `.compare` or `b == NO`.
+            if (step.order == .none and step.b != no_reg) saw_test = true;
+            if ((step.order == .compare or step.b == no_reg) and step.next < loop_bytes.len) {
+                const next = decoder.decode(step.next).?;
+                if (next.kind == .cond and next.flags_in) fused_cmp = true;
+            }
+        }
+        pos = step.next;
+    }
+    try expect(fused_cmp and !saw_test);
+    // Direct ALU + rematerialized constants keep the whole loop well under the old rax/r10-staged size.
+    try expect(loop_bytes.len <= 64);
 }
 
 const JitArena = @import("../jit.zig").JitArena;

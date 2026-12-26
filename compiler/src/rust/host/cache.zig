@@ -188,6 +188,10 @@ pub const Image = struct {
     run: Digest,
     library: S,
     reads: []const S,
+    /// Immutable build-dependency directories whose programs a script with tools may start.
+    /// Derived from `unit.dependencies` (already covered by `module_id` and `run`), and always included in the
+    /// hashed read list via `allReads` so existing replay keys stay stable while worker/program changes stay distinct.
+    exec_reads: []const S = &.{},
     /// Of the direct dependencies whose metadata it gets. `run` covers them.
     published: []const Published = &.{},
     source: S,
@@ -196,11 +200,17 @@ pub const Image = struct {
     /// Where the script runs and is recorded when it is not the cache's own place.
     place: ?struct { worker: S, records: Dir, probes: Dir } = null,
 
+    /// All reads hashed into the key, including any executable dependency grants not already in `reads`.
+    fn allReads(self: Image, a: A) ![]const S {
+        return host.Runner.mergeReads(a, self.reads, self.exec_reads);
+    }
+
     /// All that the script may read besides its own package.
     fn readable(self: Image, a: A) ![]const S {
-        const all = try a.alloc(S, self.reads.len + self.published.len);
-        @memcpy(all[0..self.reads.len], self.reads);
-        for (all[self.reads.len..], self.published) |*to, package| to.* = package.dir;
+        const base = try self.allReads(a);
+        const all = try a.alloc(S, base.len + self.published.len);
+        @memcpy(all[0..base.len], base);
+        for (all[base.len..], self.published) |*to, package| to.* = package.dir;
         return all;
     }
 };
@@ -326,6 +336,221 @@ test "rust.host two roots share a run whatever the order of what it may read" {
     try t.expect(!mem.eql(u8, &keys[0], &keys[2]));
 }
 
+test "rust.host executable dependency grants keep replay keys and still enter the key when listed alone" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "src", "dep", "docs" }) |name| try tmp.dir.createDirPath(t.io, name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "worker", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/tool", .data = "v1" });
+    const src = try tmp.dir.realPathFileAlloc(t.io, "src", a);
+    const dep = try tmp.dir.realPathFileAlloc(t.io, "dep", a);
+    const docs = try tmp.dir.realPathFileAlloc(t.io, "docs", a);
+    const worker = try tmp.dir.realPathFileAlloc(t.io, "worker", a);
+    var c = Cache{ .arena = a, .runner = .{ .io = t.io, .worker = worker } };
+    const tools: host.tool_broker.Tools = .{ .zig = "/zig", .shims = "/shims", .digest = @splat(3) };
+    const base_image: Image = .{
+        .module_id = @splat(1),
+        .run = @splat(2),
+        .library = worker,
+        .reads = &.{ docs, dep },
+        .source = src,
+        .program = .{ .script = tools },
+        .runtime = .{
+            .out_dir = "/out",
+            .cargo = "",
+            .rustc_probe = "",
+            .rustdoc = "",
+            .jobs = 1,
+            .debug_info = false,
+            .opt_level = .@"0",
+            .profile = .debug,
+            .rustflags = &.{},
+        },
+    };
+    var with_exec = base_image;
+    with_exec.exec_reads = &.{dep};
+    const key_with_tools = try c.keyOf(a, with_exec, &.{});
+    try t.expectEqualDeep(try c.keyOf(a, base_image, &.{}), key_with_tools);
+    // Changing between pinned tools and no-tools changes the cache key.
+    var no_tools = with_exec;
+    no_tools.program = .{ .script = null };
+    try t.expect(!mem.eql(u8, &key_with_tools, &try c.keyOf(a, no_tools, &.{})));
+    // Even if a caller omits `dep` from `reads`, `exec_reads` is still hashed into the key.
+    var exec_only = base_image;
+    exec_only.reads = &.{docs};
+    exec_only.exec_reads = &.{dep};
+    const before = try c.keyOf(a, exec_only, &.{});
+    try t.expectEqualDeep(key_with_tools, before);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/tool", .data = "v2" });
+    try t.expect(!mem.eql(u8, &before, &try c.keyOf(a, exec_only, &.{})));
+    // Changing only the executable bit invalidates a live stored transcript while replay keeps existing keys.
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.createDirPath(t.io, "records");
+        try tmp.dir.createDirPath(t.io, "out");
+        var records = try tmp.dir.openDir(t.io, "records", .{});
+        defer records.close(t.io);
+        const out_dir = try tmp.dir.realPathFileAlloc(t.io, "out", a);
+        const tool_path = try fs.path.join(a, &.{ dep, "tool" });
+        const tool_z = try a.dupeSentinel(u8, tool_path, 0);
+        try t.expectEqual(0, std.c.chmod(tool_z, 0o755));
+        const modes_exec = try execModes(a, t.io, &.{dep});
+        const id: Digest = @splat(9);
+        const with_modes: Transcript = .{
+            .generated = @splat(4),
+            .stdout = "ok\n",
+            .stderr = "",
+            .exec = .{ .modes = modes_exec },
+        };
+        var live_img = with_exec;
+        live_img.runtime.out_dir = out_dir;
+        var no_exec_img = live_img;
+        no_exec_img.exec_reads = &.{};
+        try with_modes.publish(records, t.io, id);
+        try t.expect((try c.still(a, records, id, live_img)) != null);
+        // Flip executable bit only (0o755 -> 0o644): content is unchanged, execModes changes, live still() invalidates.
+        const refused_exec = try c.refusalName(a, with_exec, @splat(5));
+        try t.expectEqual(0, std.c.chmod(tool_z, 0o644));
+        const modes_plain = try execModes(a, t.io, &.{dep});
+        try t.expect(!mem.eql(u8, &modes_exec, &modes_plain));
+        try t.expectEqual(@as(?Transcript, null), try c.still(a, records, id, live_img));
+        // Cached refusal identity changes across 0o644 -> 0o755 so restoring execute permission does not hit a stale
+        // refusal.
+        const refused_plain = try c.refusalName(a, with_exec, @splat(5));
+        try t.expect(!mem.eql(u8, refused_exec, refused_plain));
+        try t.expectEqual(0, std.c.chmod(tool_z, 0o755));
+        try t.expectEqualStrings(refused_exec, try c.refusalName(a, with_exec, @splat(5)));
+        // Special execution-blocking bits (setuid/setgid/sticky) also change execModes and refusal identity.
+        try t.expectEqual(0, std.c.chmod(tool_z, 0o4755));
+        const stat_suid = try Dir.cwd().statFile(t.io, tool_path, .{ .follow_symlinks = false });
+        if (stat_suid.permissions.toMode() & 0o4000 != 0) {
+            const modes_suid = try execModes(a, t.io, &.{dep});
+            try t.expect(!mem.eql(u8, &modes_exec, &modes_suid));
+            try t.expect(!mem.eql(u8, refused_exec, try c.refusalName(a, with_exec, @splat(5))));
+        }
+        try t.expectEqual(0, std.c.chmod(tool_z, 0o755));
+        // Replay mode rejects a transcript whose checksummed exec state disagrees or is present when `exec_reads` is
+        // empty (without deleting it on disk).
+        try with_modes.publish(records, t.io, id);
+        c.replay = true;
+        try t.expectEqual(0, std.c.chmod(tool_z, 0o644));
+        try t.expectEqual(@as(?Transcript, null), try c.still(a, records, id, live_img));
+        try t.expectEqual(@as(?Transcript, null), try c.still(a, records, id, no_exec_img));
+        try t.expectEqual(0, std.c.chmod(tool_z, 0o755));
+        try t.expect((try c.still(a, records, id, live_img)) != null);
+        // Live mode also invalidates when the last executable grant is removed (`exec_reads` becomes empty).
+        c.replay = false;
+        try t.expectEqual(@as(?Transcript, null), try c.still(a, records, id, no_exec_img));
+        // A new transcript recorded without executable grants (`exec = .none`) hits for `no_exec_img`,
+        // and misses in both replay and live modes once executable grants are added.
+        const no_modes: Transcript = .{ .generated = @splat(4), .stdout = "ok\n", .stderr = "", .exec = .none };
+        try no_modes.publish(records, t.io, id);
+        c.replay = true;
+        try t.expect((try c.still(a, records, id, no_exec_img)) != null);
+        try t.expectEqual(@as(?Transcript, null), try c.still(a, records, id, live_img));
+        c.replay = false;
+        try t.expectEqual(@as(?Transcript, null), try c.still(a, records, id, live_img));
+        // Legacy v1 transcript loads cleanly in replay mode both with and without `exec_reads`, and upgrades on live.
+        const legacy: Transcript = .{ .generated = @splat(4), .stdout = "ok\n", .stderr = "", .exec = .legacy };
+        try legacy.publish(records, t.io, id);
+        c.replay = true;
+        try t.expect((try c.still(a, records, id, live_img)) != null);
+        try t.expect((try c.still(a, records, id, no_exec_img)) != null);
+        c.replay = false;
+        try t.expectEqual(@as(?Transcript, null), try c.still(a, records, id, live_img));
+        // Executables and symlinks inside a Cargo-marked `target/` directory invalidate live execModes.
+        try tmp.dir.createDirPath(t.io, "dep/target");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/target/CACHEDIR.TAG", .data = "" });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "dep/target/bin",
+            .data = "bin-v1",
+            .flags = .{ .permissions = .fromMode(0o755) },
+        });
+        const target_v1 = try execModes(a, t.io, &.{dep});
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "dep/target/bin",
+            .data = "bin-v2",
+            .flags = .{ .permissions = .fromMode(0o755) },
+        });
+        const target_v2 = try execModes(a, t.io, &.{dep});
+        try t.expect(!mem.eql(u8, &target_v1, &target_v2));
+        const target_bin_z = try a.dupeSentinel(u8, try fs.path.join(a, &.{ dep, "target", "bin" }), 0);
+        try t.expectEqual(0, std.c.chmod(target_bin_z, 0o644));
+        try t.expect(!mem.eql(u8, &target_v2, &try execModes(a, t.io, &.{dep})));
+        try tmp.dir.symLink(t.io, "bin", "dep/target/link", .{});
+        const link_a = try execModes(a, t.io, &.{dep});
+        try tmp.dir.deleteFile(t.io, "dep/target/link");
+        try tmp.dir.symLink(t.io, "other", "dep/target/link", .{});
+        try t.expect(!mem.eql(u8, &link_a, &try execModes(a, t.io, &.{dep})));
+        // Content-only edit to a non-executable 0o644 file inside marked `target/` also changes execModes.
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "dep/target/data.cfg",
+            .data = "cfg-v1",
+            .flags = .{ .permissions = .fromMode(0o644) },
+        });
+        const cfg_v1 = try execModes(a, t.io, &.{dep});
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "dep/target/data.cfg",
+            .data = "cfg-v2",
+            .flags = .{ .permissions = .fromMode(0o644) },
+        });
+        const cfg_v2 = try execModes(a, t.io, &.{dep});
+        try t.expect(!mem.eql(u8, &cfg_v1, &cfg_v2));
+        // Creating and removing an empty directory inside marked `target/` also changes execModes.
+        try tmp.dir.createDirPath(t.io, "dep/target/empty");
+        const with_empty = try execModes(a, t.io, &.{dep});
+        try t.expect(!mem.eql(u8, &cfg_v2, &with_empty));
+        try tmp.dir.deleteDir(t.io, "dep/target/empty");
+        try t.expectEqualDeep(cfg_v2, try execModes(a, t.io, &.{dep}));
+        // Legacy replay skips `execModes`, so an unsupported entry in marked `target/` never breaks v1 replay.
+        if (@import("builtin").os.tag == .linux) {
+            const linux = std.os.linux;
+            const fifo_z = try a.dupeSentinel(u8, try fs.path.join(a, &.{ dep, "target", "pipe" }), 0);
+            const made = linux.syscall4(
+                .mknodat,
+                @bitCast(@as(isize, linux.AT.FDCWD)),
+                @intFromPtr(fifo_z.ptr),
+                linux.S.IFIFO | 0o600,
+                0,
+            );
+            try t.expectEqual(linux.E.SUCCESS, linux.errno(made));
+            defer tmp.dir.deleteFile(t.io, "dep/target/pipe") catch {};
+            try t.expectError(error.UnsupportedHostFile, execModes(a, t.io, &.{dep}));
+            // Exercise the full `Cache.script()` replay path twice (disk hit then in-memory hit) so eager `execModes`
+            // in `script()` would be caught too.
+            const out_gen = try snapshot(a, t.io, out_dir, .{ .made = &.{ src, docs, dep } }, null);
+            const live_key = try c.keyOf(a, live_img, &.{});
+            const legacy_script: Transcript = .{
+                .generated = out_gen,
+                .stdout = "ok\n",
+                .stderr = "",
+                .exec = .legacy,
+            };
+            try legacy_script.publish(records, t.io, live_key);
+            c.store = records;
+            defer c.store = null;
+            c.replay = true;
+            for (0..2) |_| {
+                const replayed = try c.script(live_img, &.{}, &.{});
+                try t.expectEqualStrings("ok\n", replayed.stdout);
+            }
+            // A v2 transcript still validates `execModes` in replay mode.
+            _ = c.records.remove(live_key);
+            const v2_script: Transcript = .{
+                .generated = out_gen,
+                .stdout = "ok\n",
+                .stderr = "",
+                .exec = .{ .modes = modes_exec },
+            };
+            try v2_script.publish(records, t.io, live_key);
+            try t.expectError(error.UnsupportedHostFile, c.script(live_img, &.{}, &.{}));
+        }
+    }
+}
+
 test "rust.host 5014 a missing input in a granted sibling stays in the cache key" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -372,9 +597,114 @@ test "rust.host 5014 a missing input in a granted sibling stays in the cache key
 }
 
 const Transcript = @import("records.zig").Transcript;
+
+fn hasTools(program: ?host.Program) bool {
+    const p = program orelse return false;
+    return switch (p) {
+        .script => |tools| tools != null,
+        .macro_library => false,
+    };
+}
+
+/// Execution-relevant mode bits: execute (`0o111`) plus setuid/setgid/sticky (`0o7000`), which both Linux and macOS
+/// workers check before executing a file.
+fn execModeBits(info: Io.File.Stat) u16 {
+    return if (@import("builtin").os.tag == .windows) 0 else @truncate(info.permissions.toMode() & 0o7111);
+}
+
+/// Hashes execution-relevant mode bits of regular files under `exec_reads` so a `chmod` invalidates cached runs and
+/// cached refusals without altering `Cache.inputs` keys used by existing replay stores.
+fn execModes(a: A, io: Io, exec_reads: []const S) !Digest {
+    const roots = try a.dupe(S, exec_reads);
+    mem.sort(S, roots, {}, struct {
+        fn before(_: void, x: S, y: S) bool {
+            return mem.lessThan(u8, x, y);
+        }
+    }.before);
+    var h = Hash.init(.{});
+    for (roots, 0..) |root, i| {
+        if (i != 0 and mem.eql(u8, roots[i - 1], root)) continue;
+        add(&h, root);
+        const info = try Dir.cwd().statFile(io, root, .{ .follow_symlinks = false });
+        if (info.kind == .file) {
+            var bytes: [2]u8 = undefined;
+            mem.writeInt(u16, &bytes, execModeBits(info), .little);
+            h.update(&bytes);
+            continue;
+        }
+        var dir = try Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(io);
+        const built = if (dir.access(io, "target/CACHEDIR.TAG", .{})) |_| true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        var walk = try dir.walk(a);
+        defer walk.deinit();
+        const ModeEntry = struct {
+            path: S,
+            kind: u8,
+            bits: u16,
+            extra: ?S,
+
+            fn less(_: void, l: @This(), r: @This()) bool {
+                return mem.lessThan(u8, l.path, r.path);
+            }
+        };
+        var entries: ArrayList(ModeEntry) = .empty;
+        while (try walk.next(io)) |item| {
+            const in_target = built and (mem.eql(u8, item.path, "target") or mem.startsWith(u8, item.path, "target/"));
+            switch (item.kind) {
+                .file => {
+                    if (entries.items.len >= 1 << 20) return error.HostTreeTooLarge;
+                    const file_info = try dir.statFile(io, item.path, .{ .follow_symlinks = false });
+                    // `snapshotAt` skips a Cargo-marked `target/`, so hash all file contents there too.
+                    const content: ?S = if (in_target)
+                        try a.dupe(u8, &try fileHash(io, dir, item.path))
+                    else
+                        null;
+                    try entries.append(a, .{
+                        .path = try a.dupe(u8, item.path),
+                        .kind = 0,
+                        .bits = execModeBits(file_info),
+                        .extra = content,
+                    });
+                },
+                .sym_link => if (in_target) {
+                    if (entries.items.len >= 1 << 20) return error.HostTreeTooLarge;
+                    var link_buf: [fs.max_path_bytes]u8 = undefined;
+                    const dest = link_buf[0..try dir.readLink(io, item.path, &link_buf)];
+                    try entries.append(a, .{
+                        .path = try a.dupe(u8, item.path),
+                        .kind = 1,
+                        .bits = 0,
+                        .extra = try a.dupe(u8, dest),
+                    });
+                },
+                .directory => if (in_target) {
+                    if (entries.items.len >= 1 << 20) return error.HostTreeTooLarge;
+                    try entries.append(a, .{ .path = try a.dupe(u8, item.path), .kind = 2, .bits = 0, .extra = null });
+                },
+                else => if (in_target) return error.UnsupportedHostFile,
+            }
+        }
+        mem.sort(ModeEntry, entries.items, {}, ModeEntry.less);
+        for (entries.items) |item| {
+            add(&h, item.path);
+            var bytes: [3]u8 = undefined;
+            bytes[0] = item.kind;
+            mem.writeInt(u16, bytes[1..3], item.bits, .little);
+            h.update(&bytes);
+            h.update(&.{@intFromBool(item.extra != null)});
+            if (item.extra) |extra| add(&h, extra);
+        }
+    }
+    return finish(&h);
+}
+
+const ExecState = @import("records.zig").ExecState;
 /// Raise it when `Cache.inputs`, `said`, `modules.run` or `Store.image` puts other parts into a key.
 pub const version = "script-v5";
-const Record = struct { result: host.Output, generated: Digest };
+const Record = struct { result: host.Output, generated: Digest, exec: ExecState = .none };
 pub const Cache = struct {
     script_inputs: ?*@import("script_inputs.zig").Report = null,
     arena: A,
@@ -488,22 +818,35 @@ pub const Cache = struct {
         const out = image.runtime.out_dir;
         // Grants are per script. The next package must not inherit this one's roots.
         const previous = self.runner.reads;
+        const previous_exec = self.runner.exec_reads;
         const program = self.runner.program;
         defer {
             self.runner.reads = previous;
+            self.runner.exec_reads = previous_exec;
             self.runner.program = program;
         }
-        self.runner.reads = image.reads;
+        self.runner.reads = try image.allReads(a);
+        self.runner.exec_reads = image.exec_reads;
         self.runner.program = image.program;
         const id = try self.key(a, image, without);
         if (self.records.get(id)) |record| {
-            const generated = try self.made(a, image, out);
-            if (!mem.eql(u8, &generated, &record.generated)) try self.changed(out);
-            return record.result;
+            const valid = switch (record.exec) {
+                .legacy => self.replay,
+                .none, .modes => meta.eql(record.exec, try self.execState(a, image)),
+            };
+            if (valid) {
+                const generated = try self.made(a, image, out);
+                if (!mem.eql(u8, &generated, &record.generated)) try self.changed(out);
+                return record.result;
+            }
+            _ = self.records.remove(id);
+            if (!self.replay) if (self.store) |dir| try gone(dir, io, &fmt.bytesToHex(id, .lower));
         }
         const saved = if (self.store) |dir| try self.kept(a, dir, id, image) else null;
+        var exec_state: ExecState = if (saved) |entry| entry.exec else .none;
         var result = if (saved) |entry| try self.runner.parse(self.arena, out, entry.stdout, entry.stderr) else blk: {
             if (self.replay) return error.MissingHostTranscript;
+            exec_state = try self.execState(a, image);
             var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
             defer root.close(io);
             var it = root.iterate();
@@ -539,6 +882,7 @@ pub const Cache = struct {
                     .generated = generated,
                     .stdout = result.stdout,
                     .stderr = result.stderr,
+                    .exec = exec_state,
                 };
                 try transcript.publish(dir, io, id);
             }
@@ -549,7 +893,11 @@ pub const Cache = struct {
                 result.asked = try self.asked(dir, id);
             }
         }
-        try self.records.put(self.arena, id, .{ .result = result, .generated = generated });
+        try self.records.put(
+            self.arena,
+            id,
+            .{ .result = result, .generated = generated, .exec = exec_state },
+        );
         return result;
     }
 
@@ -594,6 +942,17 @@ pub const Cache = struct {
         return finish(&h);
     }
 
+    /// Name of the cached refusal file for `image`, binding live executable-dependency mode bits when tools are
+    /// enabled.
+    fn refusalName(self: *Cache, a: A, image: Image, probe_by: Digest) !S {
+        const by = fmt.bytesToHex(probe_by, .lower);
+        const suffix = if (image.exec_reads.len != 0 and hasTools(image.program)) blk: {
+            const modes = fmt.bytesToHex(try execModes(a, self.runner.io, image.exec_reads), .lower);
+            break :blk try mem.concat(a, u8, &.{ ".refused-", by[0..16], "-", modes[0..16] });
+        } else try mem.concat(a, u8, &.{ ".refused-", by[0..16] });
+        return beside(a, try self.keyOf(a, image, &.{}), suffix);
+    }
+
     fn beside(a: A, id: Digest, kind: S) !S {
         return mem.concat(a, u8, &.{ &fmt.bytesToHex(id, .lower), kind });
     }
@@ -631,8 +990,7 @@ pub const Cache = struct {
         const probes = self.runner.probes;
         const dir = self.store;
         if (self.replay or probes == null or dir == null) return self.decided(a, units, index, image, env, metadata);
-        const by = fmt.bytesToHex(probes.?.by, .lower);
-        const name = try beside(a, try self.keyOf(a, image, &.{}), try mem.concat(a, u8, &.{ ".refused-", by[0..16] }));
+        const name = try self.refusalName(a, image, probes.?.by);
         if (dir.?.readFileAlloc(self.runner.io, name, a, .limited(8 << 20))) |text| {
             const old = std.json.parseFromSliceLeaky(Refused, a, text, .{}) catch return error.CorruptHostStore;
             self.runner.diagnostic = try self.arena.dupe(u8, old.said);
@@ -769,20 +1127,28 @@ pub const Cache = struct {
     /// `key`, with the grants of `image`.
     fn keyOf(self: *Cache, a: A, image: Image, without: []const S) !Digest {
         const reads = self.runner.reads;
+        const exec_reads = self.runner.exec_reads;
         const program = self.runner.program;
         defer {
             self.runner.reads = reads;
+            self.runner.exec_reads = exec_reads;
             self.runner.program = program;
         }
-        self.runner.reads = image.reads;
+        self.runner.reads = try image.allReads(a);
+        self.runner.exec_reads = image.exec_reads;
         self.runner.program = image.program;
         return self.key(a, image, without);
+    }
+
+    fn execState(self: *Cache, a: A, image: Image) !ExecState {
+        if (image.exec_reads.len == 0 or !hasTools(image.program)) return .none;
+        return .{ .modes = try execModes(a, self.runner.io, image.exec_reads) };
     }
 
     /// The stored run with the files that it left. A reader refuses other files. Else the script runs again.
     fn kept(self: *Cache, a: A, dir: Dir, id: Digest, image: Image) !?Transcript {
         const out = image.runtime.out_dir;
-        const found = try self.still(a, dir, id, out) orelse return null;
+        const found = try self.still(a, dir, id, image) orelse return null;
         const io = self.runner.io;
         const now: ?Digest = if (Dir.cwd().access(io, out, .{})) self.made(a, image, out) catch |err| switch (err) {
             // No recorded run left such a file.
@@ -799,10 +1165,26 @@ pub const Cache = struct {
         return null;
     }
 
-    /// The stored run, if `rustc` would answer all that it asked as it did then. Else `out` is emptied for another.
-    fn still(self: *Cache, a: A, dir: Dir, id: Digest, out: S) !?Transcript {
+    /// The stored run, if `rustc` would answer all that it asked as it did then and executable bits in `exec_reads`
+    /// still match. Else `out` is emptied for another.
+    fn still(self: *Cache, a: A, dir: Dir, id: Digest, image: Image) !?Transcript {
         const io = self.runner.io;
+        const out = image.runtime.out_dir;
         const found = try Transcript.load(self.arena, dir, io, id) orelse return null;
+        // Legacy v1 transcripts replay immediately without touching `execModes` (which walks marked `target/`).
+        if (self.replay and found.exec == .legacy) return found;
+        const stale = switch (found.exec) {
+            .legacy => true,
+            .none, .modes => !meta.eql(found.exec, try self.execState(a, image)),
+        };
+        if (stale) {
+            if (!self.replay) {
+                try gone(dir, io, &fmt.bytesToHex(id, .lower));
+                try Dir.cwd().deleteTree(io, out);
+                try Dir.cwd().createDirPath(io, out);
+            }
+            return null;
+        }
         // A reader takes what the last run left.
         if (self.replay) return found;
         const list = try self.asked(dir, id);

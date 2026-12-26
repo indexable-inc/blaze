@@ -567,3 +567,608 @@ test "signed Mach-O thread locals start from their image in each thread" {
         try verifySignedChild(&compiled, main, "blaze_macho_threads", "", 42);
     }
 }
+
+const ShiftCase = struct { fn_id: ssa.FnId, aux: u32, binary: bool };
+
+fn addShiftCases(a: mem.Allocator, mod: *Module, cases: *std.ArrayListUnmanaged(ShiftCase)) !void {
+    const immediate_ops = [_]ssa.VectorOp{ .vshli, .vshri, .vsari, .vroli };
+    const lane_ops = [_]ssa.VectorOp{
+        .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2,
+        .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2,
+        .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2,
+    };
+    for (immediate_ops) |op| {
+        for ([_]u8{ 8, 16, 32, 64 }) |width| {
+            for ([_]u8{ 1, 3, width / 2, width - 1 }) |by| {
+                const turn: ssa.VectorOp.Turn = .{ .width = width, .by = by };
+                var b = try fixture.builder("turn", &.{ .ptr, .ptr });
+                defer b.deinit();
+                const src = try b.param(0);
+                const dst = try b.param(1);
+                try b.turnedAt(op, src, turn, dst);
+                try b.ret(try b.load64(dst, 0));
+                try cases.append(a, .{
+                    .fn_id = try mod.addFunction(a, try b.finish()),
+                    .aux = turn.encode(op),
+                    .binary = false,
+                });
+            }
+        }
+    }
+    for (lane_ops) |op| {
+        var b = try fixture.builder("lane", &.{ .ptr, .ptr, .ptr });
+        defer b.deinit();
+        const x_ptr = try b.param(0);
+        const y_ptr = try b.param(1);
+        const dst = try b.param(2);
+        _ = try b.vector(op, x_ptr, y_ptr, dst);
+        try b.ret(try b.load64(dst, 0));
+        try cases.append(a, .{
+            .fn_id = try mod.addFunction(a, try b.finish()),
+            .aux = op.encode(),
+            .binary = true,
+        });
+    }
+}
+
+test "native x86_64 SSE2 vector shifts and rotates match ssa.meaning across widths, edges and aliasing" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .x86_64) return error.SkipZigTest;
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const mode: x86.CodegenMode = if (host.os.tag == .windows) .native_windows else .native;
+    const samples = [_][2]u64{
+        .{ 0x80ff_7f00_01fe_8081, 0x7fff_ffff_8000_0000 },
+        .{ 0xffff_ffff_ffff_ffff, 0x0000_0000_0000_0000 },
+        .{ 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210 },
+    };
+    const counts = [_][2]u64{
+        .{ 0x0001_0708_0f10_1f20, 0x3f40_7f80_ff03_0506 },
+        .{ 0x0000_0000_0000_0000, 0xffff_ffff_ffff_ffff },
+        .{ 0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10 },
+    };
+
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var cases: std.ArrayListUnmanaged(ShiftCase) = .empty;
+    defer cases.deinit(a);
+    try addShiftCases(a, &mod, &cases);
+
+    var image = try x86.compileModule(a, &mod, mode);
+    defer image.deinit(a);
+    var arena = try jit.JitArena.load(a, &image);
+    defer arena.deinit();
+
+    for (cases.items) |case| {
+        for (samples) |x_val| {
+            if (!case.binary) {
+                const want = ssa.meaning.packet(case.aux, x_val, x_val).?;
+                var out: [2]u64 align(16) = @splat(0);
+                var in = x_val;
+                try testing.expectEqual(want[0], try arena.call2(case.fn_id, @intFromPtr(&in), @intFromPtr(&out)));
+                try testing.expectEqual(want, out);
+                // Direct in-place aliasing at the encoder level: dst == src.
+                try testing.expectEqual(want[0], try arena.call2(case.fn_id, @intFromPtr(&in), @intFromPtr(&in)));
+                try testing.expectEqual(want, in);
+            } else {
+                const f = try arena.getFn(*const fn (usize, usize, usize) callconv(.c) u64, case.fn_id);
+                for (counts) |y_val| {
+                    const want = ssa.meaning.packet(case.aux, x_val, y_val).?;
+                    var out: [2]u64 align(16) = @splat(0);
+                    try testing.expectEqual(want[0], f(@intFromPtr(&x_val), @intFromPtr(&y_val), @intFromPtr(&out)));
+                    try testing.expectEqual(want, out);
+                    // Direct in-place aliasing at the encoder level: dst == x and dst == y.
+                    var x_alias = x_val;
+                    try testing.expectEqual(
+                        want[0],
+                        f(@intFromPtr(&x_alias), @intFromPtr(&y_val), @intFromPtr(&x_alias)),
+                    );
+                    try testing.expectEqual(want, x_alias);
+                    var y_alias = y_val;
+                    try testing.expectEqual(
+                        want[0],
+                        f(@intFromPtr(&x_val), @intFromPtr(&y_alias), @intFromPtr(&y_alias)),
+                    );
+                    try testing.expectEqual(want, y_alias);
+                }
+            }
+        }
+    }
+}
+
+test "native x86_64 SSE2 narrowing, pack, splat, minmax and tbl match ssa.meaning" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .x86_64) return error.SkipZigTest;
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const mode: x86.CodegenMode = if (host.os.tag == .windows) .native_windows else .native;
+
+    const samples = [_][2]u64{
+        .{ 0x80ff_7f00_01fe_8081, 0x7fff_ffff_8000_0000 },
+        .{ 0x0f0e_0d0c_0b0a_0908, 0x0706_0504_0302_0100 },
+        .{ 0xff10_200f_0001_0e80, 0x1105_0302_1004_00fe },
+    };
+    const binary_ops = [_]ssa.VectorOp{
+        .veven_u8x16,  .veven_u16x8,  .veven_u32x4,
+        .vodd_u8x16,   .vodd_u16x8,   .vodd_u32x4,
+        .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4,
+        .tbl,
+    };
+    var mod: Module = .{};
+    defer mod.deinit(a);
+
+    var bin_ids: [binary_ops.len]ssa.FnId = undefined;
+    for (binary_ops, 0..) |op, i| {
+        var b = try fixture.builder("vbin", &.{ .ptr, .ptr, .ptr });
+        defer b.deinit();
+        const x_ptr = try b.param(0);
+        const y_ptr = try b.param(1);
+        const dst = try b.param(2);
+        _ = try b.vector(op, x_ptr, y_ptr, dst);
+        try b.ret(try b.load64(dst, 0));
+        bin_ids[i] = try mod.addFunction(a, try b.finish());
+    }
+    var splat_id: ssa.FnId = undefined;
+    {
+        var b = try fixture.builder("vsplat", &.{ .u64, .ptr });
+        defer b.deinit();
+        const byte = try b.param(0);
+        const dst = try b.param(1);
+        _ = try b.vector(.splat, byte, ssa.NONE, dst);
+        try b.ret(try b.load64(dst, 0));
+        splat_id = try mod.addFunction(a, try b.finish());
+    }
+    var max_id: ssa.FnId = undefined;
+    var min_id: ssa.FnId = undefined;
+    inline for (.{ ssa.VectorOp.max, ssa.VectorOp.min }, .{ &max_id, &min_id }) |op, out_id| {
+        var b = try fixture.builder("vreduce", &.{.ptr});
+        defer b.deinit();
+        try b.ret(try b.vector(op, try b.param(0), ssa.NONE, ssa.NONE));
+        out_id.* = try mod.addFunction(a, try b.finish());
+    }
+    var shrn_ids: [8]ssa.FnId = undefined;
+    for (1..9) |by| {
+        var b = try fixture.builder("vshrn", &.{.ptr});
+        defer b.deinit();
+        try b.ret(try b.vector(.shrn, try b.param(0), try b.constU64(by), ssa.NONE));
+        shrn_ids[by - 1] = try mod.addFunction(a, try b.finish());
+    }
+    // Promoted XMM loop: two vector accumulators swap and add across iterations without spilling.
+    var loop_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "vloop", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const rounds = try b.param(1);
+        try b.writeVar(0, entry, try b.load128(.u8x16, p, 0));
+        try b.writeVar(1, entry, try b.load128(.u8x16, p, 16));
+        try b.writeVar(2, entry, rounds);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const x = try b.readVar(0, head);
+        const y = try b.readVar(1, head);
+        try b.writeVar(0, head, y);
+        try b.writeVar(1, head, try b.v128(.vadd_u8x16, x, y));
+        const left = try b.sub(try b.readVar(2, head), try b.constU64(1));
+        try b.writeVar(2, head, left);
+        try b.branch(left, head, exit);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.store128(p, try b.readVar(0, exit), 0);
+        try b.store128(p, try b.readVar(1, exit), 16);
+        try b.ret(ssa.NONE);
+        loop_id = try mod.addFunction(a, try b.finish());
+    }
+
+    var image = try x86.compileModule(a, &mod, mode);
+    defer image.deinit(a);
+    var arena = try jit.JitArena.load(a, &image);
+    defer arena.deinit();
+
+    for (binary_ops, bin_ids) |op, id| {
+        const f = try arena.getFn(*const fn (usize, usize, usize) callconv(.c) u64, id);
+        for (samples) |x_val| {
+            for (samples) |y_val| {
+                const want = ssa.meaning.packet(op.encode(), x_val, y_val).?;
+                var out: [2]u64 align(16) = @splat(0);
+                try testing.expectEqual(want[0], f(@intFromPtr(&x_val), @intFromPtr(&y_val), @intFromPtr(&out)));
+                try testing.expectEqual(want, out);
+                var x_alias = x_val;
+                try testing.expectEqual(want[0], f(@intFromPtr(&x_alias), @intFromPtr(&y_val), @intFromPtr(&x_alias)));
+                try testing.expectEqual(want, x_alias);
+                var y_alias = y_val;
+                try testing.expectEqual(want[0], f(@intFromPtr(&x_val), @intFromPtr(&y_alias), @intFromPtr(&y_alias)));
+                try testing.expectEqual(want, y_alias);
+            }
+        }
+    }
+    for ([_]u64{ 0, 1, 0x7f, 0x80, 0xff, 0x1234_5678 }) |byte| {
+        const want = ssa.meaning.packet(ssa.VectorOp.splat.encode(), .{ byte, 0 }, .{ 0, 0 }).?;
+        var out: [2]u64 align(16) = @splat(0);
+        try testing.expectEqual(want[0], try arena.call2(splat_id, byte, @intFromPtr(&out)));
+        try testing.expectEqual(want, out);
+    }
+    for (samples) |x_val| {
+        try testing.expectEqual(
+            ssa.meaning.packet(ssa.VectorOp.max.encode(), x_val, x_val).?[0],
+            try arena.call1(max_id, @intFromPtr(&x_val)),
+        );
+        try testing.expectEqual(
+            ssa.meaning.packet(ssa.VectorOp.min.encode(), x_val, x_val).?[0],
+            try arena.call1(min_id, @intFromPtr(&x_val)),
+        );
+        for (1..9) |by| {
+            try testing.expectEqual(
+                ssa.meaning.packet(ssa.VectorOp.shrn.encode(), x_val, .{ by, 0 }).?[0],
+                try arena.call1(shrn_ids[by - 1], @intFromPtr(&x_val)),
+            );
+        }
+    }
+    // Check promoted XMM loop matches scalar reference and allocates no stack frame on SysV.
+    var buf: [32]u8 align(16) = undefined;
+    for (0..32) |i| buf[i] = @intCast((i * 7 + 3) & 0xff);
+    var ref = buf;
+    for (0..20) |_| {
+        var next: [16]u8 = undefined;
+        for (0..16) |j| next[j] = ref[j] +% ref[16 + j];
+        @memcpy(ref[0..16], ref[16..32]);
+        @memcpy(ref[16..32], &next);
+    }
+    const loop_fn = try arena.getFn(*const fn (usize, u64) callconv(.c) void, loop_id);
+    loop_fn(@intFromPtr(&buf), 20);
+    try testing.expectEqualSlices(u8, &ref, &buf);
+    if (mode == .native) try testing.expectEqual(@as(u32, 0), image.fn_frame_sizes.items[loop_id]);
+}
+
+test "native x86_64 promoted XMM pressure (xmm4..xmm15), aliasing and across-call survival" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .x86_64) return error.SkipZigTest;
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const mode: x86.CodegenMode = if (host.os.tag == .windows) .native_windows else .native;
+
+    var mod: Module = .{};
+    defer mod.deinit(a);
+
+    // Helper callee that clobbers volatile XMM registers by doing vector arithmetic on its buffer.
+    var clobber_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "clobber", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p = try b.param(0);
+        const s0 = try b.stackAlloc(16, 16);
+        const s1 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vsplat64, try b.constU64(0xdead_beef_cafe_babe), ssa.NONE, s0);
+        _ = try b.vector(.vload128, p, ssa.NONE, s1);
+        _ = try b.vector(.vxor128, s0, s1, s1);
+        try b.ret(try b.vector(.vsum_u64x2, s1, ssa.NONE, ssa.NONE));
+        clobber_id = try mod.addFunction(a, try b.finish());
+    }
+
+    // 1. High register pressure: 12 live vector accumulators in a loop (forces xmm8..xmm15 with REX.R + REX.B),
+    // exercising subtraction, comparison, unpack, self-xor, and immediate rotates in promoted registers.
+    var pressure_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "pressure", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        for (0..12) |k| {
+            try b.writeVar(@intCast(k), entry, try b.load128(.u32x4, p, @intCast(k * 16)));
+        }
+        try b.writeVar(12, entry, n);
+        try b.jump(head);
+        b.switchToBlock(head);
+        var vals: [12]u32 = undefined;
+        for (0..12) |k| vals[k] = try b.readVar(@intCast(k), head);
+        // Cross-register ops hitting xmm8..xmm15 as both dst and src.
+        for (0..12) |k| {
+            const other = vals[(k + 7) % 12];
+            const next = switch (k % 5) {
+                0 => try b.v128(.vsub_u32x4, vals[k], other),
+                1 => try b.v128(.vgt_i32x4, vals[k], other),
+                2 => try b.v128(.vlow_u32x4, vals[k], other),
+                3 => try b.v128(.vhigh_u32x4, vals[k], other),
+                else => try b.turned(.vroli, vals[k], .{ .width = 32, .by = 5 }),
+            };
+            try b.writeVar(@intCast(k), head, try b.v128(.vxor128, next, vals[(k + 1) % 12]));
+        }
+        const left = try b.sub(try b.readVar(12, head), try b.constU64(1));
+        try b.writeVar(12, head, left);
+        try b.branch(left, head, exit);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        // Self-XOR on a promoted slot produces zero while reading its operand.
+        const zeroed = try b.v128(.vxor128, try b.readVar(11, exit), try b.readVar(11, exit));
+        for (0..11) |k| try b.store128(p, try b.readVar(@intCast(k), exit), @intCast(k * 16));
+        try b.store128(p, zeroed, 11 * 16);
+        try b.ret(ssa.NONE);
+        pressure_id = try mod.addFunction(a, try b.finish());
+    }
+
+    // 2. Promoted vectors live across both direct and indirect calls.
+    var calls_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "across_calls", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p = try b.param(0);
+        const tag = try b.param(1);
+        const v0 = try b.load128(.u32x4, p, 0);
+        const v1 = try b.load128(.u32x4, p, 16);
+        const sum0 = try b.v128(.vadd_u32x4, v0, v1);
+        const c0 = try b.call(clobber_id, .u64, &.{p});
+        const fn_ptr = try b.fnPtr(clobber_id);
+        const c1 = try b.callIndirect(fn_ptr, .u64, &.{p});
+        const sum1 = try b.v128(.vxor128, sum0, v0);
+        try b.store128(p, sum1, 32);
+        try b.ret(try b.add(try b.add(c0, c1), tag));
+        calls_id = try mod.addFunction(a, try b.finish());
+    }
+
+    var image = try x86.compileModule(a, &mod, mode);
+    defer image.deinit(a);
+    var arena = try jit.JitArena.load(a, &image);
+    defer arena.deinit();
+
+    // Verify pressure kernel against ssa.meaning.packet reference.
+    var state: [12][2]u64 align(16) = undefined;
+    for (0..12) |k| state[k] = .{ 0x1000_0001 * (k + 1), 0xf000_0003 ^ (k * 0x0101_0101_0101_0101) };
+    var ref = state;
+    for (0..8) |_| {
+        const prev = ref;
+        for (0..12) |k| {
+            const other = prev[(k + 7) % 12];
+            const aux: u32 = switch (k % 5) {
+                0 => ssa.VectorOp.vsub_u32x4.encode(),
+                1 => ssa.VectorOp.vgt_i32x4.encode(),
+                2 => ssa.VectorOp.vlow_u32x4.encode(),
+                3 => ssa.VectorOp.vhigh_u32x4.encode(),
+                else => (ssa.VectorOp.Turn{ .width = 32, .by = 5 }).encode(.vroli),
+            };
+            const next = ssa.meaning.packet(aux, prev[k], other).?;
+            ref[k] = ssa.meaning.packet(ssa.VectorOp.vxor128.encode(), next, prev[(k + 1) % 12]).?;
+        }
+    }
+    ref[11] = .{ 0, 0 };
+    const pressure_fn = try arena.getFn(*const fn (usize, u64) callconv(.c) void, pressure_id);
+    pressure_fn(@intFromPtr(&state), 8);
+    try testing.expectEqualSlices([2]u64, &ref, &state);
+
+    // Verify across-call preservation.
+    var cbuf: [3][2]u64 align(16) = .{
+        .{ 0x1111_2222_3333_4444, 0x5555_6666_7777_8888 },
+        .{ 0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10 },
+        .{ 0, 0 },
+    };
+    const want_sum0 = ssa.meaning.packet(ssa.VectorOp.vadd_u32x4.encode(), cbuf[0], cbuf[1]).?;
+    const want_out = ssa.meaning.packet(ssa.VectorOp.vxor128.encode(), want_sum0, cbuf[0]).?;
+    _ = try arena.call2(calls_id, @intFromPtr(&cbuf), 7);
+    try testing.expectEqual(want_out, cbuf[2]);
+}
+
+test "native x86_64 CPU feature paths (POPCNT, TZCNT, LZCNT, SSSE3, SSE4.1, AVX, AVX2) match baseline" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .x86_64) return error.SkipZigTest;
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const mode: x86.CodegenMode = if (host.os.tag == .windows) .native_windows else .native;
+    const native_cpu = x86.CpuFeatures.native();
+
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    const ops = [_]ssa.VectorOp{
+        .tbl,
+        .vmul_u32x4,
+        .vmla_u32x4,
+        .vadd_u32x4,
+        .vsub_u32x4,
+        .vxor128,
+        .vgt_i32x4,
+        .vlow_u32x4,
+        .vshl_u32x4,
+        .vshr_u32x4,
+        .vshr_i32x4,
+        .vshl_u64x2,
+        .vshr_u64x2,
+    };
+    var op_ids: [ops.len]ssa.FnId = undefined;
+    for (ops, 0..) |op, i| {
+        var b = try fixture.builder("feat_vec", &.{ .ptr, .ptr, .ptr });
+        defer b.deinit();
+        const x_ptr = try b.param(0);
+        const y_ptr = try b.param(1);
+        const dst = try b.param(2);
+        const sx = try b.stackAlloc(16, 16);
+        const sy = try b.stackAlloc(16, 16);
+        const sd = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, x_ptr, ssa.NONE, sx);
+        _ = try b.vector(.vload128, y_ptr, ssa.NONE, sy);
+        if (op.updates()) _ = try b.vector(.vload128, dst, ssa.NONE, sd);
+        _ = try b.vector(op, sx, sy, sd);
+        _ = try b.vector(.vstore128, sd, dst, ssa.NONE);
+        try b.ret(try b.load64(dst, 0));
+        op_ids[i] = try mod.addFunction(a, try b.finish());
+    }
+    // Immediate rotate & shift via 3-operand VEX on promoted XMM homes (in-place dst == src, plus same-home self-XOR).
+    var rot_id: ssa.FnId = undefined;
+    var self_xor_id: ssa.FnId = undefined;
+    {
+        var b = try fixture.builder("feat_rot", &.{ .ptr, .ptr });
+        defer b.deinit();
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const s0 = try b.stackAlloc(16, 16);
+        const s1 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, src, ssa.NONE, s0);
+        try b.turnedAt(.vroli, s0, .{ .width = 32, .by = 7 }, s0);
+        try b.turnedAt(.vshri, s0, .{ .width = 32, .by = 13 }, s1);
+        _ = try b.vector(.vstore128, s1, dst, ssa.NONE);
+        try b.ret(try b.load64(dst, 0));
+        rot_id = try mod.addFunction(a, try b.finish());
+    }
+    {
+        var b = try fixture.builder("feat_self_xor", &.{ .ptr, .ptr });
+        defer b.deinit();
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const s0 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vload128, src, ssa.NONE, s0);
+        _ = try b.vector(.vxor128, s0, s0, s0);
+        _ = try b.vector(.vstore128, s0, dst, ssa.NONE);
+        try b.ret(try b.load64(dst, 0));
+        self_xor_id = try mod.addFunction(a, try b.finish());
+    }
+    // Scalar SWAR popcount64/32, ctz64/32, clz64/32 lowered to POPCNT / TZCNT / LZCNT when supported.
+    var popcnt_id: ssa.FnId = undefined;
+    var popcnt32_id: ssa.FnId = undefined;
+    var tzcnt_id: ssa.FnId = undefined;
+    var lzcnt_id: ssa.FnId = undefined;
+    var tzcnt32_id: ssa.FnId = undefined;
+    var lzcnt32_id: ssa.FnId = undefined;
+    inline for (.{
+        .{ 0, true, &popcnt_id },
+        .{ 0, false, &popcnt32_id },
+        .{ 1, true, &tzcnt_id },
+        .{ 2, true, &lzcnt_id },
+        .{ 1, false, &tzcnt32_id },
+        .{ 2, false, &lzcnt32_id },
+    }) |cfg_row| {
+        const kind = cfg_row[0];
+        const wide = cfg_row[1];
+        const out_id = cfg_row[2];
+        const ones: u64 = if (wide) math.maxInt(u64) else math.maxInt(u32);
+        const width: u64 = if (wide) 64 else 32;
+        var b = try fixture.builder("feat_cnt", &.{.u64});
+        defer b.deinit();
+        const mask = try b.constU64(ones);
+        var v = try b.param(0);
+        if (!wide) v = try b.bitAnd(v, mask);
+        if (kind == 1) {
+            var dec = try b.sub(v, try b.constU64(1));
+            if (!wide) dec = try b.bitAnd(dec, mask);
+            v = try b.bitAnd(try b.bitXor(v, mask), dec);
+        } else if (kind == 2) {
+            var by: u64 = 1;
+            while (by < width) : (by *= 2) v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+            v = try b.bitXor(v, mask);
+        }
+        const pairs = try b.constU64(0x3333_3333_3333_3333 & ones);
+        v = try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555 & ones)));
+        if (!wide) v = try b.bitAnd(v, mask);
+        v = try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs));
+        if (!wide) v = try b.bitAnd(v, mask);
+        v = try b.add(v, try b.lsr(v, try b.constU64(4)));
+        if (!wide) v = try b.bitAnd(v, mask);
+        v = try b.bitAnd(v, try b.constU64(0x0f0f_0f0f_0f0f_0f0f & ones));
+        v = try b.mul(v, try b.constU64(0x0101_0101_0101_0101 & ones));
+        if (!wide) v = try b.bitAnd(v, mask);
+        try b.ret(try b.lsr(v, try b.constU64(width - 8)));
+        out_id.* = try mod.addFunction(a, try b.finish());
+    }
+
+    // Compile and verify under baseline, SSSE3+SSE4.1-only, AVX-only (no SSE4.1/AVX2), and native.
+    const configs = [_]x86.CpuFeatures{
+        .{},
+        .{ .ssse3 = native_cpu.ssse3, .sse4_1 = native_cpu.sse4_1 },
+        .{ .avx = native_cpu.avx },
+        native_cpu,
+    };
+    const samples = [_][2]u64{
+        .{ 0x80ff_7f00_01fe_8081, 0x7fff_ffff_8000_0000 },
+        .{ 0x0f0e_0d0c_0b0a_0908, 0x0706_0504_0302_0100 },
+        .{ 0x0000_001f_0000_0020, 0x0000_003f_0000_0040 },
+        .{ 0x0000_0000_0000_00ff, 0x0000_0000_0000_0040 },
+    };
+    for (configs) |cpu| {
+        var image = try x86.compileModuleFor(a, &mod, mode, cpu);
+        defer image.deinit(a);
+        if (cpu.popcnt) {
+            try testing.expectEqual(
+                @as(usize, 1),
+                mem.count(u8, image.functionBytes(popcnt_id), "\xf3\x48\x0f\xb8\xc0"),
+            );
+            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(popcnt32_id), "\xf3\x0f\xb8\xc0"));
+        }
+        if (cpu.bmi1) {
+            try testing.expectEqual(
+                @as(usize, 1),
+                mem.count(u8, image.functionBytes(tzcnt_id), "\xf3\x48\x0f\xbc\xc0"),
+            );
+            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(tzcnt32_id), "\xf3\x0f\xbc\xc0"));
+        }
+        if (cpu.lzcnt) {
+            try testing.expectEqual(
+                @as(usize, 1),
+                mem.count(u8, image.functionBytes(lzcnt_id), "\xf3\x48\x0f\xbd\xc0"),
+            );
+            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(lzcnt32_id), "\xf3\x0f\xbd\xc0"));
+        }
+        if (cpu.ssse3 and !cpu.avx) {
+            try testing.expectEqual(@as(usize, 1), mem.count(u8, image.functionBytes(op_ids[0]), "\x66\x0f\x38\x00"));
+        }
+
+        var arena = try jit.JitArena.load(a, &image);
+        defer arena.deinit();
+
+        for (ops, op_ids) |op, id| {
+            const f = try arena.getFn(*const fn (usize, usize, usize) callconv(.c) u64, id);
+            for (samples) |x_val| {
+                for (samples) |y_val| {
+                    var out: [2]u64 align(16) = .{ 0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321 };
+                    const want = if (op == .vmla_u32x4) blk: {
+                        const prod = ssa.meaning.packet(ssa.VectorOp.vmul_u32x4.encode(), x_val, y_val).?;
+                        break :blk ssa.meaning.packet(ssa.VectorOp.vadd_u32x4.encode(), prod, out).?;
+                    } else ssa.meaning.packet(op.encode(), x_val, y_val).?;
+                    try testing.expectEqual(want[0], f(@intFromPtr(&x_val), @intFromPtr(&y_val), @intFromPtr(&out)));
+                    try testing.expectEqual(want, out);
+                }
+            }
+        }
+        // Exhaustively verify all 256 possible byte indices for `.tbl`.
+        const tbl_fn = try arena.getFn(*const fn (usize, usize, usize) callconv(.c) u64, op_ids[0]);
+        const table: [2]u64 align(16) = .{ 0x7766_5544_3322_1100, 0xffee_ddcc_bbaa_9988 };
+        for (0..16) |chunk| {
+            var idx_bytes: [16]u8 align(16) = undefined;
+            for (0..16) |lane| idx_bytes[lane] = @intCast(chunk * 16 + lane);
+            const idx: [2]u64 = @bitCast(idx_bytes);
+            const want = ssa.meaning.packet(ssa.VectorOp.tbl.encode(), table, idx).?;
+            var out: [2]u64 align(16) = @splat(0xaa);
+            try testing.expectEqual(want[0], tbl_fn(@intFromPtr(&table), @intFromPtr(&idx), @intFromPtr(&out)));
+            try testing.expectEqual(want, out);
+        }
+        for (samples) |x_val| {
+            const r1 = ssa.meaning.packet((ssa.VectorOp.Turn{ .width = 32, .by = 7 }).encode(.vroli), x_val, x_val).?;
+            const want = ssa.meaning.packet((ssa.VectorOp.Turn{ .width = 32, .by = 13 }).encode(.vshri), r1, r1).?;
+            var out: [2]u64 align(16) = @splat(0);
+            try testing.expectEqual(want[0], try arena.call2(rot_id, @intFromPtr(&x_val), @intFromPtr(&out)));
+            try testing.expectEqual(want, out);
+            var zout: [2]u64 align(16) = @splat(1);
+            try testing.expectEqual(@as(u64, 0), try arena.call2(self_xor_id, @intFromPtr(&x_val), @intFromPtr(&zout)));
+            try testing.expectEqual([2]u64{ 0, 0 }, zout);
+        }
+        for ([_]u64{
+            0,       1,                     2,                     0x8000_0000,
+            1 << 63, 0xdead_beef_0000_0000, 0x1234_5678_9abc_def0, math.maxInt(u64),
+        }) |v| {
+            const low32: u32 = @truncate(v);
+            try testing.expectEqual(@as(u64, @popCount(v)), try arena.call1(popcnt_id, v));
+            try testing.expectEqual(@as(u64, @ctz(v)), try arena.call1(tzcnt_id, v));
+            try testing.expectEqual(@as(u64, @clz(v)), try arena.call1(lzcnt_id, v));
+            try testing.expectEqual(@as(u64, @popCount(low32)), try arena.call1(popcnt32_id, v));
+            try testing.expectEqual(@as(u64, @ctz(low32)), try arena.call1(tzcnt32_id, v));
+            try testing.expectEqual(@as(u64, @clz(low32)), try arena.call1(lzcnt32_id, v));
+        }
+    }
+}

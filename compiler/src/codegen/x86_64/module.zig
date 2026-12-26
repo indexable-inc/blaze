@@ -173,11 +173,14 @@ pub const FunctionCode = struct {
     }
 };
 
+const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+
 const CompileFn = *const fn (
     Allocator,
     *const ssa.Function,
     CodegenMode,
     ?[]const u32,
+    CpuFeatures,
     *FunctionCode,
     ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32;
@@ -186,6 +189,7 @@ const Batch = struct {
     mode: CodegenMode,
     full_abi: u32,
     masks: ?[]const u32,
+    cpu: CpuFeatures,
     results: []FunctionCode,
     order: []usize,
     lower: CompileFn,
@@ -229,6 +233,7 @@ const Batch = struct {
             f,
             self.mode,
             self.masks,
+            self.cpu,
             result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
         );
@@ -378,10 +383,11 @@ pub fn compile(
     a: Allocator,
     m: *const ssa.Module,
     mode: CodegenMode,
+    cpu: CpuFeatures,
     lower: CompileFn,
     store: ?*saved.Store,
 ) CodegenError!CompiledModule {
-    return compileImpl(true, a, m, mode, lower, store);
+    return compileImpl(true, a, m, mode, cpu, lower, store);
 }
 
 pub fn compileFullAbi(
@@ -390,7 +396,7 @@ pub fn compileFullAbi(
     mode: CodegenMode,
     lower: CompileFn,
 ) CodegenError!CompiledModule {
-    return compileImpl(false, a, m, mode, lower, null);
+    return compileImpl(false, a, m, mode, .{}, lower, null);
 }
 
 fn compileImpl(
@@ -398,6 +404,7 @@ fn compileImpl(
     a: Allocator,
     m: *const ssa.Module,
     mode: CodegenMode,
+    cpu: CpuFeatures,
     lower: CompileFn,
     store: ?*saved.Store,
 ) CodegenError!CompiledModule {
@@ -446,6 +453,7 @@ fn compileImpl(
         .mode = mode,
         .full_abi = full_abi,
         .masks = masks,
+        .cpu = cpu,
         .results = results,
         .order = &.{},
         .lower = lower,
@@ -621,7 +629,7 @@ test "x86 native store callers survive private leaf edits and invalidate on clob
 
         var cache = try saved.Store.open(a, t.io, root, .{ .name = "x86-ipra-serial" }, .x86_64_linux, .{}, &m);
         const expected = try x86.compileModule(a, &m, .native);
-        const actual = try x86.compileStored(a, &m, .native, &cache);
+        const actual = try x86.compileStored(a, &m, .native, .{}, &cache);
         try t.expectEqual(case.hits, cache.pack.hits);
         try t.expectEqualSlices(u8, expected.bytes.items, actual.bytes.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
@@ -660,7 +668,7 @@ test "x86 native store callers survive private leaf edits and invalidate on clob
 
         var cache = try saved.Store.open(a, t.io, root, .{ .name = "x86-ipra-parallel" }, .x86_64_linux, .{}, &m);
         const expected = try x86.compileModule(a, &m, .native);
-        const actual = try x86.compileStored(a, &m, .native, &cache);
+        const actual = try x86.compileStored(a, &m, .native, .{}, &cache);
         try t.expectEqual(case.hits, cache.pack.hits);
         try t.expectEqualSlices(u8, expected.bytes.items, actual.bytes.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);

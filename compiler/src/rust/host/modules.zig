@@ -144,7 +144,8 @@ pub const Planner = struct {
             (if (cache.reruns) |r| (if (r.owns(unit, extra.len, macros)) r else null) else null)
         else
             null;
-        const seed = try module(unit, .{ .sources = @splat(0), .script_result = script_result }, earlier);
+        const base_seed = try module(unit, .{ .sources = @splat(0), .script_result = script_result }, earlier);
+        const seed = if (reruns) |r| r.watchSeed(base_seed, earlier.len) else base_seed;
         const own = if (reruns) |r| try r.tree(self.a, path, seed) else null;
         const tree = own orelse try self.whole(path);
         var sources = tree;

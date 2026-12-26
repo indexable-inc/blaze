@@ -322,7 +322,29 @@ pub fn signatures(m: *const ssa.Module) Error!void {
     }
 }
 
-const Tag = enum(u4) { junk, in, id, temp, res, constant, addr, mem, entry, arg, object, undef, joined, low };
+const Tag = enum(u4) {
+    junk,
+    in,
+    id,
+    temp,
+    res,
+    constant,
+    addr,
+    mem,
+    entry,
+    entry_high,
+    arg,
+    object,
+    undef,
+    joined,
+    low,
+    low32,
+};
+
+fn fitsIn32(ty: ssa.IrType) bool {
+    return ty == .i1 or ty == .u8 or ty == .u16 or ty == .u32 or ty == .f32;
+}
+
 /// `low`: only the low half of what the location had where the block begins, as a call leaves it.
 /// `deps`: operands of the current group this value was computed from.
 pub const Cell = packed struct(u64) {
@@ -465,7 +487,7 @@ pub fn For(comptime Isa: type) type {
 
         pub fn run(a: Allocator, in: Input, isa: Isa, fault: *Fault) Error!void {
             const n = in.f.insts.len;
-            const heads = try a.alloc(u32, 2 * n + 64);
+            const heads = try a.alloc(u32, 2 * n + 128);
             @memset(heads, NONE);
             const deferred = try a.alloc(bool, n);
             @memset(deferred, false);
@@ -613,8 +635,9 @@ pub fn For(comptime Isa: type) type {
         fn keyOf(c: *const Self, want: Cell) usize {
             return switch (want.tag) {
                 .id => want.val,
-                .object => c.ops.len + 64 + want.val,
                 .entry => c.ops.len + want.val,
+                .entry_high => c.ops.len + 64 + want.val,
+                .object => c.ops.len + 128 + want.val,
                 else => unreachable,
             };
         }
@@ -622,8 +645,16 @@ pub fn For(comptime Isa: type) type {
         /// Whether a cell is value `v`; `in` cells answer null.
         fn holds(c: *const Self, cell: Cell, want: Cell) ?bool {
             if (cell.tag == .in) return null;
-            // All homes of vectors are 16 bytes.
-            if (cell.tag == .low) return if (want.tag == .object) false else null;
+            // All homes of vectors are 16 bytes, and non-half preserved registers require full-width restores.
+            if (cell.tag == .low) {
+                if (want.tag == .object or want.tag == .entry_high) return false;
+                if (want.tag == .entry and c.in.abi.halves >> @intCast(want.val) & 1 == 0) return false;
+                return null;
+            }
+            if (cell.tag == .low32) {
+                if (want.tag != .id or !fitsIn32(c.in.f.insts.items(.ty)[want.val])) return false;
+                return null;
+            }
             if (Cell.same(cell, want)) return true;
             if (want.tag == .object) return cell.tag == .undef;
             if (want.tag != .id) return false;
@@ -693,13 +724,15 @@ pub fn For(comptime Isa: type) type {
             // What this operation wrote there is not what came back before it.
             if (r >= FLAGS or c.overwritten >> @intCast(r) & 1 != 0) return cell;
             switch (cell.tag) {
-                .in => if (cell.val == r) return cell,
+                .in, .low, .low32 => if (cell.val == r) return cell,
                 .constant => if (cell.val >= c.const_begin) return cell,
                 else => return cell,
             }
-            if (cell.tag == .in and c.ofHome(cell.val, null) != null) return cell;
+            const from_in = cell.tag == .in or cell.tag == .low or cell.tag == .low32;
+            if (from_in and c.ofHome(cell.val, null) != null) return cell;
             const v = c.ofHome(r, if (cell.tag == .constant) cell else null) orelse return cell;
-            if (cell.tag == .in) try c.need(c.block, cell.val, id(v));
+            if (cell.tag == .low32 and !fitsIn32(c.in.f.insts.items(.ty)[v])) return cell;
+            if (from_in) try c.need(c.block, cell.val, id(v));
             c.s.regs[r] = id(v);
             return id(v);
         }
@@ -722,9 +755,11 @@ pub fn For(comptime Isa: type) type {
             if (r >= FP and r < FLAGS and c.ops[c.first] == .memchr) return 0;
             const deps: u28 = switch (cell.tag) {
                 .id => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
-                .in => blk: {
+                .in, .low, .low32 => blk: {
                     for (c.ids[0..c.n], 0..) |v, k| {
                         const promoted = v < c.in.vectors.len and c.in.vectors[v] != 0;
+                        if (promoted and cell.tag != .in) continue;
+                        if (cell.tag == .low32 and !fitsIn32(c.in.f.insts.items(.ty)[v])) continue;
                         const from: ?u32 = if (promoted) FP + @as(u32, c.in.vectors[v]) else c.home(v);
                         if (from != cell.val) continue;
                         const want: Cell = if (promoted) .{ .tag = .object, .val = v } else id(v);
@@ -733,9 +768,11 @@ pub fn For(comptime Isa: type) type {
                         break :blk @as(u28, 1) << @intCast(k);
                     }
                     if (c.twin(cell.val)) |t| {
-                        try c.need(c.block, cell.val, id(t.v));
-                        c.s.regs[r] = id(t.v);
-                        break :blk t.bit;
+                        if (cell.tag != .low32 or fitsIn32(c.in.f.insts.items(.ty)[t.v])) {
+                            try c.need(c.block, cell.val, id(t.v));
+                            c.s.regs[r] = id(t.v);
+                            break :blk t.bit;
+                        }
                     }
                     return c.fail(.wrong_value, r, NONE, cell);
                 },
@@ -772,7 +809,7 @@ pub fn For(comptime Isa: type) type {
                 .addr => blk: {
                     break :blk c.addressOf(cell) orelse return c.fail(.wrong_value, r, NONE, cell);
                 },
-                .undef, .junk, .entry, .arg, .joined, .low => return c.fail(.wrong_value, r, NONE, cell),
+                .undef, .junk, .entry, .entry_high, .arg, .joined => return c.fail(.wrong_value, r, NONE, cell),
             };
             c.seen |= deps;
             return deps;
@@ -785,13 +822,31 @@ pub fn For(comptime Isa: type) type {
             return if (offset >> 24 != 0) offset else null;
         }
 
-        /// SSE2 widens with a zero vector and counts bits with broadcast masks.
+        /// SSE2 widens with a zero vector and counts bits or masks byte shifts with broadcast masks.
         /// Neither can supply an address or stand in for a missing vector load.
         fn reductionConstant(c: *const Self, r: u8, bits: u64) bool {
             if (!c.in.abi.x86 or r < FP or r >= FLAGS or !c.inlineCall(c.first)) return false;
-            return switch (ssa.VectorOp.decode(c.aux[c.first]) orelse return false) {
+            const op = ssa.VectorOp.decode(c.aux[c.first]) orelse return false;
+            return switch (op) {
                 .sum, .vsum_u8x16, .vsum_u32x4 => bits == 0,
                 .vpopcnt128, .vcnt128 => bits == 0 or bits == 0x5555_5555 or bits == 0x3333_3333 or bits == 0x0f0f_0f0f,
+                .vshli, .vshri, .vroli => if (ssa.VectorOp.turn(c.aux[c.first])) |t| blk: {
+                    if (t.width != 8) break :blk false;
+                    const lane: u8 = if (op == .vshri)
+                        @as(u8, 0xff) >> @intCast(t.by)
+                    else
+                        @truncate(@as(u16, 0xff) << @intCast(t.by));
+                    break :blk bits == @as(u32, lane) * 0x0101_0101;
+                } else false,
+                .vsari => if (ssa.VectorOp.turn(c.aux[c.first])) |t|
+                    t.width == 8 and t.by == 7 and bits == 0
+                else
+                    false,
+                .vshl_u8x16 => bits == 0xf0f0_f0f0 or bits == 0xfcfc_fcfc or bits == 0xfefe_fefe,
+                .vshr_u8x16 => bits == 0x0f0f_0f0f or bits == 0x3f3f_3f3f or bits == 0x7f7f_7f7f,
+                .vshl_u32x4, .vshr_u32x4, .vshr_i32x4 => bits == 31,
+                .vshl_u64x2, .vshr_u64x2 => bits == 63,
+                .tbl => bits == 0 or bits == 0x7070_7070 or (bits <= 0x0f0f_0f0f and bits % 0x0101_0101 == 0),
                 else => false,
             };
         }
@@ -1094,17 +1149,44 @@ pub fn For(comptime Isa: type) type {
             }
             switch (s.kind) {
                 .nop, .jump, .jump_reg, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
-                .move => c.write(
-                    s.rd,
-                    if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr)
+                .move => {
+                    var val = if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr)
                         c.temp(0, 0)
-                    else if (s.rd < FP and c.holdsSlot(s.a))
+                    else if (c.holdsSlot(s.a))
                         c.temp(try c.read(s.a), 0)
                     else if (s.rd < FP)
                         c.word(s.a, 0) orelse try c.settled(s.a)
                     else
-                        try c.settled(s.a),
-                ),
+                        try c.settled(s.a);
+                    // Narrow moves (e.g. 32-bit movd) preserve at most 32 bits; GPR->FP moves carry at most 64 bits.
+                    if (s.width < 8) {
+                        const narrowing = c.block != NONE and c.ops[c.first] == .reinterpret and
+                            fitsIn32(c.in.f.insts.items(.ty)[c.first]);
+                        if (narrowing) {
+                            val = c.temp(try c.read(s.a), 0);
+                        } else switch (val.tag) {
+                            .entry, .entry_high, .addr, .object, .joined => val = .junk,
+                            .arg => if (!fitsIn32(c.in.f.param_types[val.val])) {
+                                val = .junk;
+                            },
+                            .res => if (c.first != NONE and !fitsIn32(c.in.f.insts.items(.ty)[c.first])) {
+                                val = .junk;
+                            },
+                            .id => if (!fitsIn32(c.in.f.insts.items(.ty)[val.val])) {
+                                val = .junk;
+                            },
+                            .constant => val = try c.constant(c.consts.items[val.val] & 0xffff_ffff),
+                            .in, .low => val = .{ .tag = .low32, .val = val.val },
+                            .low32, .temp, .mem, .junk, .undef => {},
+                        }
+                    } else if (s.rd >= FP and s.rd < FLAGS and s.a < FP) {
+                        if (val.tag == .entry and c.in.abi.halves >> @intCast(val.val) & 1 == 0) {
+                            return c.fail(.callee_register_lost, @intCast(val.val), NONE, val);
+                        }
+                        if (val.tag == .in) val = .{ .tag = .low, .val = val.val };
+                    }
+                    c.write(s.rd, val);
+                },
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
@@ -1223,20 +1305,32 @@ pub fn For(comptime Isa: type) type {
                 } else {
                     const at_slot = c.slotOf(o) orelse return c.fail(.wrong_value, @intCast(@max(o, 0)), NONE, .junk);
                     const cell = c.slot(at_slot);
+                    var loaded = cell;
                     if (s.width == 16 and rd < 64 and c.in.abi.preserved >> @intCast(rd) & 1 != 0) {
                         const upper = c.slotOf(o + 8) orelse
                             return c.fail(.frame_overlap, SLOTS + at_slot, NONE, .junk);
-                        const want = Cell{ .tag = .entry, .val = rd };
-                        const high = c.slot(upper);
-                        if (high.tag == .in) {
-                            try c.need(c.block, high.val, want);
-                        } else if (!Cell.same(high, want)) {
-                            return c.fail(.callee_register_lost, rd, NONE, high);
+                        for ([_]struct { slot: Cell, want: Cell }{
+                            .{ .slot = cell, .want = .{ .tag = .entry, .val = rd } },
+                            .{ .slot = c.slot(upper), .want = .{ .tag = .entry_high, .val = rd } },
+                        }) |half| {
+                            if (half.slot.tag == .in) {
+                                try c.need(c.block, half.slot.val, half.want);
+                            } else if (!Cell.same(half.slot, half.want)) {
+                                return c.fail(.callee_register_lost, rd, NONE, half.slot);
+                            }
                         }
+                        loaded = .{ .tag = .entry, .val = rd };
+                    } else if (s.width == 8 and rd >= FP and rd < 64) {
+                        // An 8-byte load into an FP register never restores the upper 64 bits of a full-width preserved
+                        // register.
+                        if (cell.tag == .entry and c.in.abi.halves >> @intCast(cell.val) & 1 == 0) {
+                            return c.fail(.callee_register_lost, @intCast(cell.val), NONE, cell);
+                        }
+                        if (cell.tag == .in) loaded = .{ .tag = .low, .val = cell.val };
                     } else if (s.width != 8 and cell.tag != .arg) {
                         return c.fail(.unsupported, SLOTS + at_slot, NONE, cell);
                     }
-                    c.write(rd, cell);
+                    c.write(rd, loaded);
                 }
             }
         }
@@ -1254,11 +1348,11 @@ pub fn For(comptime Isa: type) type {
                         const at_slot = c.slotOf(o) orelse
                             return c.fail(.frame_overlap, @intCast(@max(o, 0)), NONE, .junk);
                         const cell = try c.raw(r);
-                        // Entry code puts a whole vector register that the caller keeps into two slots.
+                        // Entry code puts a whole vector register that the caller keeps into two distinct half slots.
                         if (s.width == 16 and c.block == NONE and Cell.same(cell, .{ .tag = .entry, .val = r })) {
                             try c.setSlot(
                                 c.slotOf(o + 8) orelse return c.fail(.frame_overlap, SLOTS + at_slot, NONE, .junk),
-                                cell,
+                                .{ .tag = .entry_high, .val = r },
                             );
                         } else if (s.width != 8) return c.fail(.unsupported, SLOTS + at_slot, NONE, .junk);
                         try c.setSlot(at_slot, cell);
@@ -1489,7 +1583,9 @@ pub fn For(comptime Isa: type) type {
                 const cell = c.s.regs[r];
                 const want = Cell{ .tag = .entry, .val = r };
                 if (Cell.same(cell, want)) continue;
-                if (cell.tag != .in and cell.tag != .low) return c.fail(.callee_register_lost, r, NONE, cell);
+                if (cell.tag != .in and !(cell.tag == .low and c.in.abi.halves >> @intCast(r) & 1 != 0)) {
+                    return c.fail(.callee_register_lost, r, NONE, cell);
+                }
                 if (cell.val == r) late |= @as(u64, 1) << @intCast(r) else try c.need(c.block, cell.val, want);
             }
             if (late != 0) try c.returns.append(c.a, .{ .block = c.block, .regs = late });
@@ -1556,22 +1652,23 @@ pub fn For(comptime Isa: type) type {
                 .constant => if (cell.val < c.const_begin) null else 0,
                 // One that only this code uses, such as the base of a table, belongs to no operand.
                 .addr => c.addressOf(cell) orelse 0,
-                .in => blk: {
+                .in, .low, .low32 => blk: {
                     for (c.ids[0..c.n], 0..) |v, k| {
+                        if (cell.tag == .low32 and !fitsIn32(c.in.f.insts.items(.ty)[v])) continue;
                         if (c.home(v) == cell.val and c.entered(v)) {
                             try c.need(c.block, cell.val, id(v));
                             break :blk @as(u28, 1) << @intCast(k);
                         }
                     }
                     if (c.twin(cell.val)) |t| {
-                        if (c.entered(t.v)) {
+                        if (c.entered(t.v) and (cell.tag != .low32 or fitsIn32(c.in.f.insts.items(.ty)[t.v]))) {
                             try c.need(c.block, cell.val, id(t.v));
                             break :blk t.bit;
                         }
                     }
                     break :blk null;
                 },
-                .junk, .joined, .entry, .arg, .undef, .low => null,
+                .junk, .joined, .entry, .entry_high, .arg, .undef => null,
             };
         }
 
@@ -1714,7 +1811,9 @@ pub fn For(comptime Isa: type) type {
             while (m != 0) : (m &= m - 1) {
                 const cell = c.s.regs[@ctz(m)];
                 // A call that leaves the caller's half where it was changes nothing for the caller.
-                if (cell.tag != .low or cell.val != @ctz(m)) c.ever |= m & (~m + 1);
+                if (cell.tag != .low or cell.val != @ctz(m) or c.in.abi.halves & (m & (~m + 1)) == 0) {
+                    c.ever |= m & (~m + 1);
+                }
                 try c.cells.append(c.a, cell);
             }
             try c.exits.append(c.a, .{
@@ -1860,6 +1959,14 @@ pub fn For(comptime Isa: type) type {
                 .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler })))
                     c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
+                .shl, .lsr, .asr, .ror => if (!(c.ops[c.rhs[first]] == .const_u64 and
+                    c.in.f.constValueAt(c.rhs[first]) &
+                        (if (c.in.f.insts.items(.ty)[first] == .u16) @as(u64, 15) else 63) == 0))
+                {
+                    if (last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
+                    c.deferred[first] = true;
+                    return;
+                },
                 else => {
                     // A private broadcast may fold into the product. Defer the
                     // freshly allocated slot so any ordinary use still fails.
@@ -1914,6 +2021,10 @@ pub fn For(comptime Isa: type) type {
                 .sdiv,
                 .udiv,
                 .urem,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
                 .fneg,
                 .f64_to_u64,
                 .f64_to_i64,
@@ -2070,12 +2181,16 @@ pub fn For(comptime Isa: type) type {
             var written: u28 = 0;
             if (c.in.vectors.len != 0) {
                 for (c.ids[0..c.n], 0..) |v, k| {
-                    if (c.in.vectors[v] == 0 or !c.fills(v)) continue;
+                    if (c.in.vectors[v] == 0) continue;
+                    const bit = @as(u28, 1) << @intCast(k);
+                    const required = c.filledDeps(v, bit) orelse continue;
                     const r = FP + @as(u8, c.in.vectors[v]);
                     const cell = c.s.regs[r];
-                    if (cell.tag != .temp or cell.val < c.begin * 2) continue;
+                    if (cell.tag != .temp or cell.val < c.begin * 2 or cell.deps & required != required) {
+                        return c.fail(.result_not_in_home, r, v, cell);
+                    }
                     c.write(r, .{ .tag = .object, .val = v });
-                    written |= @as(u28, 1) << @intCast(k);
+                    written |= bit;
                 }
             }
 
@@ -2154,21 +2269,31 @@ pub fn For(comptime Isa: type) type {
             return true;
         }
 
-        /// Whether a vector operation of the group writes slot `v`. Its register may be that of an operand.
-        fn fills(c: *const Self, v: u32) bool {
-            return for (c.first..c.last) |i| {
+        /// The input dependencies required in a promoted vector slot `v` written by this group, or null if none.
+        fn filledDeps(c: *const Self, v: u32, dst_bit: u28) ?u28 {
+            var found = false;
+            var required: u28 = 0;
+            for (c.first..c.last) |i| {
                 if (!c.inlineCall(@intCast(i))) continue;
                 const op = c.vectorOp(@intCast(i)) orelse continue;
                 const args = c.in.f.callArgsOf(@intCast(i));
-                if ((op.vectorResult() or op == .vstore128) and args[args.len - 1] == v) break true;
-            } else false;
+                if (!(op.vectorResult() or op == .vstore128) or args[args.len - 1] != v) continue;
+                found = true;
+                var deps = c.group_deps[i] & ~c.const_leaves;
+                const also_read = op.updates() or for (args[0 .. args.len - 1]) |arg| {
+                    if (arg == v) break true;
+                } else false;
+                if (!also_read) deps &= ~dst_bit;
+                required = deps;
+            }
+            return if (found) required else null;
         }
 
         /// The source and the destination of a vector copy whose slots share a register.
         fn copied(c: *const Self) ?[2]u32 {
             if (c.in.vectors.len == 0 or c.ops[c.first] != .vector) return null;
             const op = ssa.VectorOp.decode(c.aux[c.first]) orelse return null;
-            if (op != .vload128 and op != .vstore128) return null;
+            if (op != .load and op != .vload128 and op != .vstore128) return null;
             const args = c.in.f.callArgsOf(c.first);
             const r = c.in.vectors[args[0]];
             return if (r != 0 and r == c.in.vectors[args[1]]) .{ args[0], args[1] } else null;
@@ -2274,8 +2399,10 @@ pub fn For(comptime Isa: type) type {
                     id(@intCast(key))
                 else if (key < size + 64)
                     .{ .tag = .entry, .val = @intCast(key - size) }
+                else if (key < size + 128)
+                    .{ .tag = .entry_high, .val = @intCast(key - size - 64) }
                 else
-                    .{ .tag = .object, .val = @intCast(key - size - 64) };
+                    .{ .tag = .object, .val = @intCast(key - size - 128) };
                 var k = head;
                 while (k != NONE) : (k = c.needs.items[k].next) {
                     try work.append(c.a, .{ c.needs.items[k].block, c.needs.items[k].loc });
