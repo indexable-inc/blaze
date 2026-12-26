@@ -794,7 +794,9 @@ test "rust.world an assertion is left out only when constants decide it" {
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
-        \\const LESS: i32 = -1; const NONE: i32 = 0; const TWO: usize = 2;
+        \\const LESS: i32 = -1; const NONE: i32 = 0; const TWO: usize = 2; const LEAST: i32 = -2147483648;
+        \\fn least() -> i32 { LEAST / LESS }
+        \\fn copied(x: usize) -> usize { let mut d = x; let e = d; d = 5; 9 / e }
         \\fn less(x: i32) -> i32 { x / LESS }
         \\fn none(x: i32) -> i32 { x / NONE }
         \\fn other(x: i32) -> i32 { let mut y = 7; let p = &mut y; *p = 0; x / y }
@@ -806,6 +808,8 @@ test "rust.world an assertion is left out only when constants decide it" {
     );
     for ([_][2]S{
         .{ "crate::less", "panics @/: overflow of div, where checked\n" },
+        .{ "crate::least", "panics @/: overflow of div, where checked\n" },
+        .{ "crate::copied", "type @d: usize\ntype @e: usize\npanics @/: division by zero\n" },
         .{ "crate::none", "panics @/: division by zero\n" },
         .{ "crate::far", "panics @<<: overflow of shl, where checked\n" },
         .{ "crate::near", "" },
