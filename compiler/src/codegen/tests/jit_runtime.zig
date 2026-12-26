@@ -567,3 +567,111 @@ test "signed Mach-O thread locals start from their image in each thread" {
         try verifySignedChild(&compiled, main, "blaze_macho_threads", "", 42);
     }
 }
+
+const ShiftCase = struct { fn_id: ssa.FnId, aux: u32, binary: bool };
+
+fn addShiftCases(a: mem.Allocator, mod: *Module, cases: *std.ArrayListUnmanaged(ShiftCase)) !void {
+    const immediate_ops = [_]ssa.VectorOp{ .vshli, .vshri, .vsari, .vroli };
+    const lane_ops = [_]ssa.VectorOp{
+        .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2,
+        .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2,
+        .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2,
+    };
+    for (immediate_ops) |op| {
+        for ([_]u8{ 8, 16, 32, 64 }) |width| {
+            for ([_]u8{ 1, 3, width / 2, width - 1 }) |by| {
+                const turn: ssa.VectorOp.Turn = .{ .width = width, .by = by };
+                var b = try fixture.builder("turn", &.{ .ptr, .ptr });
+                defer b.deinit();
+                const src = try b.param(0);
+                const dst = try b.param(1);
+                try b.turnedAt(op, src, turn, dst);
+                try b.ret(try b.load64(dst, 0));
+                try cases.append(a, .{
+                    .fn_id = try mod.addFunction(a, try b.finish()),
+                    .aux = turn.encode(op),
+                    .binary = false,
+                });
+            }
+        }
+    }
+    for (lane_ops) |op| {
+        var b = try fixture.builder("lane", &.{ .ptr, .ptr, .ptr });
+        defer b.deinit();
+        const x_ptr = try b.param(0);
+        const y_ptr = try b.param(1);
+        const dst = try b.param(2);
+        _ = try b.vector(op, x_ptr, y_ptr, dst);
+        try b.ret(try b.load64(dst, 0));
+        try cases.append(a, .{
+            .fn_id = try mod.addFunction(a, try b.finish()),
+            .aux = op.encode(),
+            .binary = true,
+        });
+    }
+}
+
+test "native x86_64 SSE2 vector shifts and rotates match ssa.meaning across widths, edges and aliasing" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .x86_64) return error.SkipZigTest;
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const mode: x86.CodegenMode = if (host.os.tag == .windows) .native_windows else .native;
+    const samples = [_][2]u64{
+        .{ 0x80ff_7f00_01fe_8081, 0x7fff_ffff_8000_0000 },
+        .{ 0xffff_ffff_ffff_ffff, 0x0000_0000_0000_0000 },
+        .{ 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210 },
+    };
+    const counts = [_][2]u64{
+        .{ 0x0001_0708_0f10_1f20, 0x3f40_7f80_ff03_0506 },
+        .{ 0x0000_0000_0000_0000, 0xffff_ffff_ffff_ffff },
+        .{ 0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10 },
+    };
+
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var cases: std.ArrayListUnmanaged(ShiftCase) = .empty;
+    defer cases.deinit(a);
+    try addShiftCases(a, &mod, &cases);
+
+    var image = try x86.compileModule(a, &mod, mode);
+    defer image.deinit(a);
+    var arena = try jit.JitArena.load(a, &image);
+    defer arena.deinit();
+
+    for (cases.items) |case| {
+        for (samples) |x_val| {
+            if (!case.binary) {
+                const want = ssa.meaning.packet(case.aux, x_val, x_val).?;
+                var out: [2]u64 align(16) = @splat(0);
+                var in = x_val;
+                try testing.expectEqual(want[0], try arena.call2(case.fn_id, @intFromPtr(&in), @intFromPtr(&out)));
+                try testing.expectEqual(want, out);
+                // Direct in-place aliasing at the encoder level: dst == src.
+                try testing.expectEqual(want[0], try arena.call2(case.fn_id, @intFromPtr(&in), @intFromPtr(&in)));
+                try testing.expectEqual(want, in);
+            } else {
+                const f = try arena.getFn(*const fn (usize, usize, usize) callconv(.c) u64, case.fn_id);
+                for (counts) |y_val| {
+                    const want = ssa.meaning.packet(case.aux, x_val, y_val).?;
+                    var out: [2]u64 align(16) = @splat(0);
+                    try testing.expectEqual(want[0], f(@intFromPtr(&x_val), @intFromPtr(&y_val), @intFromPtr(&out)));
+                    try testing.expectEqual(want, out);
+                    // Direct in-place aliasing at the encoder level: dst == x and dst == y.
+                    var x_alias = x_val;
+                    try testing.expectEqual(
+                        want[0],
+                        f(@intFromPtr(&x_alias), @intFromPtr(&y_val), @intFromPtr(&x_alias)),
+                    );
+                    try testing.expectEqual(want, x_alias);
+                    var y_alias = y_val;
+                    try testing.expectEqual(
+                        want[0],
+                        f(@intFromPtr(&x_val), @intFromPtr(&y_alias), @intFromPtr(&y_alias)),
+                    );
+                    try testing.expectEqual(want, y_alias);
+                }
+            }
+        }
+    }
+}

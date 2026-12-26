@@ -46,6 +46,19 @@ static int limit(int kind, rlim_t value) {
 // The pinned C toolchain runs for a script as a guest of its own.
 static int is_tool(int argc, char **argv) { return argc > 6 && !strcmp(argv[4], "+tool"); }
 
+static int inside_store(const char *store, const char *path) {
+    const size_t n = strlen(store);
+    if (n == 0 || strncmp(path, store, n) != 0 || path[n] != '/' || !path[n + 1]) return 0;
+    for (const char *p = path + n + 1; *p;) {
+        const char *slash = strchr(p, '/');
+        const size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 || (len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        p = slash ? slash + 1 : p + len;
+        if (slash && !*p) return 0;
+    }
+    return 1;
+}
+
 static int guest(int argc, char **argv, const struct bounds *b) {
     const int tool = is_tool(argc, argv);
     if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu) ||
@@ -69,8 +82,12 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         program = 1;
         store = argv[5];
         first = 7;
-    }
-    if (first < argc && !strcmp(argv[first], "+exec")) {
+        if (first < argc && !strcmp(argv[first], "+stdin")) {
+            if (first + 1 >= argc || !inside_store(store, argv[first + 1])) return 64;
+            first += 2;
+        }
+        if (first < argc && argv[first][0] == '+') return 64;
+    } else if (first < argc && !strcmp(argv[first], "+exec")) {
         program = 1;
         first++;
         if (first + 1 < argc && !strcmp(argv[first], "+library")) {
@@ -345,6 +362,18 @@ int main(int argc, char **argv) {
         if (waits == 600) return 75;
         usleep(100000);
     }
+    const char *input = "/dev/null";
+    int input_flags = O_RDONLY;
+    if (tool) {
+        int first = 7;
+        if (first < argc && !strcmp(argv[first], "+stdin")) {
+            if (first + 1 >= argc || !inside_store(argv[5], argv[first + 1])) return 64;
+            input = argv[first + 1];
+            input_flags = O_RDONLY | O_NOFOLLOW;
+            first += 2;
+        }
+        if (first < argc && argv[first][0] == '+') return 64;
+    }
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) ||
         posix_spawnattr_setpgroup(&attr, 0) ||
@@ -352,7 +381,7 @@ int main(int argc, char **argv) {
     posix_spawn_file_actions_t files;
     if (posix_spawn_file_actions_init(&files) ||
         // Zig cannot become clang with this descriptor closed, and the first file that a guest opens would take it.
-        posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0) ||
+        posix_spawn_file_actions_addopen(&files, STDIN_FILENO, input, input_flags, 0) ||
         posix_spawn_file_actions_addinherit_np(&files, STDOUT_FILENO) ||
         posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return 71;
     all[0] = "@worker";

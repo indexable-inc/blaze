@@ -28,6 +28,10 @@ pub const Reruns = struct {
     /// Packages below these never change.
     published: []const S,
     known: ?*Known = null,
+    /// Per-unit scope digest for target build scripts under a non-default build goal (such as `--opt speed` or
+    /// `--opt size`). Null entries (and null `scopes`) keep the default unscoped watch seed for `.build` and
+    /// host-only scripts.
+    scopes: ?[]const ?Digest = null,
     /// By unit of the plan at hand.
     seen: std.AutoHashMapUnmanaged(usize, Seen) = .empty,
     /// By script: the package's digest that its key has.
@@ -41,6 +45,18 @@ pub const Reruns = struct {
         if (unit.target.kind != .build or siblings != 0 or macros) return false;
         for (r.published) |dir| if (paths.below(dir, unit.package.dir) != null) return false;
         return true;
+    }
+
+    /// Scopes `seed` to `r.scopes[index]` when `index` is a target build script under a non-default build
+    /// configuration. Default `.build` runs and host-only scripts keep `seed` unchanged.
+    pub fn watchSeed(r: *const Reruns, seed: Digest, index: usize) Digest {
+        const digest = (if (r.scopes) |list| (if (index < list.len) list[index] else null) else null) orelse
+            return seed;
+        var h = std.crypto.hash.Blake3.init(.{});
+        cache.add(&h, "rerun-scope");
+        cache.add(&h, &digest);
+        cache.add(&h, &seed);
+        return cache.finish(&h);
     }
 
     /// The digest that the package had when the script ran, if nothing changed that the script depends on.
@@ -288,4 +304,274 @@ test "rust.host a watch cannot follow a replaced parent outside its package" {
     try t.expectEqual(null, try r.state(a, root, file));
     try t.expectEqual(null, try r.state(a, root, docs));
     try t.expectEqual(null, try r.state(a, root, external));
+}
+
+test "rust.host alternating build goals and cfg overrides isolate rerun-if-changed watches" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{ "app", "kept" }) |name| try tmp.dir.createDirPath(t.io, name);
+    for ([_]S{
+        "app/Cargo.toml", "app/build.rs", "app/fast.c", "app/debug.c", "app/checked.c", "app/unchecked.c", "app/lib.rs",
+    }) |name| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "1" });
+    }
+    const app = try fs.path.join(a, &.{ base, "app" });
+    const root = try fs.path.join(a, &.{ app, "build.rs" });
+    const unit = Unit{
+        .package = .{ .dir = app, .name = "app", .version = "1.0.0" },
+        .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .root = root,
+        .crate_name = "build",
+        .edition = .rust2021,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    };
+    const kept = try tmp.dir.openDir(t.io, "kept", .{});
+    defer kept.close(t.io);
+    const planKey = struct {
+        fn f(b: A, dir: Dir, scopes: ?[]const ?Digest, u: Unit, watch: ?S) !Digest {
+            var r: Reruns = .{
+                .a = b,
+                .io = t.io,
+                .dir = dir,
+                .published = &.{},
+                .scopes = scopes,
+            };
+            var c: cache.Cache = .{ .arena = b, .runner = .{ .io = t.io, .worker = "" }, .reruns = &r };
+            var planner: @import("modules.zig").Planner = .{ .a = b, .io = t.io, .cache = &c };
+            const key = try planner.next(u, &.{}, null);
+            if (watch) |path| try r.keep(b, 0, u, &.{u.root}, &.{.{ .rerun_path = path }});
+            return key;
+        }
+    }.f;
+
+    const images = @import("images.zig");
+    const m = @import("../package/model.zig");
+    const targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "lib", .path = "lib.rs" },
+    };
+    const checked_nodes = [_]m.Node{.{
+        .pkg = .{ .name = "dep", .version = "1.0.0", .dir = app, .targets = &targets },
+        .root = true,
+        .host = false,
+        .features = &.{},
+        .edges = &.{},
+    }};
+    var unchecked_nodes = checked_nodes;
+    unchecked_nodes[0].checks = .none;
+    const opts: m.Options = .{
+        .host = "x86_64-unknown-linux-gnu",
+        .target = "x86_64-unknown-linux-gnu",
+        .profile = .optimized,
+    };
+    const checked_units = try @import("../package/units.zig").emit(a, &checked_nodes, opts);
+    const unchecked_units = try @import("../package/units.zig").emit(a, &unchecked_nodes, opts);
+    const checked_scopes = try images.targetScriptScopes(
+        a,
+        checked_units,
+        try images.targetReachable(a, checked_units, null),
+        .{ .goal = .speed, .profile = .optimized },
+    );
+    const unchecked_scopes = try images.targetScriptScopes(
+        a,
+        unchecked_units,
+        try images.targetReachable(a, unchecked_units, null),
+        .{ .goal = .speed, .profile = .optimized },
+    );
+    try t.expect(!mem.eql(u8, &checked_scopes[0].?, &unchecked_scopes[0].?));
+
+    // 1. Alternating `--opt speed` and `--opt build` with distinct watches.
+    const speed_initial = try planKey(a, kept, checked_scopes, unit, "fast.c");
+    const build_initial = try planKey(a, kept, null, unit, "debug.c");
+    try t.expectEqual(speed_initial, build_initial);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/fast.c", .data = "2" });
+    try t.expect(!mem.eql(u8, &speed_initial, &try planKey(a, kept, checked_scopes, unit, null)));
+    try t.expectEqual(build_initial, try planKey(a, kept, null, unit, null));
+
+    // 2. Host-only scripts (`scopes[0] == null`) keep the default unscoped seed.
+    const host_only = [_]?Digest{null};
+    try t.expectEqual(build_initial, try planKey(a, kept, &host_only, unit, null));
+
+    // 3. Alternating workspace-level package check overrides under `--opt speed` keep isolated watches:
+    //    editing `checked.c` while the override is disabled must invalidate when the override is restored.
+    const checked_key = try planKey(a, kept, checked_scopes, unit, "checked.c");
+    _ = try planKey(a, kept, unchecked_scopes, unit, "unchecked.c");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/checked.c", .data = "2" });
+    try t.expect(!mem.eql(u8, &checked_key, &try planKey(a, kept, checked_scopes, unit, null)));
+    // Meanwhile, the unchecked override's own watch (`unchecked.c`) is still intact.
+    try t.expectEqual(checked_key, try planKey(a, kept, unchecked_scopes, unit, null));
+
+    // 4. Alternating check overrides on a `links` dependency also isolate the parent script's watch scope:
+    //    when the dependency toggles `checks`, the parent's `DEP_*` metadata can change its watch list.
+    const parent_nodes = [_]m.Node{
+        .{
+            .pkg = .{
+                .name = "parent",
+                .version = "1.0.0",
+                .dir = app,
+                .targets = &targets,
+                .deps = &.{.{ .name = "dep", .package = "dep" }},
+            },
+            .root = true,
+            .host = false,
+            .features = &.{},
+            .edges = &.{.{ .dep = 0, .node = 1 }},
+        },
+        .{
+            .pkg = .{
+                .name = "dep",
+                .version = "1.0.0",
+                .dir = try fs.path.join(a, &.{ base, "dep" }),
+                .links = "native",
+                .targets = &targets,
+            },
+            .root = false,
+            .host = false,
+            .features = &.{},
+            .edges = &.{},
+        },
+    };
+    var parent_dep_unchecked = parent_nodes;
+    parent_dep_unchecked[1].checks = .none;
+    const p_checked_units = try @import("../package/units.zig").emit(a, &parent_nodes, opts);
+    const p_unchecked_units = try @import("../package/units.zig").emit(a, &parent_dep_unchecked, opts);
+    const p_checked_scopes = try images.targetScriptScopes(
+        a,
+        p_checked_units,
+        try images.targetReachable(a, p_checked_units, null),
+        .{ .goal = .speed, .profile = .optimized },
+    );
+    const p_unchecked_scopes = try images.targetScriptScopes(
+        a,
+        p_unchecked_units,
+        try images.targetReachable(a, p_unchecked_units, null),
+        .{ .goal = .speed, .profile = .optimized },
+    );
+    const parent_script = for (p_checked_units, 0..) |u, i| {
+        if (u.target.kind == .build and mem.eql(u8, u.package.name, "parent")) break i;
+    } else unreachable;
+    try t.expect(!mem.eql(u8, &p_checked_scopes[parent_script].?, &p_unchecked_scopes[parent_script].?));
+    const p_checked_only = [_]?Digest{p_checked_scopes[parent_script]};
+    const p_unchecked_only = [_]?Digest{p_unchecked_scopes[parent_script]};
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/checked.c", .data = "1" });
+    const parent_checked_key = try planKey(a, kept, &p_checked_only, unit, "checked.c");
+    _ = try planKey(a, kept, &p_unchecked_only, unit, "unchecked.c");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/checked.c", .data = "3" });
+    try t.expect(!mem.eql(u8, &parent_checked_key, &try planKey(a, kept, &p_checked_only, unit, null)));
+    try t.expectEqual(parent_checked_key, try planKey(a, kept, &p_unchecked_only, unit, null));
+
+    // 5. A host-only parent whose `links` dependency is shared with the target also receives a distinct watch scope
+    //    under `--opt speed`, while keeping its default runtime and legacy `.build` seed.
+    const app_targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "app", .path = "lib.rs" },
+    };
+    const host_parent_targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "host_parent", .path = "lib.rs" },
+    };
+    const shared_targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "shared_sys", .path = "lib.rs" },
+    };
+    const mixed_nodes = [_]m.Node{
+        .{
+            .pkg = .{
+                .name = "app",
+                .version = "1.0.0",
+                .dir = try fs.path.join(a, &.{ base, "root-app" }),
+                .targets = &app_targets,
+                .deps = &.{
+                    .{ .name = "shared_sys", .package = "shared-sys" },
+                    .{ .name = "host_parent", .package = "host-parent", .kind = .build },
+                },
+            },
+            .root = true,
+            .host = false,
+            .features = &.{},
+            .edges = &.{ .{ .dep = 0, .node = 1 }, .{ .dep = 1, .node = 2 } },
+        },
+        .{
+            .pkg = .{
+                .name = "shared-sys",
+                .version = "1.0.0",
+                .dir = try fs.path.join(a, &.{ base, "shared-sys" }),
+                .links = "shared_c",
+                .targets = &shared_targets,
+            },
+            .root = false,
+            .host = false,
+            .features = &.{},
+            .edges = &.{},
+        },
+        .{
+            .pkg = .{
+                .name = "host-parent",
+                .version = "1.0.0",
+                .dir = app,
+                .targets = &host_parent_targets,
+                .deps = &.{.{ .name = "shared_sys", .package = "shared-sys" }},
+            },
+            .root = false,
+            .host = true,
+            .features = &.{},
+            .edges = &.{.{ .dep = 0, .node = 3 }},
+        },
+        .{
+            .pkg = .{
+                .name = "shared-sys",
+                .version = "1.0.0",
+                .dir = try fs.path.join(a, &.{ base, "shared-sys" }),
+                .links = "shared_c",
+                .targets = &shared_targets,
+            },
+            .root = false,
+            .host = true,
+            .features = &.{},
+            .edges = &.{},
+        },
+    };
+    const dev_opts: m.Options = .{
+        .host = "x86_64-unknown-linux-gnu",
+        .target = "x86_64-unknown-linux-gnu",
+        .profile = .dev,
+    };
+    const mixed_units = try @import("../package/units.zig").emit(a, &mixed_nodes, dev_opts);
+    const mixed_reached = try images.targetReachable(a, mixed_units, null);
+    const mixed_speed_scopes = try images.targetScriptScopes(
+        a,
+        mixed_units,
+        mixed_reached,
+        .{ .goal = .speed, .profile = .dev },
+    );
+    const host_parent_script = for (mixed_units, 0..) |u, i| {
+        if (u.target.kind == .build and mem.eql(u8, u.package.name, "host-parent")) break i;
+    } else unreachable;
+    try t.expect(mixed_speed_scopes[host_parent_script] != null);
+    const mixed_build_scopes = try images.targetScriptScopes(a, mixed_units, mixed_reached, .{});
+    try t.expect(mixed_build_scopes[host_parent_script] == null);
+    try tmp.dir.createDirPath(t.io, "kept-mixed");
+    const kept_mixed = try tmp.dir.openDir(t.io, "kept-mixed", .{});
+    defer kept_mixed.close(t.io);
+    const hp_speed_only = [_]?Digest{mixed_speed_scopes[host_parent_script]};
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/fast.c", .data = "1" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/debug.c", .data = "1" });
+    const hp_speed_key = try planKey(a, kept_mixed, &hp_speed_only, unit, "fast.c");
+    const hp_build_key = try planKey(a, kept_mixed, null, unit, "debug.c");
+    try t.expectEqual(hp_speed_key, hp_build_key);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/fast.c", .data = "4" });
+    try t.expect(!mem.eql(u8, &hp_speed_key, &try planKey(a, kept_mixed, &hp_speed_only, unit, null)));
+    try t.expectEqual(hp_build_key, try planKey(a, kept_mixed, null, unit, null));
 }

@@ -30,6 +30,8 @@ const heap = std.heap;
 const mem = std.mem;
 const posix = std.posix;
 const process = std.process;
+const json = std.json;
+const base64 = std.base64;
 
 /// The pinned toolchain. `digest` covers the program, its library and the shim.
 pub const Tools = struct {
@@ -101,6 +103,12 @@ pub const Broker = struct {
     tool_limits: host.Limits = host.Limits.tool,
 
     const suffix = ".json";
+    const max_request_bytes: usize = 4 << 20;
+
+    comptime {
+        const max_stdin_encoded = base64.standard.Encoder.calcSize(native_tool.stdin_limit_bytes);
+        debug.assert(max_stdin_encoded + (1 << 20) <= max_request_bytes);
+    }
 
     pub fn init(a: A, io: Io, o: Options) !Broker {
         const dir = try mem.concat(a, u8, &.{ o.out, ".tools" });
@@ -204,12 +212,12 @@ pub const Broker = struct {
             const f = try b.ask.openFile(b.io, file, .{ .follow_symlinks = false });
             defer f.close(b.io);
             const info = try f.stat(b.io);
-            if (info.kind != .file or info.size > 4 << 20) return error.InvalidToolRequest;
+            if (info.kind != .file or info.size > max_request_bytes) return error.InvalidToolRequest;
             const bytes = try a.alloc(u8, @intCast(info.size));
             if (try f.readPositionalAll(b.io, bytes, 0) != bytes.len) return error.InvalidToolRequest;
             break :blk bytes;
         };
-        const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch
+        const request = json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch
             return error.InvalidToolRequest;
         if (mem.eql(u8, request.program, unsupported)) {
             why.* = if (request.args.len == 1) request.args[0] else return error.InvalidToolRequest;
@@ -225,6 +233,8 @@ pub const Broker = struct {
             .out = b.o.out,
             .nowhere = try join(a, &.{ b.dir, "cache", "null" }),
         };
+        why.* = file;
+        const stdin_text = try stdinInput(a, request, why);
         if (native_tool.unknown(call, request.program, request.args)) |no| {
             try b.write(a, name, ".err", try fmt.allocPrint(a, "{s}: \"{s}\"\n", no));
             return "1";
@@ -244,9 +254,15 @@ pub const Broker = struct {
                 return error.UnsupportedHostFile;
             }
         }
-        const sdk = try b.apple(a, request.cwd, command, why);
+        const sdk = try b.apple(a, request.cwd, command, stdin_text, why);
         const ran = if (sdk) |one|
-            try b.run(a, request.cwd, try mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
+            try b.runWithStdin(
+                a,
+                request.cwd,
+                try mem.concat(a, S, &.{ command, &try one.flags(a) }),
+                &.{one.dir},
+                stdin_text,
+            )
         else if (b.headers and (mem.eql(u8, command[0], "cc") or mem.eql(u8, command[0], "c++"))) ran: {
             // After a library of this machine, a compiler reads its headers, and those of the system after Zig's, as
             // with the SDK. `ar` would take `-idirafter` for its letters.
@@ -254,9 +270,15 @@ pub const Broker = struct {
             var words: ArrayList(S) = .empty;
             try words.appendSlice(a, command);
             for (system) |dir| try words.appendSlice(a, &.{ "-idirafter", dir });
-            break :ran try b.run(a, request.cwd, words.items, try mem.concat(a, S, &.{ system, b.includes.items }));
-        } else try b.run(a, request.cwd, command, &.{});
-        try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, std.json.fmt(request.args, .{}), ran.stderr });
+            break :ran try b.runWithStdin(
+                a,
+                request.cwd,
+                words.items,
+                try mem.concat(a, S, &.{ system, b.includes.items }),
+                stdin_text,
+            );
+        } else try b.runWithStdin(a, request.cwd, command, &.{}, stdin_text);
+        try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, json.fmt(request.args, .{}), ran.stderr });
         host.Runner.ended(ran.term) catch |err| {
             why.* = try fmt.allocPrint(a, "{s}: {s}", .{
                 request.program,
@@ -291,9 +313,32 @@ pub const Broker = struct {
         return if (ran.term.exited == 0) "0" else "1";
     }
 
+    /// Extracts and decodes bounded standard input for a C/C++ command that reads `-`, and rejects mismatched payloads.
+    fn stdinInput(a: A, request: native_tool.Request, why: *S) error{ OutOfMemory, InvalidToolRequest }!?S {
+        if (request.files.len != 0) return error.InvalidToolRequest;
+        if (!native_tool.readsStdin(request.program, request.args)) {
+            if (request.stdin_b64 != null or request.stdin_too_large) return error.InvalidToolRequest;
+            return null;
+        }
+        if (request.stdin_too_large) {
+            why.* = fmt.comptimePrint("standard input exceeds {d} bytes", .{native_tool.stdin_limit_bytes});
+            return error.InvalidToolRequest;
+        }
+        const encoded = request.stdin_b64 orelse return error.InvalidToolRequest;
+        const decoded_len = base64.standard.Decoder.calcSizeForSlice(encoded) catch
+            return error.InvalidToolRequest;
+        if (decoded_len > native_tool.stdin_limit_bytes) {
+            why.* = fmt.comptimePrint("standard input exceeds {d} bytes", .{native_tool.stdin_limit_bytes});
+            return error.InvalidToolRequest;
+        }
+        const decoded = try a.alloc(u8, decoded_len);
+        base64.standard.Decoder.decode(decoded, encoded) catch return error.InvalidToolRequest;
+        return decoded;
+    }
+
     /// The SDK, if `command` compiles for macOS and names a header that only the SDK has. The script's record then
     /// holds which one it was. The script itself never reads it.
-    fn apple(b: *Broker, a: A, cwd: S, command: []const S, why: *S) !?apple_sdk.Sdk {
+    fn apple(b: *Broker, a: A, cwd: S, command: []const S, stdin_text: ?S, why: *S) !?apple_sdk.Sdk {
         if (command.len < 4 or !mem.eql(u8, command[1], "-target") or mem.find(u8, command[2], "-macos") == null) {
             return null;
         }
@@ -308,7 +353,7 @@ pub const Broker = struct {
             };
         }
         const finder = &b.finder.?;
-        const header = try finder.need(a, cwd, command[3..]) orelse return null;
+        const header = try finder.needWithStdin(a, cwd, command[3..], stdin_text) orelse return null;
         const asked = apple_sdk.asked(finder.sdk);
         for (b.asked.items) |old| {
             if (std.meta.eql(old, asked)) break;
@@ -321,7 +366,7 @@ pub const Broker = struct {
     }
 
     fn probed(b: *Broker, a: A, name: S, r: native_tool.Request, why: *S) !S {
-        why.* = try fmt.allocPrint(a, "{f}", .{std.json.fmt(r.args, .{})});
+        why.* = try fmt.allocPrint(a, "{f}", .{json.fmt(r.args, .{})});
         const records = b.o.probes orelse return error.UnansweredCompilerProbe;
         const q: probes.Question = try .placed(a, b.host, b.target, r.args, r.files, b.o.source, b.o.out);
         var asked: probes.Asked = undefined;
@@ -381,17 +426,44 @@ pub const Broker = struct {
 
     /// `more`: what only this command reads.
     pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !process.RunResult {
+        return b.runWithStdin(a, cwd, command, more, null);
+    }
+
+    /// Runs a C toolchain command, optionally staging bounded standard input read-only in the tool cache.
+    pub fn runWithStdin(
+        b: *Broker,
+        a: A,
+        cwd: S,
+        command: []const S,
+        more: []const S,
+        stdin_text: ?S,
+    ) !process.RunResult {
+        var stdin_path: ?S = null;
+        defer if (stdin_path) |path| {
+            Dir.cwd().deleteFile(b.io, path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => debug.print("{s}: {t}\n", .{ path, err }),
+            };
+        };
+        if (stdin_text) |text| {
+            debug.assert(text.len <= native_tool.stdin_limit_bytes);
+            const path = try join(a, &.{ b.dir, "cache", "stdin" });
+            const f = try Dir.cwd().createFile(b.io, path, .{ .exclusive = true });
+            stdin_path = path;
+            defer f.close(b.io);
+            try f.writeStreamingAll(b.io, text);
+        }
         if (@import("builtin").os.tag == .linux) {
             // One broker services commands serially. Keep the intermediate out of the script's output.
             const temporary = try join(a, &.{ b.dir, "cache", "assembly.s" });
             if (try native_tool.assembly(a, command, temporary)) |jobs| {
                 defer Dir.cwd().deleteFile(b.io, temporary) catch {};
-                const pre = try b.job(a, cwd, jobs.preprocess, more, null);
+                const pre = try b.job(a, cwd, jobs.preprocess, more, stdin_path, null);
                 if (pre.term != .exited or pre.term.exited != 0) return pre;
-                return b.job(a, cwd, jobs.assemble, more, pre);
+                return b.job(a, cwd, jobs.assemble, more, null, pre);
             }
         }
-        return b.job(a, cwd, command, more, null);
+        return b.job(a, cwd, command, more, stdin_path, null);
     }
 
     /// Both jobs share the command's output budget and report diagnostics in order.
@@ -401,6 +473,7 @@ pub const Broker = struct {
         cwd: S,
         command: []const S,
         more: []const S,
+        stdin_path: ?S,
         prior: ?process.RunResult,
     ) !process.RunResult {
         const zig = try join(a, &.{ b.o.tools.zig, "zig" });
@@ -409,8 +482,10 @@ pub const Broker = struct {
         var args: ArrayList(S) = .empty;
         try args.appendSlice(
             a,
-            &.{ b.o.worker, try b.tool_limits.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib },
+            &.{ b.o.worker, try b.tool_limits.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd },
         );
+        if (stdin_path) |path| try args.appendSlice(a, &.{ "+stdin", path });
+        try args.append(a, lib);
         try args.appendSlice(a, b.o.reads);
         try args.appendSlice(a, more);
         for ([_]S{
@@ -831,4 +906,312 @@ test "rust.host neither a script nor its tool reaches past its grants" {
         error.HostProcessesExceeded,
         host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term),
     );
+}
+
+fn encodeB64(a: A, raw: S) !S {
+    const out = try a.alloc(u8, base64.standard.Encoder.calcSize(raw.len));
+    return base64.standard.Encoder.encode(out, raw);
+}
+
+fn askBroker(b: *Broker, a: A, name: S, req: native_tool.Request, why: *S) !S {
+    const file = try mem.concat(a, u8, &.{ name, ".json" });
+    try b.ask.writeFile(b.io, .{ .sub_path = file, .data = try fmt.allocPrint(a, "{f}", .{json.fmt(req, .{})}) });
+    defer b.ask.deleteFile(b.io, file) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => debug.print("{s}: {t}\n", .{ file, err }),
+    };
+    return b.answered(a, file, name, why);
+}
+
+fn runShim(a: A, io: Io, cc_shim: S, cwd: S, tools_dir: S, args: []const S, input: S) !struct {
+    term: process.Child.Term,
+    stdout: S,
+    stderr: S,
+} {
+    var env = process.Environ.Map.init(a);
+    try env.put("BLAZE_TOOLS", tools_dir);
+    var argv: ArrayList(S) = .empty;
+    try argv.append(a, cc_shim);
+    try argv.appendSlice(a, args);
+    var child = try process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = cwd },
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+    try child.stdin.?.writeStreamingAll(io, input);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var mr_buf: Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: Io.File.MultiReader = undefined;
+    mr.init(a, io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer mr.deinit();
+    while (mr.fill(4096, .{ .duration = .{
+        .raw = .fromSeconds(30),
+        .clock = .awake,
+    } })) |_| {} else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return err,
+    }
+    try mr.checkAnyError();
+    const stdout = try mr.toOwnedSlice(0);
+    const stderr = try mr.toOwnedSlice(1);
+    return .{ .term = try child.wait(io), .stdout = stdout, .stderr = stderr };
+}
+
+test "rust.host broker validates stdin payloads on C toolchain requests" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: S = "";
+
+    // Valid ASCII, empty, and binary/control/non-UTF-8 payloads round-trip bit-for-bit.
+    const binary = "/* \x00\x01\x1f\xff\xfe */\nint x;\n";
+    try t.expectEqualStrings(
+        binary,
+        (try Broker.stdinInput(a, .{
+            .program = "cc",
+            .cwd = "/s",
+            .args = &.{ "-E", "-" },
+            .stdin_b64 = try encodeB64(a, binary),
+        }, &why)).?,
+    );
+    try t.expectEqualStrings(
+        "",
+        (try Broker.stdinInput(a, .{
+            .program = "cc",
+            .cwd = "/s",
+            .args = &.{ "-dM", "-E", "-" },
+            .stdin_b64 = "",
+        }, &why)).?,
+    );
+    try t.expectEqual(
+        null,
+        try Broker.stdinInput(a, .{ .program = "cc", .cwd = "/s", .args = &.{ "-c", "a.c" } }, &why),
+    );
+    try t.expectEqual(
+        null,
+        try Broker.stdinInput(a, .{ .program = "cc", .cwd = "/s", .args = &.{ "--version", "-" } }, &why),
+    );
+    try t.expectEqual(
+        null,
+        try Broker.stdinInput(a, .{ .program = "cc", .cwd = "/s", .args = &.{ "-print-search-dirs", "-" } }, &why),
+    );
+
+    // Mismatched or invalid payloads are refused, including on told/unknown commands.
+    for ([_]native_tool.Request{
+        .{ .program = "cc", .cwd = "/s", .args = &.{ "-E", "-" } },
+        .{ .program = "cc", .cwd = "/s", .args = &.{ "-E", "-" }, .stdin_b64 = "not!valid!base64" },
+        .{ .program = "cc", .cwd = "/s", .args = &.{ "-E", "-" }, .files = &.{.{ .name = "-", .text = "x" }} },
+        .{ .program = "cc", .cwd = "/s", .args = &.{ "-c", "a.c" }, .stdin_b64 = "" },
+        .{ .program = "cc", .cwd = "/s", .args = &.{ "-c", "a.c" }, .stdin_too_large = true },
+        .{ .program = "cc", .cwd = "/s", .args = &.{"-print-search-dirs"}, .stdin_b64 = "" },
+        .{ .program = "cc", .cwd = "/s", .args = &.{"-print-search-dirs"}, .files = &.{.{ .name = "-", .text = "x" }} },
+        .{ .program = "cc", .cwd = "/s", .args = &.{"-V"}, .stdin_b64 = "" },
+    }) |bad| {
+        try t.expectError(error.InvalidToolRequest, Broker.stdinInput(a, bad, &why));
+    }
+
+    // Oversized stdin (by flag or decoded length) fails naming the limit.
+    why = "";
+    try t.expectError(
+        error.InvalidToolRequest,
+        Broker.stdinInput(a, .{ .program = "cc", .cwd = "/s", .args = &.{ "-E", "-" }, .stdin_too_large = true }, &why),
+    );
+    try t.expect(mem.find(u8, why, "1048576") != null);
+
+    const oversized = try a.alloc(u8, native_tool.stdin_limit_bytes + 1);
+    @memset(oversized, 'a');
+    why = "";
+    try t.expectError(
+        error.InvalidToolRequest,
+        Broker.stdinInput(a, .{
+            .program = "cc",
+            .cwd = "/s",
+            .args = &.{ "-E", "-" },
+            .stdin_b64 = try encodeB64(a, oversized),
+        }, &why),
+    );
+    try t.expect(mem.find(u8, why, "1048576") != null);
+}
+
+test "rust.host broker runs confined zig cc with stdin dash" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker_path: S = blk: {
+        if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+            const p = try join(a, &.{ root, "worker" });
+            if (Dir.cwd().access(t.io, p, .{})) |_| break :blk p else |_| {}
+        }
+        if (Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-worker", a)) |p| break :blk p else |_| {}
+        return error.SkipZigTest;
+    };
+    const zig_dir: S = blk: {
+        if (t.environ.getPosix("BLAZE_HOST_ZIG")) |z| break :blk fs.path.dirname(z).?;
+        if (t.environ.getPosix("HOME")) |home| {
+            const p = try join(a, &.{ home, ".blaze", "zig", "0.17.1" });
+            if (Dir.cwd().access(t.io, try join(a, &.{ p, "zig" }), .{})) |_| break :blk p else |_| {}
+        }
+        return error.SkipZigTest;
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try join(a, &.{ base, "src" });
+    const out = try join(a, &.{ base, "out" });
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "out");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/local.h", .data = "#define LOCAL_VAL 77\n" });
+    const host_triple = switch (builtin.os.tag) {
+        .macos => if (builtin.cpu.arch == .aarch64) "aarch64-apple-darwin" else "x86_64-apple-darwin",
+        .linux => if (builtin.cpu.arch == .aarch64) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu",
+        else => unreachable,
+    };
+    var b = try Broker.init(a, t.io, .{
+        .worker = worker_path,
+        .tools = .{ .zig = zig_dir, .shims = out, .digest = @splat(0) },
+        .source = src,
+        .out = out,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = host_triple },
+            .{ .name = "TARGET", .value = host_triple },
+        },
+    });
+    defer b.deinit();
+    const stdin_cache = try join(a, &.{ b.dir, "cache", "stdin" });
+    var why: S = "";
+
+    // 1. `cc -E -` reads stdin and resolves `#include "local.h"` from cwd.
+    try t.expectEqualStrings("0", try askBroker(&b, a, "e", .{
+        .program = "cc",
+        .cwd = src,
+        .args = &.{ "-E", "-" },
+        .stdin_b64 = try encodeB64(a, "#include \"local.h\"\nint v = LOCAL_VAL;\n"),
+    }, &why));
+    try t.expect(mem.find(u8, try b.answer.readFileAlloc(t.io, "e.out", a, .limited(1 << 20)), "int v = 77;") != null);
+    try t.expectError(error.FileNotFound, Dir.cwd().access(t.io, stdin_cache, .{}));
+
+    // 2. `cc -E -o - -` writes preprocessed output to stdout even when cwd is outside OUT_DIR.
+    try t.expectEqualStrings("0", try askBroker(&b, a, "eo", .{
+        .program = "cc",
+        .cwd = src,
+        .args = &.{ "-E", "-o", "-", "-" },
+        .stdin_b64 = try encodeB64(a, "#define K 123\nint k = K;\n"),
+    }, &why));
+    try t.expect(mem.find(
+        u8,
+        try b.answer.readFileAlloc(t.io, "eo.out", a, .limited(1 << 20)),
+        "int k = 123;",
+    ) != null);
+
+    // 3. `cc -x c -c - -o out/a.o` compiles stdin C into a real object file.
+    const c_obj = try join(a, &.{ out, "a.o" });
+    try t.expectEqualStrings("0", try askBroker(&b, a, "c", .{
+        .program = "cc",
+        .cwd = src,
+        .args = &.{ "-x", "c", "-c", "-", "-o", c_obj },
+        .stdin_b64 = try encodeB64(a, "int add_one(int x) { return x + 1; }\n"),
+    }, &why));
+    const c_bytes = try Dir.cwd().readFileAlloc(t.io, c_obj, a, .limited(1 << 20));
+    try t.expect(c_bytes.len > 0);
+    if (builtin.os.tag == .linux) try t.expectStringStartsWith(c_bytes, "\x7fELF");
+
+    // 4. `cc -c -` without `-E` or `-x` returns compiler status 1 and cleans up staged stdin.
+    try t.expectEqualStrings("1", try askBroker(&b, a, "nox", .{
+        .program = "cc",
+        .cwd = src,
+        .args = &.{ "-c", "-" },
+        .stdin_b64 = try encodeB64(a, "int x;\n"),
+    }, &why));
+    const nox_err = try b.answer.readFileAlloc(t.io, "nox.err", a, .limited(1 << 20));
+    try t.expect(mem.find(u8, nox_err, "-E or -x required") != null);
+    try t.expectError(error.FileNotFound, Dir.cwd().access(t.io, stdin_cache, .{}));
+
+    // 5. `c++ -x c++ -E -` and `cc -x assembler-with-cpp -c - -o out/asm.o` work from stdin on Linux and macOS.
+    try t.expectEqualStrings("0", try askBroker(&b, a, "cpp", .{
+        .program = "c++",
+        .cwd = src,
+        .args = &.{ "-x", "c++", "-E", "-" },
+        .stdin_b64 = try encodeB64(a, "#ifdef __cplusplus\nint cpp_ok = 1;\n#endif\n"),
+    }, &why));
+    try t.expect(
+        mem.find(u8, try b.answer.readFileAlloc(t.io, "cpp.out", a, .limited(1 << 20)), "int cpp_ok = 1;") != null,
+    );
+
+    const asm_obj = try join(a, &.{ out, "asm.o" });
+    try t.expectEqualStrings("0", try askBroker(&b, a, "asm", .{
+        .program = "cc",
+        .cwd = src,
+        .args = &.{ "-x", "assembler-with-cpp", "-c", "-", "-o", asm_obj },
+        .stdin_b64 = try encodeB64(a, "#define ASM_VAL 42\n.data\n.globl asm_sym\nasm_sym:\n.long ASM_VAL\n"),
+    }, &why));
+    const asm_bytes = try Dir.cwd().readFileAlloc(t.io, asm_obj, a, .limited(1 << 20));
+    try t.expect(asm_bytes.len > 0);
+    if (builtin.os.tag == .linux) try t.expectStringStartsWith(asm_bytes, "\x7fELF");
+
+    // 6. Full shim round-trip: normal C, binary/non-UTF-8 bytes, exact 1 MiB limit, and 1 MiB + 1 immediate refusal.
+    const shim_src: ?S = blk: {
+        if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+            const p = try join(a, &.{ root, "shims", "cc" });
+            if (Dir.cwd().access(t.io, p, .{})) |_| break :blk p else |_| {}
+        }
+        if (Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-tool", a)) |p| break :blk p else |_| {}
+        break :blk null;
+    };
+    const src_shim = shim_src orelse return error.SkipZigTest;
+    const cc_shim = try join(a, &.{ out, "cc" });
+    try Dir.cwd().copyFile(src_shim, Dir.cwd(), cc_shim, t.io, .{});
+    try b.start();
+    defer b.finish();
+
+    const basic = try runShim(
+        a,
+        t.io,
+        cc_shim,
+        src,
+        b.dir,
+        &.{ "-E", "-" },
+        "#define SHIM_VAL 321\nint s = SHIM_VAL;\n",
+    );
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, basic.term);
+    try t.expect(mem.find(u8, basic.stdout, "int s = 321;") != null);
+
+    const non_utf8 = try runShim(
+        a,
+        t.io,
+        cc_shim,
+        src,
+        b.dir,
+        &.{ "-E", "-" },
+        "/* \x01\xff\xfe */\nint bin_ok = 9;\n",
+    );
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, non_utf8.term);
+    try t.expect(mem.find(u8, non_utf8.stdout, "int bin_ok = 9;") != null);
+
+    const suffix_c = "*/\nint max_ok = 1;\n";
+    const exact = try a.alloc(u8, native_tool.stdin_limit_bytes);
+    @memset(exact, ' ');
+    @memcpy(exact[0..2], "/*");
+    @memcpy(exact[exact.len - suffix_c.len ..], suffix_c);
+    const at_limit = try runShim(a, t.io, cc_shim, src, b.dir, &.{ "-E", "-" }, exact);
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, at_limit.term);
+    try t.expect(mem.find(u8, at_limit.stdout, "int max_ok = 1;") != null);
+
+    const too_big = try a.alloc(u8, native_tool.stdin_limit_bytes + 1);
+    @memset(too_big, ' ');
+    const over_limit = try runShim(a, t.io, cc_shim, src, b.dir, &.{ "-E", "-" }, too_big);
+    try t.expectEqual(process.Child.Term{ .exited = 1 }, over_limit.term);
+    b.finish();
+    try t.expectEqual(@as(?anyerror, error.InvalidToolRequest), b.failed);
+    try t.expect(mem.find(u8, b.why, "1048576") != null);
 }
