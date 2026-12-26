@@ -176,6 +176,17 @@ fn Planter(comptime decode: type) type {
             return s.base == check.SP or (s.base != check.NO and s.base == in.abi.frame);
         }
 
+        /// The `stack_alloc` object containing `[s.disp, s.disp + s.width)`, if `s` is a direct SP load from one.
+        fn stackObject(in: check.Input, s: Step) ?usize {
+            if (s.kind != .load or s.base != check.SP) return null;
+            for (in.f.insts.items(.op), in.locs, 0..) |op, loc, i| {
+                if (op != .stack_alloc or loc.tag != .stack_obj) continue;
+                const size = in.f.insts.items(.lhs)[i];
+                if (s.disp >= loc.val and s.disp + s.width <= loc.val + size) return i;
+            }
+            return null;
+        }
+
         fn plant(self: *Self, kind: Plant, in: check.Input, isa: Faulty(Isa)) !void {
             self.tried.getPtr(kind).* += 1;
             var fault: check.Fault = .{};
@@ -214,7 +225,9 @@ fn Planter(comptime decode: type) type {
                     try self.plant(.exchange_operands, in, .{ .isa = isa, .exchanged = pos });
                 if (s.kind == .move or (s.kind == .load and s.rd2 == check.NO and frame)) {
                     if (last) |l| {
-                        if (l[0] >= in.starts[0]) {
+                        // Exchanging field offsets within the same stack object is not an allocation fault.
+                        const same_object = if (stackObject(in, l[1])) |obj| stackObject(in, s) == obj else false;
+                        if (l[0] >= in.starts[0] and !same_object) {
                             try self.plant(.exchange_sources, in, .{ .isa = isa, .crossed = .{ l[0], pos } });
                         }
                     }

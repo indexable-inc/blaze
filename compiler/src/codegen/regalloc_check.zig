@@ -1872,6 +1872,14 @@ pub fn For(comptime Isa: type) type {
                 .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler })))
                     c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
+                .shl, .lsr, .asr, .ror => if (!(c.ops[c.rhs[first]] == .const_u64 and
+                    c.in.f.constValueAt(c.rhs[first]) &
+                        (if (c.in.f.insts.items(.ty)[first] == .u16) @as(u64, 15) else 63) == 0))
+                {
+                    if (last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
+                    c.deferred[first] = true;
+                    return;
+                },
                 else => {
                     // A private broadcast may fold into the product. Defer the
                     // freshly allocated slot so any ordinary use still fails.
