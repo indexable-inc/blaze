@@ -32,6 +32,8 @@ pub const Tokens = struct {
     /// Only of a source file, which few buffers are: the byte offset of each token.
     starts: ?*const Near = null,
     edition: ids.Edition,
+    /// Of a source file, an included one too: its name ends in `.bl`. It can still be on a Rust edition.
+    blaze_file: bool = false,
     /// Rust macro matchers must leave extension syntax for later arms.
     extensions: bool = true,
 
@@ -126,6 +128,8 @@ pub const Tokens = struct {
         dollar: bool = false,
         /// A `<` in a captured path or type, which starts arguments without a `::` before it, in an expression too.
         arguments: bool = false,
+        /// Written in a `.bl` file, by the caller or by a macro of any crate.
+        blaze_file: bool,
     };
 
     pub const Origins = union(enum) {
@@ -194,6 +198,7 @@ pub const Tokens = struct {
                             .buffer = x.span.buffer,
                             .first = x.span.token -| (1 << 12),
                             .edition = x.edition,
+                            .blaze_file = x.blaze_file,
                         });
                     }
                 }
@@ -217,11 +222,16 @@ pub const Tokens = struct {
         buffer: ids.Buffer,
         first: u32,
         edition: ids.Edition,
-        zero: [3]u8 = @splat(0),
+        blaze_file: bool,
+        zero: [2]u8 = @splat(0),
 
         fn holds(r: Run, x: Origin) bool {
-            return r.context == x.context and r.buffer == x.span.buffer and r.edition == x.edition and
-                x.span.token >= r.first and x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
+            return r.context == x.context and
+                r.buffer == x.span.buffer and
+                r.edition == x.edition and
+                r.blaze_file == x.blaze_file and
+                x.span.token >= r.first and
+                x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
         }
     };
     const Word = packed struct(u32) {
@@ -245,6 +255,7 @@ pub const Tokens = struct {
                 .context = run.context,
                 .span = .{ .buffer = run.buffer, .token = run.first + w.past },
                 .edition = run.edition,
+                .blaze_file = run.blaze_file,
                 .joint = w.joint,
                 .spacing = w.spacing,
                 .wrap = w.wrap,
@@ -317,6 +328,7 @@ test "rust.syntax kept origins are the ones that were made" {
             .wrap = r.enumValue(Tokens.Wrap),
             .dollar = r.boolean(),
             .arguments = r.boolean(),
+            .blaze_file = r.boolean(),
         };
         const tokens: Tokens = .{
             .tags = &.{},

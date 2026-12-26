@@ -471,7 +471,7 @@ pub const Crate = struct {
     /// Everything in our language may change, so a `.bl` crate names no feature: it may use whatever a feature allows.
     /// What changes the meaning of code that is right without it belongs to the form of the crate and is still named.
     pub fn enables(c: *const Crate, feature: Symbol) bool {
-        if (c.options.edition.isBlaze() or mem.endsWith(u8, c.options.file, ".bl")) {
+        if (c.options.edition.isBlaze() or paths.isBlazeFile(c.options.file)) {
             const name = c.text(feature);
             for (meanings) |m| {
                 if (mem.eql(u8, name, m)) break;
@@ -548,12 +548,14 @@ pub const Crate = struct {
 
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
+    /// `added`: a macro added the token, or an argument that it came from.
     pub fn whence(
         c: *const Crate,
         buffer: ids.Buffer,
         token: u32,
-    ) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
+    ) error{ InvalidOffset, ExpansionTraceOrder }!struct { at: ids.Span, added: bool } {
         var at: ids.Span = .{ .buffer = buffer, .token = token };
+        var added = false;
         var before: usize = std.math.maxInt(usize);
         while (true) {
             // A macro can call itself as deep as `recursion_limit` says. Each buffer comes from an older one, so this
@@ -562,17 +564,18 @@ pub const Crate = struct {
             before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
             const src = &c.sources()[@backingInt(at.buffer)];
-            if (src.from != .call or c.texts.contains(at.buffer)) return at;
+            if (src.from != .call or c.texts.contains(at.buffer)) return .{ .at = at, .added = added };
             if (src.tokens.origin.len()) |n| {
                 if (at.token >= n) return error.InvalidOffset;
                 const o = src.tokens.origin.at(at.token);
-                // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir`
-                // wrote the token.
-                if (o.context == .root and @backingInt(o.span.buffer) < @backingInt(at.buffer)) {
+                // An argument is older than the call. A token that stands in this very buffer is one that the macro
+                // added.
+                if (o.context == .root and o.span.buffer != at.buffer) {
                     at = o.span;
                     continue;
                 }
             }
+            added = true;
             const site = src.from.call;
             at = .{ .buffer = site.buffer, .token = @backingInt(c.ast(site.buffer).token(site.node)) };
         }
@@ -582,20 +585,18 @@ pub const Crate = struct {
     pub fn find(c: *const Crate, place: Place, first: ?u32) !?Spot {
         const token = first orelse
             if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
-        const at = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
+        const found = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
+        const at = found.at;
         const src = &c.sources()[@backingInt(at.buffer)];
         const written = c.texts.getPtr(at.buffer) orelse return null;
         const starts = src.tokens.starts orelse return null;
         if (at.token >= starts.len() or starts.at(at.token) >= written.len) return null;
-        // An argument is where the person wrote it, whatever macro it went through.
-        const o = c.view(place.buffer).origin(token);
-        const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
         return .{
             .file = written.file,
             .text = written,
             .offset = starts.at(at.token),
             .len = c.view(at.buffer).word(at.token).len,
-            .expanded = added,
+            .expanded = found.added,
         };
     }
 
@@ -1164,7 +1165,7 @@ pub const Crate = struct {
 
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
         var tokens = v;
-        tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        tokens.buffer = c.nextBuffer();
         const top = c.scratch.mark();
         defer c.scratch.rewind(top);
         const a = c.scratch.allocator();
@@ -1222,10 +1223,16 @@ pub const Crate = struct {
         );
     }
 
+    /// The one that `source` adds next.
+    pub fn nextBuffer(c: *const Crate) ids.Buffer {
+        return @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    }
+
     /// The next buffer of this crate.
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
-        tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        tokens.buffer = c.nextBuffer();
+        if (from == .file) tokens.tokens.blaze_file = paths.isBlazeFile(from.file);
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;

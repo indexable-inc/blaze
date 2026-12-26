@@ -280,6 +280,7 @@ comptime {
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modes.zig");
     _ = @import("rust/names/modules.zig");
+    _ = @import("rust/names/places_test.zig");
     _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/replaced.zig");
     _ = @import("rust/names/settings.zig");
@@ -436,6 +437,7 @@ comptime {
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
     _ = @import("rust/world/questions.zig");
+    _ = @import("rust/world/uses.zig");
     _ = @import("store/artifact_cache.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");

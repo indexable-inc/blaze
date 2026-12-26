@@ -927,7 +927,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *ArrayList([]const
             if (ed != null or dir.len <= base.len) {
                 const o: Owner = .{
                     .id = @intCast(crates.items.len),
-                    .edition = ed orelse if (mem.endsWith(u8, path, ".bl")) null else .rust2015,
+                    .edition = ed orelse if (paths.isBlazeFile(path)) null else .rust2015,
                 };
                 try crates.append(a, dir);
                 try owners.put(a, dir, o);

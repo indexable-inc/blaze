@@ -295,7 +295,7 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
         o.joint = result.origin(@intCast(i)).joint;
         if (start == at) pos = @intCast(i);
     }
-    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = c.nextBuffer();
     try c.direct.put(c.a, .{ .buffer = target, .token = pos orelse return error.MissingDeriveBinding }, trait);
     return .{
         .tags = result.tokens.tags,

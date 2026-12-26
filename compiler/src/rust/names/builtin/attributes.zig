@@ -738,7 +738,7 @@ pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
     const make = try c.intern("__layout");
     const alignment = try c.intern("__Alignment");
     const interface = try c.intern("__Interface");
-    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = c.nextBuffer();
     var index: usize = 0;
     for (tokens.text.all, 0..) |name, i| {
         if (tokens.tags[i] == .raw_ident) continue;
@@ -777,7 +777,7 @@ pub fn failureShim(c: *Crate, walk: anytype, d: ids.Def) !void {
     );
     const handler = try c.intern("__handler");
     const layout = try c.intern("__layout");
-    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = c.nextBuffer();
     for (tokens.text.all, 0..) |name, i| {
         const def = if (name == handler) d else if (name == layout) make else continue;
         try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);

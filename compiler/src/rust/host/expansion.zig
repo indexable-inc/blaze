@@ -34,7 +34,12 @@ pub fn allOrigins(
     @memcpy(out[0..sent.len], sent);
     for (out[sent.len..], derived) |*o, d| {
         const context = try originFor(sent, d.context);
-        o.* = .{ .span = (try originFor(sent, d.place)).span, .context = context.context, .edition = context.edition };
+        o.* = .{
+            .span = (try originFor(sent, d.place)).span,
+            .context = context.context,
+            .edition = context.edition,
+            .blaze_file = context.blaze_file,
+        };
     }
     return out;
 }
@@ -267,6 +272,7 @@ test "rust.host literal spellings and joint operator origins" {
     const origin = Tokens.Origin{
         .context = .root,
         .edition = .rust2021,
+        .blaze_file = false,
         .span = .{ .buffer = @fromBackingInt(0), .token = 34 },
     };
     const id: b.Span = @fromBackingInt(1);
@@ -333,6 +339,7 @@ test "rust.host a parser sees through the groups that a program made or handed b
     const root = Tokens.Origin{
         .context = .root,
         .edition = .rust2021,
+        .blaze_file = false,
         .span = .{ .buffer = @fromBackingInt(0), .token = 0 },
     };
     var forward = root;
@@ -414,10 +421,12 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
     const root = Tokens.Origin{
         .context = .root,
         .edition = .rust2021,
+        .blaze_file = false,
         .span = .{ .buffer = @fromBackingInt(0), .token = 0 },
     };
     var made = root;
     made.context = @fromBackingInt(7);
+    made.blaze_file = true;
     made.span.token = 1;
     const word = try symbols.intern("crate");
     const view = try tt.index(
@@ -460,6 +469,7 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
         &.{.{ .place = @fromBackingInt(1), .end = @fromBackingInt(1), .context = @fromBackingInt(2) }},
     );
     try t.expectEqual(made.context, both[2].context);
+    try t.expect(both[2].blaze_file);
     try t.expectEqual(root.span, both[2].span);
 }
 

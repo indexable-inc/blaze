@@ -51,10 +51,15 @@ const Builder = struct {
         try b.origins.append(b.c.work, o);
     }
 
-    fn copy(b: *Builder, start: u32, end: u32) !void {
-        try b.tags.appendSlice(b.c.work, b.v.tokens.tags[start..end]);
-        b.v.tokens.text.copy(try b.text.addManyAsSlice(b.c.work, end - start), start);
-        for (start..end) |i| try b.origins.append(b.c.work, b.v.origin(@intCast(i)));
+    fn copy(b: *Builder, from: tt.View, start: u32, end: u32) !void {
+        try b.tags.appendSlice(b.c.work, from.tokens.tags[start..end]);
+        from.tokens.text.copy(try b.text.addManyAsSlice(b.c.work, end - start), start);
+        for (start..end) |i| {
+            var o = from.origin(@intCast(i));
+            // What a macro added for `target` stands where it is now.
+            if (o.span.buffer == b.target) o.span.token = @intCast(b.origins.items.len);
+            try b.origins.append(b.c.work, o);
+        }
     }
 
     fn mark(b: *Builder) ids.Span {
@@ -62,7 +67,7 @@ const Builder = struct {
     }
 
     fn operand(b: *Builder, r: anytype) !void {
-        try b.copy(r.start, r.end);
+        try b.copy(b.v, r.start, r.end);
         try b.one(.comma, .empty, r.start);
     }
 
@@ -88,7 +93,7 @@ const Builder = struct {
                 }
                 try b.one(.kw_const, try b.c.intern("const"), r.start);
                 try b.one(.l_brace, .empty, r.start);
-                try b.copy(r.start, r.end);
+                try b.copy(b.v, r.start, r.end);
                 try b.one(.r_brace, .empty, r.start);
                 try b.one(.comma, .empty, r.start);
             },
@@ -208,18 +213,17 @@ pub fn expand(
                 try b.one(.kw_if, try c.intern("if"), start);
                 try b.one(.bang, .empty, start);
                 try b.one(.l_paren, .empty, start);
-                try b.copy(start, parsed.end);
+                try b.copy(b.v, start, parsed.end);
                 try b.one(.r_paren, .empty, start);
                 try b.one(.l_brace, .empty, start);
                 // Before 2021 an assertion message may be an arbitrary payload.
                 if (msg != end and (edition == .rust2015 or edition == .rust2018)) {
                     const provider = if (c.table.macro_prelude) |root| c.home(root) else h;
                     const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
-                    const expanded = try legacyPanic(c, provider, v, item, msg, end);
-                    const len = expanded.tags.len - 1;
-                    try b.tags.appendSlice(c.work, expanded.tags[0..len]);
-                    expanded.text.copy(try b.text.addManyAsSlice(c.work, len), 0);
-                    for (0..len) |i| try b.origins.append(c.work, expanded.origin.at(i));
+                    const made = try legacyPanic(c, provider, v, item, msg, end);
+                    // Without the token that ends it.
+                    const last: u32 = @intCast(made.tags.len - 1);
+                    try b.copy(.{ .tokens = made, .symbols = c.symbols, .buffer = target, .mates = .{} }, 0, last);
                     try b.one(.r_brace, .empty, start);
                     return b.finish(end);
                 }
@@ -250,7 +254,7 @@ pub fn expand(
             if (shown) |last| {
                 try b.one(.amp, .empty, msg);
                 try b.one(.l_paren, .empty, msg);
-                try b.copy(msg + 2, last);
+                try b.copy(b.v, msg + 2, last);
                 try b.one(.r_paren, .empty, msg);
             } else if (args) |f| {
                 try b.input(msg, .{ .format = f });
@@ -659,7 +663,7 @@ test "rust.builtin nested offset fields and pattern types" {
 pub const Position = struct { text: *const @import("../text.zig").Text, byte: u32, at: ids.Span };
 
 pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
-    const w = try c.whence(buf, at);
+    const w = (try c.whence(buf, at)).at;
     const starts = c.sources()[@backingInt(w.buffer)].tokens.starts orelse return error.MissingLocation;
     const text = c.texts.getPtr(w.buffer) orelse return error.MissingLocation;
     if (w.token >= starts.len() or starts.at(w.token) > text.len) return error.InvalidOffset;

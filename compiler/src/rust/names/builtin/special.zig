@@ -54,8 +54,7 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
         .iter => return generator(c.work, v, start, end),
         .gca => {
             const out = try directConstant(c.work, v, start, end);
-            const target = std.math.cast(u32, c.buffers.items.len) orelse return error.TooManyBuffers;
-            try diag.direct_constants.put(c.a, .{ .buffer = @fromBackingInt(target), .token = 2 }, {});
+            try diag.direct_constants.put(c.a, .{ .buffer = c.nextBuffer(), .token = 2 }, {});
             return out;
         },
         .log_syntax => {

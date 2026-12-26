@@ -60,8 +60,12 @@ const Marks = struct {
         transparent: bool,
         /// Null when no procedural macro can ask.
         variables: ?*Variables = null,
-        /// Contexts are numbered per crate: the marks of the template's crate, when it is another.
-        foreign: ?[]const ids.Mark,
+        /// When the template is another crate's. Contexts and buffers are numbered per crate.
+        foreign: ?struct {
+            marks: []const ids.Mark,
+            /// The buffer that the answer becomes. One that a builtin reads at once becomes none.
+            target: ids.Buffer,
+        },
     } = null,
 };
 
@@ -127,6 +131,13 @@ const State = struct {
     fn mark(s: *State, i: u32) Error!Tokens.Origin {
         var origin = s.template.origin(i);
         origin.context = try s.layer(origin.context);
+        // The span of another crate says nothing here. The token stands where it is added, as one of a builtin does:
+        // whoever asks for its place gets the call.
+        if (s.marks.layers) |l| {
+            if (l.foreign) |f| {
+                origin.span = .{ .buffer = f.target, .token = @intCast(s.rows.len) };
+            }
+        }
         return origin;
     }
 
@@ -145,7 +156,7 @@ const State = struct {
     // bound. It names the same crate however many expansions carry it.
     fn bound(s: *State, context: ids.Context) Error!ids.Context {
         const l = s.marks.layers orelse return context;
-        const from = l.foreign orelse return context;
+        const from = (l.foreign orelse return context).marks;
         const i = @backingInt(context) - 1;
         if (i >= from.len) return error.InvalidTemplate;
         const d = from[i].macro;

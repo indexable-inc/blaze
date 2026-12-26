@@ -62,7 +62,9 @@ pub const Context = enum(u32) { root = 0, _ };
 pub const Mark = struct { macro: Def, written: Context = .root };
 
 /// Where a token came from. Expanded tokens keep the span they had in the
-/// macro definition or the call.
+/// macro definition or the call. An expanded token whose span is in its own
+/// buffer was added there, by a builtin or by the template of another crate's
+/// macro, and stands at the call. In a source file every token has such a span.
 pub const Span = struct { buffer: Buffer, token: u32 };
 
 pub const Edition = @import("edition.zig").Edition;
